@@ -1,12 +1,17 @@
 """Atomic 0600 JSON state persistence and merge locks under state_dir."""
 from __future__ import annotations
-import contextlib, hashlib, json, os, re, secrets
+import contextlib, hashlib, json, os, re, secrets, threading
 from dataclasses import asdict
 from pathlib import Path
 from core import models as M
 try: import fcntl
 except ImportError: fcntl = None  # type: ignore[assignment]
 _SAFE, _sup = re.compile(r"[^A-Za-z0-9._-]+"), contextlib.suppress
+class _LockEntry:
+  __slots__ = ("cond", "owner", "depth", "waiters", "fd")
+  def __init__(s, g: threading.Lock) -> None: s.cond, s.owner, s.depth, s.waiters, s.fd = threading.Condition(g), None, 0, 0, None
+_LOCK_GUARD = threading.Lock()
+_LOCKS: dict[str, _LockEntry] = {}
 class StateStoreError(OSError): pass
 _sha = lambda a, b: hashlib.sha256(f"{a}\n{b}".encode()).hexdigest()
 def _slug(v):
@@ -71,12 +76,44 @@ class StateStore:
     return out
   @contextlib.contextmanager
   def merge_lock(s, repo, branch="default"):
-    lp = s.locks_dir / f"{_slug(repo)}--{_slug(branch)}.lock"; s._prep(lp); fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-      os.fchmod(fd, 0o600)
-      if fcntl: fcntl.flock(fd, fcntl.LOCK_EX)
-      yield lp
+    lp = s.locks_dir / f"{_slug(repo)}--{_slug(branch)}.lock"; s._prep(lp)
+    key, tid, first = str(lp.resolve()), threading.get_ident(), False
+    with _LOCK_GUARD:
+      ent = _LOCKS.get(key)
+      if ent is None: ent = _LOCKS[key] = _LockEntry(_LOCK_GUARD)
+      ent.waiters += 1
+      try:
+        while ent.owner not in (None, tid): ent.cond.wait()
+        if ent.owner is None: ent.owner, ent.depth, first = tid, 1, True
+        else: ent.depth += 1
+      except BaseException:
+        if ent.owner is None and ent.waiters == 1: _LOCKS.pop(key, None)
+        raise
+      finally: ent.waiters -= 1
+    if first:
+      fd = None
+      try:
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600); os.fchmod(fd, 0o600)
+        if fcntl: fcntl.flock(fd, fcntl.LOCK_EX)
+        ent.fd = fd
+      except BaseException:
+        if fd is not None: os.close(fd)
+        with _LOCK_GUARD:
+          ent.owner, ent.depth, ent.fd = None, 0, None
+          if ent.waiters == 0: _LOCKS.pop(key, None)
+          else: ent.cond.notify_all()
+        raise
+    try: yield lp
     finally:
-      if fcntl:
-        with _sup(OSError): fcntl.flock(fd, fcntl.LOCK_UN)
-      os.close(fd)
+      if first:
+        try:
+          if fcntl and ent.fd is not None:
+            with _sup(OSError): fcntl.flock(ent.fd, fcntl.LOCK_UN)
+        finally:
+          if ent.fd is not None: os.close(ent.fd)
+          with _LOCK_GUARD:
+            ent.owner, ent.depth, ent.fd = None, 0, None
+            if ent.waiters == 0: _LOCKS.pop(key, None)
+            else: ent.cond.notify_all()
+      else:
+        with _LOCK_GUARD: ent.depth -= 1

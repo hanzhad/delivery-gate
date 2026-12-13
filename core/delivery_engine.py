@@ -148,8 +148,10 @@ def _ok(ws: WorkspacePort, rt: Path, wid: str, cmd: Sequence[str], lbl: str) -> 
   c, o, e = _ex(ws, rt, wid, cmd)
   if c != 0: raise DeliveryError(f"{lbl} failed: {sanitize_prompt_text((e or o or str(c)).strip())}")
   return o
-def _base_moved(ws: WorkspacePort, rt: Path, wid: str, base: str) -> bool:
-  _ok(ws, rt, wid, ["git", "fetch", "origin", base], "git fetch")
+def _base_moved(ws: WorkspacePort, rt: Path, wid: str, base: str, st: StateStore | None = None, repo: str = "") -> bool:
+  if st is not None:
+    with st.merge_lock(repo, "__fetch__"): _ok(ws, rt, wid, ["git", "fetch", "origin", base], "git fetch")
+  else: _ok(ws, rt, wid, ["git", "fetch", "origin", base], "git fetch")
   c, o, e = _ex(ws, rt, wid, ["git", "merge-base", "--is-ancestor", f"origin/{base}", "HEAD"])
   if c in (0, 1): return c == 1
   raise DeliveryError(f"git merge-base failed: {sanitize_prompt_text((e or o or str(c)).strip())}")
@@ -228,13 +230,15 @@ class DeliveryEngine:
     br = snap.head_ref if snap and snap.head_ref else task.branch
     if workspace_id:
       wid = self.workspace.resume(rt, workspace_id, self.holder, session_id=self.session_id).workspace_id
-      try: _ok(self.workspace, rt, wid, ["git", "fetch", "origin", base], "git fetch")
+      try:
+        with self.state.merge_lock(repo, "__fetch__"): _ok(self.workspace, rt, wid, ["git", "fetch", "origin", base], "git fetch")
       except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
     else:
       wid = self.workspace.acquire(rt, self.holder, session_id=self.session_id).workspace_id
       try:
-        _ok(self.workspace, rt, wid, ["git", "fetch", "origin", base], "git fetch")
-        if snap is not None: _ok(self.workspace, rt, wid, ["git", "fetch", "origin", br], "git fetch head")
+        with self.state.merge_lock(repo, "__fetch__"):
+          _ok(self.workspace, rt, wid, ["git", "fetch", "origin", base], "git fetch")
+          if snap is not None: _ok(self.workspace, rt, wid, ["git", "fetch", "origin", br], "git fetch head")
         _ok(self.workspace, rt, wid, ["git", "checkout", "-B", br, f"origin/{br}" if snap else f"origin/{base}"], "git checkout")
       except DeliveryError as err:
         self.workspace.release(rt, wid, self.holder, discard=True)
@@ -267,7 +271,7 @@ class DeliveryEngine:
       fix_req: tuple[str, str] | None = None
       try:
         with self.state.merge_lock(repo, base):
-          moved = _base_moved(self.workspace, rt, wid, base)
+          moved = _base_moved(self.workspace, rt, wid, base, self.state, repo)
           if moved or need_push:
             rc, ro, re_ = _ex(self.workspace, rt, wid, ["git", "rebase", f"origin/{base}"]) if moved else (0, "", "")
             if rc == 0 and moved: need_push = True
@@ -285,15 +289,18 @@ class DeliveryEngine:
         continue
       v = _ge.watch_pr(repo, pr_number, self.config, poll_interval=self.watch_poll_interval, max_polls=self.watch_max_polls, sleep_fn=self.sleep_fn, **gkw)
       if v.exit_code == 0 and v.status == "OK":
+        recheck = False
         try:
           with self.state.merge_lock(repo, base):
-            if _base_moved(self.workspace, rt, wid, base):
+            if _base_moved(self.workspace, rt, wid, base, self.state, repo):
               drift_r += 1
               if drift_r > self.max_fix_rounds: return self._park(task, br, wid, pr_number, "", "HEAD_DRIFTED", "base moved before merge")
-              continue
+              recheck = True
+            else:
+              sn = self.forge.fetch_pr_snapshot(repo, pr_number)
+              mv = _ge.merge_pr(repo, pr_number, self.config, **gkw)
         except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
-        sn = self.forge.fetch_pr_snapshot(repo, pr_number)
-        mv = _ge.merge_pr(repo, pr_number, self.config, **gkw)
+        if recheck: continue
         if mv.exit_code == 0 and mv.status == "MERGED": return self._rel(task, br, wid, pr_number, sn.head_sha, mv)
         if mv.exit_code == 6 or mv.status in ("HEAD_DRIFTED", "FIX_CONFLICTS"):
           drift_r += 1
@@ -305,7 +312,7 @@ class DeliveryEngine:
       if v.status in _PARK_ST or v.exit_code in (1, 4, 5, 7): return self._park(task, br, wid, pr_number, "", v.status, v.reason, v)
       if v.exit_code == 3:
         try:
-          if v.status == "FIX_CONFLICTS" and drift_r < self.max_fix_rounds and _base_moved(self.workspace, rt, wid, base):
+          if v.status == "FIX_CONFLICTS" and drift_r < self.max_fix_rounds and _base_moved(self.workspace, rt, wid, base, self.state, repo):
             drift_r += 1; continue
         except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
         if fix_r >= self.max_fix_rounds: return self._park(task, br, wid, pr_number, "", v.status, v.reason, v)
