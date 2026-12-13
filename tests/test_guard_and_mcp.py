@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -359,6 +360,47 @@ class GuardEngineTests(unittest.TestCase):
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
+
+    def test_staging_push_implicit_refspecs_and_branch_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for args in (
+                ("init", "-b", "feat/direct-stage"),
+                ("config", "user.name", "Test User"),
+                ("config", "user.email", "user@example.com"),
+            ):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+            ctx_stage = ge.GuardContext(session_id="sess-push", cwd=repo, staging_branches=("feat/direct-stage",))
+            for cmd in (
+                "git push",
+                "git push origin",
+                "git push -u origin",
+                "git push origin HEAD",
+                "git push --all origin",
+                "git push --mirror origin",
+                "git push --tags origin",
+                f"git -C {repo} push origin",
+            ):
+                with self.subTest(stage_deny=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "deny")
+
+            subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/worker"], check=True, capture_output=True)
+            for cmd in ("git push origin", "git push origin HEAD"):
+                with self.subTest(worker_allow=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "allow")
+            for cmd in ("git push --all origin", "git push origin HEAD:feat/direct-stage"):
+                with self.subTest(worker_deny=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "deny")
+
+            ctx_no_cwd = ge.GuardContext(session_id="sess-push", cwd=None, staging_branches=("feat/direct-stage",))
+            for cmd in ("git push", "git push origin"):
+                with self.subTest(no_cwd_ask=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_no_cwd).action, "ask")
 
     def test_coordinator_barrier_and_15s_config_cache_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
