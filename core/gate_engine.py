@@ -146,6 +146,7 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
     out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
     if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
     if not out.merged: return _er(out.error or "merge failed")
+    if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
     _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
     if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
     return _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)

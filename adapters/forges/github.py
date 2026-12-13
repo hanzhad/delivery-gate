@@ -1,5 +1,5 @@
 """GitHub ForgePort."""
-import base64, inspect, json, re, subprocess
+import base64, inspect, json, re, subprocess, time
 from typing import Callable, Sequence
 from urllib.parse import quote as _q
 from core import models as M
@@ -54,7 +54,7 @@ def _guard_gh(_t: str, tokens: Sequence[str]) -> M.GuardDecision | None:
   return D() if m in _M and any(API_MUT_RE.search(a) for a in r1) else None
 class GitHubForge:
   kind, protected_path_globs = "github", (".github/workflows/**",)
-  def __init__(self, runner: Runner | None = None, default_repo: str = "") -> None: self._r, self.default_repo = runner or run_cmd, default_repo
+  def __init__(self, runner: Runner | None = None, default_repo: str = "", sleep_fn: Callable[[float], None] = time.sleep) -> None: self._r, self.default_repo, self._sleep = runner or run_cmd, default_repo, sleep_fn
   @classmethod
   def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge": return cls(default_repo=config.forge.repo)
   def fetch_pr_snapshot(self, repo: str, pr_number: int) -> M.PRSnapshot:
@@ -109,14 +109,20 @@ class GitHubForge:
     gh_api(self._r, f"{rp}/git/refs", method="POST", payload={"ref": f"refs/heads/{branch}", "sha": oid})
     return oid
   def post_comment(self, repo: str, pr_number: int, body: str) -> None: gh_api(self._r, f"repos/{repo}/issues/{pr_number}/comments", method="POST", payload={"body": body})
-  def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MO:
+  def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str, *, sleep_fn: Callable[[float], None] | None = None) -> MO:
     r = _inv(self._r, ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--match-head-commit", expected_head_sha])
     if r.exit_code == 0:
       m = re.search(r"\b([0-9a-fA-F]{40})\b", r.stdout); oid = m.group(1) if m else ""
-      if not oid:
-        try: oid = _s(gh_api(self._r, f"repos/{repo}/pulls/{pr_number}"), "merge_commit_sha")
-        except Exception: oid = ""
-      return MO(True, oid)
+      if oid: return MO(True, oid)
+      slp, err = sleep_fn or self._sleep, ""
+      for i in range(3):
+        try:
+          oid = _s(gh_api(self._r, f"repos/{repo}/pulls/{pr_number}"), "merge_commit_sha")
+          if re.fullmatch(r"[0-9a-fA-F]{40}", oid): return MO(True, oid)
+          err = f"invalid merge_commit_sha: {oid}" if oid else "missing merge_commit_sha"
+        except Exception as exc: err = str(exc) or type(exc).__name__
+        if i < 2: slp(0.5)
+      return MO(True, "", error=err or "missing merge_commit_sha")
     m = (r.stderr or r.stdout).strip()
     return MO(False, "", drifted=any(k in m.lower() for k in ("409", "422", "match-head", "mismatch", "modified", "expected head")), error=m or str(r.exit_code))
   def guard_rules(self) -> Sequence[M.CommandGuardRule]: return (M.CommandGuardRule("github-forge", _guard_gh),)

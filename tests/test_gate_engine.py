@@ -522,6 +522,19 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         self.assertEqual(forge.merge_calls, [("acme/example", 42, SHA_A)])
         self.assertIsNone(self.state.read_receipt("acme/example", SHA_A))
 
+    def test_staging_merge_fails_loudly_when_commit_oid_missing(self) -> None:
+        cfg = _make_config(self.repo_root)
+        forge = FakeForge(
+            {42: _make_pr(base_ref="feat/x", head_sha=SHA_A)},
+            merge_outcome=MergeOutcome(True, ""),
+        )
+        st_before = ge.init_staging("acme/example", "feat/x", cfg, forge=forge, state=self.state)
+        v = ge.merge_pr("acme/example", 42, cfg, forge=forge, state=self.state, staging_base="feat/x")
+        self.assertEqual((v.exit_code, v.status), (1, "ERROR"))
+        self.assertIn("staging ledger not updated", v.reason)
+        self.assertIsNone(self.state.read_receipt("acme/example", SHA_A))
+        self.assertEqual(self.state.read_staging("acme/example", "feat/x"), st_before)
+
     def test_merge_writes_receipt_updates_staging_and_posts_override_audit(self) -> None:
         future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
         sess_sha = cfg_mod.hash_session_id("sess-9")

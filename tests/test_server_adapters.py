@@ -394,6 +394,47 @@ class GitHubForgeTests(unittest.TestCase):
         self.assertFalse(out_fail.merged)
         self.assertFalse(out_fail.drifted)
 
+    def test_squash_merge_retries_transient_pull_lookup_and_fails_on_unresolved_oid(self) -> None:
+        sleeps_ok: list[float] = []
+        calls_ok = [0]
+
+        def runner_retry(cmd: list[str], **_kw: object) -> M.ExecResult:
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return M.ExecResult(0, "Squashed and merged\n", "")
+            calls_ok[0] += 1
+            if calls_ok[0] == 1:
+                return M.ExecResult(1, "", "HTTP 502 Bad Gateway")
+            if calls_ok[0] == 2:
+                return M.ExecResult(0, json.dumps({"merge_commit_sha": None}), "")
+            return M.ExecResult(0, json.dumps({"merge_commit_sha": MERGED}), "")
+
+        out_ok = GitHubForge(runner=runner_retry, sleep_fn=sleeps_ok.append).squash_merge("acme/example", 42, HEAD)
+        self.assertTrue(out_ok.merged)
+        self.assertEqual(out_ok.merge_commit_oid, MERGED)
+        self.assertIsNone(out_ok.error)
+        self.assertEqual(calls_ok[0], 3)
+        self.assertEqual(len(sleeps_ok), 2)
+
+        sleeps_fail: list[float] = []
+        calls_fail = [0]
+
+        def runner_unresolved(cmd: list[str], **_kw: object) -> M.ExecResult:
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return M.ExecResult(0, "Squashed and merged\n", "")
+            calls_fail[0] += 1
+            if calls_fail[0] == 1:
+                return M.ExecResult(0, json.dumps({"merge_commit_sha": None}), "")
+            if calls_fail[0] == 2:
+                return M.ExecResult(0, json.dumps({"merge_commit_sha": "not-a-sha"}), "")
+            return M.ExecResult(1, "", "HTTP 500 server error")
+
+        out_err = GitHubForge(runner=runner_unresolved, sleep_fn=sleeps_fail.append).squash_merge("acme/example", 42, HEAD)
+        self.assertTrue(out_err.merged)
+        self.assertEqual(out_err.merge_commit_oid, "")
+        self.assertIn("HTTP 500", out_err.error or "")
+        self.assertEqual(calls_fail[0], 3)
+        self.assertEqual(len(sleeps_fail), 2)
+
     def test_github_forge_checks_prs_compare_branch_and_comment(self) -> None:
         calls: list[tuple[list[str], str | None]] = []
 
