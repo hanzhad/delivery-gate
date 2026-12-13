@@ -149,11 +149,11 @@ def _cperim(ps, m, c):
 def _lcfg(c, ldr):
  if not c.project_root: return None
  rt, fn, now = Path(c.project_root), ldr or _cg.load_config, time.monotonic(); k = (str(rt), id(fn))
- if c.config_cache_ttl > 0 and k in _CC and now - _CC[k][0] < c.config_cache_ttl: return _CC[k][1]
+ if c.config_cache_ttl > 0 and k in _CC and _CC[k][2] is fn and now - _CC[k][0] < c.config_cache_ttl: return _CC[k][1]
  try: g = fn(rt)
  except Exception: g = None
  if len(_CC) >= 128: _CC.pop(next(iter(_CC)))
- _CC[k] = (now, g); return g
+ _CC[k] = (now, g, fn); return g
 def _cblk(c, g):
  eff = _er(c)
  if not g or (g.gates.pr_gate_required and not eff): return True

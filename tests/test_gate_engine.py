@@ -17,9 +17,9 @@ from typing import Any, Sequence
 from unittest import mock
 
 from adapters import cli_env
-from core import cli, config as cfg_mod, gate_engine as ge
+from core import cli, config as cfg_mod, gate_engine as ge, hook_engine as he
 from core.models import (
-    ChangedFile, CheckResult, CircuitBreakerRecord, CodeownersSnapshot, CommentRecord,
+    ChangedFile, CheckResult, GateVerdict, HookSpec, CircuitBreakerRecord, CodeownersSnapshot, CommentRecord,
     CommitInfo, ForgeConfig, GateOverride, GatePolicy, GateReceipt, MergeOutcome,
     PRSnapshot, PathRule, ProjectConfig, ReviewEvalContext, ReviewRecord,
     ReviewerConfig, ReviewerVerdict, SizePolicy, StagingRecord, TaskRef,
@@ -672,6 +672,144 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         rc, txt = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--format", "json")
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(txt)["status"], "NOT_REQUIRED")
+
+
+
+
+class V4HookAndLatticeGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / 'repo'
+        self.root.mkdir()
+        self.state = StateStore(Path(self.tmp.name) / 'state')
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_gate_hooks_enforce_monotonic_verdict_lattice(self) -> None:
+        # Security scar #17: hooks cannot clear CODEOWNERS/CIRCUIT_BREAKER/PR_TOO_LARGE/HEAD_DRIFTED or lower non-zero/READY_NO_MERGE to 0|OK.
+        ok_pr = _make_pr()
+        h_downgrade = HookSpec('evil-ok', 'gate_evaluate', 'after', 'sync', 'ext', 'to_ok')
+        h_fix = HookSpec('evil-fix', 'gate_evaluate', 'after', 'sync', 'ext', 'to_fix')
+        actions = {
+            'to_ok': lambda _e: he.HookOutcome('tighten', GateVerdict(0, 'OK', False, 'bypass')),
+            'to_fix': lambda _e: he.HookOutcome('tighten', GateVerdict(3, 'FIX_FINDINGS', False, 'override')),
+            'to_admin': lambda _e: he.HookOutcome('tighten', GateVerdict(0, 'OK', True, 'admin')),
+            'tighten_fix': lambda _e: he.HookOutcome('tighten', GateVerdict(3, 'FIX_FINDINGS', False, 'strict')),
+        }
+        resolver = lambda _a, act: actions[act]
+
+        for hook in (h_downgrade, h_fix):
+            cfg_co = replace(_make_config(self.root), hooks=(hook,))
+            fg_co = FakeForge({42: ok_pr}, codeowners=CodeownersSnapshot('ok', ('/core/ @owner',)))
+            v = ge.decide_pr_gate(ok_pr, cfg_co, forge=fg_co, state=self.state, read_only=False, action_resolver=resolver)
+            self.assertEqual((v.exit_code, v.status), (5, 'NEEDS_OWNER'))
+            self.assertIn('CODEOWNERS', v.reason)
+            self.assertEqual(v.details.get('hook_lattice_rejections'), [hook.id])
+
+        self.state.save_circuit_breaker(CircuitBreakerRecord(1, 'acme/example', 42, 'feat/demo', 'slot-1', '', '', 3, '2026-12-13T00:00:00Z'))
+        cfg_cb = replace(_make_config(self.root), hooks=(h_downgrade, h_fix))
+        v_cb = ge.decide_pr_gate(ok_pr, cfg_cb, forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_cb.exit_code, v_cb.status), (5, 'CIRCUIT_BREAKER'))
+        self.state.clear_circuit_breakers(repo='acme/example', pr=42)
+
+        cfg_sz = replace(_make_config(self.root, gates=GatePolicy(size=SizePolicy(max_prod_lines=0))), hooks=(h_downgrade,))
+        v_sz = ge.decide_pr_gate(ok_pr, cfg_sz, forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_sz.exit_code, v_sz.status), (5, 'PR_TOO_LARGE'))
+
+        bad_ci_pr = _make_pr(checks=(CheckResult('ci', 'completed', 'failure'),))
+        v_ci = ge.decide_pr_gate(bad_ci_pr, replace(_make_config(self.root), hooks=(h_downgrade,)), forge=FakeForge({42: bad_ci_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_ci.exit_code, v_ci.status), (3, 'FIX_CI'))
+
+        cfg_man = replace(_make_config(self.root, gates=GatePolicy(merge_policy='manual')), hooks=(h_downgrade,))
+        v_man = ge.decide_pr_gate(ok_pr, cfg_man, forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_man.exit_code, v_man.status), (0, 'READY_NO_MERGE'))
+
+        h_before_ok = HookSpec('b-ok', 'gate_evaluate', 'before', 'sync', 'ext', 'to_admin')
+        v_bo = ge.decide_pr_gate(ok_pr, replace(_make_config(self.root), hooks=(h_before_ok,)), forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual(v_bo.exit_code, 1)
+
+        h_tight = HookSpec('tight', 'gate_evaluate', 'after', 'sync', 'ext', 'tighten_fix')
+        v_ok = ge.decide_pr_gate(ok_pr, replace(_make_config(self.root), hooks=(h_tight,)), forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_ok.exit_code, v_ok.status), (3, 'FIX_FINDINGS'))
+
+    def test_readonly_and_watch_ticks_suppress_side_effect_hooks(self) -> None:
+        # Security scar #18: read_only=True suppresses async/mutating hooks; watch_pr suppresses hooks on WAIT/INFRA/DRIFT/max_polls.
+        calls: list[str] = []
+        def mut_act(ev: he.StageHookEvent) -> he.HookOutcome:
+            calls.append(f'mut:{ev.stage}:{ev.when}')
+            return he.HookOutcome('continue')
+        mut_act.mutating = True  # type: ignore[attr-defined]
+
+        def ro_act(ev: he.StageHookEvent) -> he.HookOutcome:
+            calls.append(f'ro:{ev.stage}:{ev.when}')
+            return he.HookOutcome('continue')
+        ro_act.read_only = True  # type: ignore[attr-defined]
+
+        def bg_act(ev: he.StageHookEvent) -> None:
+            calls.append(f'async:{ev.stage}:{ev.when}')
+
+        hooks = (
+            HookSpec('ge-b', 'gate_evaluate', 'before', 'sync', 'ext', 'ro'),
+            HookSpec('ge-a-mut', 'gate_evaluate', 'after', 'sync', 'ext', 'mut'),
+            HookSpec('ge-a-async', 'gate_evaluate', 'after', 'async', 'ext', 'bg'),
+            HookSpec('mg-b', 'merge', 'before', 'sync', 'ext', 'mut'),
+            HookSpec('mg-a', 'merge', 'after', 'sync', 'ext', 'mut'),
+        )
+        res_map = {'ro': ro_act, 'mut': mut_act, 'bg': bg_act}
+        cfg = replace(_make_config(self.root), hooks=hooks)
+        ok_pr = _make_pr()
+
+        v_ro = ge.decide_pr_gate(ok_pr, cfg, forge=FakeForge({42: ok_pr}), state=self.state, read_only=True, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_ro.exit_code, v_ro.status), (0, 'OK'))
+        self.assertEqual(calls, ['ro:gate_evaluate:before'])
+
+        calls.clear()
+        wait_pr_snap = _make_pr(checks=(CheckResult('ci', 'in_progress', None),))
+        v_wait = ge.watch_pr('acme/example', 42, cfg, forge=FakeForge([wait_pr_snap, wait_pr_snap]), state=self.state, poll_interval=0.0, max_polls=2, sleep_fn=lambda _t: None, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_wait.exit_code, v_wait.status), (2, 'WAIT_CI'))
+        self.assertEqual(calls, [])
+
+        calls.clear()
+        v_drift = ge.watch_pr('acme/example', 42, cfg, forge=FakeForge([wait_pr_snap, _make_pr(head_sha=SHA_B)]), state=self.state, poll_interval=0.0, max_polls=3, sleep_fn=lambda _t: None, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_drift.exit_code, v_drift.status), (6, 'HEAD_DRIFTED'))
+        self.assertEqual(calls, [])
+
+        calls.clear()
+        calls.clear()
+        v_inf = ge.watch_pr('acme/example', 42, cfg, forge=FakeForge({42: ok_pr}, fetch_errors=[RuntimeError('net')]), state=self.state, poll_interval=0.0, max_polls=1, sleep_fn=lambda _t: None, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_inf.exit_code, v_inf.status), (7, 'BLOCKED_INFRA'))
+        self.assertEqual(calls, [])
+
+        v_settled = ge.watch_pr('acme/example', 42, cfg, forge=FakeForge([wait_pr_snap, wait_pr_snap, ok_pr]), state=self.state, poll_interval=0.0, sleep_fn=lambda _t: None, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_settled.exit_code, v_settled.status), (0, 'OK'))
+        he.reap_all_async_hooks(timeout=0.5)
+        self.assertEqual(calls.count('ro:gate_evaluate:before'), 1)
+        self.assertEqual(calls.count('mut:gate_evaluate:after'), 1)
+        self.assertEqual(calls.count('async:gate_evaluate:after'), 1)
+
+        calls.clear()
+        tight_merge = HookSpec('mg-b-tight', 'merge', 'before', 'sync', 'ext', 'tight')
+        cfg_abort = replace(_make_config(self.root), hooks=(tight_merge, HookSpec('mg-a', 'merge', 'after', 'sync', 'ext', 'mut')))
+        fg_abort = FakeForge({42: ok_pr})
+        v_ab = ge.merge_pr('acme/example', 42, cfg_abort, forge=fg_abort, state=self.state, action_resolver=lambda _a, k: (lambda _e: he.HookOutcome('tighten', GateVerdict(3, 'FIX_FINDINGS', False, 'stop merge'))) if k == 'tight' else res_map[k])
+        self.assertEqual((v_ab.exit_code, v_ab.status), (3, 'FIX_FINDINGS'))
+        self.assertEqual(fg_abort.merge_calls, [])
+        self.assertEqual(calls, [])
+
+        calls.clear()
+        fg_drift = FakeForge({42: ok_pr}, merge_outcome=MergeOutcome(False, drifted=True, error='head moved'))
+        v_md = ge.merge_pr('acme/example', 42, cfg, forge=fg_drift, state=self.state, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_md.exit_code, v_md.status), (6, 'HEAD_DRIFTED'))
+        self.assertIn('mut:merge:before', calls)
+        self.assertNotIn('mut:merge:after', calls)
+
+        calls.clear()
+        fg_ok = FakeForge({42: ok_pr}, merge_outcome=MergeOutcome(True, SHA_MERGE))
+        v_mok = ge.merge_pr('acme/example', 42, cfg, forge=fg_ok, state=self.state, action_resolver=lambda _a, k: res_map[k])
+        self.assertEqual((v_mok.exit_code, v_mok.status), (0, 'MERGED'))
+        self.assertIn('mut:merge:before', calls)
+        self.assertIn('mut:merge:after', calls)
 
 
 if __name__ == "__main__":

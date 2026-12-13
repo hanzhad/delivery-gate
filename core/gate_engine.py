@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from core import models as M
 from core.config import extract_pr_strengthen_directives as _pr_str, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_gates as _res_g
 from core.diff_policy import evaluate_diff_budget as _budget, find_test_writer_commit as _find_tw, match_glob, validate_test_writer as _val_tw
+from core.hook_engine import HookLatticeError, StageHookEvent, dispatch_hooks, enforce_monotonic_verdict
 from core.state_store import StateStoreError
 
 EXEC_RE = re.compile(r"<!--\s*EXECUTORS:START\s*-->(.+?)<!--\s*EXECUTORS:END\s*-->", re.DOTALL)
@@ -63,7 +64,33 @@ def _st_reg(st, fg, r, br, df):
   if _bad_st(br, df): return None, f"bad '{br}'"
   if not (rec := st.read_staging(r, br)) or rec.default_branch != df: return None, f"unregistered '{br}'"
   return (None, bad) if (fg and (bad := _bad_prs(fg, r, br, df))) else (rec, None)
-def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None):
+def _hook_ev(stage, when, pr, config, *, forge=None, workspace=None, session_id=None, workspace_id="", task_id=None, read_only=True, verdict=None):
+  return StageHookEvent(stage=stage, when=when, repo=pr.repo, project_root=config.project_root, workspace_id=workspace_id or "", branch=pr.head_ref, base_branch=pr.base_ref, pr_number=pr.number, head_sha=pr.head_sha, task_id=task_id or "", session_id=session_id or "", read_only=read_only, verdict=verdict, workspace=workspace, forge=forge, pr=pr)
+def _apply_hook_res(res_v, dr):
+  if not dr.ok:
+    return _er(dr.error) if res_v is None or res_v.exit_code == 0 else replace(res_v, details={**res_v.details, "hook_error": dr.error})
+  if dr.outcome.decision == "tighten" and dr.outcome.verdict is not None:
+    cand = dr.outcome.verdict
+    if res_v is None: res_v = cand
+    else:
+      try:
+        nv = enforce_monotonic_verdict(res_v, cand)
+        res_v = replace(nv, details={**res_v.details, **nv.details})
+      except HookLatticeError:
+        res_v = replace(res_v, details={**res_v.details, "hook_lattice_rejections": [*res_v.details.get("hook_lattice_rejections", ()), "lattice"]})
+  if dr.rejected and res_v is not None:
+    res_v = replace(res_v, details={**res_v.details, "hook_lattice_rejections": list(dr.rejected)})
+  return res_v
+def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None, action_resolver=None, _run_hooks=True):
+  if _run_hooks and config.hooks:
+    dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only), action_resolver=action_resolver)
+    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
+  v = _decide_core(pr, config, forge=forge, state=state, trackers=trackers, reviewers=reviewers, workspace=workspace, staging_base=staging_base, session_id=session_id, workspace_id=workspace_id, task_id=task_id, protected_path_globs=protected_path_globs, read_only=read_only, now=now)
+  if _run_hooks and config.hooks:
+    dr1 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "after", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only, verdict=v), action_resolver=action_resolver, base_verdict=v)
+    v = _apply_hook_res(v, dr1)
+  return v
+def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None):
   ts, df, r, n, sha, hr, br = now or datetime.now(timezone.utc), config.forge.default_branch, pr.repo, pr.number, pr.head_sha, pr.head_ref, pr.base_ref
   try:
     mg = (pr.mergeable or "").upper()
@@ -127,7 +154,7 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       pr = forge.fetch_pr_snapshot(repo, pr_number)
       if sha0 is None: sha0 = pr.head_sha
       elif pr.head_sha != sha0: return _v(6, "HEAD_DRIFTED", f"{sha0}->{pr.head_sha}")
-      v = _eval_rw(pr, config, forge, state, ts, opts)
+      v = _eval_rw(pr, config, forge, state, ts, {**opts, "_run_hooks": False})
     except StateStoreError as err: return _er(str(err))
     except Exception as err: v = _v(7, "BLOCKED_INFRA", str(err))  # noqa: BLE001
     infra = (infra + 1) if v.exit_code == 7 else 0
@@ -136,6 +163,13 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       if on_tick: on_tick(v)
       if max_polls is not None and polls >= max_polls: return v
       sleep_fn(poll_interval); continue
+    if pr and config.hooks:
+      ar = opts.get("action_resolver"); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+      dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
+      v = _apply_hook_res(v, dr0)
+      if dr0.ok and dr0.outcome.decision == "continue":
+        dr1 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "after", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
+        v = _apply_hook_res(v, dr1)
     if pr and (v.status == "READY_NO_MERGE" or (v.status == "NEEDS_OWNER" and v.details.get("receipt_eligible"))): _audit_rcpt(forge, state, pr, v.status, v, ts)
     return v
 def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
@@ -143,13 +177,21 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
   with state.merge_lock(repo, sb or config.forge.default_branch):
     pr = forge.fetch_pr_snapshot(repo, pr_number); v = _eval_rw(pr, config, forge, state, ts, opts)
     if v.exit_code or v.status != "OK": return v
+    ar = opts.get("action_resolver"); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+    if config.hooks:
+      dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
+      if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v, dr0)
     out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
     if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
     if not out.merged: return _er(out.error or "merge failed")
     if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
     _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
     if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
-    return _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
+    mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
+    if config.hooks:
+      dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
+      mv = _apply_hook_res(mv, dr1)
+    return mv
 def init_staging(repo, branch, config, *, forge, state, now=None):
   df = config.forge.default_branch
   if _bad_st(branch, df): raise ValueError(f"disallowed '{branch}'")

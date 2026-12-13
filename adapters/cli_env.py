@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
+from adapters.apps.self_review import run as self_review_run
 from adapters.forges.github import GitHubForge
 from adapters.reviewers.auto_review import AutoReviewReviewer
 from adapters.reviewers.check_run import CheckRunReviewer
@@ -20,6 +21,7 @@ WORKSPACE_FACTORIES: dict[str, Any] = {"dev-slots": DevSlotsWorkspace.from_confi
 FORGE_FACTORIES: dict[str, Any] = {"github": GitHubForge.from_config}
 TRACKER_FACTORIES: dict[str, Any] = {"linear": LinearTracker, "github-issues": GitHubIssuesTracker}
 REVIEWER_FACTORIES: dict[str, Any] = {"auto-review": AutoReviewReviewer, "check-run": CheckRunReviewer, "human-approval": HumanApprovalReviewer}
+ACTION_APPS: dict[str, dict[str, Any]] = {"self-review": {"actions": {"run": self_review_run}, "description": "Read-only diff self-review action."}}
 FORGE_PROTECTED_PATH_GLOBS: dict[str, tuple[str, ...]] = {"github": (".github/workflows/**",)}
 @dataclass(frozen=True)
 class CliEnv:
@@ -35,6 +37,7 @@ class AdapterRegistry:
     trackers: tuple[TrackerPort, ...] = ()
     reviewers: tuple[ReviewerPort, ...] = ()
     protected_path_globs: tuple[str, ...] = ()
+    action_resolver: Callable[[str, str], Any] | None = None
     def collect_reviewer_health(self, config: ProjectConfig) -> dict[str, Any]:
         h: dict[str, Any] = {}
         for rev in self.reviewers:
@@ -53,8 +56,8 @@ def resolve_cli_env(env: Mapping[str, str] | None = None) -> CliEnv:
     hd = resolve_home_dir(env)
     return CliEnv(resolve_state_dir(env), resolve_projects_root(env), hd, hd / "apps", hd / "presets")
 def builtin_app_plugins() -> tuple[AppPlugin, ...]:
-    names = sorted(set(WORKSPACE_FACTORIES) | set(FORGE_FACTORIES) | set(TRACKER_FACTORIES) | set(REVIEWER_FACTORIES))
-    return tuple(AppPlugin(n, "builtin", WORKSPACE_FACTORIES.get(n), FORGE_FACTORIES.get(n), TRACKER_FACTORIES.get(n), REVIEWER_FACTORIES.get(n), protected_path_globs=FORGE_PROTECTED_PATH_GLOBS.get(n, ())) for n in names)
+    names = sorted(set(WORKSPACE_FACTORIES) | set(FORGE_FACTORIES) | set(TRACKER_FACTORIES) | set(REVIEWER_FACTORIES) | set(ACTION_APPS))
+    return tuple(AppPlugin(n, "builtin", WORKSPACE_FACTORIES.get(n), FORGE_FACTORIES.get(n), TRACKER_FACTORIES.get(n), REVIEWER_FACTORIES.get(n), actions=ACTION_APPS.get(n, {}).get("actions", {}), protected_path_globs=FORGE_PROTECTED_PATH_GLOBS.get(n, ()), description=ACTION_APPS.get(n, {}).get("description", "")) for n in names)
 
 def build_adapters(config: ProjectConfig, env: CliEnv | None = None, *, registry: ExtensionRegistry | None = None) -> AdapterRegistry:
     ce = env or resolve_cli_env()
@@ -63,4 +66,4 @@ def build_adapters(config: ProjectConfig, env: CliEnv | None = None, *, registry
     fa = reg.get_app(config.forge.kind) if reg.has_app(config.forge.kind) else None
     trs = tuple(a.tracker(t, ce) for t in config.trackers if reg.has_app(t.kind) and (a := reg.get_app(t.kind)).tracker)
     revs = tuple(a.reviewer(r, ce) for r in config.gates.reviewers if reg.has_app(r.kind) and (a := reg.get_app(r.kind)).reviewer)
-    return AdapterRegistry(wa.workspace(config, ce) if wa and wa.workspace else None, fa.forge(config, ce) if fa and fa.forge else None, trs, revs, fa.protected_path_globs if fa else ())
+    return AdapterRegistry(wa.workspace(config, ce) if wa and wa.workspace else None, fa.forge(config, ce) if fa and fa.forge else None, trs, revs, fa.protected_path_globs if fa else (), reg.resolve_action)

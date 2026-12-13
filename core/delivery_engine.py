@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 from core import gate_engine as _ge
+from core.hook_engine import StageHookEvent, dispatch_hooks
 from core.config import resolve_effective_gates
 from core.diff_policy import TestWriterValidation, evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommitInfo, GatePolicy, GateVerdict, PRSnapshot, ProjectConfig, SizePolicy, TaskNode
@@ -179,11 +180,30 @@ class DeliveryEngine:
     pr_opener: Callable[[TaskNode, str, str], int] | None = None,
     watch_poll_interval: float = 15.0, watch_max_polls: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep, max_fix_rounds: int = 3,
+    action_resolver: Callable[[str, str], Any] | None = None,
   ) -> None:
     self.config, self.workspace, self.forge, self.state, self.runner = config, workspace, forge, state, runner
     self.trackers, self.reviewers, self.holder, self.session_id = tuple(trackers), tuple(reviewers), holder, session_id
     self.pr_opener, self.watch_poll_interval, self.watch_max_polls = pr_opener, watch_poll_interval, watch_max_polls
-    self.sleep_fn, self.max_fix_rounds = sleep_fn, max_fix_rounds
+    self.sleep_fn, self.max_fix_rounds, self.action_resolver = sleep_fn, max_fix_rounds, action_resolver
+
+  def _resolve_actions(self) -> Callable[[str, str], Any] | None:
+    if self.action_resolver is not None: return self.action_resolver
+    if not any(h.enabled for h in self.config.hooks): return None
+    from adapters.cli_env import resolve_cli_env
+    from adapters.registry import ExtensionRegistry
+    self.action_resolver = ExtensionRegistry.from_env(resolve_cli_env(), project_root=self.config.project_root).resolve_action
+    return self.action_resolver
+
+  def _hook(self, stage: str, when: Literal["before", "after"], task: TaskNode, wid: str, br: str, base: str, pr: int | None = None, sha: str = "", v: GateVerdict | None = None) -> tuple[str, str, GateVerdict | None] | None:
+    if not any(h.enabled and h.stage == stage and h.when == when for h in self.config.hooks): return None
+    ev = StageHookEvent(stage=stage, when=when, repo=self.config.forge.repo, project_root=self.config.project_root, workspace_id=wid, branch=br, base_branch=base, pr_number=pr, head_sha=sha, task_id=task.task_id, session_id=self.session_id or "", read_only=False, verdict=v, workspace=self.workspace, forge=self.forge)
+    dr = dispatch_hooks(self.config.hooks, ev, action_resolver=self._resolve_actions())
+    if not dr.ok: return ("BLOCKED_INFRA", dr.error, None)
+    if dr.outcome.decision == "tighten" and dr.outcome.verdict is not None:
+      hv = dr.outcome.verdict
+      return (hv.status, hv.reason or dr.outcome.reason, hv)
+    return None
 
   def _park(self, t: TaskNode, br: str, wid: str, pr: int | None, sha: str, st: str, rsn: str, v: GateVerdict | None = None) -> TaskDeliveryResult:
     note = sanitize_prompt_text(rsn or st)
@@ -193,7 +213,11 @@ class DeliveryEngine:
   def _rel(self, t: TaskNode, br: str, wid: str, pr: int, sha: str, v: GateVerdict) -> TaskDeliveryResult:
     rcpt = self.state.read_receipt(self.config.forge.repo, sha) if sha else None
     if v.status in _REL_OK and (not self.config.gates.pr_gate_required or bool(rcpt and rcpt.allow_release)):
+      if hk := self._hook("release", "before", t, wid, br, self.config.forge.default_branch, pr, sha, v):
+        return self._park(t, br, wid, pr, sha, hk[0], hk[1], hk[2] or v)
       self.workspace.release(self.config.project_root, wid, self.holder, discard=False)
+      if hk := self._hook("release", "after", t, wid, br, self.config.forge.default_branch, pr, sha, v):
+        return TaskDeliveryResult(t.task_id, br, hk[0], wid, pr, sha, True, False, hk[2] or v, reason=sanitize_prompt_text(hk[1] or hk[0]))
       return TaskDeliveryResult(t.task_id, br, v.status, wid, pr, sha, True, False, v, reason=v.reason)
     return self._park(t, br, wid, pr, sha, v.status, f"{v.status}: allow_release receipt missing", v)
 
@@ -210,8 +234,20 @@ class DeliveryEngine:
     pol = self._eff(t, wid, br, base, pr, diff=diff).size
     bg = evaluate_diff_budget(parse_unified_diff(diff), pol)
     if v is None and not bg.exceeded_bucket and "SLICE_TOO_LARGE" not in out: return None
+    if hk := self._hook("triage", "before", t, wid, br, base, pr, v=v):
+      return self._park(t, br, wid, pr, "", hk[0], hk[1], hk[2] or v)
     tr = triage_slice_too_large(t, config=self.config, workspace=self.workspace, project_root=self.config.project_root, workspace_id=wid, holder=self.holder, base_branch=base, runner=self.runner, diff_text=diff, size_policy=pol)
+    if hk := self._hook("triage", "after", t, wid, br, base, pr, v=v):
+      return TaskDeliveryResult(t.task_id, br, hk[0], wid, pr, "", tr.decision in ("SPLIT_TASK", "REWRITE_TASK"), tr.decision == "REQUEST_OVERRIDE", hk[2] or v, tr, sanitize_prompt_text(hk[1] or hk[0]))
     return TaskDeliveryResult(t.task_id, br, tr.decision, wid, pr, "", tr.decision in ("SPLIT_TASK", "REWRITE_TASK"), tr.decision == "REQUEST_OVERRIDE", v, tr, tr.justification or (v.reason if v else bg.exceeded_bucket) or "SLICE_TOO_LARGE")
+
+  def _run_fix(self, task: TaskNode, wid: str, br: str, base: str, pr_number: int | None, im_s: str, msg: str) -> TaskDeliveryResult | None:
+    if hk := self._hook("fix", "before", task, wid, br, base, pr_number):
+      return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
+    if tr := self._triage_large(task, wid, br, base, pr_number, self._agent("Gate Fixer", "gate-fixer", task, wid, br, base, im_s, msg)): return tr
+    if hk := self._hook("fix", "after", task, wid, br, base, pr_number):
+      return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
+    return None
 
   def _agent(self, role: str, phase: str, t: TaskNode, wid: str, br: str, base: str, sess: str, extra: str) -> str:
     return self.runner.run_agent(role, _prompt(role, t, br, base, extra), read_only=False, context=_sctx({"task_id": t.task_id, "branch": br, "base_branch": base, "workspace_id": wid, "session_id": sess, "phase": phase}))
@@ -228,6 +264,8 @@ class DeliveryEngine:
     if pr_number is None and (found := self.forge.find_open_prs_by_head(repo, task.branch)): pr_number = found[0].number
     snap = self.forge.fetch_pr_snapshot(repo, pr_number) if pr_number is not None else None
     br = snap.head_ref if snap and snap.head_ref else task.branch
+    if hk := self._hook("acquire", "before", task, workspace_id or "", br, base, pr_number):
+      return TaskDeliveryResult(task.task_id, br, hk[0], workspace_id or "", pr_number, "", False, False, hk[2], reason=sanitize_prompt_text(hk[1] or hk[0]))
     if workspace_id:
       wid = self.workspace.resume(rt, workspace_id, self.holder, session_id=self.session_id).workspace_id
       try:
@@ -243,18 +281,23 @@ class DeliveryEngine:
       except DeliveryError as err:
         self.workspace.release(rt, wid, self.holder, discard=True)
         return TaskDeliveryResult(task.task_id, br, "BLOCKED_INFRA", wid, pr_number, reason=str(err))
+    if hk := self._hook("acquire", "after", task, wid, br, base, pr_number):
+      return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
     eff = self._eff(task, wid, br, base, pr_number, snap)
     if eff.test_agent_required and not task.skip_test_writer:
       try: tv = (_val_pr_tw(self.forge, repo, snap, eff.size) if snap else None) or _val_ws_tw(self.workspace, rt, wid, base, eff.size)
       except DeliveryError as err: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "BLOCKED_INFRA", str(err))
       if tv is not None and not tv.valid: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "FIX_CONTRACT", tv.reason)
       if tv is None:
+        if hk := self._hook("test_writer", "before", task, wid, br, base, pr_number): return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
         tw_out = self._agent("Test Writer", "test-writer", task, wid, br, base, tw_s, "Commit failing tests prefixed with [test-writer] .")
         if tr := self._triage_large(task, wid, br, base, pr_number, tw_out): return tr
         try: tv = _val_ws_tw(self.workspace, rt, wid, base, self._eff(task, wid, br, base, pr_number, snap).size)
         except DeliveryError as err: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "BLOCKED_INFRA", str(err))
         if tv is None or not tv.valid: return self._park(task, br, wid, pr_number, "", "FIX_CONTRACT", tv.reason if tv else "missing [test-writer] commit")
+        if hk := self._hook("test_writer", "after", task, wid, br, base, pr_number): return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
     if pr_number is None:
+      if hk := self._hook("implement", "before", task, wid, br, base): return self._park(task, br, wid, None, "", hk[0], hk[1], hk[2])
       im_out = self._agent("Implementer", "implementer", task, wid, br, base, im_s, "Implement task without weakening [test-writer] assertions.")
       eff = self._eff(task, wid, br, base, None)
       if eff.test_agent_required and not task.skip_test_writer:
@@ -262,11 +305,14 @@ class DeliveryEngine:
         except DeliveryError as err: return self._park(task, br, wid, None, "", "BLOCKED_INFRA", str(err))
         if ta is None or not ta.valid: return self._park(task, br, wid, None, "", "FIX_CONTRACT", ta.reason if ta else "missing [test-writer] commit")
       if tr := self._triage_large(task, wid, br, base, None, im_out): return tr
+      if hk := self._hook("implement", "after", task, wid, br, base): return self._park(task, br, wid, None, "", hk[0], hk[1], hk[2])
+      if hk := self._hook("open_pr", "before", task, wid, br, base): return self._park(task, br, wid, None, "", hk[0], hk[1], hk[2])
       if found := self.forge.find_open_prs_by_head(repo, br): pr_number = found[0].number
       elif self.pr_opener is not None: pr_number = self.pr_opener(task, br, base)
       else: return self._park(task, br, wid, None, "", "ERROR", "no open PR found for branch")
+      if hk := self._hook("open_pr", "after", task, wid, br, base, pr_number): return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
     fix_r, drift_r, need_push = 0, 0, False
-    gkw = {"forge": self.forge, "state": self.state, "trackers": self.trackers, "reviewers": self.reviewers, "workspace": self.workspace, "staging_base": sb, "session_id": self.session_id, "workspace_id": wid, "task_id": task.task_id}
+    gkw = {"forge": self.forge, "state": self.state, "trackers": self.trackers, "reviewers": self.reviewers, "workspace": self.workspace, "staging_base": sb, "session_id": self.session_id, "workspace_id": wid, "task_id": task.task_id, "action_resolver": self._resolve_actions()}
     while True:
       fix_req: tuple[str, str] | None = None
       try:
@@ -285,7 +331,7 @@ class DeliveryEngine:
         st, msg = fix_req
         if fix_r >= self.max_fix_rounds: return self._park(task, br, wid, pr_number, "", st, msg)
         fix_r += 1; need_push = need_push or st == "FIX_CONFLICTS"
-        if tr := self._triage_large(task, wid, br, base, pr_number, self._agent("Gate Fixer", "gate-fixer", task, wid, br, base, im_s, f"Fix {st}: {msg}")): return tr
+        if fr := self._run_fix(task, wid, br, base, pr_number, im_s, f"Fix {st}: {msg}"): return fr
         continue
       v = _ge.watch_pr(repo, pr_number, self.config, poll_interval=self.watch_poll_interval, max_polls=self.watch_max_polls, sleep_fn=self.sleep_fn, **gkw)
       if v.exit_code == 0 and v.status == "OK":
@@ -317,7 +363,7 @@ class DeliveryEngine:
         except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
         if fix_r >= self.max_fix_rounds: return self._park(task, br, wid, pr_number, "", v.status, v.reason, v)
         fix_r += 1
-        if tr := self._triage_large(task, wid, br, base, pr_number, self._agent("Gate Fixer", "gate-fixer", task, wid, br, base, im_s, f"Fix {v.status}: {v.reason}")): return tr
+        if fr := self._run_fix(task, wid, br, base, pr_number, im_s, f"Fix {v.status}: {v.reason}"): return fr
         continue
       if v.exit_code == 6 and drift_r < self.max_fix_rounds: drift_r += 1; continue
       return self._park(task, br, wid, pr_number, "", v.status, v.reason, v)
