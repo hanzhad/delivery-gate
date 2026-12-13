@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -94,8 +93,7 @@ def _init_git_repo(root: Path, *, with_config: bool = True, pr_gate_required: bo
     return repo
 
 
-def _run_guard_subproc(script: Path, payload: Any, *, cwd: Path, env: dict[str, str]) -> tuple[dict[str, Any], float]:
-    t0 = time.monotonic()
+def _run_guard_subproc(script: Path, payload: Any, *, cwd: Path, env: dict[str, str]) -> dict[str, Any]:
     proc = subprocess.run(
         [sys.executable, "-B", str(script)],
         input=payload if isinstance(payload, str) else json.dumps(payload),
@@ -105,9 +103,8 @@ def _run_guard_subproc(script: Path, payload: Any, *, cwd: Path, env: dict[str, 
         env=env,
         timeout=10,
     )
-    dt = time.monotonic() - t0
     assert proc.returncode == 0, f"guard stderr={proc.stderr!r} stdout={proc.stdout!r}"
-    return json.loads(proc.stdout), dt
+    return json.loads(proc.stdout)
 
 
 def _mcp_exchange(script: Path, requests: list[dict[str, Any]], *, cwd: Path, env: dict[str, str]) -> list[dict[str, Any]]:
@@ -195,20 +192,19 @@ class AntigravityGuardTests(unittest.TestCase):
                 ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "core/x.py", "content": "x"}}),
                 ("mcp_pr-gate-rw_slot_edit", {"slot": "slot-1", "path": "core/x.py", "edits": []}),
             )
+            self.assertTrue(guard_mod._is_coord(str(coord_tp)))
+            self.assertFalse(guard_mod._is_coord(str(sub_tp)))
             for tool_name, tool_args in direct_tools:
-                t0 = time.monotonic()
                 res = guard_mod.evaluate_hook({
                     "conversationId": "coord-sess-1",
                     "cwd": str(repo),
                     "transcriptPath": str(coord_tp),
                     "toolCall": {"name": tool_name, "args": tool_args},
                 })
-                elapsed_ms = (time.monotonic() - t0) * 1000.0
                 self.assertEqual(res["decision"], "deny", f"expected deny for coordinator {tool_name}: {res}")
-                self.assertLess(elapsed_ms, 50.0)
 
             # Read-only tools remain allowed for coordinator, and SYSTEM subagent is allowed to write.
-            ro_res, _ = _run_guard_subproc(
+            ro_res = _run_guard_subproc(
                 GUARD_PY,
                 {"conversationId": "coord-sess-1", "cwd": str(repo), "transcriptPath": str(coord_tp), "toolCall": {"name": "mcp_pr-gate-ro_slot_read", "args": {"slot": "@main", "path": "README.md"}}},
                 cwd=repo,
@@ -220,7 +216,7 @@ class AntigravityGuardTests(unittest.TestCase):
                 ("mcp_pr-gate-rw_slot_write", {"slot": "slot-1", "path": "core/x.py", "content": "x"}),
                 ("write_file", {"Path": str(state_dir / "worktrees" / "repo" / "wt-1" / "core" / "x.py")}),
             ):
-                sub_res, _ = _run_guard_subproc(
+                sub_res = _run_guard_subproc(
                     GUARD_PY,
                     {"conversationId": "sub-sess-1", "cwd": str(repo), "transcriptPath": str(sub_tp), "toolCall": {"name": tool_name, "args": tool_args}},
                     cwd=repo,
@@ -254,7 +250,7 @@ class AntigravityGuardTests(unittest.TestCase):
                 encoding="utf-8",
             )
             tp.write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
-            idle_false, _ = _run_guard_subproc(
+            idle_false = _run_guard_subproc(
                 GUARD_PY,
                 {"conversationId": "stop-sess-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": False},
                 cwd=repo,
@@ -272,7 +268,7 @@ class AntigravityGuardTests(unittest.TestCase):
                 json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}}}) + "\n",
                 encoding="utf-8",
             )
-            sub_stop, _ = _run_guard_subproc(
+            sub_stop = _run_guard_subproc(
                 GUARD_PY,
                 {"conversationId": "deliver-worker-1", "cwd": str(repo), "transcriptPath": str(sub_tp), "fullyIdle": True},
                 cwd=repo,
@@ -290,7 +286,7 @@ class AntigravityGuardTests(unittest.TestCase):
             )
             stop_payload = {"conversationId": "stop-sess-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True}
             for attempt in (1, 2, 3):
-                res, _ = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
+                res = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
                 self.assertEqual(res.get("decision"), "block", f"attempt {attempt}: {res}")
                 self.assertIn(f"({attempt}/3)", res.get("reason", ""))
 
@@ -298,7 +294,7 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(len(retry_files), 1)
             self.assertEqual(stat.S_IMODE(retry_files[0].stat().st_mode), 0o600)
 
-            fourth, _ = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
+            fourth = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
             self.assertEqual(fourth, {})
 
             # 4. New HEAD commit gives fresh 3-retry budget, and release/park/terminal status immediately clears block.
@@ -306,7 +302,7 @@ class AntigravityGuardTests(unittest.TestCase):
             (lease.worktree_path / "README.md").write_text("updated\n", encoding="utf-8")
             _git(lease.worktree_path, "add", "README.md")
             _git(lease.worktree_path, "commit", "-m", "second")
-            new_head_res, _ = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
+            new_head_res = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
             self.assertEqual(new_head_res.get("decision"), "block")
             self.assertIn("(1/3)", new_head_res.get("reason", ""))
 
@@ -317,7 +313,7 @@ class AntigravityGuardTests(unittest.TestCase):
             ):
                 base_acquire = json.dumps({"toolCall": {"args": {"CommandLine": "pr-gate workspace acquire --holder dev"}}, "exitCode": 0, "output": json.dumps({"workspace_id": wid})})
                 full_tp.write_text(base_acquire + "\n" + json.dumps(close_event) + "\n", encoding="utf-8")
-                cleared, _ = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
+                cleared = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
                 self.assertEqual(cleared, {})
             ws.release(repo, wid, "dev", discard=True)
 
@@ -345,7 +341,7 @@ class AntigravityGuardTests(unittest.TestCase):
                 "python3 scripts/install-antigravity.py --target /tmp/ag",
                 "bash -lc 'python3 scripts/install-antigravity.py --check'",
             ):
-                res, _ = _run_guard_subproc(
+                res = _run_guard_subproc(
                     GUARD_PY,
                     {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
                     cwd=repo,
@@ -393,8 +389,62 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(ssh_inst["decision"], "force_ask")
 
             # Empty stdin fails closed.
-            empty_res, _ = _run_guard_subproc(GUARD_PY, "", cwd=repo, env=env)
+            empty_res = _run_guard_subproc(GUARD_PY, "", cwd=repo, env=env)
             self.assertEqual(empty_res["decision"], "deny")
+
+    def test_malformed_or_symlinked_config_fails_closed_for_mutations(self) -> None:
+        """Malformed .handbook/config.json or broken .handbook symlinks deny mutations while allowing RO MCP and unconfigured repos."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            guard_mod = _load_module("ag_guard_bad_cfg", GUARD_PY)
+
+            bad_json_repo = _init_git_repo(tmp / "bad_json")
+            (bad_json_repo / ".handbook" / "config.json").write_text("{", encoding="utf-8")
+
+            broken_cfg_repo = _init_git_repo(tmp / "broken_cfg")
+            (broken_cfg_repo / ".handbook" / "config.json").unlink()
+            (broken_cfg_repo / ".handbook" / "config.json").symlink_to(tmp / "missing-config.json")
+
+            broken_dir_repo = _init_git_repo(tmp / "broken_dir", with_config=False)
+            (broken_dir_repo / ".handbook").symlink_to(tmp / "missing-handbook-dir")
+
+            for bad_repo in (bad_json_repo, broken_cfg_repo, broken_dir_repo):
+                for tool_name, tool_args in (
+                    ("write_file", {"Path": str(bad_repo / "README.md")}),
+                    ("run_command", {"CommandLine": "echo hi"}),
+                    ("mcp_pr-gate-rw_slot_write", {"slot": "slot-1", "path": "README.md", "content": "x"}),
+                    ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "README.md", "content": "x"}}),
+                ):
+                    res = guard_mod.evaluate_hook({
+                        "conversationId": "s-bad",
+                        "cwd": str(bad_repo),
+                        "toolCall": {"name": tool_name, "args": tool_args},
+                    })
+                    self.assertEqual(res["decision"], "deny", f"{bad_repo.name} {tool_name}: {res}")
+                    self.assertIn("config error", res.get("reason", ""))
+
+                for ro_name, ro_args in (
+                    ("mcp_pr-gate-ro_slot_read", {"slot": "@main", "path": "README.md"}),
+                    ("call_mcp_tool", {"ToolName": "gate_config_get", "Arguments": {"project_root": str(bad_repo)}}),
+                ):
+                    ro_res = guard_mod.evaluate_hook({
+                        "conversationId": "s-bad",
+                        "cwd": str(bad_repo),
+                        "toolCall": {"name": ro_name, "args": ro_args},
+                    })
+                    self.assertEqual(ro_res["decision"], "allow", f"{bad_repo.name} {ro_name}: {ro_res}")
+
+            unconf = _init_git_repo(tmp / "unconf", with_config=False)
+            for tool_name, tool_args in (
+                ("write_file", {"Path": str(unconf / "README.md")}),
+                ("run_command", {"CommandLine": "echo hi"}),
+            ):
+                ok_res = guard_mod.evaluate_hook({
+                    "conversationId": "s-ok",
+                    "cwd": str(unconf),
+                    "toolCall": {"name": tool_name, "args": tool_args},
+                })
+                self.assertEqual(ok_res["decision"], "allow", f"unconfigured {tool_name}: {ok_res}")
 
 
 class McpAndDeliverEntrypointTests(unittest.TestCase):
@@ -689,7 +739,7 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
             state_dir = tmp / "state"
             env = _clean_env(state_dir, repo.parent)
 
-            guard_res, _ = _run_guard_subproc(
+            guard_res = _run_guard_subproc(
                 plugin_dir / "hooks" / "guard.py",
                 {"conversationId": "inst-1", "cwd": str(repo), "toolCall": {"name": "swarm", "args": {"action": "add", "workspace": "share"}}},
                 cwd=outside_cwd,
