@@ -393,7 +393,15 @@ class GuardEngineTests(unittest.TestCase):
             for cmd in ("git push origin", "git push origin HEAD"):
                 with self.subTest(worker_allow=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "allow")
-            for cmd in ("git push --all origin", "git push origin HEAD:feat/direct-stage"):
+            for cmd in (
+                "git push --all origin",
+                "git push origin HEAD:feat/direct-stage",
+                "git push origin :",
+                "git push origin 'refs/heads/*:refs/heads/*'",
+                "git push origin '+refs/heads/*:refs/heads/*'",
+                "git push origin 'feat/direct-?'",
+                "git push origin 'feat/direct-[s]tage'",
+            ):
                 with self.subTest(worker_deny=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "deny")
 
