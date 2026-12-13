@@ -96,7 +96,7 @@ class LocalWorktreeWorkspace:
   if _mw(workspace_id):
    p=_git(root,"grep","-nI","-E",pattern,_base(root,self.default_branch),*(["--","/".join(_parts(path))] if path else ()),check=0)
    if p.returncode>1:raise RuntimeError(p.stderr.strip() or "grep failed")
-   ms=[{"path":(a:=ln.split(":",3))[1],"line":int(a[2]),"text":a[3]} for ln in p.stdout.splitlines() if ln.count(":")>=3 and _nb(a[1])]
+   ms=[{"path":a[1],"line":int(a[2]),"text":a[3]} for ln in p.stdout.splitlines() if ln.count(":")>=3 and _nb((a:=ln.split(":",3))[1])]
   else:
    wt,rx=self._w(root,workspace_id),re.compile(pattern)
    for fp in ([_safe(wt,path)] if path else [wt/r for r in _ls(wt) if _nb(r)]):
