@@ -44,7 +44,7 @@ def _ucf(old, new, nm):
 _bv = lambda s, p, b: (getattr(s, f"{b}_lines"), getattr(s, f"{b}_bytes"), getattr(p, f"max_{b}_lines", 0), getattr(p, "max_zero_bucket_bytes" if b == "zero" else f"max_{b}_bytes"))
 class McpServer:
  def __init__(self, mode: Literal["ro", "rw"] = "ro", *, project_root: Path | None = None, config: ProjectConfig | None = None, workspace: WorkspacePort | None = None, forge: ForgePort | None = None, state: StateStore | None = None, config_loader: Callable[[Path], ProjectConfig] | None = None, adapter_factory: Callable[[ProjectConfig], Any] | None = None, projects_root: Path | None = None, session_id: str | None = None) -> None:
-  if mode not in _MAPS: raise ValueError(f"bad mode: {mode}")
+  if mode not in _MAPS: raise ValueError(mode)
   self.mode, self._cfg, self._ws, self._fg, self._st = mode, config, workspace, forge, state
   self._root, self._ldr = Path(project_root) if project_root else (config and config.project_root), config_loader or ((lambda _r: config) if config else _cg.load_config)
   self._fac, self._proot, self.session_id = adapter_factory, projects_root, session_id
@@ -108,7 +108,7 @@ class McpServer:
    return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess))}
   except Exception as err: return _er(getattr(err, "code", "ERROR"), _red(str(err)))
 def _rmsg(st):
- dec = lambda x: (x.decode("utf-8", "replace") if isinstance(x, bytes) else x).strip()
+ dec = lambda x: (x.decode(errors="replace") if isinstance(x, bytes) else x).strip()
  while raw := st.readline():
   if not (s := dec(raw)): continue
   if s.startswith("{"): return s, False
@@ -117,7 +117,7 @@ def _rmsg(st):
    if ":" in s: k, v = s.split(":", 1); hdr[k.strip().lower()] = v.strip()
    s = dec(raw) if (raw := st.readline()) else ""
   if (n := int(hdr.get("content-length", "0"))) <= 0: return "", True
-  if isinstance(raw, bytes): return st.read(n).decode("utf-8", "replace"), True
+  if isinstance(raw, bytes): return st.read(n).decode(errors="replace"), True
   buf, got = [], 0
   while got < n and (ch := st.read(1)): buf.append(ch); got += len(ch.encode())
   return "".join(buf), True
