@@ -83,7 +83,7 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
         h = build_adapters(cfg, env).collect_reviewer_health(cfg)
         return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
     cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()))
-    return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.handbook' / 'config.json'}"
+    return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = argparse.ArgumentParser(prog="pr-gate override"); sp = p.add_subparsers(dest="action", required=True)

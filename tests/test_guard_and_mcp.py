@@ -272,6 +272,8 @@ class GuardEngineTests(unittest.TestCase):
         ctx = ge.GuardContext(session_id="owner-sess-1")
         rewrite_cmds = (
             "pr-gate 42",
+            "delivery-gate 42",
+            "bash delivery-gate.sh config get --format json",
             "bash pr-gate.sh config get --format json",
             "python3 -m core.cli workspace acquire --holder dev",
             "pr-gate workspace resume --slot slot-1 --holder dev",
@@ -284,6 +286,7 @@ class GuardEngineTests(unittest.TestCase):
 
         for foreign_cmd in (
             "pr-gate 42 --session foreign-sess",
+            "delivery-gate 42 --session foreign-sess",
             "pr-gate config get --session=foreign-sess",
             "pr-gate override add --session foreign-sess --id o1",
             "pr-gate workspace acquire --holder dev --session foreign-sess",
@@ -298,6 +301,7 @@ class GuardEngineTests(unittest.TestCase):
 
         for ask_cmd in (
             "pr-gate config set --key gates.ci_required --value false",
+            "delivery-gate config set --key gates.ci_required --value false",
             "pr-gate override add --id ovr1 --session owner-sess-1 --gates '{}' --reason fix",
             "pr-gate override clear --id ovr1",
             "pr-gate breaker clear --repo acme/example --pr 1",
@@ -305,7 +309,7 @@ class GuardEngineTests(unittest.TestCase):
             with self.subTest(ask_cmd=ask_cmd):
                 self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx).action, "ask")
 
-        for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set"):
+        for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set", "mcp_delivery-gate-rw__gate_override_set"):
             with self.subTest(mcp_tool=mcp_tool):
                 self.assertEqual(ge.evaluate_pre_tool(mcp_tool, {}, ctx).action, "ask")
 
@@ -317,16 +321,26 @@ class GuardEngineTests(unittest.TestCase):
             StateStore(state_dir).save_staging(
                 StagingRecord(1, "acme/example", "feat/wave-s6", "main", SHA_40, SHA_40)
             )
+            home_dir = Path(tmp) / "dg-home"
+            dg_state = home_dir / "state"
             ctx = ge.GuardContext(
                 session_id="sess-p",
                 project_root=root,
                 state_dir=state_dir,
                 staging_branches=("feat/direct-stage",),
                 protected_paths=(".github/workflows/**", "secrets/prod.key"),
+                home_dir=home_dir,
             )
 
             deny_cases = (
                 ("write_file", {"TargetFile": str(root / ".handbook" / "config.json")}),
+                ("write_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}),
+                ("slot_write", {"path": ".delivery-gate/config.json"}),
+                ("run_command", {"CommandLine": "rm -f .delivery-gate/config.json"}),
+                ("write_file", {"TargetFile": str(home_dir / "apps" / "custom.py")}),
+                ("write_file", {"TargetFile": str(home_dir / "presets" / "p.json")}),
+                ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/evil.py"}),
+                ("write_file", {"TargetFile": "~/.delivery-gate/presets/p.json"}),
                 ("slot_write", {"path": ".handbook/override.json"}),
                 ("run_command", {"CommandLine": "rm -f .handbook/config.json"}),
                 ("run_command", {"CommandLine": "echo '{}' > .handbook/config.json"}),
@@ -353,6 +367,7 @@ class GuardEngineTests(unittest.TestCase):
 
             allow_cases = (
                 ("slot_read", {"path": ".handbook/config.json"}),
+                ("slot_read", {"path": ".delivery-gate/config.json"}),
                 ("run_command", {"CommandLine": "cat ~/.ssh/known_hosts"}),
                 ("run_command", {"CommandLine": "git push -u origin feat/worker-branch"}),
                 ("write_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}),
@@ -360,6 +375,9 @@ class GuardEngineTests(unittest.TestCase):
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
+            ctx_n = ge.GuardContext(session_id="sess-n", project_root=root, state_dir=dg_state, home_dir=home_dir)
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}, ctx_n).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / ".delivery-gate" / "config.json")}, ctx_n).action, "deny")
 
     def test_staging_push_implicit_refspecs_and_branch_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -782,7 +800,7 @@ class McpEngineTests(unittest.TestCase):
                 self.assertEqual(framed_out.readline(), b"\r\n")
                 parsed_framed.append(json.loads(framed_out.read(n).decode("utf-8")))
             self.assertEqual([m["id"] for m in parsed_framed], [1, 2, 3, 4, 5, 6])
-            self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "pr-gate-ro")
+            self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
             self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 7)
             self.assertFalse(parsed_framed[3]["result"]["isError"])
             self.assertTrue(parsed_framed[4]["result"]["isError"])

@@ -608,8 +608,8 @@ class SyncAndContextSeparationTests(unittest.TestCase):
                 ["checkout", "-b", "main"],
             ):
                 subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
-            (repo / ".handbook").mkdir()
-            (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / ".delivery-gate").mkdir()
+            (repo / ".delivery-gate" / "config.json").write_text("{}", encoding="utf-8")
             (repo / "README.md").write_text("hi\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
@@ -1151,8 +1151,8 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
                 subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
                 for args in (["config", "user.email", "dev@example.com"], ["config", "user.name", "Dev"], ["checkout", "-b", "main"]):
                     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
-                (repo / ".handbook").mkdir()
-                (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+                (repo / ".delivery-gate").mkdir()
+                (repo / ".delivery-gate" / "config.json").write_text("{}", encoding="utf-8")
                 (repo / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
                 (repo / "tests").mkdir()
                 (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")

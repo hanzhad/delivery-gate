@@ -140,7 +140,7 @@ def serve_stdio(mode: Literal["ro", "rw"], *, server: McpServer | None = None, s
   except json.JSONDecodeError: je(None, fr, -32700, "Parse error"); continue
   if not isinstance(req, Mapping) or "id" not in req: continue
   rid, m, p = req["id"], req.get("method"), req.get("params") or {}
-  if m == "initialize": res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": f"pr-gate-{server.mode}", "version": __version__}}
+  if m == "initialize": res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": f"delivery-gate-{server.mode}", "version": __version__}}
   elif m == "ping": res = {}
   elif m == "tools/list": res = {"tools": server.list_tools()}
   elif m == "tools/call": r = server.call_tool(str(p.get("name") or ""), p.get("arguments") or {}); res = {"content": [{"type": "text", "text": json.dumps(r, sort_keys=True)}], "structuredContent": r, "isError": not r.get("ok", True)}

@@ -13,6 +13,7 @@ dependencies = []
 
 [project.scripts]
 pr-gate = "core.cli:main"
+delivery-gate = "core.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["core*", "adapters*"]

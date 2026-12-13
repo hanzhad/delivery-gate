@@ -111,25 +111,17 @@ class CorePurityTests(unittest.TestCase):
 
 class CliSmokeTests(unittest.TestCase):
     def test_bin_pr_gate_reports_version(self) -> None:
-        proc = subprocess.run(
-            [str(REPO_ROOT / "bin" / "pr-gate"), "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.strip(), f"pr-gate {__version__}")
+        for exe in ("pr-gate", "delivery-gate"):
+            proc = subprocess.run([str(REPO_ROOT / "bin" / exe), "--version"], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), f"pr-gate {__version__}")
 
     def test_bin_pr_gate_help_lists_subcommands(self) -> None:
-        proc = subprocess.run(
-            [str(REPO_ROOT / "bin" / "pr-gate"), "--help"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
-            self.assertIn(sub, proc.stdout)
+        for exe in ("pr-gate", "delivery-gate"):
+            proc = subprocess.run([str(REPO_ROOT / "bin" / exe), "--help"], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
+                self.assertIn(sub, proc.stdout)
 
     def test_format_flag_works_before_and_after_subcommand(self) -> None:
         import os, tempfile
@@ -137,8 +129,8 @@ class CliSmokeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
-            (root / ".handbook").mkdir(parents=True)
-            (root / ".handbook" / "config.json").write_text(json.dumps({
+            (root / ".delivery-gate").mkdir(parents=True)
+            (root / ".delivery-gate" / "config.json").write_text(json.dumps({
                 "version": 1, "kind": "repo",
                 "workspace": {"kind": "local-worktree"},
                 "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},

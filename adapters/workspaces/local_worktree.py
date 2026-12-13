@@ -4,7 +4,7 @@ from adapters.workspaces import CGR,ER,GD,WL,_cr,_mc,_mg,_mw,_ne,_nl,_nm,_rp,_sb
 from core import config as cfg_mod,gate_engine as ge
 from core.state_store import StateStore
 
-_BLK=(".git",".handbook")
+_BLK=(".git",".handbook",".delivery-gate")
 def _git(cwd,*args,check=1):
  p=_rp(["git","-C",str(cwd),*args])
  if check and p.returncode:raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "git err")

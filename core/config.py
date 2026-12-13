@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence, TypeVar
 from core.models import ForgeConfig, GateOverride, GatePolicy, PathRule, ProjectConfig, ReviewerConfig, TrackerConfig, WorkspaceConfig
 from core.ports import WorkspacePort
 
-CONFIG_VERSION, MAX_OVERRIDE_TTL = 1, timedelta(days=7)
+SUPPORTED_VERSIONS, CONFIG_VERSION, MAX_OVERRIDE_TTL = (1, 2), 1, timedelta(days=7)
 HEX64_RE, PR_MANUAL_RE = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"<!--\s*gate:\s*merge\s*=\s*manual\s*-->", re.IGNORECASE)
 MERGE_RANK = {"auto": 0, "staging_only": 1, "manual": 2}
 BOOL_PROTECT = ("pr_gate_required", "ci_required", "linter_required", "task_required", "test_agent_required")
@@ -38,9 +38,9 @@ def parse_utc_timestamp(raw: Any) -> datetime:
     except ValueError as err: raise ConfigError(f"bad timestamp: {raw}") from err
     _req(dt.tzinfo is not None, f"needs UTC: {raw}"); return dt.astimezone(timezone.utc)
 def _check_symlinks(root: Path, code: str = "CONFIG_ERROR") -> Path:
-    hb = root / ".handbook"
-    for p in (root, hb, hb / "config.json", hb / ".gitignore"): _req(not p.is_symlink(), f"symlink: {p}", code)
-    return hb / "config.json"
+    dg = root / ".delivery-gate"
+    for p in (root, dg, dg / "config.json", dg / ".gitignore"): _req(not p.is_symlink(), f"symlink: {p}", code)
+    return dg / "config.json"
 def _read_json(path: Path, code: str = "CONFIG_ERROR") -> dict[str, Any]:
     _req(path.is_file(), f"missing: {path}", code)
     try: data = json.loads(path.read_text(encoding="utf-8"))
@@ -103,8 +103,8 @@ def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_une
     ovr = GateOverride(oid, ns, dict(gt), reason, exp_str, s_sha)
     return ovr, {"id": ovr.id, "scope": ns, "gates": dict(gt), "reason": ovr.reason, **({"expires_at": exp_str} if exp_str else {})}
 def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False) -> ProjectConfig:
-    ts, kind = now or datetime.now(timezone.utc), raw.get("kind", "repo")
-    _req(not (set(raw) - TOP_KEYS) and type(raw.get("version")) is int and raw["version"] == CONFIG_VERSION and kind in ("repo", "workspace"), "bad header")
+    ts, kind, ver = now or datetime.now(timezone.utc), raw.get("kind", "repo"), raw.get("version")
+    _req(not (set(raw) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "bad header")
     ws_in, fg_in = _map(raw.get("workspace"), "workspace"), raw.get("forge")
     ws = WorkspaceConfig(_str(ws_in.get("kind"), "workspace.kind"), {k: v for k, v in ws_in.items() if k != "kind"})
     if kind == "repo":
@@ -124,7 +124,7 @@ def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | 
     for o in ovrs_in:
         ovr, _ = _validate_override(o, gates, now=ts, require_unexpired=require_unexpired)
         _req(ovr.id not in seen, f"duplicate: {ovr.id}"); seen.add(ovr.id); ovrs.append(ovr)
-    return ProjectConfig(CONFIG_VERSION, kind, project_root, ws, fg, trackers, gates, tuple(rules), tuple(ovrs))
+    return ProjectConfig(ver, kind, project_root, ws, fg, trackers, gates, tuple(rules), tuple(ovrs))
 def _merge_parent(root: Path, raw: Mapping[str, Any], code: str = "CONFIG_ERROR") -> dict[str, Any]:
     inherit = raw.get("inherit", False); _req(type(inherit) is bool, "bad inherit", code)
     if not inherit: return dict(raw)
@@ -155,14 +155,14 @@ def resolve_effective_gates(config: ProjectConfig, *, changed_files: Sequence[st
                 rejected.append({"id": ovr.id, "reason": "session_lease_mismatch"}); continue
         eff = _parse_gates(ovr.gates, eff); applied.append(override_to_dict(ovr))
     return eff, {"matched_path_rules": matched, "applied_overrides": applied, "rejected_overrides": rejected}
-def _save_handbook(root: Path, data: Mapping[str, Any]) -> None:
-    hb = root / ".handbook"; hb.mkdir(exist_ok=True); _check_symlinks(root)
+def _save_config(root: Path, data: Mapping[str, Any]) -> None:
+    dg = root / ".delivery-gate"; dg.mkdir(exist_ok=True); _check_symlinks(root)
     for name, content in ((".gitignore", "*\n"), ("config.json", json.dumps(data, indent=2) + "\n")):
         tmp: str | None = None
         try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(hb), prefix=".tmp-", delete=False) as fh:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(dg), prefix=".tmp-", delete=False) as fh:
                 tmp = fh.name; fh.write(content); fh.flush(); os.fsync(fh.fileno())
-            os.replace(tmp, hb / name); tmp = None
+            os.replace(tmp, dg / name); tmp = None
         finally:
             if tmp and os.path.exists(tmp): os.unlink(tmp)
 def write_config(project_root: Path, raw: Mapping[str, Any], *, now: datetime | None = None) -> ProjectConfig:
@@ -170,7 +170,7 @@ def write_config(project_root: Path, raw: Mapping[str, Any], *, now: datetime | 
     _check_symlinks(project_root); _req(project_root.is_dir(), f"missing: {project_root}")
     cfg = parse_config(_merge_parent(project_root, m), project_root, now=ts, require_unexpired=True)
     stored = {**m, **({"overrides": [_validate_override(o, cfg.gates, now=ts, require_unexpired=True)[1] for o in m["overrides"]]} if "overrides" in m else {})}
-    _save_handbook(project_root, stored); return cfg
+    _save_config(project_root, stored); return cfg
 def add_override(project_root: Path, override_raw: Mapping[str, Any], *, session_id: str | None = None, now: datetime | None = None) -> GateOverride:
     cand, ts = dict(_map(override_raw, "override")), now or datetime.now(timezone.utc)
     cfg, raw = load_config(project_root, now=ts), _read_json(_check_symlinks(project_root))
@@ -180,12 +180,12 @@ def add_override(project_root: Path, override_raw: Mapping[str, Any], *, session
         cand["scope"] = {**sc, "session": session_id}
     ovr, stored = _validate_override(cand, cfg.gates, now=ts, require_unexpired=True)
     _req(all(e.id != ovr.id for e in cfg.overrides), f"duplicate: {ovr.id}")
-    _save_handbook(project_root, {**raw, "overrides": [*raw.get("overrides", []), stored]}); return ovr
+    _save_config(project_root, {**raw, "overrides": [*raw.get("overrides", []), stored]}); return ovr
 def clear_override(project_root: Path, override_id: str) -> str:
     raw = _read_json(_check_symlinks(project_root)); ovrs = raw.get("overrides", []); _req(isinstance(ovrs, list), "bad overrides")
     kept = [o for o in ovrs if not (isinstance(o, Mapping) and o.get("id") == override_id)]
     _req(len(kept) < len(ovrs), f"not found: {override_id}", "NOT_FOUND")
-    _save_handbook(project_root, {**raw, "overrides": kept}); return override_id
+    _save_config(project_root, {**raw, "overrides": kept}); return override_id
 def _opt_json(path: Path) -> dict[str, Any]:
     try: d = json.loads(path.read_text(encoding="utf-8")); return d if isinstance(d, dict) else {}
     except (OSError, json.JSONDecodeError): return {}
@@ -194,17 +194,17 @@ def discover_project_root_by_repo(projects_root: Path, repo: str) -> Path:
     matches, seen = [], set()
     cands = [d for d1 in sorted(projects_root.iterdir()) if not d1.name.startswith(".") for d in ([d1] + ([d2 for d2 in sorted(d1.iterdir()) if not d2.name.startswith(".")] if not d1.is_symlink() and d1.is_dir() else []))]
     for cand in cands:
-        d = _opt_json(cand / ".handbook" / "config.json")
+        d = _opt_json(cand / ".delivery-gate" / "config.json")
         if d.get("kind") == "workspace" and isinstance(d.get("repos"), Mapping):
             hits = [cand / n for n, e in d["repos"].items() if isinstance(e, Mapping) and (e.get("forge") or {}).get("repo") == repo]
         elif d.get("inherit") is True:
-            hits = [cand] if ((_opt_json(cand.parent / ".handbook" / "config.json").get("repos") or {}).get(cand.name, {}).get("forge") or {}).get("repo") == repo else []
+            hits = [cand] if ((_opt_json(cand.parent / ".delivery-gate" / "config.json").get("repos") or {}).get(cand.name, {}).get("forge") or {}).get("repo") == repo else []
         else: hits = [cand] if (d.get("forge") or {}).get("repo") == repo else []
         if not hits: continue
         _check_symlinks(cand, "NEEDS_OWNER")
         for hit in hits:
             _req(not hit.is_symlink() and hit.is_dir(), f"bad path: {hit}", "NEEDS_OWNER")
-            _check_symlinks(hit, "NEEDS_OWNER"); _merge_parent(hit, _read_json(hit / ".handbook" / "config.json", "NEEDS_OWNER"), "NEEDS_OWNER")
+            _check_symlinks(hit, "NEEDS_OWNER"); _merge_parent(hit, _read_json(hit / ".delivery-gate" / "config.json", "NEEDS_OWNER"), "NEEDS_OWNER")
             if hit.resolve() not in seen: seen.add(hit.resolve()); matches.append(hit)
     _req(len(matches) == 1, f"missing '{repo}'" if not matches else f"collision '{repo}'", "NEEDS_OWNER")
     return matches[0]

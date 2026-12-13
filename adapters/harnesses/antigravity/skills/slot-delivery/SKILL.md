@@ -11,12 +11,12 @@ description: >-
 
 All tracked file edits, test runs, commits, pushes, and pull requests execute inside an isolated workspace (`dev-slots` or `local-worktree`).
 
-## 1. Check `.handbook/config.json` First
+## 1. Check `.delivery-gate/config.json` First
 
-Inspect `<project_root>/.handbook/config.json` with `gate_config_get` before leasing a workspace or dispatching workers. Use `slot_read` with `slot="@main"` for slotless read-only inspection.
+Inspect `<project_root>/.delivery-gate/config.json` with `gate_config_get` before leasing a workspace or dispatching workers. Use `slot_read` with `slot="@main"` for slotless read-only inspection.
 
 - **Missing config:** Stop immediately and ask the owner to onboard the repository (`project-onboarding` skill).
-- **Direct edits:** Never modify `.handbook/config.json` with file-write tools; use `gate_config_set` or `pr-gate config set`.
+- **Direct edits:** Never modify `.delivery-gate/config.json` with file-write tools; use `gate_config_set` or `pr-gate config set`.
 
 ## 2. Single Task, DAG `tasks[]`, and `resume` via `deliver.py`
 

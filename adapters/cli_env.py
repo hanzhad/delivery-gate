@@ -24,6 +24,9 @@ FORGE_PROTECTED_PATH_GLOBS: dict[str, tuple[str, ...]] = {"github": (".github/wo
 class CliEnv:
     state_dir: Path
     projects_root: Path
+    home_dir: Path = Path.home() / ".delivery-gate"
+    apps_dir: Path = Path.home() / ".delivery-gate" / "apps"
+    presets_dir: Path = Path.home() / ".delivery-gate" / "presets"
 @dataclass(frozen=True)
 class AdapterRegistry:
     workspace: WorkspacePort | None = None
@@ -42,9 +45,12 @@ class AdapterRegistry:
 def _env_path(env: Mapping[str, str] | None, keys: tuple[str, ...], default: Path) -> Path:
     src = os.environ if env is None else env
     return next((Path(v).expanduser() for k in keys if (v := src.get(k, "").strip())), default)
-resolve_state_dir = lambda env=None: _env_path(env, ("PR_GATE_STATE_DIR", "DEV_CONTAINER_HOME"), Path.home() / ".pr-gate")
+resolve_home_dir = lambda env=None: _env_path(env, ("DELIVERY_GATE_HOME",), Path.home() / ".delivery-gate")
+resolve_state_dir = lambda env=None: _env_path(env, ("PR_GATE_STATE_DIR",), resolve_home_dir(env) / "state")
 resolve_projects_root = lambda env=None: _env_path(env, ("PR_GATE_PROJECTS_ROOT", "DEV_CONTAINER_PROJECTS_ROOT"), Path.home() / "Projects")
-resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), resolve_projects_root(env))
+def resolve_cli_env(env: Mapping[str, str] | None = None) -> CliEnv:
+    hd = resolve_home_dir(env)
+    return CliEnv(resolve_state_dir(env), resolve_projects_root(env), hd, hd / "apps", hd / "presets")
 def build_adapters(config: ProjectConfig, env: CliEnv | None = None) -> AdapterRegistry:
     ce, wf, ff = env or resolve_cli_env(), WORKSPACE_FACTORIES.get(config.workspace.kind), FORGE_FACTORIES.get(config.forge.kind)
     return AdapterRegistry(wf(config, ce) if wf else None, ff(config, ce) if ff else None, tuple(TRACKER_FACTORIES[t.kind](t, ce) for t in config.trackers if t.kind in TRACKER_FACTORIES), tuple(REVIEWER_FACTORIES[r.kind](r, ce) for r in config.gates.reviewers if r.kind in REVIEWER_FACTORIES), FORGE_PROTECTED_PATH_GLOBS.get(config.forge.kind, ()))

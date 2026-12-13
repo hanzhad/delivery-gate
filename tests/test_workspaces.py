@@ -67,8 +67,8 @@ def _init_git_repo(tmp: Path, *, pr_gate_required: bool = True) -> tuple[Path, P
     subprocess.run(["git", "init", "-b", "main", str(repo)], capture_output=True, text=True, check=True)
     _git(repo, "config", "user.name", "Test User")
     _git(repo, "config", "user.email", "user@example.com")
-    (repo / ".handbook").mkdir(parents=True, exist_ok=True)
-    (repo / ".handbook" / "config.json").write_text(
+    (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+    (repo / ".delivery-gate" / "config.json").write_text(
         json.dumps(
             {
                 "version": 1,
@@ -487,7 +487,7 @@ class LocalWorktreeWorkspaceTests(unittest.TestCase):
             outside = tmp / "secret.txt"
             outside.write_text("secret", encoding="utf-8")
             (wt / "escape_link").symlink_to(outside)
-            for bad_path in ("../secret.txt", "/etc/passwd", ".git/config", ".handbook/config.json", "escape_link"):
+            for bad_path in ("../secret.txt", "/etc/passwd", ".git/config", ".handbook/config.json", ".delivery-gate/config.json", "escape_link"):
                 with self.subTest(bad_path=bad_path):
                     with self.assertRaises(PermissionError):
                         ws.fs_read(repo, lease.workspace_id, bad_path)
@@ -775,7 +775,7 @@ class WorkspaceCliTests(unittest.TestCase):
 
             # Subprocess bin/pr-gate smoke check.
             proc = subprocess.run(
-                [str(REPO_ROOT / "bin" / "pr-gate"), "workspace", "status", "--project-root", str(repo), "--format", "json"],
+                [str(REPO_ROOT / "bin" / "delivery-gate"), "workspace", "status", "--project-root", str(repo), "--format", "json"],
                 env={**os.environ, **env},
                 capture_output=True,
                 text=True,

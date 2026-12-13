@@ -9,7 +9,7 @@ from core.diff_policy import match_glob
 from core.models import GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
 _SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?>>?|&>)\S")
-_HB = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)")
+_HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 _PG, _SS = _s("config diff-check override breaker staging receipt workspace"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
@@ -20,7 +20,7 @@ _dc = dataclass(frozen=True)
 class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
- session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0
+ session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _seq, _sx = lambda v: _is(v, Sequence) and not _is(v, (str, bytes)), lambda t: next((t[:-len(e)] for e in _EXT if t.lower().endswith(e)), t)
 _cmd, _pk = lambda t: _sx(t.replace("\\", "/").rsplit("/", 1)[-1].lower()), lambda c, x: x if x is not None and _RK[x.action] > _RK[c.action] else c
@@ -121,15 +121,19 @@ def _cpush(tk, c):
  return _gd("deny", f"push staging '{br}'") if br in st else (_gd("ask", "unverified push") if not br else None)
 def _cperim(ps, m, c):
  if not m: return None
- b, sd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), _rp("~/.ssh")
+ b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
  wt, rts = sd and f"{sd}/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
-  if _HB.search(lo): return _pr(".handbook")
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
-  psd = "pr_gate_state_dir" in lo
-  if not (".." not in lo and (wt and rp.startswith(wt + "/") or psd and "/worktrees/" in lo)) and (psd or sd and (_in(rp, sd) or len(sd) > 3 and sd in lo)): return _pr("state_dir")
+  psd, dgh = "pr_gate_state_dir" in lo, "delivery_gate_home" in lo
+  in_wt = ".." not in lo and bool((wt and rp.startswith(wt + "/")) or ((psd or dgh) and "/worktrees/" in lo))
+  chk = (rp[len(wt) + 1:] if wt and rp.startswith(wt + "/") else lo.split("/worktrees/", 1)[1]) if in_wt else lo
+  if _HB.search(chk): return _pr(".handbook")
+  if _DG.search(chk): return _pr(".delivery-gate")
+  if not in_wt and (psd or sd and (_in(rp, sd) or len(sd) > 3 and sd in lo)): return _pr("state_dir")
+  if not in_wt and (dgh or hd and (_in(rp, hd) or len(hd) > 3 and hd in lo)): return _pr("home_dir")
   if "/.ssh" in lo or _in(rp, xd): return _pr("~/.ssh")
   if c.protected_paths:
    rel = [ap[len(r) + 1:] for r in rts if _in(rp, r.lower())]
@@ -154,7 +158,7 @@ def _in_rw(ps, c, g):
  b, rts = _base(c), [_rp(x) for x in (c.project_root, c.state_dir and f"{c.state_dir}/worktrees", g and g.workspace.options.get("worktrees_dir")) if x]
  return any(any(_in(rp := _rp(raw, b), r) for r in rts) or "/worktrees/" in rp for raw in ps) or (not ps and bool(c.project_root))
 def _cpg(tk, c):
- if not tk or _cmd(tk[0]) != "pr-gate": return None, None
+ if not tk or _cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None, None
  r, pos, sess, i = tk[1:], [], None, 0
  while i < len(r) and (t := r[i]) != "--":
   if t == "--format": i += 2; continue
@@ -165,7 +169,7 @@ def _cpg(tk, c):
  if sess is not None and c.session_id and sess != c.session_id: return _gd("deny", f"foreign --session '{sess}'"), None
  sub, act = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else "")
  wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
- if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"pr-gate {sub}"), wr
+ if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
  if sess is None and c.session_id and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", c.session_id])), wr
  return None, wr
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None) -> GuardDecision:

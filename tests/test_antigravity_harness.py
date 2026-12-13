@@ -75,8 +75,8 @@ def _init_git_repo(root: Path, *, with_config: bool = True, pr_gate_required: bo
     _git(repo, "config", "user.email", "test@example.com")
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     if with_config:
-        (repo / ".handbook").mkdir(parents=True, exist_ok=True)
-        (repo / ".handbook" / "config.json").write_text(
+        (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+        (repo / ".delivery-gate" / "config.json").write_text(
             json.dumps({
                 "version": 1,
                 "kind": "repo",
@@ -136,7 +136,7 @@ def _mcp_exchange(script: Path, requests: list[dict[str, Any]], *, cwd: Path, en
 class ManifestAndDocConstraintsTests(unittest.TestCase):
     def test_manifests_logo_and_doc_budgets(self) -> None:
         plugin = json.loads((PLUGIN_SRC / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin["name"], "pr-gate")
+        self.assertEqual(plugin["name"], "delivery-gate")
         self.assertEqual(plugin["displayName"], "PR Gate & Workspace Delivery")
         self.assertEqual(plugin["logo"], "assets/logo.svg")
 
@@ -155,9 +155,9 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
 
         mcp_cfg = json.loads((PLUGIN_SRC / "mcp_config.json").read_text(encoding="utf-8"))
         servers = mcp_cfg["mcpServers"]
-        self.assertEqual(set(servers.keys()), {"pr-gate-ro", "pr-gate-rw"})
-        self.assertIn("${PLUGIN_ROOT}/mcp/ro_mcp.py", servers["pr-gate-ro"]["args"])
-        self.assertIn("${PLUGIN_ROOT}/mcp/rw_mcp.py", servers["pr-gate-rw"]["args"])
+        self.assertEqual(set(servers.keys()), {"delivery-gate-ro", "delivery-gate-rw"})
+        self.assertIn("${PLUGIN_ROOT}/mcp/ro_mcp.py", servers["delivery-gate-ro"]["args"])
+        self.assertIn("${PLUGIN_ROOT}/mcp/rw_mcp.py", servers["delivery-gate-rw"]["args"])
 
         self.assertLess((PLUGIN_SRC / "rules" / "AGENTS.md").stat().st_size, 4500)
         for skill in ("slot-delivery", "project-onboarding"):
@@ -190,7 +190,7 @@ class AntigravityGuardTests(unittest.TestCase):
                 ("replace_file_content", {"TargetFile": str(repo / "core" / "x.py")}),
                 ("multi_replace_file_content", {"TargetFile": str(repo / "core" / "x.py")}),
                 ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "core/x.py", "content": "x"}}),
-                ("mcp_pr-gate-rw_slot_edit", {"slot": "slot-1", "path": "core/x.py", "edits": []}),
+                ("mcp_delivery-gate-rw_slot_edit", {"slot": "slot-1", "path": "core/x.py", "edits": []}),
             )
             self.assertTrue(guard_mod._is_coord(str(coord_tp)))
             self.assertFalse(guard_mod._is_coord(str(sub_tp)))
@@ -206,14 +206,14 @@ class AntigravityGuardTests(unittest.TestCase):
             # Read-only tools remain allowed for coordinator, and SYSTEM subagent is allowed to write.
             ro_res = _run_guard_subproc(
                 GUARD_PY,
-                {"conversationId": "coord-sess-1", "cwd": str(repo), "transcriptPath": str(coord_tp), "toolCall": {"name": "mcp_pr-gate-ro_slot_read", "args": {"slot": "@main", "path": "README.md"}}},
+                {"conversationId": "coord-sess-1", "cwd": str(repo), "transcriptPath": str(coord_tp), "toolCall": {"name": "mcp_delivery-gate-ro_slot_read", "args": {"slot": "@main", "path": "README.md"}}},
                 cwd=repo,
                 env=env,
             )
             self.assertEqual(ro_res["decision"], "allow")
 
             for tool_name, tool_args in (
-                ("mcp_pr-gate-rw_slot_write", {"slot": "slot-1", "path": "core/x.py", "content": "x"}),
+                ("mcp_delivery-gate-rw_slot_write", {"slot": "slot-1", "path": "core/x.py", "content": "x"}),
                 ("write_file", {"Path": str(state_dir / "worktrees" / "repo" / "wt-1" / "core" / "x.py")}),
             ):
                 sub_res = _run_guard_subproc(
@@ -393,26 +393,26 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(empty_res["decision"], "deny")
 
     def test_malformed_or_symlinked_config_fails_closed_for_mutations(self) -> None:
-        """Malformed .handbook/config.json or broken .handbook symlinks deny mutations while allowing RO MCP and unconfigured repos."""
+        """Malformed .delivery-gate/config.json or broken .delivery-gate symlinks deny mutations while allowing RO MCP and unconfigured repos."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             guard_mod = _load_module("ag_guard_bad_cfg", GUARD_PY)
 
             bad_json_repo = _init_git_repo(tmp / "bad_json")
-            (bad_json_repo / ".handbook" / "config.json").write_text("{", encoding="utf-8")
+            (bad_json_repo / ".delivery-gate" / "config.json").write_text("{", encoding="utf-8")
 
             broken_cfg_repo = _init_git_repo(tmp / "broken_cfg")
-            (broken_cfg_repo / ".handbook" / "config.json").unlink()
-            (broken_cfg_repo / ".handbook" / "config.json").symlink_to(tmp / "missing-config.json")
+            (broken_cfg_repo / ".delivery-gate" / "config.json").unlink()
+            (broken_cfg_repo / ".delivery-gate" / "config.json").symlink_to(tmp / "missing-config.json")
 
             broken_dir_repo = _init_git_repo(tmp / "broken_dir", with_config=False)
-            (broken_dir_repo / ".handbook").symlink_to(tmp / "missing-handbook-dir")
+            (broken_dir_repo / ".delivery-gate").symlink_to(tmp / "missing-handbook-dir")
 
             for bad_repo in (bad_json_repo, broken_cfg_repo, broken_dir_repo):
                 for tool_name, tool_args in (
                     ("write_file", {"Path": str(bad_repo / "README.md")}),
                     ("run_command", {"CommandLine": "echo hi"}),
-                    ("mcp_pr-gate-rw_slot_write", {"slot": "slot-1", "path": "README.md", "content": "x"}),
+                    ("mcp_delivery-gate-rw_slot_write", {"slot": "slot-1", "path": "README.md", "content": "x"}),
                     ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "README.md", "content": "x"}}),
                 ):
                     res = guard_mod.evaluate_hook({
@@ -424,7 +424,7 @@ class AntigravityGuardTests(unittest.TestCase):
                     self.assertIn("config error", res.get("reason", ""))
 
                 for ro_name, ro_args in (
-                    ("mcp_pr-gate-ro_slot_read", {"slot": "@main", "path": "README.md"}),
+                    ("mcp_delivery-gate-ro_slot_read", {"slot": "@main", "path": "README.md"}),
                     ("call_mcp_tool", {"ToolName": "gate_config_get", "Arguments": {"project_root": str(bad_repo)}}),
                 ):
                     ro_res = guard_mod.evaluate_hook({
@@ -461,7 +461,7 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
             cwd=cwd,
             env=env,
         )
-        self.assertEqual(ro_resps[0]["result"]["serverInfo"]["name"], "pr-gate-ro")
+        self.assertEqual(ro_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
         ro_names = {t["name"] for t in ro_resps[1]["result"]["tools"]}
         self.assertEqual(ro_names, {"slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get"})
         self.assertFalse(ro_resps[2]["result"]["isError"])
@@ -483,7 +483,7 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
             cwd=cwd,
             env=env,
         )
-        self.assertEqual(rw_resps[0]["result"]["serverInfo"]["name"], "pr-gate-rw")
+        self.assertEqual(rw_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-rw")
         self.assertEqual(rw_resps[1]["error"]["code"], -32601)
         rw_tools = rw_resps[2]["result"]["tools"]
         self.assertEqual({t["name"] for t in rw_tools}, {"slot_write", "slot_edit", "gate_config_set", "gate_override_set"})
@@ -696,9 +696,10 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
     def test_dual_hook_barrier_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            for legacy_name in ("hooks.json", "mcp_config.json"):
-                target = tmp / f"tgt-{legacy_name}"
-                hb = target / "config" / "plugins" / "handbook"
+            for legacy_dir in ("handbook", "pr-gate"):
+              for legacy_name in ("hooks.json", "mcp_config.json"):
+                target = tmp / f"tgt-{legacy_dir}-{legacy_name}"
+                hb = target / "config" / "plugins" / legacy_dir
                 hb.mkdir(parents=True)
                 (hb / legacy_name).write_text("{}\n", encoding="utf-8")
 
@@ -709,7 +710,7 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn("Dual-hook barrier", proc.stderr)
-                self.assertFalse((target / "config" / "plugins" / "pr-gate").exists())
+                self.assertFalse((target / "config" / "plugins" / "delivery-gate").exists())
 
             clean_target = tmp / "clean-dry"
             dry = subprocess.run(
@@ -719,7 +720,7 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
             )
             self.assertEqual(dry.returncode, 0)
             self.assertIn("add plugin.json", dry.stdout)
-            self.assertFalse((clean_target / "config" / "plugins" / "pr-gate").exists())
+            self.assertFalse((clean_target / "config" / "plugins" / "delivery-gate").exists())
 
             combo = subprocess.run(
                 [sys.executable, "-B", str(INSTALLER_PY), "--target", str(clean_target), "--check", "--dry-run"],
@@ -745,7 +746,7 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(inst.returncode, 0, inst.stderr)
-            plugin_dir = target / "config" / "plugins" / "pr-gate"
+            plugin_dir = target / "config" / "plugins" / "delivery-gate"
             self.assertTrue((plugin_dir / "plugin.json").is_file())
             self.assertTrue((plugin_dir / "core" / "guard_engine.py").is_file())
             self.assertTrue((plugin_dir / "adapters" / "cli_env.py").is_file())
@@ -755,8 +756,8 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 self.assertFalse(p.is_symlink(), f"unexpected symlink: {p}")
 
             rendered_mcp = json.loads((plugin_dir / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(rendered_mcp["mcpServers"]["pr-gate-ro"]["command"], "/usr/bin/python3")
-            self.assertEqual(rendered_mcp["mcpServers"]["pr-gate-rw"]["command"], "/usr/bin/python3")
+            self.assertEqual(rendered_mcp["mcpServers"]["delivery-gate-ro"]["command"], "/usr/bin/python3")
+            self.assertEqual(rendered_mcp["mcpServers"]["delivery-gate-rw"]["command"], "/usr/bin/python3")
 
             chk_ok = subprocess.run(
                 [sys.executable, "-B", str(INSTALLER_PY), "--target", str(target), "--python-cmd", "/usr/bin/python3", "--check"],

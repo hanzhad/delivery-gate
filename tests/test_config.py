@@ -94,10 +94,13 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             root.mkdir()
             written = cfg_mod.write_config(root, _sample_repo_config(), now=NOW)
             self.assertEqual(written.forge.repo, "acme/example")
-            self.assertEqual((root / ".handbook" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+            self.assertEqual((root / ".delivery-gate" / ".gitignore").read_text(encoding="utf-8"), "*\n")
             loaded = cfg_mod.load_config(root, now=NOW)
+            self.assertEqual(loaded.version, 1)
             self.assertEqual(loaded.forge.default_branch, "main")
             self.assertTrue(loaded.gates.task_required)
+            self.assertEqual(cfg_mod.write_config(root, _sample_repo_config(version=2), now=NOW).version, 2)
+            self.assertEqual(cfg_mod.load_config(root, now=NOW).version, 2)
 
     def test_schema_validation_rejects_bad_types(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,7 +108,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             root.mkdir()
             bad_cases = [
                 {**_sample_repo_config(), "version": True},
-                {**_sample_repo_config(), "version": 2},
+                {**_sample_repo_config(), "version": 3},
+                {**_sample_repo_config(), "version": 0},
                 {**_sample_repo_config(), "kind": "unknown"},
                 {**_sample_repo_config(), "forge": {"kind": "git-forge", "repo": "no-slash"}},
                 {**_sample_repo_config(), "gates": {"unknown_key": True}},
@@ -159,8 +163,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             self.assertEqual(loaded.overrides[0].id, "ws-freeze")
 
             # 2-level inherit must be rejected
-            (grandchild / ".handbook").mkdir()
-            (grandchild / ".handbook" / "config.json").write_text(
+            (grandchild / ".delivery-gate").mkdir()
+            (grandchild / ".delivery-gate" / "config.json").write_text(
                 json.dumps({"version": 1, "inherit": True}), encoding="utf-8"
             )
             with self.assertRaises(cfg_mod.ConfigError):
@@ -168,8 +172,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
 
             # Undeclared sibling repo must be rejected
             other = ws / "undeclared"
-            (other / ".handbook").mkdir(parents=True)
-            (other / ".handbook" / "config.json").write_text(
+            (other / ".delivery-gate").mkdir(parents=True)
+            (other / ".delivery-gate" / "config.json").write_text(
                 json.dumps({"version": 1, "inherit": True}), encoding="utf-8"
             )
             with self.assertRaises(cfg_mod.ConfigError):
@@ -224,10 +228,10 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.write_config(link_root, _sample_repo_config(), now=NOW)
 
-            # Symlinked .handbook directory
+            # Symlinked .delivery-gate directory
             repo_hb = base / "repo-hb"
             repo_hb.mkdir()
-            (repo_hb / ".handbook").symlink_to(real / ".handbook")
+            (repo_hb / ".delivery-gate").symlink_to(real / ".delivery-gate")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.load_config(repo_hb, now=NOW)
             with self.assertRaises(cfg_mod.ConfigError):
@@ -235,15 +239,15 @@ class ConfigAndInheritanceTests(unittest.TestCase):
 
             # Symlinked config.json
             repo_cfg = base / "repo-cfg"
-            (repo_cfg / ".handbook").mkdir(parents=True)
-            (repo_cfg / ".handbook" / "config.json").symlink_to(real / ".handbook" / "config.json")
+            (repo_cfg / ".delivery-gate").mkdir(parents=True)
+            (repo_cfg / ".delivery-gate" / "config.json").symlink_to(real / ".delivery-gate" / "config.json")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.load_config(repo_cfg, now=NOW)
 
             # Symlinked .gitignore on write
             repo_gi = base / "repo-gi"
-            (repo_gi / ".handbook").mkdir(parents=True)
-            (repo_gi / ".handbook" / ".gitignore").symlink_to(real / ".handbook" / ".gitignore")
+            (repo_gi / ".delivery-gate").mkdir(parents=True)
+            (repo_gi / ".delivery-gate" / ".gitignore").symlink_to(real / ".delivery-gate" / ".gitignore")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.write_config(repo_gi, _sample_repo_config(), now=NOW)
 
@@ -396,7 +400,7 @@ class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
             )
             self.assertEqual(added.session_sha256, expected_sha)
             self.assertNotIn("session", added.scope)
-            disk_text = (root / ".handbook" / "config.json").read_text(encoding="utf-8")
+            disk_text = (root / ".delivery-gate" / "config.json").read_text(encoding="utf-8")
             self.assertNotIn(raw_session, disk_text)
             self.assertIn(expected_sha, disk_text)
 
@@ -444,15 +448,12 @@ class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
 
 class CliEnvAndWiringTests(unittest.TestCase):
     def test_cli_env_fallbacks_and_adapter_factory(self) -> None:
-        self.assertEqual(
-            cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "/tmp/pg", "DEV_CONTAINER_HOME": "/tmp/dc"}),
-            Path("/tmp/pg"),
-        )
-        self.assertEqual(
-            cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "  ", "DEV_CONTAINER_HOME": "/tmp/dc"}),
-            Path("/tmp/dc"),
-        )
-        self.assertEqual(cli_env.resolve_state_dir({}), Path.home() / ".pr-gate")
+        self.assertEqual(cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "/tmp/pg", "DELIVERY_GATE_HOME": "/tmp/dg", "DEV_CONTAINER_HOME": "/tmp/dc"}), Path("/tmp/pg"))
+        self.assertEqual(cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "  ", "DELIVERY_GATE_HOME": "/tmp/dg", "DEV_CONTAINER_HOME": "/tmp/dc"}), Path("/tmp/dg/state"))
+        self.assertEqual(cli_env.resolve_state_dir({"DEV_CONTAINER_HOME": "/tmp/dc"}), Path.home() / ".delivery-gate" / "state")
+        self.assertEqual(cli_env.resolve_state_dir({}), Path.home() / ".delivery-gate" / "state")
+        eo = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": "/tmp/dg-h"})
+        self.assertEqual((eo.home_dir, eo.state_dir, eo.apps_dir, eo.presets_dir), (Path("/tmp/dg-h"), Path("/tmp/dg-h/state"), Path("/tmp/dg-h/apps"), Path("/tmp/dg-h/presets")))
         self.assertEqual(
             cli_env.resolve_projects_root({"PR_GATE_PROJECTS_ROOT": "/tmp/p1", "DEV_CONTAINER_PROJECTS_ROOT": "/tmp/p2"}),
             Path("/tmp/p1"),

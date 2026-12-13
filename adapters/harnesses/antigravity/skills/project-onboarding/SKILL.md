@@ -2,13 +2,13 @@
 name: project-onboarding
 description: >-
   Onboard a repository onto `dev-slots` or `local-worktree`, RAM-only forge
-  credentials, `.handbook/config.json`, and CI lint checks. Use when a
-  repository lacks `.handbook/config.json` or fails `gate_config_get`.
+  credentials, `.delivery-gate/config.json`, and CI lint checks. Use when a
+  repository lacks `.delivery-gate/config.json` or fails `gate_config_get`.
 ---
 
 # Project Onboarding
 
-Follow these steps in order to onboard a repository onto `pr-gate`.
+Follow these steps in order to onboard a repository onto `delivery-gate`.
 
 ## 1. Choose and Verify `workspace.kind`
 
@@ -23,10 +23,10 @@ Never ask for tokens in chat and never write secrets to tracked files.
 1. Unlock GitHub credentials via RAM-only `auth-unlock` (or `gh auth status`) before running `pr-gate`.
 2. Set `LINEAR_API_KEY` in the runtime environment only when configuring a `linear` tracker.
 
-## 3. Write `.handbook/config.json`
+## 3. Write `.delivery-gate/config.json`
 
 1. Confirm workspace kind, default branch, reviewer policy, and gate flags with the owner.
-2. Write `<project_root>/.handbook/config.json` atomically via `gate_config_set` MCP or `pr-gate config set --project-root <dir> --stdin-json`.
+2. Write `<project_root>/.delivery-gate/config.json` atomically via `gate_config_set` MCP or `pr-gate config set --project-root <dir> --stdin-json`.
 3. Verify the written config with `gate_config_get`.
 
 ## 4. Configure Linter and Canary Test (Owned Code Repositories)
