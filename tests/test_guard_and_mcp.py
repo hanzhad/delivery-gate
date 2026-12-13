@@ -213,10 +213,16 @@ class GuardEngineTests(unittest.TestCase):
             rules = (*forge.guard_rules(), *dev_slots.guard_rules(), *local_wt.guard_rules())
             ctx = ge.GuardContext(session_id="sess-xyz", project_root=root, state_dir=state_dir)
 
-            self.assertEqual(
-                ge.evaluate_pre_tool("run_command", {"CommandLine": "bash -c 'gh pr merge 1'"}, ctx, adapter_rules=rules).action,
-                "deny",
-            )
+            for blocked_merge in (
+                "bash -c 'gh pr merge 1'",
+                "pwsh -Command 'echo ok; gh pr merge 1'",
+                'powershell -Command "echo ok; gh pr merge 1"',
+            ):
+                with self.subTest(blocked_merge=blocked_merge):
+                    self.assertEqual(
+                        ge.evaluate_pre_tool("run_command", {"CommandLine": blocked_merge}, ctx, adapter_rules=rules).action,
+                        "deny",
+                    )
             self.assertEqual(
                 ge.evaluate_pre_tool(
                     "run_command",
@@ -250,6 +256,10 @@ class GuardEngineTests(unittest.TestCase):
             )
             self.assertEqual(
                 ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "core" / "x.py")}, ctx, adapter_rules=rules).action,
+                "deny",
+            )
+            self.assertEqual(
+                ge.evaluate_pre_tool("write_file", {"Path": str(root / "core" / "x.py")}, ctx, adapter_rules=rules).action,
                 "deny",
             )
             self.assertEqual(
@@ -323,7 +333,13 @@ class GuardEngineTests(unittest.TestCase):
                 ("run_command", {"CommandLine": "touch $PR_GATE_STATE_DIR/tamper.json"}),
                 ("edit_file", {"TargetFile": "~/.ssh/authorized_keys"}),
                 ("run_command", {"CommandLine": "cp /tmp/k /home/user/.ssh/id_rsa"}),
+                ("write_file", {"Path": str(root / ".handbook" / "config.json")}),
+                ("edit_file", {"Path": str(root / ".handbook" / "config.json")}),
                 ("write_file", {"TargetFile": str(root / ".github" / "workflows" / "ci.yml")}),
+                ("write_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
+                ("edit_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
+                ("write_file", {"TargetFile": str(state_dir / "worktrees" / "acme__example" / "wt-1" / ".github" / "workflows" / "ci.yml")}),
+                ("edit_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / ".github" / "workflows" / "ci.yml")}),
                 ("run_command", {"CommandLine": "chmod 600 secrets/prod.key"}),
                 ("run_command", {"CommandLine": "git push origin feat/direct-stage"}),
                 ("run_command", {"CommandLine": "git push origin HEAD:feat/wave-s6"}),
@@ -338,6 +354,7 @@ class GuardEngineTests(unittest.TestCase):
                 ("slot_read", {"path": ".handbook/config.json"}),
                 ("run_command", {"CommandLine": "cat ~/.ssh/known_hosts"}),
                 ("run_command", {"CommandLine": "git push -u origin feat/worker-branch"}),
+                ("write_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}),
             )
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
@@ -395,7 +412,9 @@ class GuardEngineTests(unittest.TestCase):
                 ("run_command", {"CommandLine": "pr-gate workspace run --slot slot-1 -- rm -f src/a.py"}),
                 ("run_command", {"CommandLine": "pr-gate workspace run --slot slot-1 -- git commit -m x"}),
                 ("write_file", {"TargetFile": str(root / "src" / "a.py")}),
+                ("write_file", {"Path": str(root / "src" / "a.py")}),
                 ("edit_file", {"TargetFile": str(wt_dir / "wt-1" / "src" / "a.py")}),
+                ("edit_file", {"Path": str(wt_dir / "wt-1" / "src" / "a.py")}),
                 ("write_to_file", {"AbsolutePath": str(root / "src" / "a.py")}),
                 ("replace_file_content", {"TargetFile": str(root / "src" / "a.py")}),
                 ("multi_replace_file_content", {"TargetFile": str(root / "src" / "a.py")}),
