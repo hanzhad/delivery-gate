@@ -637,6 +637,62 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
             self.assertEqual(res["result"]["status"], "MERGED")
             self.assertTrue(seen_prompts)
 
+    def test_deliver_py_enforces_read_only_subagent_restriction(self) -> None:
+        deliver_mod = _load_module("ag_deliver_ro_test", DELIVER_PY)
+        calls: list[dict[str, Any]] = []
+
+        def _strict_sync(*, prompt: str, role: str, type_name: str, model: str, schema: dict[str, Any]) -> str:
+            calls.append({"mode": "strict_sync", "type_name": type_name, "role": role, "prompt": prompt})
+            return "ok-strict"
+
+        def _ro_sync(*, prompt: str, role: str, type_name: str, model: str, schema: dict[str, Any], read_only: bool = False) -> str:
+            calls.append({"mode": "ro_sync", "type_name": type_name, "read_only": read_only})
+            return "ok-ro-sync"
+
+        def _kwargs_sync(**kwargs: Any) -> str:
+            calls.append({"mode": "kwargs_sync", **kwargs})
+            return "ok-kwargs-sync"
+
+        async def _ro_async(*, prompt: str, role: str, type_name: str, model: str, schema: dict[str, Any], read_only: bool = False) -> str:
+            calls.append({"mode": "ro_async", "type_name": type_name, "read_only": read_only})
+            return "ok-ro-async"
+
+        async def _kwargs_async(**kwargs: Any) -> str:
+            calls.append({"mode": "kwargs_async", **kwargs})
+            return "ok-kwargs-async"
+
+        self.assertEqual(
+            deliver_mod.AntigravitySubagentRunner(_strict_sync).run_agent("Slice Triage Auditor", "x", read_only=True),
+            "ok-strict",
+        )
+        self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+
+        for fn in (_ro_sync, _kwargs_sync):
+            deliver_mod.AntigravitySubagentRunner(fn).run_agent("Slice Triage Auditor", "x", read_only=True)
+            self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+            self.assertIs(calls[-1]["read_only"], True)
+
+        async def _run_async_ro() -> None:
+            loop = asyncio.get_running_loop()
+            for fn in (_ro_async, _kwargs_async):
+                await asyncio.to_thread(
+                    deliver_mod.AntigravitySubagentRunner(fn, loop=loop).run_agent,
+                    "Slice Triage Auditor",
+                    "x",
+                    read_only=True,
+                )
+                self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+                self.assertIs(calls[-1]["read_only"], True)
+
+        asyncio.run(_run_async_ro())
+
+        before = len(calls)
+        with self.assertRaises(RuntimeError):
+            deliver_mod.AntigravitySubagentRunner(_strict_sync, read_only_type_name=None).run_agent(
+                "Slice Triage Auditor", "x", read_only=True
+            )
+        self.assertEqual(len(calls), before)
+
 
 class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
     def test_dual_hook_barrier_and_dry_run(self) -> None:
