@@ -12,7 +12,10 @@ V = M.ReviewerVerdict
 class AutoReviewReviewer:
   kind = "auto-review"
   def __init__(self, config: M.ReviewerConfig | None = None, _env: Any = None, *, runner: Runner | None = None, projects_file: Path | None = None) -> None:
-    self._h, self._r, self._pf = (config.options.get("harness") if config else None), runner or run_cmd, projects_file
+    o = config.options if config else {}
+    raw = o.get("trusted_logins") or o.get("trusted_authors") or o.get("author")
+    self._h, self._r, self._pf = o.get("harness"), runner or run_cmd, projects_file
+    self._tr = {s for x in ([raw] if isinstance(raw, str) else raw or ()) if (s := _lw(x).strip())}
   def _reg(self):
     pf = self._pf or (Path(p) if (p := os.environ.get("AUTO_REVIEW_PROJECTS_FILE", "").strip()) else None)
     if pf and pf.is_file(): return _j(pf.read_text())
@@ -24,9 +27,9 @@ class AutoReviewReviewer:
     try: d = self._reg()
     except (OSError, RuntimeError, ValueError): return {"auto_review": df}
     rl, ent = config.forge.repo.lower(), (d.get("projects", d) if isinstance(d, dict) else d)
-    hit = next((v for k, v in ent.items() if k.lower() == rl and isinstance(v, dict)), None) if isinstance(ent, dict) else (next((e for e in ent if isinstance(e, dict) and _lw(e.get("repo")) == rl), None) if isinstance(ent, list) else None)
+    hit = next((v for k, v in ent.items() if k.lower() == rl and isinstance(v, dict)), None) if isinstance(ent, dict) else next((e for e in (ent if isinstance(ent, list) else ()) if isinstance(e, dict) and _lw(e.get("repo")) == rl), None)
     return {"auto_review": df if hit is None else {"registered": True, "enabled": bool(hit.get("enabled", True)), "paused": bool(hit.get("paused", False))}}
-  def evaluate(self, pr: M.PRSnapshot, context: M.ReviewEvalContext) -> M.ReviewerVerdict:
+  def evaluate(self, pr: M.PRSnapshot, context: M.ReviewEvalContext) -> V:
     h = self.health(context.config); ar = h["auto_review"]; bi = lambda m: V("BLOCKED_INFRA", m, health=h)
     if not (ar["registered"] and ar["enabled"] and not ar["paused"]): return bi("unavailable")
     try:
@@ -41,8 +44,8 @@ class AutoReviewReviewer:
     hs = st.get("harnesses") or {}; act = self._h or st.get("active_harness")
     for hn, info in ({act: hs[act]} if act and act in hs else hs).items():
       if isinstance(info, dict) and _lw(info.get("state")) == "fault": return bi(f"{hn}:fault")
-    head, fcs, latest = context.head_sha.lower(), set(), None
-    items = [(rv.body, rv.commit_oid, s) for rv in pr.reviews if (s := rv.state.upper()) != "DISMISSED"] + [(c.body, "", "") for c in pr.comments]
+    head, fcs, latest, tr = context.head_sha.lower(), set(), None, self._tr or {_lw(pr.repo.split("/", 1)[0])}
+    items = [(rv.body, rv.commit_oid, s) for rv in pr.reviews if _lw(rv.author) in tr and (s := rv.state.upper()) != "DISMISSED"] + [(c.body, "", "") for c in pr.comments if _lw(c.author) in tr]
     for body, oid, rst in items:
       m = MK_RE.search(body)
       try: d = _j(m.group(1)) if m else {}

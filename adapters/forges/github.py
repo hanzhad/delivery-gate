@@ -1,11 +1,11 @@
 """GitHub ForgePort."""
 import base64, inspect, json, re, subprocess
-from typing import Any, Callable, Sequence
+from typing import Callable, Sequence
 from urllib.parse import quote as _q
 from core import models as M
 
 Runner = Callable[..., M.ExecResult]
-SHA40_RE, API_MUT_RE, _j = re.compile(r"\b([0-9a-fA-F]{40})\b"), re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
+API_MUT_RE, _j = re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
 class ForgeError(RuntimeError): pass
 CR, MO, CS = M.CheckResult, M.MergeOutcome, M.CodeownersSnapshot
 def run_cmd(cmd, input_text=None):
@@ -14,7 +14,7 @@ def run_cmd(cmd, input_text=None):
 def _inv(r, cmd, inp=None):
   if inp is None: return r(cmd)
   ps = inspect.signature(r).parameters
-  return r(cmd, input_text=inp) if "input_text" in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values()) else r(cmd, inp)
+  return r(cmd, input_text=inp) if "input_text" in ps or any(p.kind == 4 for p in ps.values()) else r(cmd, inp)
 def gh_api(r, ep, *, paginate=False, method="GET", payload=None):
   cmd = ["gh", "api"] + (["--paginate", "--slurp"] if paginate else []) + (["-X", method] if method != "GET" else []) + (["--input", "-"] if (pl := payload is not None) else []) + [ep]
   res = _inv(r, cmd, json.dumps(payload) if pl else None)
@@ -40,7 +40,7 @@ def _guard_gh(_t: str, tokens: Sequence[str]) -> M.GuardDecision | None:
   if not tokens or tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") != "gh": return None
   args, sr, D = tokens[1:], re.search, (lambda r="blocked": M.GuardDecision("deny", r))
   r1, sub, act = args[1:], (args[0].lower() if args else ""), (args[1].lower() if len(args) > 1 else "")
-  rs, _M = " ".join(r1), ("POST", "PUT", "PATCH", "DELETE")
+  rs, _M = " ".join(r1), "POST PUT PATCH DELETE".split()
   if (sub, act) == ("repo", "delete") or (sub == "pr" and act in ("review", "close", "reopen", "create")): return D()
   if sub == "pr" and sr(r"--add-label(?:=|\s+)\S*no-review", rs, re.I): return D()
   if (sub, act) == ("pr", "merge"):
@@ -56,7 +56,7 @@ class GitHubForge:
   kind, protected_path_globs = "github", (".github/workflows/**",)
   def __init__(self, runner: Runner | None = None, default_repo: str = "") -> None: self._r, self.default_repo = runner or run_cmd, default_repo
   @classmethod
-  def from_config(cls, config: M.ProjectConfig, _env: Any = None) -> "GitHubForge": return cls(default_repo=config.forge.repo)
+  def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge": return cls(default_repo=config.forge.repo)
   def fetch_pr_snapshot(self, repo: str, pr_number: int) -> M.PRSnapshot:
     gl, b = (lambda s, k=None: gh_list(self._r, f"repos/{repo}/{s}", k)), f"pulls/{pr_number}"
     pr = gh_api(self._r, f"repos/{repo}/{b}"); sha = _s(pr.get("head"), "sha")
@@ -87,8 +87,8 @@ class GitHubForge:
     return tuple(_snap(repo, p) for p in gh_list(self._r, f"repos/{repo}/pulls?state=open&head={_q(qh)}"))
   def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> Sequence[M.ChangedFile]:
     return tuple(_cf(f) for f in (gh_api(self._r, f"repos/{repo}/compare/{base_oid}...{head_oid}") or {}).get("files") or ())
-  def fetch_codeowners(self, repo: str, default_branch: str) -> M.CodeownersSnapshot:
-    rules, rq = [], _q(default_branch)
+  def fetch_codeowners(self, repo: str, default_branch: str) -> CS:
+    rq = _q(default_branch)
     for p in (".github/", "", "docs/"):
       r = _inv(self._r, ["gh", "api", f"repos/{repo}/contents/{p}CODEOWNERS?ref={rq}"])
       if r.exit_code:
@@ -98,21 +98,21 @@ class GitHubForge:
         d = _j(r.stdout); rw = _s(d, "content")
         tx = base64.b64decode(rw).decode(errors="replace") if d.get("encoding") == "base64" else rw
       except (ValueError, KeyError) as e: return CS("error", (), error=str(e))
-      rules.extend(ln for ln in tx.splitlines() if ln.strip())
-    return CS("ok", tuple(rules))
+      return CS("ok", tuple(ln for ln in tx.splitlines() if ln.strip()))
+    return CS("ok", ())
   def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
-    rp, ref = f"repos/{repo}", lambda p: _inv(self._r, ["gh", "api", f"{rp}/{p}"])
-    if (r := ref(f"git/ref/heads/{_q(branch)}")).exit_code == 0: return str(_j(r.stdout)["object"]["sha"])
+    rp = f"repos/{repo}"; hd = lambda x: _inv(self._r, ["gh", "api", f"{rp}/git/ref/heads/{_q(x)}"])
+    if (r := hd(branch)).exit_code == 0: return str(_j(r.stdout)["object"]["sha"])
     if not _404(r.stderr or r.stdout): raise ForgeError((r.stderr or r.stdout).strip() or "branch")
-    rr = ref(f"git/ref/heads/{_q(from_ref)}")
+    rr = hd(from_ref)
     oid = str(_j(rr.stdout)["object"]["sha"] if rr.exit_code == 0 else gh_api(self._r, f"{rp}/commits/{_q(from_ref)}")["sha"])
     gh_api(self._r, f"{rp}/git/refs", method="POST", payload={"ref": f"refs/heads/{branch}", "sha": oid})
     return oid
   def post_comment(self, repo: str, pr_number: int, body: str) -> None: gh_api(self._r, f"repos/{repo}/issues/{pr_number}/comments", method="POST", payload={"body": body})
-  def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> M.MergeOutcome:
+  def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MO:
     r = _inv(self._r, ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--match-head-commit", expected_head_sha])
     if r.exit_code == 0:
-      m = SHA40_RE.search(r.stdout); oid = m.group(1) if m else ""
+      m = re.search(r"\b([0-9a-fA-F]{40})\b", r.stdout); oid = m.group(1) if m else ""
       if not oid:
         try: oid = _s(gh_api(self._r, f"repos/{repo}/pulls/{pr_number}"), "merge_commit_sha")
         except Exception: oid = ""

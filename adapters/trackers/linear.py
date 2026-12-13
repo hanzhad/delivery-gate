@@ -23,7 +23,7 @@ class LinearTracker:
     return d.get("data") or {}
   def extract_refs(self, text: str) -> list[M.TaskRef]:
     return [M.TaskRef("linear", k, k) for k in dict.fromkeys(m.group(1) for m in KEY_RE.finditer(text or "")) if "*" in self._teams or k.split("-", 1)[0] in self._teams]
-  def validate_open(self, ref: M.TaskRef) -> M.TrackerValidation:
+  def validate_open(self, ref: M.TaskRef) -> V:
     try:
       if not (iss := self._gql("query($id:String!){issue(id:$id){id identifier state{name type}}}", {"id": ref.key}).get("issue")):
         return V(False, "not_found", "missing")
@@ -31,7 +31,7 @@ class LinearTracker:
       ok = tp not in ("completed", "canceled")
       return V(ok, nm or tp, None if ok else f"state:{nm or tp}")
     except (OSError, RuntimeError, ValueError) as e: return V(False, "error", str(e))
-  def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> M.PlanTicketMapping:
+  def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> PM:
     if not plan: raise ValueError("empty")
     q, sb = self._gql, staging_branch; pm = f"<!-- plan:{sb} -->"
     ic = lambda **kw: (q("mutation($i:IssueCreateInput!){issueCreate(input:$i){issue{id identifier}}}", {"i": kw}).get("issueCreate") or {}).get("issue") or {}

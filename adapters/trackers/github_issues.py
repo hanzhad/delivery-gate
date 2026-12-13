@@ -1,6 +1,6 @@
 """GitHub Issues TrackerPort."""
 import re
-from typing import Any, Sequence
+from typing import Sequence
 from adapters.forges.github import ForgeError, Runner, gh_api, gh_list, run_cmd
 from adapters.trackers import hit
 from core import models as M
@@ -9,7 +9,7 @@ REPO_RE, BARE_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d
 V, PM = M.TrackerValidation, M.PlanTicketMapping
 class GitHubIssuesTracker:
   kind = "github-issues"
-  def __init__(self, config: M.TrackerConfig | None = None, _env: Any = None, *, runner: Runner | None = None) -> None:
+  def __init__(self, config: M.TrackerConfig | None = None, _env: object = None, *, runner: Runner | None = None) -> None:
     self._repos, self._r = tuple(str(r) for r in (config.options if config else {}).get("repos", ())), runner or run_cmd
   def extract_refs(self, text: str) -> list[M.TaskRef]:
     seen, out, all_r, ok, df = set(), [], "*" in self._repos, {r.lower() for r in self._repos}, next((r for r in self._repos if r != "*"), "")
@@ -19,7 +19,7 @@ class GitHubIssuesTracker:
     for m in (BARE_RE.finditer(text or "") if df else ()):
       if (k := f"{df}#{m.group(1)}") not in seen: add(k, m.group(0))
     return out
-  def validate_open(self, ref: M.TaskRef) -> M.TrackerValidation:
+  def validate_open(self, ref: M.TaskRef) -> V:
     if "#" not in ref.key: return V(False, "invalid", "missing #")
     rp, num = ref.key.split("#", 1)
     try:
@@ -27,7 +27,7 @@ class GitHubIssuesTracker:
       ok = st.upper() == "OPEN" and "pull_request" not in d
       return V(ok, st.lower(), None if ok else "closed/pr")
     except (ForgeError, RuntimeError, ValueError) as e: return V(False, "error", str(e))
-  def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> M.PlanTicketMapping:
+  def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> PM:
     if not plan: raise ValueError("empty")
     if not (rp := next((r for r in self._repos if r != "*"), "")): raise ValueError("repos[0] required")
     ep, sb = f"repos/{rp}/issues", staging_branch
