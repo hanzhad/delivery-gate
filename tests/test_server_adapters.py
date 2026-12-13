@@ -885,7 +885,9 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
     def test_check_run_reviewer_and_cli_env_build_adapters(self) -> None:
         cr_empty = CheckRunReviewer(M.ReviewerConfig("check-run", {}))
         self.assertIsInstance(cr_empty, ReviewerPort)
-        self.assertEqual(cr_empty.evaluate(_pr(), _eval_ctx()).status, "CLEAN")
+        for opts in ({}, {"names": []}, {"check_names": ["Lint"]}):
+            with self.subTest(opts=opts):
+                self.assertEqual(CheckRunReviewer(M.ReviewerConfig("check-run", opts)).evaluate(_pr(), _eval_ctx()).status, "ERROR")
 
         cr = CheckRunReviewer(M.ReviewerConfig("check-run", {"names": ["Lint"], "name": "Unit"}))
         self.assertEqual(
