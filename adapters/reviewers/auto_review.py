@@ -8,6 +8,7 @@ from core import models as M
 MK_RE, LEGACY = re.compile(r"<!--\s*auto-review:\s*(\{.*?\})\s*-->", re.DOTALL), "Automated review. Not an approval."
 Runner = Callable[[Sequence[str]], M.ExecResult]
 _hit, _j, _lw = (lambda s, h: bool(s and len(s) >= 7 and (h.startswith(s) or s.startswith(h)))), json.loads, (lambda x: str(x or "").lower())
+V = M.ReviewerVerdict
 class AutoReviewReviewer:
   kind = "auto-review"
   def __init__(self, config: M.ReviewerConfig | None = None, _env: Any = None, *, runner: Runner | None = None, projects_file: Path | None = None) -> None:
@@ -26,7 +27,7 @@ class AutoReviewReviewer:
     hit = next((v for k, v in ent.items() if k.lower() == rl and isinstance(v, dict)), None) if isinstance(ent, dict) else (next((e for e in ent if isinstance(e, dict) and _lw(e.get("repo")) == rl), None) if isinstance(ent, list) else None)
     return {"auto_review": df if hit is None else {"registered": True, "enabled": bool(hit.get("enabled", True)), "paused": bool(hit.get("paused", False))}}
   def evaluate(self, pr: M.PRSnapshot, context: M.ReviewEvalContext) -> M.ReviewerVerdict:
-    h = self.health(context.config); ar = h["auto_review"]; bi = lambda m: M.ReviewerVerdict("BLOCKED_INFRA", m, health=h)
+    h = self.health(context.config); ar = h["auto_review"]; bi = lambda m: V("BLOCKED_INFRA", m, health=h)
     if not (ar["registered"] and ar["enabled"] and not ar["paused"]): return bi("unavailable")
     try:
       r = self._r(["auto-review", "status", "--json"])
@@ -50,6 +51,6 @@ class AutoReviewReviewer:
       if (vd == "findings" or (rst == "CHANGES_REQUESTED" and m)) and sha: fcs.add(sha)
       if vd and _hit(sha, head): latest = vd
     mp = {"clean": "CLEAN", "skipped_low_risk": "CLEAN" if context.docs_only else "NEEDS_OWNER", "findings": "FINDINGS", "refused_size": "REFUSED_SIZE"}
-    return M.ReviewerVerdict(mp.get(latest or "", "WAIT"), latest or "awaiting", frozenset(fcs), h)
+    return V(mp.get(latest or "", "WAIT"), latest or "awaiting", frozenset(fcs), h)
   def format_rollup_bypass_marker(self, head_sha: str, slice_count: int) -> str:
     return f'<!-- auto-review: {{"sha":"{head_sha}","verdict":"clean","source":"pr-gate-rollup","slices":{slice_count}}} -->'

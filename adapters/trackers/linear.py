@@ -1,11 +1,12 @@
 """Linear TrackerPort."""
 import json, os, re, urllib.request
 from typing import Any, Callable, Mapping, Sequence
+from adapters.trackers import hit
 from core import models as M
 
 KEY_RE, GQL = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b"), "https://api.linear.app/graphql"
 Transport = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
-_txt, _nd = (lambda x: f"{x.get('title','')}\n{x.get('description','')}"), (lambda d, k: (d.get(k) or {}).get("nodes") or ())
+_nd, V, PM = (lambda d, k: (d.get(k) or {}).get("nodes") or ()), M.TrackerValidation, M.PlanTicketMapping
 class LinearTracker:
   kind = "linear"
   def __init__(self, config: M.TrackerConfig | None = None, _env: Any = None, *, transport: Transport | None = None) -> None:
@@ -25,32 +26,33 @@ class LinearTracker:
   def validate_open(self, ref: M.TaskRef) -> M.TrackerValidation:
     try:
       if not (iss := self._gql("query($id:String!){issue(id:$id){id identifier state{name type}}}", {"id": ref.key}).get("issue")):
-        return M.TrackerValidation(False, "not_found", "missing")
+        return V(False, "not_found", "missing")
       st = iss.get("state") or {}; tp, nm = st.get("type", "").lower(), st.get("name", "")
       ok = tp not in ("completed", "canceled")
-      return M.TrackerValidation(ok, nm or tp, None if ok else f"state:{nm or tp}")
-    except (OSError, RuntimeError, ValueError) as e: return M.TrackerValidation(False, "error", str(e))
+      return V(ok, nm or tp, None if ok else f"state:{nm or tp}")
+    except (OSError, RuntimeError, ValueError) as e: return V(False, "error", str(e))
   def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> M.PlanTicketMapping:
     if not plan: raise ValueError("empty")
-    q, sb = self._gql, staging_branch
+    q, sb = self._gql, staging_branch; pm = f"<!-- plan:{sb} -->"
     ic = lambda **kw: (q("mutation($i:IssueCreateInput!){issueCreate(input:$i){issue{id identifier}}}", {"i": kw}).get("issueCreate") or {}).get("issue") or {}
     ns = [n for n in _nd(q("query($q:String!){issues(filter:{title:{contains:$q}}){nodes{id identifier title description state{type} team{id} children{nodes{id identifier title description}}}}}", {"q": sb}), "issues") if (n.get("state") or {}).get("type", "").lower() != "canceled"]
-    par = next((n for n in ns if sb in _txt(n)), None)
+    par = next((n for n in ns if hit(n, "description", pm, sb, par=True)), None)
     tid = (par.get("team") or {}).get("id") if par else None
     if not par:
       if not (ts := _nd(q("query{teams{nodes{id key}}}"), "teams")): raise RuntimeError("no team")
       tid = next((t for t in ts if t.get("key", "").upper() == self._def), ts[0])["id"]
-      par = ic(teamId=tid, title=f"[{sb}] Plan", description=sb)
+      par = ic(teamId=tid, title=f"[{sb}] Plan", description=f"{pm}\n{sb}")
     pid, pu = par["identifier"], par["id"]
-    if len(plan) == 1: return M.PlanTicketMapping(pid, {plan[0].task_id: pid}, "checklist")
+    if len(plan) == 1: return PM(pid, {plan[0].task_id: pid}, "checklist")
     if len(plan) <= 3:
-      q("mutation($id:String!,$d:String!){issueUpdate(id:$id,input:{description:$d}){success}}", {"id": pu, "d": f"{sb}\n" + "\n".join(f"- [ ] {t.task_id}: {t.title} (Part of {pid})" for t in plan)})
-      return M.PlanTicketMapping(pid, {t.task_id: pid for t in plan}, "checklist")
+      q("mutation($id:String!,$d:String!){issueUpdate(id:$id,input:{description:$d}){success}}", {"id": pu, "d": f"{pm}\n{sb}\n" + "\n".join(f"- [ ] {t.task_id}: {t.title} (Part of {pid})" for t in plan)})
+      return PM(pid, {t.task_id: pid for t in plan}, "checklist")
     ex, uu, ids = _nd(par, "children"), {}, {}
     for t in plan:
-      ch = next((c for c in ex if t.task_id in _txt(c)), None) or ic(teamId=tid, parentId=pu, title=f"[{t.task_id}] {t.title}", description=f"Part of {pid}\n{t.task_id}")
+      cm = f"<!-- task:{pid}:{t.task_id} -->"
+      ch = next((c for c in ex if hit(c, "description", cm, f"Part of {pid}", t.task_id)), None) or ic(teamId=tid, parentId=pu, title=f"[{t.task_id}] {t.title}", description=f"{cm}\nPart of {pid}\n{t.task_id}")
       uu[t.task_id], ids[t.task_id] = ch["id"], ch["identifier"]
     for t in plan:
       for d in t.depends_on:
         if d in uu: q("mutation($i:IssueRelationCreateInput!){issueRelationCreate(input:$i){success}}", {"i": {"type": "blocks", "issueId": uu[d], "relatedIssueId": uu[t.task_id]}})
-    return M.PlanTicketMapping(pid, ids, "sub_issues")
+    return PM(pid, ids, "sub_issues")

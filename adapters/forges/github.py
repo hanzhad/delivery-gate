@@ -7,6 +7,7 @@ from core import models as M
 Runner = Callable[..., M.ExecResult]
 SHA40_RE, API_MUT_RE, _j = re.compile(r"\b([0-9a-fA-F]{40})\b"), re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
 class ForgeError(RuntimeError): pass
+CR, MO, CS = M.CheckResult, M.MergeOutcome, M.CodeownersSnapshot
 def run_cmd(cmd, input_text=None):
   p = subprocess.run(list(cmd), input=input_text, capture_output=True, text=True, check=False)
   return M.ExecResult(p.returncode, p.stdout, p.stderr)
@@ -37,20 +38,20 @@ def _snap(repo, p, **kw):
   return M.PRSnapshot(repo, int(p["number"]), _s(p, "state", "open").upper(), bool(p.get("draft")), _mg(p), _s(hd, "ref"), _s(hd, "sha"), _s(bs, "ref"), _s(bs, "sha"), _s(p, "title"), _s(p, "body"), _s(p.get("user"), "login"), lbs, **kw)
 def _guard_gh(_t: str, tokens: Sequence[str]) -> M.GuardDecision | None:
   if not tokens or tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") != "gh": return None
-  args, deny = tokens[1:], lambda r: M.GuardDecision("deny", r)
-  sub, act, rs = (args[0].lower() if args else ""), (args[1].lower() if len(args) > 1 else ""), " ".join(args[1:])
-  if (sub, act) == ("repo", "delete") or (sub == "pr" and act in ("review", "close", "reopen", "create")): return deny("blocked")
-  if sub == "pr" and re.search(r"--add-label(?:=|\s+)\S*no-review", rs, re.I): return deny("blocked")
+  args, sr, D = tokens[1:], re.search, (lambda r="blocked": M.GuardDecision("deny", r))
+  r1, sub, act = args[1:], (args[0].lower() if args else ""), (args[1].lower() if len(args) > 1 else "")
+  rs, _M = " ".join(r1), ("POST", "PUT", "PATCH", "DELETE")
+  if (sub, act) == ("repo", "delete") or (sub == "pr" and act in ("review", "close", "reopen", "create")): return D()
+  if sub == "pr" and sr(r"--add-label(?:=|\s+)\S*no-review", rs, re.I): return D()
   if (sub, act) == ("pr", "merge"):
-    if re.search(r"(?:^|\s)--(?:admin|auto)(?:\s|$)", rs, re.I): return deny("blocked")
-    return M.GuardDecision("ask", "merge") if re.search(r"(?:^|\s)--match-head-commit(?:=|\s+)[0-9a-fA-F]{40}(?:\s|$)", rs) else deny("missing --match-head-commit")
+    if sr(r"(?:^|\s)--(?:admin|auto)(?:\s|$)", rs, re.I): return D()
+    return M.GuardDecision("ask", "merge") if sr(r"(?:^|\s)--match-head-commit(?:=|\s+)[0-9a-fA-F]{40}(?:\s|$)", rs) else D("missing --match-head-commit")
   if sub != "api": return None
-  if re.search(r"(?:^|\s)graphql(?:\s|$)|(?:merge|close)PullRequest|enablePullRequestAutoMerge", rs, re.I): return deny("blocked")
-  if any(re.search(r"/merge(?:$|\?)", a) for a in args[1:]): return deny("blocked")
-  imp = bool(re.search(r"(?:^|\s)(?:-[fF]|--(?:raw-)?field|--input)(?:=|\s|$)", rs))
-  mr = re.search(r"(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)", rs)
-  m = mr.group(1).upper() if mr else next((a.upper() for a in args[1:] if a.upper() in ("POST", "PUT", "PATCH", "DELETE")), "POST" if imp else "GET")
-  return deny("blocked") if m in ("POST", "PUT", "PATCH", "DELETE") and any(API_MUT_RE.search(a) for a in args[1:]) else None
+  if sr(r"(?:^|\s)graphql(?:\s|$)|(?:merge|close)PullRequest|enablePullRequestAutoMerge", rs, re.I) or any(sr(r"/merge(?:$|\?)", a) for a in r1): return D()
+  imp = bool(sr(r"(?:^|\s)(?:-[fF]|--(?:raw-)?field|--input)(?:=|\s|$)", rs))
+  mr = sr(r"(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)", rs)
+  m = mr.group(1).upper() if mr else next((a.upper() for a in r1 if a.upper() in _M), "POST" if imp else "GET")
+  return D() if m in _M and any(API_MUT_RE.search(a) for a in r1) else None
 class GitHubForge:
   kind, protected_path_globs = "github", (".github/workflows/**",)
   def __init__(self, runner: Runner | None = None, default_repo: str = "") -> None: self._r, self.default_repo = runner or run_cmd, default_repo
@@ -67,19 +68,19 @@ class GitHubForge:
     return _snap(repo, pr, files_status=fst, changed_files=files, commits=cmts, checks=self._checks(gl, sha), reviews=revs, comments=coms)
   def _checks(self, gl, sha):
     if not sha: return ()
-    out = [M.CheckResult(_s(c, "name"), _s(c, "status"), c.get("conclusion")) for c in gl(f"commits/{sha}/check-runs", "check_runs")]
+    out = [CR(_s(c, "name"), _s(c, "status"), c.get("conclusion")) for c in gl(f"commits/{sha}/check-runs", "check_runs")]
     for run in gl(f"actions/runs?head_sha={sha}", "workflow_runs"):
       if not (rid := run.get("id")): continue
       for j in gl(f"actions/runs/{rid}/jobs", "jobs"):
         st = tuple({"name": _s(s, "name"), "status": _s(s, "status"), "conclusion": s.get("conclusion")} for s in j.get("steps") or ())
-        cr = M.CheckResult(_s(j, "name") or _s(run, "name"), _s(j, "status"), j.get("conclusion"), st)
+        cr = CR(_s(j, "name") or _s(run, "name"), _s(j, "status"), j.get("conclusion"), st)
         if (ix := next((i for i, x in enumerate(out) if not x.is_commit_status and x.name == cr.name and not x.steps), None)) is not None: out[ix] = cr
         else: out.append(cr)
     seen = set()
     for s in gl(f"commits/{sha}/statuses"):
       if (cx := _s(s, "context")) in seen: continue
       seen.add(cx); rw = _s(s, "state").lower()
-      out.append(M.CheckResult(cx, "in_progress" if rw == "pending" else "completed", None if rw == "pending" else ("success" if rw == "success" else "failure"), is_commit_status=True))
+      out.append(CR(cx, "in_progress" if rw == "pending" else "completed", None if rw == "pending" else ("success" if rw == "success" else "failure"), is_commit_status=True))
     return tuple(out)
   def find_open_prs_by_head(self, repo: str, head_ref: str) -> Sequence[M.PRSnapshot]:
     qh = head_ref if ":" in head_ref else f"{repo.split('/', 1)[0]}:{head_ref}"
@@ -92,13 +93,13 @@ class GitHubForge:
       r = _inv(self._r, ["gh", "api", f"repos/{repo}/contents/{p}CODEOWNERS?ref={rq}"])
       if r.exit_code:
         if _404(m := (r.stderr or r.stdout).strip()): continue
-        return M.CodeownersSnapshot("error", (), error=m or str(r.exit_code))
+        return CS("error", (), error=m or str(r.exit_code))
       try:
         d = _j(r.stdout); rw = _s(d, "content")
         tx = base64.b64decode(rw).decode(errors="replace") if d.get("encoding") == "base64" else rw
-      except (ValueError, KeyError) as e: return M.CodeownersSnapshot("error", (), error=str(e))
+      except (ValueError, KeyError) as e: return CS("error", (), error=str(e))
       rules.extend(ln for ln in tx.splitlines() if ln.strip())
-    return M.CodeownersSnapshot("ok", tuple(rules))
+    return CS("ok", tuple(rules))
   def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
     rp, ref = f"repos/{repo}", lambda p: _inv(self._r, ["gh", "api", f"{rp}/{p}"])
     if (r := ref(f"git/ref/heads/{_q(branch)}")).exit_code == 0: return str(_j(r.stdout)["object"]["sha"])
@@ -115,7 +116,7 @@ class GitHubForge:
       if not oid:
         try: oid = _s(gh_api(self._r, f"repos/{repo}/pulls/{pr_number}"), "merge_commit_sha")
         except Exception: oid = ""
-      return M.MergeOutcome(True, oid)
+      return MO(True, oid)
     m = (r.stderr or r.stdout).strip()
-    return M.MergeOutcome(False, "", drifted=any(k in m.lower() for k in ("409", "422", "match-head", "mismatch", "modified", "expected head")), error=m or str(r.exit_code))
+    return MO(False, "", drifted=any(k in m.lower() for k in ("409", "422", "match-head", "mismatch", "modified", "expected head")), error=m or str(r.exit_code))
   def guard_rules(self) -> Sequence[M.CommandGuardRule]: return (M.CommandGuardRule("github-forge", _guard_gh),)

@@ -2,10 +2,11 @@
 import re
 from typing import Any, Sequence
 from adapters.forges.github import ForgeError, Runner, gh_api, gh_list, run_cmd
+from adapters.trackers import hit
 from core import models as M
 
 REPO_RE, BARE_RE = re.compile(r"(?<![\w.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b"), re.compile(r"(?<![\w/&#.-])#(\d+)(?![\w-])")
-_txt = lambda i: f"{i.get('title','')}\n{i.get('body','')}"
+V, PM = M.TrackerValidation, M.PlanTicketMapping
 class GitHubIssuesTracker:
   kind = "github-issues"
   def __init__(self, config: M.TrackerConfig | None = None, _env: Any = None, *, runner: Runner | None = None) -> None:
@@ -19,30 +20,31 @@ class GitHubIssuesTracker:
       if (k := f"{df}#{m.group(1)}") not in seen: add(k, m.group(0))
     return out
   def validate_open(self, ref: M.TaskRef) -> M.TrackerValidation:
-    if "#" not in ref.key: return M.TrackerValidation(False, "invalid", "missing #")
+    if "#" not in ref.key: return V(False, "invalid", "missing #")
     rp, num = ref.key.split("#", 1)
     try:
       d = gh_api(self._r, f"repos/{rp}/issues/{num}") or {}; st = str(d.get("state") or "")
       ok = st.upper() == "OPEN" and "pull_request" not in d
-      return M.TrackerValidation(ok, st.lower(), None if ok else "closed/pr")
-    except (ForgeError, RuntimeError, ValueError) as e: return M.TrackerValidation(False, "error", str(e))
+      return V(ok, st.lower(), None if ok else "closed/pr")
+    except (ForgeError, RuntimeError, ValueError) as e: return V(False, "error", str(e))
   def ensure_plan_tickets(self, plan: Sequence[M.TaskNode], staging_branch: str) -> M.PlanTicketMapping:
     if not plan: raise ValueError("empty")
     if not (rp := next((r for r in self._repos if r != "*"), "")): raise ValueError("repos[0] required")
     ep, sb = f"repos/{rp}/issues", staging_branch
-    post = lambda t, b: gh_api(self._r, ep, method="POST", payload={"title": t, "body": b})
+    pm, post = f"<!-- plan:{sb} -->", lambda t, b: gh_api(self._r, ep, method="POST", payload={"title": t, "body": b})
     iss = [x for x in gh_list(self._r, f"{ep}?state=open") if isinstance(x, dict) and "pull_request" not in x]
-    par = next((i for i in iss if sb in _txt(i)), None) or post(f"[{sb}] Plan", sb)
+    par = next((i for i in iss if hit(i, "body", pm, sb, par=True)), None) or post(f"[{sb}] Plan", f"{pm}\n{sb}")
     pnum, pid = int(par["number"]), f"#{par['number']}"
-    if len(plan) == 1: return M.PlanTicketMapping(pid, {plan[0].task_id: pid}, "checklist")
+    if len(plan) == 1: return PM(pid, {plan[0].task_id: pid}, "checklist")
     if len(plan) <= 3:
-      gh_api(self._r, f"{ep}/{pnum}", method="PATCH", payload={"body": f"{sb}\n" + "\n".join(f"- [ ] {t.task_id}: {t.title} (Part of {pid})" for t in plan)})
-      return M.PlanTicketMapping(pid, {t.task_id: pid for t in plan}, "checklist")
+      gh_api(self._r, f"{ep}/{pnum}", method="PATCH", payload={"body": f"{pm}\n{sb}\n" + "\n".join(f"- [ ] {t.task_id}: {t.title} (Part of {pid})" for t in plan)})
+      return PM(pid, {t.task_id: pid for t in plan}, "checklist")
     stx = {}
     for t in plan:
-      ch = next((i for i in iss if f"Part of {pid}" in _txt(i) and t.task_id in _txt(i)), None)
+      cm = f"<!-- task:{pid}:{t.task_id} -->"
+      ch = next((i for i in iss if hit(i, "body", cm, f"Part of {pid}", t.task_id)), None)
       if not ch:
         deps = f"\nBlocked by: {','.join(t.depends_on)}" if t.depends_on else ""
-        ch = post(f"[{t.task_id}] {t.title}", f"Part of {pid}\n{t.task_id}\n{t.branch}{deps}")
+        ch = post(f"[{t.task_id}] {t.title}", f"{cm}\nPart of {pid}\n{t.task_id}\n{t.branch}{deps}")
       stx[t.task_id] = f"#{ch['number']}"
-    return M.PlanTicketMapping(pid, stx, "sub_issues")
+    return PM(pid, stx, "sub_issues")
