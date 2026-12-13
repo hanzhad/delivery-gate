@@ -1,4 +1,4 @@
-import os,re,secrets,shutil
+import os,re,secrets,shutil,stat
 from pathlib import Path
 from adapters.workspaces import CGR,ER,GD,WL,_cr,_mc,_mg,_mw,_ne,_nl,_nm,_rp,_sb,_ss,_tr
 from core import config as cfg_mod,gate_engine as ge
@@ -7,7 +7,7 @@ from core.state_store import StateStore
 _BLK=(".git",".handbook")
 def _git(cwd,*args,check=1):
  p=_rp(["git","-C",str(cwd),*args])
- if check and p.returncode:raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "git failed")
+ if check and p.returncode:raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "git err")
  return p
 _br=lambda wt:p.stdout.strip() if (p:=_git(wt,"symbolic-ref","--short","HEAD",check=0)).returncode==0 else ""
 _anc=lambda r,a,b:_git(r,"merge-base","--is-ancestor",a,b,check=0).returncode==0
@@ -16,23 +16,23 @@ _nb=lambda p:p and p.split("/",1)[0] not in _BLK
 _base=lambda r,df:next((c for c in (f"origin/{df}",df,"HEAD") if _git(r,"rev-parse","--verify","--quiet",c,check=0).returncode==0),df)
 def _parts(rel):
  ps=[p for p in rel.strip().replace("\\","/").split("/") if p not in ("",".")]
- if not ps or rel.lstrip().startswith("/") or ".." in ps or ps[0] in _BLK:raise PermissionError(f"blocked:{rel!r}")
+ if not ps or rel.lstrip().startswith("/") or ".." in ps or ps[0] in _BLK:raise PermissionError(f"blk:{rel!r}")
  return ps
 def _safe(base,rel,allow_dir=0):
  ps,br,cur=_parts(rel),os.path.realpath(base),base
  for pt in ps:
   cur=cur/pt
-  if cur.is_symlink():raise PermissionError(f"symlink:{cur}")
+  if cur.is_symlink():raise PermissionError(f"sym:{cur}")
  tr=os.path.realpath(cur)
- if not (tr.startswith(br+os.sep) or (allow_dir and tr==br)):raise PermissionError(f"escape:{rel!r}")
+ if not (tr.startswith(br+os.sep) or (allow_dir and tr==br)):raise PermissionError(f"esc:{rel!r}")
  return cur
 def _cas(tgt,exp):
  cur=tgt.read_bytes() if tgt.is_file() else None
  if exp and (cur is None or _sb(cur)!=exp.lower()):raise RuntimeError("CAS mismatch")
  return cur
 def _aw(path,data):
- path.parent.mkdir(parents=True,exist_ok=True);tmp=path.parent/f".wt-{os.getpid()}-{secrets.token_hex(6)}"
- try:tmp.write_bytes(data);os.replace(tmp,path)
+ path.parent.mkdir(parents=1,exist_ok=1);tmp=path.parent/f".wt-{os.getpid()}-{secrets.token_hex(6)}"
+ try:tmp.write_bytes(data);path.exists() and os.chmod(tmp,stat.S_IMODE(path.stat().st_mode));os.replace(tmp,path)
  except BaseException:
   if tmp.exists():tmp.unlink()
   raise
@@ -43,7 +43,7 @@ class LocalWorktreeWorkspace:
   self.default_branch,self._cfg=default_branch,config
  @classmethod
  def from_config(cls,config,env):return cls(state_dir=env.state_dir,worktrees_dir=config.workspace.options.get("worktrees_dir"),default_branch=config.forge.default_branch,config=config)
- def resolve_project_root(self,raw_path):return Path(_cr(raw_path)).expanduser().resolve(strict=False)
+ def resolve_project_root(self,raw_path):return Path(_cr(raw_path)).expanduser().resolve(0)
  def _r(self,p):return self.resolve_project_root(str(p))
  def _l(self,pr,wid,active=0,holder=None):
   root,l=self._r(pr),self._st.read_local_lease(wid)
@@ -71,12 +71,10 @@ class LocalWorktreeWorkspace:
   out=[]
   for p in sorted(d.glob("*.json")):
    if not (l:=self._st.read_local_lease(p.stem)) or Path(l["project_root"]).resolve()!=root.resolve() or (workspace_id and l.get("workspace_id")!=workspace_id):continue
-   wt=Path(l["worktree_path"])
-   out.append(WL(l["workspace_id"],root,l.get("holder",""),l.get("session_sha256",""),_br(wt) if wt.is_dir() else "",l.get("state","active"),wt))
+   wt=Path(l["worktree_path"]);out.append(WL(l["workspace_id"],root,l.get("holder",""),l.get("session_sha256",""),_br(wt) if wt.is_dir() else "",l.get("state","active"),wt))
   return tuple(out)
  def verify_session_lease(self,project_root,head_ref,session_id):
-  if not session_id:return False
-  want=_ss(session_id);return any(l.state=="active" and l.session_sha256==want and l.branch==head_ref for l in self.status(project_root))
+  return bool(session_id) and any(l.state=="active" and l.session_sha256==_ss(session_id) and l.branch==head_ref for l in self.status(project_root))
  def exec(self,project_root,workspace_id,command,*,cwd=None,timeout=None):
   _,l,wt=self._l(project_root,workspace_id,1);p=_rp(list(command),cwd=str(_safe(wt,cwd,1) if cwd else wt),to=timeout)
   if (br:=_br(wt)) and br!=l.get("default_branch",self.default_branch) and br not in l.get("lease_branches",[]):
