@@ -4,15 +4,21 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from adapters.forges.github import GitHubForge
+from adapters.reviewers.auto_review import AutoReviewReviewer
+from adapters.reviewers.check_run import CheckRunReviewer
+from adapters.reviewers.human_approval import HumanApprovalReviewer
+from adapters.trackers.github_issues import GitHubIssuesTracker
+from adapters.trackers.linear import LinearTracker
 from core.models import ProjectConfig
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
 
 from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
 
 WORKSPACE_FACTORIES: dict[str, Any] = {"dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
-FORGE_FACTORIES: dict[str, Any] = {}
-TRACKER_FACTORIES: dict[str, Any] = {}
-REVIEWER_FACTORIES: dict[str, Any] = {}
+FORGE_FACTORIES: dict[str, Any] = {"github": GitHubForge.from_config}
+TRACKER_FACTORIES: dict[str, Any] = {"linear": LinearTracker, "github-issues": GitHubIssuesTracker}
+REVIEWER_FACTORIES: dict[str, Any] = {"auto-review": AutoReviewReviewer, "check-run": CheckRunReviewer, "human-approval": HumanApprovalReviewer}
 FORGE_PROTECTED_PATH_GLOBS: dict[str, tuple[str, ...]] = {"github": (".github/workflows/**",)}
 @dataclass(frozen=True)
 class CliEnv:
