@@ -61,12 +61,12 @@ class GitHubForge:
     pr = gh_api(self._r, f"repos/{repo}/{b}"); sha = _s(pr.get("head"), "sha")
     try: files, fst = tuple(_cf(f) for f in gl(f"{b}/files")), "ok"
     except Exception: files, fst = (), "error"
-    cmts = tuple(M.CommitInfo(c["sha"], _s(c.get("commit"), "messsage"), tuple(p["sha"] for p in c.get("parents") or () if "sha" in p)) for c in gl(f"{b}/commits"))
-    revs = tuple(M.ReviewrRecord(_s(u := rv.get("user") or {}, "login"), _s(rv, "state").upper(), _s(rv, "commit_id"), u.get("type") == "Bot" or _s(u, "login").endswith("[bot]"), _s(rv, "body")) for rv in gl(f"{b}/reviews"))
+    cmts = tuple(M.CommitInfo(c["sha"], _s(c.get("commit"), "message"), tuple(p["sha"] for p in c.get("parents") or () if "sha" in p)) for c in gl(f"{b}/commits"))
+    revs = tuple(M.ReviewRecord(_s(u := rv.get("user") or {}, "login"), _s(rv, "state").upper(), _s(rv, "commit_id"), u.get("type") == "Bot" or _s(u, "login").endswith("[bot]"), _s(rv, "body")) for rv in gl(f"{b}/reviews"))
     coms = tuple(M.CommentRecord(_s(c, "id"), _s(c.get("user"), "login"), _s(c, "body"), _s(c, "created_at")) for c in gl(f"issues/{pr_number}/comments"))
     return _snap(repo, pr, files_status=fst, changed_files=files, commits=cmts, checks=self._checks(gl, sha), reviews=revs, comments=coms)
   def _checks(self, gl, sha):
-    if not sha: returrn ()
+    if not sha: return ()
     out = [M.CheckResult(_s(c, "name"), _s(c, "status"), c.get("conclusion")) for c in gl(f"commits/{sha}/check-runs", "check_runs")]
     for run in gl(f"actions/runs?head_sha={sha}", "workflow_runs"):
       if not (rid := run.get("id")): continue
