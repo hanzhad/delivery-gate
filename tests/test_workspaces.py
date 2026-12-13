@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from unittest import mock
 from adapters import cli_env
 from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
 from core import cli, gate_engine as ge
+from core.guard_engine import GuardContext
 from core.models import (
     CircuitBreakerRecord,
     ExecResult,
@@ -44,8 +46,13 @@ def _cp(args: list[str], rc: int = 0, out: str = "", err: str = "") -> subproces
     return subprocess.CompletedProcess(args=args, returncode=rc, stdout=out, stderr=err)
 
 
-def _eval_rules(rules, tool: str, args: list[str]):
-    decisions = [res for rule in rules if (res := rule.matcher(tool, args)) is not None]
+def _eval_rules(rules, tool: str, args: list[str], ctx: GuardContext | None = None):
+    decisions = []
+    for rule in rules:
+        ps = inspect.signature(rule.matcher).parameters
+        res = rule.matcher(tool, args, ctx) if len(ps) >= 3 else rule.matcher(tool, args)
+        if res is not None:
+            decisions.append(res)
     for action in ("deny", "ask", "rewrite", "allow"):
         for dec in decisions:
             if dec.action == action:
@@ -375,10 +382,11 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             ("run_command", ["bash", "scripts/engine"], "ask"),
             ("run_command", ["bash", "install-cli.sh"], "ask"),
         )
-        with mock.patch.dict(os.environ, {"PR_GATE_SESSION_ID": "sess-99"}, clear=False):
+        ctx = GuardContext(session_id="sess-99")
+        if True:
             for tool, args, expected in cases:
                 with self.subTest(tool=tool, args=args):
-                    dec = _eval_rules(rules, tool, args)
+                    dec = _eval_rules(rules, tool, args, ctx=ctx)
                     if expected is None:
                         self.assertIsNone(dec)
                     else:
@@ -386,6 +394,46 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
                         self.assertEqual(dec.action, expected)
                         if expected == "rewrite":
                             self.assertIn("--as 'agent [sess-99]'", dec.rewritten_command or "")
+
+    def test_dev_slots_denies_spoofed_as_and_rewrites_ssh_acquire(self) -> None:
+        ws = DevSlotsWorkspace(projects_root="/home/user/Projects")
+        rules = ws.guard_rules()
+        root_ctx = GuardContext(session_id="worker-1", root_session_id="root-1")
+        # Missing --for defaults holder to agent; --for=<holder> parses inline holder.
+        r_no_for = _eval_rules(rules, "run_command", ["dev-container", "acquire"], ctx=root_ctx)
+        self.assertEqual(r_no_for.action, "rewrite")
+        self.assertEqual(r_no_for.rewritten_command, "dev-container acquire --as 'agent [root-1]'")
+        r_eq_for = _eval_rules(rules, "run_command", ["dev-container", "acquire", "--for=alice"], ctx=root_ctx)
+        self.assertEqual(r_eq_for.action, "rewrite")
+        self.assertEqual(r_eq_for.rewritten_command, "dev-container acquire --for=alice --as 'alice [root-1]'")
+        # Matching [root-1] and [local_root-1] are allowed; --ephemeral asks only when --as is valid or absent.
+        for ok_args in (
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [root-1]"],
+            ["dev-container", "acquire", "--for", "alice", "--as=alice [local_root-1]"],
+        ):
+            self.assertIsNone(_eval_rules(rules, "run_command", ok_args, ctx=root_ctx))
+        self.assertEqual(_eval_rules(rules, "run_command", ["dev-container", "acquire", "--for", "alice", "--ephemeral", "--as", "alice [root-1]"], ctx=root_ctx).action, "ask")
+        # Spoofed, duplicate, missing [<ref>], or empty eff_root must deny (even with --ephemeral).
+        for bad_args in (
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [worker-1]"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [other]"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice []"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [evil] [root-1]"],
+            ["dev-container", "acquire", "--for", "alice", "--as"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [root-1]", "--as", "alice [other]"],
+            ["dev-container", "acquire", "--for", "alice", "--as=alice [root-1]", "--as=alice [root-1]"],
+            ["dev-container", "acquire", "--for", "alice", "--ephemeral", "--as", "alice [other]"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                self.assertEqual(_eval_rules(rules, "run_command", bad_args, ctx=root_ctx).action, "deny")
+        empty_ctx = GuardContext(session_id="", root_session_id="")
+        for args in (
+            ["dev-container", "acquire", "--for", "alice"],
+            ["dev-container", "acquire", "--for", "alice", "--ephemeral"],
+            ["dev-container", "acquire", "--for", "alice", "--as", "alice [x]"],
+        ):
+            self.assertEqual(_eval_rules(rules, "run_command", args, ctx=empty_ctx).action, "deny")
 
 
 class LocalWorktreeWorkspaceTests(unittest.TestCase):

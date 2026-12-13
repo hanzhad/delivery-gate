@@ -34,7 +34,7 @@ from core.models import (
     WorkspaceConfig,
     WorkspaceLease,
 )
-from core.state_store import StateStore
+from core.state_store import StateStore, StateStoreError
 
 SHA_40 = "a" * 40
 SHA_64 = "ab" * 32
@@ -596,6 +596,53 @@ class GuardEngineTests(unittest.TestCase):
                 dec = ge.evaluate_stop("sess-1", evs, retry_counts=local_retries, head_sha=SHA_40)
                 self.assertEqual(dec.action, "allow")
                 self.assertEqual(local_retries, {})
+
+    def test_root_session_id_context_and_session_root_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state_dir = Path(tmp) / "state"
+            root.mkdir()
+            # effective_root = root_session_id or session_id in _cpg and _cblk.
+            ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=True, project_root=root, state_dir=state_dir)
+            rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx)
+            self.assertEqual(rw_pg.action, "rewrite")
+            self.assertTrue((rw_pg.rewritten_command or "").endswith("--session root-1"))
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx).action, "deny")
+
+            cfg_worker_only = _make_config(root, overrides=(GateOverride(id="o-w", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="w", expires_at=_future_iso(), session_sha256=_sha256("worker-1")),))
+            cfg_root_ok = _make_config(root, overrides=(GateOverride(id="o-r", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="r", expires_at=_future_iso(), session_sha256=_sha256("root-1")),))
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_worker_only).action, "deny")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_root_ok).action, "allow")
+
+            # CommandGuardRule supports both 2-arg and 3-arg matchers.
+            seen_calls: list[tuple[str, str]] = []
+            r2 = CommandGuardRule("two-arg", lambda t, v: seen_calls.append(("2", t)) or None)
+            r3 = CommandGuardRule("three-arg", lambda t, v, c: seen_calls.append(("3", c.root_session_id)) or GuardDecision("ask", c.root_session_id) if "probe" in v else None)
+            dec3 = ge.evaluate_pre_tool("run_command", {"CommandLine": "probe"}, ctx, adapter_rules=(r2, r3))
+            self.assertEqual(dec3.action, "ask")
+            self.assertEqual(dec3.reason, "root-1")
+            self.assertIn(("2", "run_command"), seen_calls)
+            self.assertIn(("3", "root-1"), seen_calls)
+
+            # StateStore session-roots cache: 0600, sha256 key, corrupt & symlink rejection.
+            store = StateStore(state_dir)
+            saved = store.save_session_root("worker-1", "root-1")
+            self.assertEqual(saved.name, f"{_sha256('worker-1')}.json")
+            self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
+            self.assertEqual(store.read_session_root("worker-1"), "root-1")
+            with self.assertRaises(StateStoreError):
+                store.save_session_root("", "root-1")
+            bad = store.session_root_path("worker-2")
+            bad.write_text("{bad", encoding="utf-8")
+            with self.assertRaises(StateStoreError):
+                store.read_session_root("worker-2")
+            bad.unlink()
+            outside = Path(tmp) / "outside.json"
+            outside.write_text('{"root_session_id": "evil"}', encoding="utf-8")
+            bad.symlink_to(outside)
+            with self.assertRaises(StateStoreError):
+                store.read_session_root("worker-2")
 
 
 class McpEngineTests(unittest.TestCase):

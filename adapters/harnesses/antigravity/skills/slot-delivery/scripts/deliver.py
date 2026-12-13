@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Antigravity run_workflow bridge to core.delivery_engine.DeliveryEngine."""
 from __future__ import annotations
-import asyncio, inspect, json, sys
+import asyncio, importlib.util, inspect, json, sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -10,6 +10,15 @@ if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_d
 from adapters.cli_env import build_adapters, resolve_cli_env
 from core import config as cfg_mod; from core.delivery_engine import DeliveryEngine, sanitize_prompt_text
 from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
+
+def _load_resolve_session_lineage():
+    gp = Path(__file__).resolve().parents[3] / "hooks" / "guard.py"
+    spec = importlib.util.spec_from_file_location("delivery_gate_ag_guard", gp)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod.resolve_session_lineage
+
+resolve_session_lineage = _load_resolve_session_lineage()
 
 class AntigravitySubagentRunner:
     def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit") -> None: self._agent, self._loop, self._model = agent_fn, loop, model
@@ -29,10 +38,12 @@ class AntigravitySubagentRunner:
 
 _task = lambda raw, dc="": TaskNode(str(raw.get("task_id") or raw.get("branch") or "task-1").strip(), str(raw.get("title") or raw.get("branch") or "Task").strip(), str(raw.get("branch") or "").strip(), tuple(str(x) for x in (raw.get("depends_on") or ())), str(raw.get("problem") or "").strip(), tuple(str(x) for x in (raw.get("boundaries") or ())), tuple(str(x) for x in (raw.get("acceptance_criteria") or ())), str(raw.get("test_command") or dc).strip(), bool(raw.get("skip_test_writer", False)))
 
-def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None) -> dict[str, Any]:
+def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", transcript_path: str | Path | None = None, loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None) -> dict[str, Any]:
     env = resolve_cli_env(); cfg = cfg_mod.load_config(Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"]))); reg = build_adapters(cfg, env)
     if not reg.workspace or not reg.forge: raise RuntimeError("workspace and forge adapters required")
-    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=session_id or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)))  # type: ignore[arg-type]
+    tp = transcript_path or raw_args.get("transcript_path") or raw_args.get("transcriptPath")
+    eff_sid = resolve_session_lineage(tp, session_id, state_dir=env.state_dir)[0] if session_id else ""
+    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=eff_sid or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)))  # type: ignore[arg-type]
     base, stg = raw_args.get("base_branch"), bool(raw_args.get("staging_merge", False))
     if isinstance(raw_args.get("tasks"), list):
         rep = eng.deliver_plan([_task(t, str(raw_args.get("test_command") or "")) for t in raw_args["tasks"]], base_branch=base, staging_merge=stg, max_parallel=int(raw_args.get("max_parallel", 1)))
@@ -41,7 +52,7 @@ def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | 
     return {"ok": res.released and res.status in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"), "result": asdict(res)}
 
 async def run_delivery_workflow() -> dict[str, Any]:
-    return await asyncio.to_thread(run_delivery, globals().get("args") or {}, agent_fn=globals()["agent"], session_id=str(globals().get("CONVERSATION_ID") or ""), loop=asyncio.get_running_loop())
+    return await asyncio.to_thread(run_delivery, globals().get("args") or {}, agent_fn=globals()["agent"], session_id=str(globals().get("CONVERSATION_ID") or ""), transcript_path=globals().get("TRANSCRIPT_PATH") or globals().get("transcript_path"), loop=asyncio.get_running_loop())
 
 if "agent" in globals():
     try: asyncio.get_running_loop(); asyncio.ensure_future(run_delivery_workflow())

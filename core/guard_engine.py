@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, re, shlex, subprocess, time
+import inspect, json, os, re, shlex, subprocess, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +20,13 @@ _dc = dataclass(frozen=True)
 class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
- session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None
+ session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
+_er = lambda c: (c.root_session_id or "").strip() or c.session_id
+def _takes_ctx(fn) -> bool:
+ try: ps = inspect.signature(fn).parameters.values()
+ except (ValueError, TypeError): return False
+ return any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in ps) or sum(1 for p in ps if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)) >= 3
 _seq, _sx = lambda v: _is(v, Sequence) and not _is(v, (str, bytes)), lambda t: next((t[:-len(e)] for e in _EXT if t.lower().endswith(e)), t)
 _cmd, _pk = lambda t: _sx(t.replace("\\", "/").rsplit("/", 1)[-1].lower()), lambda c, x: x if x is not None and _RK[x.action] > _RK[c.action] else c
 _np, _in = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstrip("/"), lambda p, r: p == r or p.startswith(r + "/")
@@ -150,9 +155,10 @@ def _lcfg(c, ldr):
  if len(_CC) >= 128: _CC.pop(next(iter(_CC)))
  _CC[k] = (now, g); return g
 def _cblk(c, g):
- if not g or (g.gates.pr_gate_required and not c.session_id): return True
+ eff = _er(c)
+ if not g or (g.gates.pr_gate_required and not eff): return True
  if not g.gates.pr_gate_required: return False
- ss, now = _cg.hash_session_id(c.session_id), datetime.now(timezone.utc)
+ ss, now = _cg.hash_session_id(eff), datetime.now(timezone.utc)
  return not any(o.session_sha256 == ss and o.gates.get("pr_gate_required") is False and (not o.expires_at or _cg.parse_utc_timestamp(o.expires_at) > now) and o.scope.get("repo", g.forge.repo) == g.forge.repo for o in g.overrides)
 def _in_rw(ps, c, g):
  b, rts = _base(c), [_rp(x) for x in (c.project_root, c.state_dir and f"{c.state_dir}/worktrees", g and g.workspace.options.get("worktrees_dir")) if x]
@@ -166,11 +172,12 @@ def _cpg(tk, c):
   if t[:10] == "--session=": sess = t[10:]
   elif t[:1] != "-": pos.append(t)
   i += 1
- if sess is not None and c.session_id and sess != c.session_id: return _gd("deny", f"foreign --session '{sess}'"), None
+ eff = _er(c)
+ if sess is not None and eff and sess != eff: return _gd("deny", f"foreign --session '{sess}'"), None
  sub, act = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else "")
  wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
  if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
- if sess is None and c.session_id and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", c.session_id])), wr
+ if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None) -> GuardDecision:
  if tool_name == "call_mcp_tool" and _is(args, Mapping): g = args.get; tool_name, args = str(g("ToolName") or g("tool_name") or g("name") or tool_name), g("Arguments") or g("arguments") or {}
@@ -193,7 +200,9 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if un != ke: dec = _pk(dec, _cperim(ke[1:], _mut(ke), ctx))
  [_ev(x) for x in segs]; [_ev(x) for x in wrs]
  if ps: dec = _pk(dec, _cperim(ps, ts in _MT, ctx))
- for d in (r.matcher(ts, v) for r in adapter_rules for v in views): dec = _pk(dec, d)
+ for r in adapter_rules:
+  tc = _takes_ctx(r.matcher)
+  for v in views: dec = _pk(dec, r.matcher(ts, v, ctx) if tc else r.matcher(ts, v))
  if ctx.is_coordinator and ((mw := ts in ("slot_write", "slot_edit") or any(_mut(_uk(w)) for w in wrs)) or ts in _WT):
   g = _lcfg(ctx, config_loader)
   if (mw or _in_rw(ps, ctx, g)) and _cblk(ctx, g): dec = _pk(dec, _gd("deny", "coordinator barrier"))

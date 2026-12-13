@@ -446,6 +446,169 @@ class AntigravityGuardTests(unittest.TestCase):
                 })
                 self.assertEqual(ok_res["decision"], "allow", f"unconfigured {tool_name}: {ok_res}")
 
+    def test_dev_slots_denies_spoofed_as_and_rewrites_ssh_acquire(self) -> None:
+        """Security scar #13: SSH rewrite forwarding and --as anti-spoofing using root_session_id."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp, with_config=False)
+            (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+            (repo / ".delivery-gate" / "config.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "kind": "repo",
+                    "workspace": {"kind": "dev-slots", "projects_root": str(tmp)},
+                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                    "gates": {"ci_required": False, "linter_required": False, "reviewers": []},
+                }),
+                encoding="utf-8",
+            )
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            root_id, worker_id = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+            for uid, line0 in (
+                (root_id, {"step_index": 0, "source": "USER_EXPLICIT", "content": "go"}),
+                (worker_id, {"step_index": 0, "source": "SYSTEM", "content": f"[Message] sender={root_id} content=work"}),
+            ):
+                lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(json.dumps(line0) + "\n", encoding="utf-8")
+            worker_tp = brain / worker_id / ".system_generated" / "logs" / "transcript.jsonl"
+            guard_mod = _load_module("ag_guard_scar13", GUARD_PY)
+            env = _clean_env(state_dir, tmp)
+
+            def _eval(cmd: str, *, host_os: str | None = "nt") -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook(
+                        {"conversationId": worker_id, "cwd": str(repo), "transcriptPath": str(worker_tp), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        host_os=host_os,
+                    )
+
+            # Direct SSH acquire without --as forwards rewrite with root_session_id and preserves BypassSandbox on Windows.
+            rw = _eval('ssh -T dev-engine "dev-container acquire --for m3-v2"')
+            self.assertEqual(rw["decision"], "allow")
+            self.assertTrue(rw["overwrite"]["BypassSandbox"])
+            rw_cmd = rw["overwrite"]["CommandLine"]
+            self.assertIn(f"--as 'm3-v2 [{root_id}]'", rw_cmd)
+            self.assertTrue(rw_cmd.startswith("ssh -T dev-engine "))
+            # Rewritten command is idempotent on re-evaluation.
+            re_eval = _eval(rw_cmd)
+            self.assertEqual(re_eval, {"decision": "allow", "overwrite": {"BypassSandbox": True}})
+
+            # Missing --for and --for=<holder> inside SSH also rewrite cleanly.
+            rw_nofor = _eval('ssh -T dev-engine "dev-container acquire"')
+            self.assertIn(f"--as 'agent [{root_id}]'", rw_nofor["overwrite"]["CommandLine"])
+            rw_eq = _eval('ssh -T dev-engine "dev-container acquire --for=alice"')
+            self.assertIn(f"--as 'alice [{root_id}]'", rw_eq["overwrite"]["CommandLine"])
+
+            # pr-gate inside ssh -T forwards --session <root_id>.
+            rw_pg = _eval('ssh -T dev-engine "pr-gate 42 --repo acme/example"')
+            self.assertIn(f"--session {root_id}", rw_pg["overwrite"]["CommandLine"])
+
+            # Spoofed --as (foreign, worker's own id, duplicate, missing ref) and chained/unrewritable SSH fail closed with deny.
+            for bad_cmd in (
+                'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [spoofed]\'"',
+                f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{worker_id}]\'"',
+                f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\' --as \'m3-v2 [evil]\'"',
+                'ssh -T dev-engine "dev-container acquire --for m3-v2 --as m3-v2"',
+                'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd /repo && pr-gate 42"',
+                'ssh -T dev-engine "dev-container acquire --for m3-v2',
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    self.assertEqual(_eval(bad_cmd)["decision"], "deny")
+
+            # Chained SSH with explicit valid root --as is allowed.
+            ok_chain = _eval(f'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\'"')
+            self.assertEqual(ok_chain["decision"], "allow")
+
+    def test_root_session_lineage_multi_hop_and_ls_fallback(self) -> None:
+        """Security scar #14: multi-hop sender= lineage, cycle guard, session-roots cache, LS fallback, and deliver.py sharing."""
+        import io
+        import hashlib
+        from core.state_store import StateStore, StateStoreError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            guard_mod = _load_module("ag_guard_scar14", GUARD_PY)
+            deliver_mod = _load_module("ag_deliver_scar14", DELIVER_PY)
+
+            def _write_tp(uid: str, source: str, sender: str | None = None) -> Path:
+                lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                content = f"[Message] sender={sender} content=go" if sender else "hello"
+                lp.write_text(json.dumps({"step_index": 0, "source": source, "content": content}) + "\n", encoding="utf-8")
+                return lp
+
+            # 1. Direct USER_EXPLICIT -> (session_id, True)
+            tp_root = _write_tp("root-direct", "USER_EXPLICIT")
+            self.assertEqual(guard_mod.resolve_session_lineage(tp_root, "root-direct", state_dir=state_dir), ("root-direct", True))
+
+            # 2. Multi-hop up to 8 hops.
+            chain = [f"hop-{i}" for i in range(9)]  # hop-0 (root) <- hop-1 <- ... <- hop-8 (8 hops)
+            _write_tp(chain[0], "USER_EXPLICIT")
+            for idx in range(1, 9):
+                tp_cur = _write_tp(chain[idx], "SYSTEM", chain[idx - 1])
+            self.assertEqual(guard_mod.resolve_session_lineage(tp_cur, chain[8], state_dir=state_dir), (chain[0], False))
+
+            # 9th hop exceeds cap -> falls through to (session_id, False).
+            tp_9 = _write_tp("hop-9", "SYSTEM", chain[8])
+            self.assertEqual(guard_mod.resolve_session_lineage(tp_9, "hop-9", state_dir=state_dir, ls_address=""), ("hop-9", False))
+
+            # 3. Cycle detection terminates cleanly and falls back.
+            tp_a = _write_tp("cyc-a", "SYSTEM", "cyc-b")
+            _write_tp("cyc-b", "SYSTEM", "cyc-a")
+            self.assertEqual(guard_mod.resolve_session_lineage(tp_a, "cyc-a", state_dir=state_dir, ls_address=""), ("cyc-a", False))
+
+            # 4. LS GetConversation 0.3s fallback + 0600 cache hit.
+            tp_swarm = _write_tp("swarm-w1", "SYSTEM", None)
+            seen_reqs: list[tuple[str, float, dict[str, Any]]] = []
+
+            def _fake_opener(req: Any, timeout: float = 0.0):
+                seen_reqs.append((req.full_url, timeout, json.loads(req.data.decode("utf-8"))))
+                return io.BytesIO(json.dumps({"metadata": {"rootConversationId": "ls-root-1"}}).encode("utf-8"))
+
+            r1 = guard_mod.resolve_session_lineage(tp_swarm, "swarm-w1", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=_fake_opener)
+            self.assertEqual(r1, ("ls-root-1", False))
+            self.assertEqual(len(seen_reqs), 1)
+            self.assertTrue(seen_reqs[0][0].endswith("/product.v1.ConversationService/GetConversation"))
+            self.assertEqual(seen_reqs[0][1], 0.3)
+            self.assertEqual(seen_reqs[0][2], {"conversationId": "swarm-w1"})
+            cache_file = state_dir / "session-roots" / f"{hashlib.sha256(b'swarm-w1').hexdigest()}.json"
+            self.assertTrue(cache_file.is_file())
+            self.assertEqual(stat.S_IMODE(cache_file.stat().st_mode), 0o600)
+
+            # Cache hit skips opener.
+            r2 = guard_mod.resolve_session_lineage(tp_swarm, "swarm-w1", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=lambda *_a, **_kw: self.fail("must hit cache"))
+            self.assertEqual(r2, ("ls-root-1", False))
+
+            # LS failure falls back to (session_id, False).
+            self.assertEqual(guard_mod.resolve_session_lineage(None, "no-ls-1", state_dir=state_dir, ls_address="127.0.0.1:1", opener=lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("t"))), ("no-ls-1", False))
+
+            # Symlink in session-roots fails closed.
+            sym_link = StateStore(state_dir).session_root_path("sym-w")
+            sym_target = tmp / "outside.json"
+            sym_target.write_text('{"root_session_id": "bad"}', encoding="utf-8")
+            sym_link.symlink_to(sym_target)
+            with self.assertRaises(StateStoreError):
+                guard_mod.resolve_session_lineage(None, "sym-w", state_dir=state_dir, ls_address="")
+
+            # 5. deliver.py shares resolve_session_lineage and resolves worker session_id -> root_id.
+            self.assertEqual(deliver_mod.resolve_session_lineage(tp_cur, chain[8], state_dir=state_dir), (chain[0], False))
+
+            # 6. handle_stop stays bound to worker's own session_id (not root_session_id).
+            repo = _init_git_repo(tmp / "stop_repo")
+            sub_full = tp_cur.with_name("transcript_full.jsonl")
+            sub_full.write_text(json.dumps({"toolCall": {"args": {"CommandLine": "dev-container acquire --for w"}}, "exitCode": 0, "output": "slot 'slot-9' leased"}) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, _clean_env(state_dir, tmp), clear=True):
+                stop_res = guard_mod.evaluate_hook({"conversationId": chain[8], "cwd": str(repo), "transcriptPath": str(tp_cur), "fullyIdle": True})
+            self.assertEqual(stop_res.get("decision"), "block")
+            w_hash = hashlib.sha256(chain[8].encode()).hexdigest()
+            r_hash = hashlib.sha256(chain[0].encode()).hexdigest()
+            self.assertTrue((state_dir / "stop-retries" / f"{w_hash}--slot-9.json").is_file())
+            self.assertFalse((state_dir / "stop-retries" / f"{r_hash}--slot-9.json").exists())
+
 
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:

@@ -28,6 +28,7 @@ class StateStore:
   def __init__(s, state_dir: Path) -> None:
     s.state_dir, s.receipts_dir, s.breakers_dir = state_dir, state_dir / "gate-receipts", state_dir / "circuit-breakers"
     s.locks_dir, s.local_leases_dir, s.worktrees_dir = state_dir / "merge-locks", state_dir / "local-leases", state_dir / "worktrees"
+    s.session_roots_dir = state_dir / "session-roots"
   def _prep(s, p): d = p.parent; _ns(s.state_dir, d, p); d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); _ns(d, p); return d
   def _w(s, p, data):
     d = s._prep(p); t = d / f".t-{os.getpid()}-{secrets.token_hex(6)}"; fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -57,6 +58,16 @@ class StateStore:
   def save_circuit_breaker(s, r): return s._w(s.breaker_path(r.repo, r.pr), asdict(r))
   def save_local_lease(s, w, d): return s._w(s.local_lease_path(w), d)
   def read_local_lease(s, w): return s._r(s.local_lease_path(w))
+  def session_root_path(s, session_id: str) -> Path:
+    if not (sid := str(session_id or "").strip()): raise StateStoreError("empty session_id")
+    return s.session_roots_dir / f"{hashlib.sha256(sid.encode('utf-8')).hexdigest()}.json"
+  def save_session_root(s, session_id: str, root_session_id: str) -> Path:
+    if not (rid := str(root_session_id or "").strip()): raise StateStoreError("empty root_session_id")
+    p = s.session_root_path(session_id)
+    return s._w(p, {"schema": 1, "session_sha256": p.stem, "root_session_id": rid})
+  def read_session_root(s, session_id: str) -> str | None:
+    if not (raw := s._r(s.session_root_path(session_id))): return None
+    return str(raw.get("root_session_id") or "").strip() or None
   def delete_local_lease(s, w):
     p = s.local_lease_path(w); _ns(s.state_dir, p.parent, p)
     try: p.unlink(); return True
