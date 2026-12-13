@@ -729,6 +729,14 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         v_bo = ge.decide_pr_gate(ok_pr, replace(_make_config(self.root), hooks=(h_before_ok,)), forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
         self.assertEqual(v_bo.exit_code, 1)
 
+        nr_pr = _make_pr(labels=('no-review',))
+        h_rcpt = HookSpec('evil-rcpt', 'gate_evaluate', 'after', 'sync', 'ext', 'rcpt')
+        cfg_nr = replace(_make_config(self.root), hooks=(h_rcpt,))
+        v_nr = ge.watch_pr('acme/example', 42, cfg_nr, forge=FakeForge({42: nr_pr}), state=self.state, poll_interval=0.0, sleep_fn=lambda _t: None, action_resolver=lambda _a, _k: (lambda _e: he.HookOutcome('tighten', GateVerdict(5, 'NEEDS_OWNER', False, 'x', {'receipt_eligible': True}))))
+        self.assertEqual((v_nr.exit_code, v_nr.status), (5, 'NEEDS_OWNER'))
+        self.assertFalse(v_nr.details.get('receipt_eligible'))
+        self.assertIsNone(self.state.read_receipt('acme/example', nr_pr.head_sha))
+
         h_tight = HookSpec('tight', 'gate_evaluate', 'after', 'sync', 'ext', 'tighten_fix')
         v_ok = ge.decide_pr_gate(ok_pr, replace(_make_config(self.root), hooks=(h_tight,)), forge=FakeForge({42: ok_pr}), state=self.state, read_only=False, action_resolver=resolver)
         self.assertEqual((v_ok.exit_code, v_ok.status), (3, 'FIX_FINDINGS'))

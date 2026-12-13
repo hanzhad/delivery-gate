@@ -81,7 +81,7 @@ def _apply_hook_res(res_v, dr):
     else:
       try:
         nv = enforce_monotonic_verdict(res_v, cand)
-        res_v = replace(nv, details={**res_v.details, **nv.details})
+        res_v = replace(nv, details={**nv.details, **res_v.details})
       except HookLatticeError:
         res_v = replace(res_v, details={**res_v.details, "hook_lattice_rejections": [*res_v.details.get("hook_lattice_rejections", ()), "lattice"]})
   if dr.rejected and res_v is not None:

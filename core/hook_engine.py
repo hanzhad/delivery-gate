@@ -7,6 +7,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 from core.models import GateVerdict, HookSpec
 
 _PROTECTED = frozenset({'CIRCUIT_BREAKER', 'PR_TOO_LARGE', 'HEAD_DRIFTED'})
+_PROTECTED_KEYS = frozenset({'receipt_eligible', 'owner_causes', 'override_id', 'override_session_sha256', 'weakening_overrides', 'circuit_breaker'})
 _LOCK, _ACTIVE = threading.Lock(), []
 
 
@@ -90,7 +91,9 @@ def enforce_monotonic_verdict(base: GateVerdict, candidate: GateVerdict) -> Gate
     if base.status == 'READY_NO_MERGE' and candidate.exit_code == 0 and candidate.status == 'OK': raise HookLatticeError('cannot replace READY_NO_MERGE with OK')
     if not base.allow_admin and candidate.allow_admin: raise HookLatticeError('cannot escalate allow_admin')
     if _rank(candidate) < _rank(base): raise HookLatticeError(f'cannot downgrade {base.exit_code}|{base.status} to {candidate.exit_code}|{candidate.status}')
-    return candidate
+    if base.details.get('receipt_eligible') is False and candidate.details.get('receipt_eligible') is True: raise HookLatticeError('cannot enable receipt_eligible')
+    safe_d = {**{k: v for k, v in candidate.details.items() if k not in _PROTECTED_KEYS}, **base.details}
+    return replace(candidate, details=safe_d)
 
 
 def _is_mutating(h: HookSpec, fn: Any) -> bool:
@@ -174,7 +177,8 @@ def dispatch_hooks(hooks: Sequence[HookSpec], event: StageHookEvent, *, action_r
             if cur is None:
                 if (out.verdict.exit_code == 0 and out.verdict.status == 'OK') or out.verdict.allow_admin:
                     rej.append(lbl); return HookDispatchResult(False, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls), f'hook {lbl} lattice violation: tighten cannot emit 0|OK')
-                return HookDispatchResult(True, HookOutcome('tighten', out.verdict, out.reason or out.verdict.reason), tuple(ex), tuple(sup), tuple(rej), tuple(hdls))
+                tv = replace(out.verdict, details={k: v for k, v in out.verdict.details.items() if k not in _PROTECTED_KEYS})
+                return HookDispatchResult(True, HookOutcome('tighten', tv, out.reason or tv.reason), tuple(ex), tuple(sup), tuple(rej), tuple(hdls))
             try: cur = enforce_monotonic_verdict(cur, out.verdict); final = HookOutcome('tighten', cur, out.reason or cur.reason)
             except HookLatticeError: rej.append(lbl)
     return HookDispatchResult(True, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls))
