@@ -11,6 +11,7 @@ WORKSPACE_FACTORIES: dict[str, Any] = {}
 FORGE_FACTORIES: dict[str, Any] = {}
 TRACKER_FACTORIES: dict[str, Any] = {}
 REVIEWER_FACTORIES: dict[str, Any] = {}
+FORGE_PROTECTED_PATH_GLOBS: dict[str, tuple[str, ...]] = {"github": (".github/workflows/**",)}
 @dataclass(frozen=True)
 class CliEnv:
     state_dir: Path
@@ -21,6 +22,7 @@ class AdapterRegistry:
     forge: ForgePort | None = None
     trackers: tuple[TrackerPort, ...] = ()
     reviewers: tuple[ReviewerPort, ...] = ()
+    protected_path_globs: tuple[str, ...] = ()
     def collect_reviewer_health(self, config: ProjectConfig) -> dict[str, Any]:
         h: dict[str, Any] = {}
         for rev in self.reviewers:
@@ -37,4 +39,4 @@ resolve_projects_root = lambda env=None: _env_path(env, ("PR_GATE_PROJECTS_ROOT"
 resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), resolve_projects_root(env))
 def build_adapters(config: ProjectConfig, env: CliEnv | None = None) -> AdapterRegistry:
     ce, wf, ff = env or resolve_cli_env(), WORKSPACE_FACTORIES.get(config.workspace.kind), FORGE_FACTORIES.get(config.forge.kind)
-    return AdapterRegistry(wf(config, ce) if wf else None, ff(config, ce) if ff else None, tuple(TRACKER_FACTORIES[t.kind](t, ce) for t in config.trackers if t.kind in TRACKER_FACTORIES), tuple(REVIEWER_FACTORIES[r.kind](r, ce) for r in config.gates.reviewers if r.kind in REVIEWER_FACTORIES))
+    return AdapterRegistry(wf(config, ce) if wf else None, ff(config, ce) if ff else None, tuple(TRACKER_FACTORIES[t.kind](t, ce) for t in config.trackers if t.kind in TRACKER_FACTORIES), tuple(REVIEWER_FACTORIES[r.kind](r, ce) for r in config.gates.reviewers if r.kind in REVIEWER_FACTORIES), FORGE_PROTECTED_PATH_GLOBS.get(config.forge.kind, ()))

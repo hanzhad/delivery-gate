@@ -133,10 +133,10 @@ class CliSmokeTests(unittest.TestCase):
 
     def test_format_flag_works_before_and_after_subcommand(self) -> None:
         cases = (
-            ["--format", "json", "receipt"],
-            ["receipt", "--format", "json"],
-            ["receipt", "verify", "--format", "json"],
-            ["receipt", "verify", "--format=json"],
+            ["--format", "json", "workspace"],
+            ["workspace", "--format", "json"],
+            ["workspace", "status", "--format", "json"],
+            ["workspace", "status", "--format=json"],
         )
         for argv in cases:
             with self.subTest(argv=argv):
@@ -148,7 +148,7 @@ class CliSmokeTests(unittest.TestCase):
                 self.assertEqual(err.getvalue(), "")
                 payload = json.loads(out.getvalue())
                 self.assertEqual(payload["code"], "NOT_IMPLEMENTED")
-                self.assertEqual(payload["command"], "receipt")
+                self.assertEqual(payload["command"], "workspace")
 
     def test_invalid_format_flag_is_rejected_after_subcommand(self) -> None:
         err = io.StringIO()
