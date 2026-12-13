@@ -30,12 +30,15 @@ def _no_sym(p: Path) -> None:
     if c.is_symlink(): _fail(f"symlink: {c}")
     if c == c.parent: break
     c = c.parent
-def _trusted(p: Path, pr: Path | None = None) -> None:
-  _no_sym(p); rp = p.resolve(strict=False)
+def _trusted(p: Path, pr: Path | None = None, *, home_dir: Path | None = None) -> None:
+  _no_sym(p); rp = p.resolve(strict=False); rhd = home_dir.resolve(strict=False) if home_dir is not None else None
   if pr is not None:
     _no_sym(pr); rpr = pr.resolve(strict=False)
     if rp == rpr or rpr in rp.parents: _fail(f"in project: {p}")
-  if any((a / m).exists() or (a / m).is_symlink() for a in (rp, *rp.parents) for m in (".git", ".delivery-gate")): _fail(f"in checkout: {p}")
+  for a in (rp, *rp.parents):
+    if (a / ".git").exists() or (a / ".git").is_symlink(): _fail(f"in checkout: {p}")
+    dg = a / ".delivery-gate"
+    if (dg.exists() or dg.is_symlink()) and ((dg / "config.json").exists() or (dg / "config.json").is_symlink() or rhd is None or dg.resolve(strict=False) != rhd): _fail(f"in checkout: {p}")
   st = os.lstat(p)
   if stat.S_ISLNK(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o022): _fail(f"bad mode: {p}")
 def _coerce(raw: Any, dn: str, src: str) -> AppPlugin:
@@ -51,13 +54,14 @@ def _py_app(p: Path) -> AppPlugin:
   return _coerce(mod.register() if callable(getattr(mod, "register", None)) else (mod.APP if hasattr(mod, "APP") else _fail(f"no register/APP: {p.name}")), p.stem, "local")
 
 class ExtensionRegistry:
-  def __init__(self, *, apps: Mapping[str, AppPlugin], ep_presets: Mapping[str, Any], harnesses: Mapping[str, str], presets_dir: Path, project_root: Path | None = None) -> None:
-    self._apps, self._ep_presets, self._harnesses, self._presets_dir, self._pr = dict(apps), dict(ep_presets), dict(harnesses), presets_dir, project_root
+  def __init__(self, *, apps: Mapping[str, AppPlugin], ep_presets: Mapping[str, Any], harnesses: Mapping[str, str], presets_dir: Path, project_root: Path | None = None, home_dir: Path | None = None) -> None:
+    self._apps, self._ep_presets, self._harnesses, self._presets_dir, self._pr, self._hd = dict(apps), dict(ep_presets), dict(harnesses), presets_dir, project_root, home_dir
   @classmethod
   def from_env(cls, env: Any, *, builtin_apps: Sequence[AppPlugin] | None = None, project_root: Path | None = None, entry_points_fn: Callable[..., Sequence[Any]] | None = None) -> ExtensionRegistry:
     if builtin_apps is None: from adapters.cli_env import builtin_app_plugins; builtin_apps = builtin_app_plugins()
     apps = {a.name: replace(a, source="builtin") for a in builtin_apps}
     if len(apps) != len(builtin_apps): _fail("dup builtin")
+    hd, ad, pd = Path(env.home_dir), Path(env.apps_dir), Path(env.presets_dir)
     ep_fn = entry_points_fn or (lambda *, group: md.entry_points(group=group))
     seen_ep: set[str] = set()
     for ep in ep_fn(group=APP_ENTRY_GROUP):
@@ -71,7 +75,7 @@ class ExtensionRegistry:
       nm = _sid(ep.name, "preset_ep")
       if nm == "local" or nm in epp or not callable(fn := ep.load()): _fail(f"preset conflict: {nm}")
       val = fn()
-      if isinstance(val, Path): _trusted(val, project_root)
+      if isinstance(val, Path): _trusted(val, project_root, home_dir=hd)
       elif not isinstance(val, Mapping): _fail(f"bad preset ep: {nm}")
       epp[nm] = val
     har = {h: "builtin" for h in BUILTIN_HARNESSES}
@@ -79,27 +83,27 @@ class ExtensionRegistry:
       nm = _sid(ep.name, "harness_ep")
       if nm in har: _fail(f"harness collision: {nm}")
       ep.load(); har[nm] = "entry_point"
-    hd, ad, pd = Path(env.home_dir), Path(env.apps_dir), Path(env.presets_dir)
+
     for d in (hd, ad, pd): _no_sym(d)
-    if hd.exists() and (ad.parent == hd or pd.parent == hd): _trusted(hd, project_root)
+    if hd.exists() and (ad.parent == hd or pd.parent == hd): _trusted(hd, project_root, home_dir=hd)
     for base, is_app in ((ad, True), (pd, False)):
       if not base.exists(): continue
       if not base.is_dir(): _fail(f"not dir: {base}")
-      _trusted(base, project_root)
+      _trusted(base, project_root, home_dir=hd)
       for it in sorted(base.iterdir()):
         if it.is_symlink(): _fail(f"symlink: {it}")
         if is_app and it.is_file() and it.suffix == ".py":
-          _trusted(it, project_root); plug = _py_app(it)
+          _trusted(it, project_root, home_dir=hd); plug = _py_app(it)
           if plug.name in apps or plug.name == "local": _fail(f"app collision: {plug.name}")
           apps[plug.name] = plug
         elif not is_app and it.is_dir():
           if _sid(it.name, "preset_dir") in epp or it.name == "local": _fail(f"preset collision: {it.name}")
-          _trusted(it, project_root)
+          _trusted(it, project_root, home_dir=hd)
           for jf in sorted(it.iterdir()):
             if jf.is_symlink(): _fail(f"symlink: {jf}")
-            if jf.is_file() and jf.suffix == ".json": _trusted(jf, project_root)
-        elif not is_app and it.is_file() and it.suffix == ".json": _trusted(it, project_root)
-    return cls(apps=apps, ep_presets=epp, harnesses=har, presets_dir=pd, project_root=project_root)
+            if jf.is_file() and jf.suffix == ".json": _trusted(jf, project_root, home_dir=hd)
+        elif not is_app and it.is_file() and it.suffix == ".json": _trusted(it, project_root, home_dir=hd)
+    return cls(apps=apps, ep_presets=epp, harnesses=har, presets_dir=pd, project_root=project_root, home_dir=hd)
   def has_app(self, n: str) -> bool: return n in self._apps
   def get_app(self, n: str) -> AppPlugin: return self._apps[n] if n in self._apps else _fail(f"unknown app: {n}")
   def list_apps(self) -> tuple[AppPlugin, ...]: return tuple(self._apps[k] for k in sorted(self._apps))
@@ -118,14 +122,14 @@ class ExtensionRegistry:
     elif aid in self._ep_presets:
       prov = self._ep_presets[aid]
       if not isinstance(prov, Path): return dict(prov[pid]) if pid in prov and isinstance(prov[pid], Mapping) else _fail(f"missing {aid}/{pid}")
-      _trusted(prov, self._pr); path = prov / f"{pid}.json"
+      _trusted(prov, self._pr, home_dir=self._hd); path = prov / f"{pid}.json"
     else:
       adir = self._presets_dir / aid; _no_sym(adir)
       if not adir.is_dir(): _fail(f"missing {aid}/{pid}")
-      _trusted(adir, self._pr); path = adir / f"{pid}.json"
+      _trusted(adir, self._pr, home_dir=self._hd); path = adir / f"{pid}.json"
     _no_sym(path)
     if not path.is_file(): _fail(f"missing {aid}/{pid}")
-    _trusted(path, self._pr)
+    _trusted(path, self._pr, home_dir=self._hd)
     try: data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as err: _fail(f"bad JSON {aid}/{pid}: {err}")
     return dict(data) if isinstance(data, Mapping) else _fail(f"bad preset {aid}/{pid}")

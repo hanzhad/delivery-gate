@@ -148,5 +148,35 @@ class ExtensionRegistryTests(unittest.TestCase):
             self.assertEqual(names["my-notifier"]["source"], "local")
             self.assertEqual(names["my-notifier"]["actions"], ["ping"])
 
+
+    def test_default_dot_delivery_gate_home_loads_while_repo_config_dir_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / '.delivery-gate'
+            (home / 'apps').mkdir(parents=True, mode=0o700)
+            (home / 'presets').mkdir(parents=True, mode=0o700)
+            os.chmod(home, 0o700)
+            os.chmod(home / 'apps', 0o700)
+            os.chmod(home / 'presets', 0o700)
+            (home / 'apps' / 'x.py').write_text('APP = {' + chr(34) + 'name' + chr(34) + ': ' + chr(34) + 'x-app' + chr(34) + '}\n', encoding='utf-8')
+            (home / 'presets' / 'p.json').write_text(json.dumps({'gates': {'ci_required': True}}), encoding='utf-8')
+
+            with mock.patch.dict(os.environ, {'HOME': str(base)}, clear=False):
+                os.environ.pop('DELIVERY_GATE_HOME', None)
+                env = cli_env.resolve_cli_env()
+            self.assertEqual(env.home_dir, home)
+            reg = ExtensionRegistry.from_env(env, entry_points_fn=lambda *, group: ())
+            self.assertEqual(reg.get_app('x-app').source, 'local')
+            self.assertEqual(reg.load_preset('local', 'p'), {'gates': {'ci_required': True}})
+
+            # Non-git repo containing .delivery-gate/config.json must still be rejected.
+            fake_repo = base / 'proj'
+            (fake_repo / '.delivery-gate' / 'apps').mkdir(parents=True)
+            (fake_repo / '.delivery-gate' / 'config.json').write_text('{}', encoding='utf-8')
+            (fake_repo / '.delivery-gate' / 'apps' / 'evil.py').write_text('APP = {}\n', encoding='utf-8')
+            bad_env = cli_env.CliEnv(base / 'st', base, fake_repo / '.delivery-gate', fake_repo / '.delivery-gate' / 'apps', fake_repo / '.delivery-gate' / 'presets')
+            with self.assertRaises(RegistryError):
+                ExtensionRegistry.from_env(bad_env, entry_points_fn=lambda *, group: ())
+
 if __name__ == "__main__":
     unittest.main()
