@@ -667,6 +667,47 @@ class LocalWorktreeWorkspaceTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((wt / "new_file.txt").stat().st_mode) & 0o111, 0)
 
 
+    def test_dirty_release_blocks_until_discard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo, _origin, cfg = _init_git_repo(tmp)
+            state_dir = tmp / "state"
+            st = StateStore(state_dir)
+            ws = LocalWorktreeWorkspace(state_dir=state_dir, default_branch="main", config=cfg)
+            lease = ws.acquire(repo, "alice", session_id=None)
+            wt = lease.worktree_path
+            assert wt is not None
+
+            ws.fs_write(repo, lease.workspace_id, "dirty.txt", "uncommitted\n")
+            with self.assertRaises(RuntimeError):
+                ws.release(repo, lease.workspace_id, "alice", discard=False)
+            self.assertTrue((wt / "dirty.txt").is_file())
+            self.assertIsNotNone(st.read_local_lease(lease.workspace_id))
+
+            ws.release(repo, lease.workspace_id, "alice", discard=True)
+            self.assertFalse(wt.exists())
+            self.assertIsNone(st.read_local_lease(lease.workspace_id))
+
+    def test_at_main_fs_grep_treats_dash_patterns_literally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo, _origin, cfg = _init_git_repo(tmp)
+            (repo / "flags.txt").write_text("alpha\n-v\nomega\n", encoding="utf-8")
+            _git(repo, "add", "flags.txt")
+            _git(repo, "commit", "-m", "chore: add flags fixture")
+            _git(repo, "push", "origin", "main")
+
+            ws = LocalWorktreeWorkspace(state_dir=tmp / "state", default_branch="main", config=cfg)
+            pwn_marker = tmp / "pwned"
+            pager_res = ws.fs_grep(repo, "@main", f"--open-files-in-pager=touch {pwn_marker}")
+            self.assertEqual(pager_res, {"ok": True, "matches": [], "truncated": False})
+            self.assertFalse(pwn_marker.exists())
+
+            dash_v = ws.fs_grep(repo, "@main", "-v")
+            self.assertTrue(dash_v["ok"])
+            self.assertEqual(dash_v["matches"], [{"path": "flags.txt", "line": 2, "text": "-v"}])
+
+
 class WorkspaceCliTests(unittest.TestCase):
     def _run_cli(self, env_vars: dict[str, str], argv: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
