@@ -1,0 +1,193 @@
+"""Protocol contracts for the five adapter axes and subagent runner."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+
+from core.models import (
+    ChangedFile,
+    CodeownersSnapshot,
+    CommandGuardRule,
+    ExecResult,
+    MergeOutcome,
+    PRSnapshot,
+    PlanTicketMapping,
+    ReviewEvalContext,
+    ReviewerVerdict,
+    TaskNode,
+    TaskRef,
+    TrackerValidation,
+    WorkspaceLease,
+)
+
+
+@runtime_checkable
+class WorkspacePort(Protocol):
+    """Isolated workspace lifecycle, filesystem access, and command execution."""
+
+    def resolve_project_root(self, raw_path: str) -> Path: ...
+
+    def acquire(
+        self,
+        project_root: Path,
+        holder: str,
+        session_id: str | None = None,
+        **options: Any,
+    ) -> WorkspaceLease: ...
+
+    def resume(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        holder: str,
+        session_id: str | None = None,
+    ) -> WorkspaceLease: ...
+
+    def status(
+        self, project_root: Path, workspace_id: str | None = None
+    ) -> Sequence[WorkspaceLease]: ...
+
+    def verify_session_lease(
+        self, project_root: Path, head_ref: str, session_id: str
+    ) -> bool: ...
+
+    def exec(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        command: Sequence[str],
+        *,
+        cwd: str | None = None,
+        timeout: int | None = None,
+    ) -> ExecResult: ...
+
+    def fs_read(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        path: str,
+        *,
+        offset_line: int = 1,
+        limit_lines: int = 400,
+    ) -> dict[str, Any]: ...
+
+    def fs_grep(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        pattern: str,
+        *,
+        path: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def fs_glob(
+        self, project_root: Path, workspace_id: str, pattern: str
+    ) -> dict[str, Any]: ...
+
+    def fs_diff(
+        self, project_root: Path, workspace_id: str, *, base_ref: str | None = None
+    ) -> dict[str, Any]: ...
+
+    def fs_write(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        path: str,
+        content: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def fs_edit(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        path: str,
+        edits: Sequence[Mapping[str, str]],
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def park(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        holder: str,
+        reason: str | None = None,
+    ) -> WorkspaceLease: ...
+
+    def release(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        holder: str,
+        discard: bool = False,
+    ) -> None: ...
+
+    def guard_rules(self) -> Sequence[CommandGuardRule]: ...
+
+
+@runtime_checkable
+class ForgePort(Protocol):
+    """Source forge metadata, branch management, and merge operations."""
+
+    def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot: ...
+
+    def find_open_prs_by_head(self, repo: str, head_ref: str) -> Sequence[PRSnapshot]: ...
+
+    def compare_commits(
+        self, repo: str, base_oid: str, head_oid: str
+    ) -> Sequence[ChangedFile]: ...
+
+    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot: ...
+
+    def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str: ...
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> None: ...
+
+    def squash_merge(
+        self, repo: str, pr_number: int, expected_head_sha: str
+    ) -> MergeOutcome: ...
+
+    def guard_rules(self) -> Sequence[CommandGuardRule]: ...
+
+
+@runtime_checkable
+class TrackerPort(Protocol):
+    """Issue tracker reference extraction, validation, and plan sync."""
+
+    def extract_refs(self, text: str) -> list[TaskRef]: ...
+
+    def validate_open(self, ref: TaskRef) -> TrackerValidation: ...
+
+    def ensure_plan_tickets(
+        self, plan: Sequence[TaskNode], staging_branch: str
+    ) -> PlanTicketMapping: ...
+
+
+@runtime_checkable
+class ReviewerPort(Protocol):
+    """External or automated pull request reviewer contract."""
+
+    def evaluate(
+        self, pr: PRSnapshot, context: ReviewEvalContext
+    ) -> ReviewerVerdict: ...
+
+    def format_rollup_bypass_marker(
+        self, head_sha: str, slice_count: int
+    ) -> str | None: ...
+
+
+@runtime_checkable
+class SubagentRunner(Protocol):
+    """Harness-provided callback to execute an isolated worker turn."""
+
+    def run_agent(
+        self,
+        role: str,
+        prompt: str,
+        *,
+        read_only: bool = False,
+        context: Mapping[str, Any] | None = None,
+    ) -> str: ...

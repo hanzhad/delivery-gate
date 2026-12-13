@@ -1,0 +1,3 @@
+"""Vendor-neutral policy and delivery core package."""
+
+__version__ = "0.1.0"

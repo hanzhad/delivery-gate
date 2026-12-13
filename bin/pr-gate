@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+SCRIPT=$0
+while [ -L "$SCRIPT" ]; do
+  TARGET=$(readlink "$SCRIPT")
+  case "$TARGET" in
+    /*) SCRIPT=$TARGET ;;
+    *) SCRIPT="$(dirname "$SCRIPT")/$TARGET" ;;
+  esac
+done
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$SCRIPT")/.." && pwd)
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -B -m core.cli "$@"

@@ -1,0 +1,14 @@
+# Local engine and gate state
+.devcontainer/
+.handbook/
+project.env
+.env
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
