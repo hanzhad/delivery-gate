@@ -5,13 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from adapters import cli_env
-from adapters.forges.github import GitHubForge
+from adapters.forges.github import GitHubForge, _inv
 from adapters.reviewers.auto_review import AutoReviewReviewer
 from adapters.reviewers.check_run import CheckRunReviewer
 from adapters.reviewers.human_approval import HumanApprovalReviewer
@@ -428,6 +429,36 @@ class GitHubForgeTests(unittest.TestCase):
         forge.post_comment("acme/example", 42, "hello")
         post_calls = [c for c in calls if "issues/42/comments" in c[0][-1] and "-X" in c[0]]
         self.assertEqual(json.loads(post_calls[0][1] or "{}"), {"body": "hello"})
+
+    def test_run_cmd_forwards_input_and_inv_propagates_inner_type_error(self) -> None:
+        seen: list[tuple[list[str], object]] = []
+
+        def fake_subproc(
+            cmd: list[str], *, input: str | None = None, **_kw: object
+        ) -> subprocess.CompletedProcess[str]:
+            seen.append((cmd, input))
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_subproc):
+            GitHubForge().post_comment("acme/example", 42, "hello")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][1], json.dumps({"body": "hello"}))
+
+        def bad_kw_runner(_cmd: list[str], *, input_text: str | None = None) -> M.ExecResult:
+            raise TypeError("inner kw error")
+
+        def bad_pos_runner(_cmd: list[str], _inp: str | None = None) -> M.ExecResult:
+            raise TypeError("inner pos error")
+
+        def pos_runner(cmd: list[str], inp: str | None = None) -> M.ExecResult:
+            return M.ExecResult(0, f"{cmd[-1]}:{inp}", "")
+
+        with self.assertRaisesRegex(TypeError, "inner kw error"):
+            _inv(bad_kw_runner, ["gh", "api", "x"], "payload")
+        with self.assertRaisesRegex(TypeError, "inner pos error"):
+            _inv(bad_pos_runner, ["gh", "api", "x"], "payload")
+        self.assertEqual(_inv(pos_runner, ["gh", "api", "x"], "payload").stdout, "x:payload")
 
 
 class TrackerAdaptersTests(unittest.TestCase):
