@@ -207,6 +207,36 @@ def _is_pr_gate(argv):
   return False
 
 
+_ld=lambda l:{**asdict(l),"project_root":str(l.project_root),"worktree_path":str(l.worktree_path) if l.worktree_path else None}
+def _run_workspace(args):
+ fmt,rem=_extract_trailing_format(getattr(args,"rest",()),getattr(args,"format",None))
+ okw=lambda r,m=None:_emit(fmt,{"ok":True,"workspace":_ld(r)},0,m or r.workspace_id)
+ try:
+  p=_AP(prog="pr-gate workspace");_lw(p,0);sp=p.add_subparsers(dest="action",required=True);ps={}
+  for k,fs in (("acquire","--holder! --session --ephemeral? --wait? --timeout#"),("resume","--holder! --session"),("run","--cwd --timeout#"),("park","--holder! --reason"),("release","--holder! --discard?"),("status","")):
+   s=sp.add_parser(k);g=s.add_mutually_exclusive_group();g.add_argument("--project-root",type=Path,default=argparse.SUPPRESS);g.add_argument("--repo",default=argparse.SUPPRESS);ps[k]=s
+   if k!="acquire":_lw(s,None,1)
+   for f in fs.split():s.add_argument(f.rstrip("!?#"),**({"required":True} if f[-1]=="!" else {"action":"store_true"} if f[-1]=="?" else {"type":int} if f[-1]=="#" else {}))
+  ps["run"].add_argument("cmd",nargs=argparse.REMAINDER)
+  ns,env=p.parse_args(rem),resolve_cli_env();cfg=_lcfg(env,ns);ws=build_adapters(cfg,env).workspace
+  if not ws:return _ev(fmt,f"no adapter for {cfg.workspace.kind}")
+  wid,act,pr=_ws(ns),ns.action,cfg.project_root
+  if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id or --slot required")
+  if act=="acquire":return okw(ws.acquire(pr,ns.holder,session_id=ns.session,ephemeral=ns.ephemeral,wait=ns.wait,timeout=ns.timeout))
+  if act=="resume":return okw(ws.resume(pr,wid,ns.holder,session_id=ns.session))
+  if act=="run":
+   cmd=ns.cmd[1:] if ns.cmd and ns.cmd[0]=="--" else ns.cmd
+   if not cmd:raise ValueError("command required after --")
+   res=ws.exec(pr,wid,cmd,cwd=ns.cwd,timeout=ns.timeout)
+   if fmt in ("json","ndjson"):print(json.dumps({"ok":res.exit_code==0,"exit_code":res.exit_code,"stdout":res.stdout,"stderr":res.stderr},sort_keys=True))
+   else:sys.stdout.write(res.stdout);sys.stderr.write(res.stderr)
+   return res.exit_code
+  if act=="park":return okw(r:=ws.park(pr,wid,ns.holder,reason=ns.reason),f"parked {r.workspace_id}")
+  if act=="release":ws.release(pr,wid,ns.holder,discard=ns.discard);return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard},0,f"released {wid}")
+  ls=ws.status(pr,wid);return _emit(fmt,{"ok":True,"workspaces":[_ld(x) for x in ls]},0,"\n".join(f"{x.workspace_id}\t{x.state}\t{x.holder}" for x in ls) or "no workspaces")
+ except (*_GERR,PermissionError,json.JSONDecodeError) as e:return _emit(fmt,{"ok":False,"code":getattr(e,"code","ERROR"),"error":str(e)},1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pr-gate",
@@ -224,7 +254,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
