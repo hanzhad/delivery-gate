@@ -72,9 +72,9 @@ def _def_ar(cfg):
   return ExtensionRegistry.from_env(resolve_cli_env(), project_root=cfg.project_root).resolve_action
 def _hook_ev(stage, when, pr, config, *, forge=None, workspace=None, session_id=None, workspace_id="", task_id=None, read_only=True, verdict=None):
   return StageHookEvent(stage=stage, when=when, repo=pr.repo, project_root=config.project_root, workspace_id=workspace_id or "", branch=pr.head_ref, base_branch=pr.base_ref, pr_number=pr.number, head_sha=pr.head_sha, task_id=task_id or "", session_id=session_id or "", read_only=read_only, verdict=verdict, workspace=workspace, forge=forge, pr=pr)
-def _apply_hook_res(res_v, dr):
+def _apply_hook_res(res_v, dr, *, preserve_status=False):
   if not dr.ok:
-    return _er(dr.error) if res_v is None or res_v.exit_code == 0 else replace(res_v, details={**res_v.details, "hook_error": dr.error})
+    return replace(res_v, details={**res_v.details, "hook_error": dr.error}) if res_v is not None and (preserve_status or res_v.exit_code != 0) else _er(dr.error)
   if dr.outcome.decision == "tighten" and dr.outcome.verdict is not None:
     cand = dr.outcome.verdict
     if res_v is None: res_v = cand
@@ -209,7 +209,7 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
     mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
   if config.hooks:
     dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
-    mv = _apply_hook_res(mv, dr1)
+    mv = _apply_hook_res(mv, dr1, preserve_status=True)
   return mv
 def init_staging(repo, branch, config, *, forge, state, now=None):
   df = config.forge.default_branch

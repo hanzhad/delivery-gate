@@ -217,7 +217,7 @@ class DeliveryEngine:
         return self._park(t, br, wid, pr, sha, hk[0], hk[1], hk[2] or v)
       self.workspace.release(self.config.project_root, wid, self.holder, discard=False)
       if hk := self._hook("release", "after", t, wid, br, self.config.forge.default_branch, pr, sha, v):
-        return TaskDeliveryResult(t.task_id, br, hk[0], wid, pr, sha, True, False, hk[2] or v, reason=sanitize_prompt_text(hk[1] or hk[0]))
+        return TaskDeliveryResult(t.task_id, br, v.status, wid, pr, sha, True, False, v, reason=sanitize_prompt_text(f"{v.reason}; hook_error: {hk[1] or hk[0]}"))
       return TaskDeliveryResult(t.task_id, br, v.status, wid, pr, sha, True, False, v, reason=v.reason)
     return self._park(t, br, wid, pr, sha, v.status, f"{v.status}: allow_release receipt missing", v)
 

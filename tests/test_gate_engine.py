@@ -826,6 +826,13 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertEqual((v_err_mg.exit_code, v_err_mg.status), (1, 'ERROR'))
         self.assertEqual(fg_err_mg.merge_calls, [])
 
+        fg_err_ma = FakeForge({42: ok_pr}, merge_outcome=MergeOutcome(True, SHA_MERGE))
+        cfg_err_ma = replace(_make_config(self.root), hooks=(HookSpec('mg-after-boom', 'merge', 'after', 'sync', 'ext', 'boom'),))
+        v_err_ma = ge.merge_pr('acme/example', 42, cfg_err_ma, forge=fg_err_ma, state=self.state, action_resolver=lambda _a, _k: (lambda _e: (_ for _ in ()).throw(RuntimeError('after boom'))))
+        self.assertEqual((v_err_ma.exit_code, v_err_ma.status), (0, 'MERGED'))
+        self.assertEqual(v_err_ma.details.get('merge_commit_oid'), SHA_MERGE)
+        self.assertIn('after boom', v_err_ma.details.get('hook_error', ' '))
+
         v_mok = ge.merge_pr('acme/example', 42, cfg, forge=fg_ok, state=self.state, action_resolver=lambda _a, k: res_map[k])
         self.assertEqual((v_mok.exit_code, v_mok.status), (0, 'MERGED'))
         self.assertIn('mut:merge:before', calls)

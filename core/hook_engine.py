@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 from core.models import GateVerdict, HookSpec
 
-_PROTECTED = frozenset({'CIRCUIT_BREAKER', 'PR_TOO_LARGE', 'HEAD_DRIFTED'})
+_PROTECTED = frozenset({'CIRCUIT_BREAKER', 'PR_TOO_LARGE', 'HEAD_DRIFTED', 'MERGED'})
 _PROTECTED_KEYS = frozenset({'receipt_eligible', 'owner_causes', 'override_id', 'override_session_sha256', 'weakening_overrides', 'circuit_breaker'})
 _LOCK, _ACTIVE = threading.Lock(), []
 
