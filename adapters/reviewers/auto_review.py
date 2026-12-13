@@ -1,4 +1,5 @@
 """AutoReview ReviewerPort."""
+from datetime import datetime, timezone
 import json, os, re
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -8,6 +9,13 @@ from core import models as M
 MK_RE, LEGACY = re.compile(r"<!--\s*auto-review:\s*(\{.*?\})\s*-->", re.DOTALL), "Automated review. Not an approval."
 Runner = Callable[[Sequence[str]], M.ExecResult]
 _hit, _j, _lw = (lambda s, h: bool(s and len(s) >= 7 and (h.startswith(s) or s.startswith(h)))), json.loads, (lambda x: str(x or "").lower())
+def _ts_key(raw: str) -> tuple[int, float]:
+  s = raw.strip()
+  if not s: return (0, 0.0)
+  try:
+    dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s)
+    return (1, (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp())
+  except ValueError: return (0, 0.0)
 V = M.ReviewerVerdict
 class AutoReviewReviewer:
   kind = "auto-review"
@@ -45,8 +53,8 @@ class AutoReviewReviewer:
     for hn, info in ({act: hs[act]} if act and act in hs else hs).items():
       if isinstance(info, dict) and _lw(info.get("state")) == "fault": return bi(f"{hn}:fault")
     head, fcs, latest, tr = context.head_sha.lower(), set(), None, self._tr or {_lw(pr.repo.split("/", 1)[0])}
-    items = [(rv.body, rv.commit_oid, s) for rv in pr.reviews if _lw(rv.author) in tr and (s := rv.state.upper()) != "DISMISSED"] + [(c.body, "", "") for c in pr.comments if _lw(c.author) in tr]
-    for body, oid, rst in items:
+    items = [(rv.submitted_at, rv.body, rv.commit_oid, s) for rv in pr.reviews if _lw(rv.author) in tr and (s := rv.state.upper()) != "DISMISSED"] + [(c.created_at, c.body, "", "") for c in pr.comments if _lw(c.author) in tr]
+    for _, body, oid, rst in sorted(items, key=lambda x: _ts_key(x[0])):
       m = MK_RE.search(body)
       try: d = _j(m.group(1)) if m else {}
       except ValueError: m, d = None, {}

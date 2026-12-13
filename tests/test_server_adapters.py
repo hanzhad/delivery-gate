@@ -212,7 +212,7 @@ class GitHubForgeTests(unittest.TestCase):
                 return M.ExecResult(
                     0,
                     json.dumps([[
-                        {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "commit_id": HEAD, "body": "LGTM"},
+                        {"user": {"login": "bob", "type": "User"}, "state": "APPROVED", "commit_id": HEAD, "body": "LGTM", "submitted_at": "2026-12-13T21:00:00Z"},
                         {"user": {"login": "ci-bot", "type": "Bot"}, "state": "APPROVED", "commit_id": HEAD, "body": "bot"},
                     ]]),
                     "",
@@ -236,6 +236,7 @@ class GitHubForgeTests(unittest.TestCase):
         self.assertEqual(snap.commits[0].parents, (BASE,))
         self.assertEqual(len(snap.reviews), 2)
         self.assertEqual(snap.reviews[0].body, "LGTM")
+        self.assertEqual(snap.reviews[0].submitted_at, "2026-12-13T21:00:00Z")
         self.assertTrue(snap.reviews[1].is_bot)
 
         # files pagination failure sets files_status="error"
@@ -922,6 +923,92 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
                 ar.format_rollup_bypass_marker(HEAD, 3),
                 f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"clean","source":"pr-gate-rollup","slices":3}} -->',
             )
+
+    def test_auto_review_chronological_verdict_ordering_across_reviews_and_comments(self) -> None:
+        cfg = _config("Acme/Example")
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = Path(tmp) / "projects.json"
+            reg.write_text(json.dumps({"projects": {"acme/example": {"enabled": True, "paused": False}}}), encoding="utf-8")
+            ar = AutoReviewReviewer(
+                M.ReviewerConfig("auto-review", {"harness": "codex", "trusted_logins": ["ar"]}),
+                runner=lambda _c: M.ExecResult(0, json.dumps({"tokens": [], "harnesses": {"codex": {"state": "ok"}}}), ""),
+                projects_file=reg,
+            )
+            t1, t2 = "2026-12-13T10:00:00Z", "2026-12-13T11:00:00Z"
+
+            # Newer findings review overrides older clean comment on same HEAD.
+            pr_findings_newer = _pr(
+                "Acme/Example",
+                reviews=(
+                    M.ReviewRecord(
+                        "ar",
+                        "CHANGES_REQUESTED",
+                        HEAD,
+                        is_bot=True,
+                        body=f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"findings"}} -->',
+                        submitted_at=t2,
+                    ),
+                ),
+                comments=(
+                    M.CommentRecord(
+                        "1",
+                        "ar",
+                        f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"clean"}} -->',
+                        created_at=t1,
+                    ),
+                ),
+            )
+            self.assertEqual(ar.evaluate(pr_findings_newer, _eval_ctx("Acme/Example")).status, "FINDINGS")
+
+            # Newer clean review overrides older findings comment on same HEAD.
+            pr_clean_newer_review = _pr(
+                "Acme/Example",
+                reviews=(
+                    M.ReviewRecord(
+                        "ar",
+                        "COMMENTED",
+                        HEAD,
+                        is_bot=True,
+                        body=f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"clean"}} -->',
+                        submitted_at=t2,
+                    ),
+                ),
+                comments=(
+                    M.CommentRecord(
+                        "2",
+                        "ar",
+                        f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"findings"}} -->',
+                        created_at=t1,
+                    ),
+                ),
+            )
+            v_clean = ar.evaluate(pr_clean_newer_review, _eval_ctx("Acme/Example"))
+            self.assertEqual(v_clean.status, "CLEAN")
+            self.assertIn(HEAD, v_clean.finding_commits)
+
+            # Newer clean comment overrides older findings review on same HEAD.
+            pr_clean_newer_comment = _pr(
+                "Acme/Example",
+                reviews=(
+                    M.ReviewRecord(
+                        "ar",
+                        "CHANGES_REQUESTED",
+                        HEAD,
+                        is_bot=True,
+                        body=f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"findings"}} -->',
+                        submitted_at=t1,
+                    ),
+                ),
+                comments=(
+                    M.CommentRecord(
+                        "3",
+                        "ar",
+                        f'<!-- auto-review: {{"sha":"{HEAD}","verdict":"clean"}} -->',
+                        created_at=t2,
+                    ),
+                ),
+            )
+            self.assertEqual(ar.evaluate(pr_clean_newer_comment, _eval_ctx("Acme/Example")).status, "CLEAN")
 
     def test_check_run_reviewer_and_cli_env_build_adapters(self) -> None:
         cr_empty = CheckRunReviewer(M.ReviewerConfig("check-run", {}))

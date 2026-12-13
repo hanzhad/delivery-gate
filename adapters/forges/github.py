@@ -63,7 +63,7 @@ class GitHubForge:
     try: files, fst = tuple(_cf(f) for f in gl(f"{b}/files")), "ok"
     except Exception: files, fst = (), "error"
     cmts = tuple(M.CommitInfo(c["sha"], _s(c.get("commit"), "message"), tuple(p["sha"] for p in c.get("parents") or () if "sha" in p)) for c in gl(f"{b}/commits"))
-    revs = tuple(M.ReviewRecord(_s(u := rv.get("user") or {}, "login"), _s(rv, "state").upper(), _s(rv, "commit_id"), u.get("type") == "Bot" or _s(u, "login").endswith("[bot]"), _s(rv, "body")) for rv in gl(f"{b}/reviews"))
+    revs = tuple(M.ReviewRecord(_s(u := rv.get("user") or {}, "login"), _s(rv, "state").upper(), _s(rv, "commit_id"), u.get("type") == "Bot" or _s(u, "login").endswith("[bot]"), _s(rv, "body"), _s(rv, "submitted_at") or _s(rv, "submittedAt")) for rv in gl(f"{b}/reviews"))
     coms = tuple(M.CommentRecord(_s(c, "id"), _s(c.get("user"), "login"), _s(c, "body"), _s(c, "created_at")) for c in gl(f"issues/{pr_number}/comments"))
     return _snap(repo, pr, files_status=fst, changed_files=files, commits=cmts, checks=self._checks(gl, sha), reviews=revs, comments=coms)
   def _checks(self, gl, sha):
