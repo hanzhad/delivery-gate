@@ -5,6 +5,7 @@ import graphlib
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -753,7 +754,10 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
             fg.snapshots[41] = _make_pr(41, head_ref="feat/t1", base_ref="feat/wave1")
             fg.snapshots[42] = _make_pr(42, head_ref="feat/t2", base_ref="feat/wave1")
 
-            lock_events: list[tuple[str, str]] = []
+            lock_mu = threading.Lock()
+            active: dict[str, tuple[int, int]] = {}
+            seen_keys: set[str] = set()
+            reentrant_branches: set[str] = set()
             orig_lock = state.merge_lock
 
             def tracked_lock(repo: str, branch: str = "default"):
@@ -761,11 +765,25 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
                 class _Wrap:
                     def __enter__(self_inner):
                         r = cm.__enter__()
-                        lock_events.append(("enter", threading.current_thread().name))
-                        time.sleep(0.03)
+                        tid = threading.get_ident()
+                        with lock_mu:
+                            seen_keys.add(branch)
+                            if branch in active:
+                                owner, depth = active[branch]
+                                self.assertEqual(owner, tid, f"concurrent lock overlap on {branch}")
+                                active[branch] = (owner, depth + 1)
+                                reentrant_branches.add(branch)
+                            else:
+                                active[branch] = (tid, 1)
+                        time.sleep(0.02)
                         return r
                     def __exit__(self_inner, *exc):
-                        lock_events.append(("exit", threading.current_thread().name))
+                        with lock_mu:
+                            owner, depth = active[branch]
+                            if depth == 1:
+                                active.pop(branch)
+                            else:
+                                active[branch] = (owner, depth - 1)
                         return cm.__exit__(*exc)
                 return _Wrap()
 
@@ -799,7 +817,9 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
             self.assertIn(["sh", "-lc", "pytest -q"], cmds)
             self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t1"], cmds)
             self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t2"], cmds)
-            self.assertEqual([ev for ev, _ in lock_events], ["enter", "exit"] * 6)
+            self.assertEqual(seen_keys, {"__fetch__", "feat/wave1"})
+            self.assertIn("feat/wave1", reentrant_branches)
+            self.assertEqual(active, {})
 
     def test_gate_fixer_and_watch_verdict_parking_or_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1077,6 +1097,192 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
             self.assertEqual(res_bad.status, "FIX_CONTRACT")
             self.assertTrue(res_bad.parked)
 
+
+    def test_merge_lock_reentrant_thread_and_process_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state = StateStore(state_dir)
+            events: list[str] = []
+            nested_ready = threading.Event()
+
+            def t1() -> None:
+                with state.merge_lock("acme/example", "feat/w1"):
+                    with state.merge_lock("acme/example", "feat/w1"):
+                        nested_ready.set()
+                        time.sleep(0.05)
+                    time.sleep(0.05)
+                    events.append("t1_outer_exit")
+
+            def t2() -> None:
+                nested_ready.wait(timeout=2.0)
+                with state.merge_lock("acme/example", "feat/w1"):
+                    events.append("t2_entered")
+
+            th1, th2 = threading.Thread(target=t1), threading.Thread(target=t2)
+            th1.start(); th2.start(); th1.join(timeout=5); th2.join(timeout=5)
+            self.assertEqual(events, ["t1_outer_exit", "t2_entered"])
+
+            marker = Path(tmp) / "proc_lock.txt"
+            child_code = (
+                "from pathlib import Path\nimport sys\n"
+                "from core.state_store import StateStore\n"
+                "st = StateStore(Path(sys.argv[1]))\n"
+                "with st.merge_lock('acme/example', 'feat/proc'):\n"
+                "    Path(sys.argv[2]).write_text('acquired', encoding='utf-8')\n"
+            )
+            with state.merge_lock("acme/example", "feat/proc"):
+                with state.merge_lock("acme/example", "feat/proc"):
+                    proc = subprocess.Popen([sys.executable, "-c", child_code, str(state_dir), str(marker)])
+                    time.sleep(0.1)
+                    self.assertFalse(marker.exists())
+                    self.assertIsNone(proc.poll())
+                time.sleep(0.08)
+                self.assertFalse(marker.exists())
+                self.assertIsNone(proc.poll())
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "acquired")
+
+    def test_real_local_worktree_concurrent_staging_rebase_and_clean_merge(self) -> None:
+        def run_case(mode: str) -> tuple[de.DeliveryReport, Path, list[str]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                remote, repo, mclone = base / "remote.git", base / "repo", base / "mclone"
+                subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+                subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+                for args in (["config", "user.email", "dev@example.com"], ["config", "user.name", "Dev"], ["checkout", "-b", "main"]):
+                    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+                (repo / ".handbook").mkdir()
+                (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+                (repo / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+                (repo / "tests").mkdir()
+                (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+                (repo / "tests" / "test_mod.py").write_text("import unittest\nfrom mod import VALUE\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 2)\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "mod.py", "tests"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "push", "origin", "HEAD:refs/heads/staging/wave-1"], check=True, capture_output=True)
+                base_oid = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+                subprocess.run(["git", "clone", str(remote), str(mclone)], check=True, capture_output=True)
+                for args in (["config", "user.email", "dev@example.com"], ["config", "user.name", "Dev"]):
+                    subprocess.run(["git", "-C", str(mclone), *args], check=True, capture_output=True)
+
+                state = StateStore(base / "state")
+                state.save_staging(StagingRecord(1, "acme/example", "staging/wave-1", "main", base_oid, base_oid))
+                cfg = _make_config(repo)
+                ws = LocalWorktreeWorkspace(state_dir=base / "state", config=cfg)
+                fg_mu = threading.Lock()
+                t1_merged = threading.Event()
+                pr_branches = {71: "feat/t1", 72: "feat/t2"}
+                pr_nums = {"feat/t1": 71, "feat/t2": 72}
+                fg = FakeForge()
+
+                def live_head(br: str) -> str:
+                    return subprocess.check_output(["git", "-C", str(remote), "rev-parse", f"refs/heads/{br}"], text=True).strip()
+
+                def live_fetch(r: str, pr_n: int) -> PRSnapshot:
+                    br = pr_branches[pr_n]
+                    return _make_pr(pr_n, head_ref=br, base_ref="staging/wave-1", head_sha=live_head(br), base_sha=base_oid)
+
+                def live_squash(r: str, pr_n: int, expected_sha: str) -> MergeOutcome:
+                    br = pr_branches[pr_n]
+                    with fg_mu:
+                        cur = live_head(br)
+                        if cur != expected_sha:
+                            return MergeOutcome(False, "", drifted=True, error="head drifted")
+                        subprocess.run(["git", "-C", str(mclone), "fetch", "origin"], check=True, capture_output=True)
+                        subprocess.run(["git", "-C", str(mclone), "checkout", "-B", "staging/wave-1", "origin/staging/wave-1"], check=True, capture_output=True)
+                        subprocess.run(["git", "-C", str(mclone), "merge", "--squash", f"origin/{br}"], check=True, capture_output=True)
+                        subprocess.run(["git", "-C", str(mclone), "commit", "-m", f"squash #{pr_n}"], check=True, capture_output=True)
+                        subprocess.run(["git", "-C", str(mclone), "push", "origin", "staging/wave-1"], check=True, capture_output=True)
+                        oid = subprocess.check_output(["git", "-C", str(mclone), "rev-parse", "HEAD"], text=True).strip()
+                        if pr_n == 71:
+                            t1_merged.set()
+                        return MergeOutcome(True, oid)
+
+                fg.fetch_pr_snapshot = live_fetch  # type: ignore[method-assign]
+                fg.squash_merge = live_squash  # type: ignore[method-assign]
+
+                orig_exec = ws.exec
+                exec_errors: list[str] = []
+
+                def checked_exec(project_root: Path, workspace_id: str, command: Sequence[str], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult:
+                    res = orig_exec(project_root, workspace_id, command, cwd=cwd, timeout=timeout)
+                    if res.exit_code != 0 and ("cannot lock ref" in res.stderr or "cannot lock ref" in res.stdout):
+                        exec_errors.append(res.stderr or res.stdout)
+                    return res
+
+                ws.exec = checked_exec  # type: ignore[method-assign]
+
+                def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                    if role != "Implementer":
+                        return "ok"
+                    wid, tid = ctx["workspace_id"], ctx["task_id"]
+                    wt = next(l.worktree_path for l in ws.status(repo, wid) if l.workspace_id == wid)
+                    assert wt is not None
+                    if mode == "break_caught":
+                        if tid == "T1":
+                            (wt / "mod.py").write_text("VALUE = 3\n", encoding="utf-8")
+                            (wt / "tests" / "test_mod.py").write_text("import unittest\nfrom mod import VALUE\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 3)\n", encoding="utf-8")
+                            subprocess.run(["git", "-C", str(wt), "add", "mod.py", "tests/test_mod.py"], check=True, capture_output=True)
+                        else:
+                            (wt / "tests" / "test_t2.py").write_text("import unittest\nfrom mod import VALUE\nclass T2(unittest.TestCase):\n    def test_two(self): self.assertEqual(VALUE, 2)\n", encoding="utf-8")
+                            subprocess.run(["git", "-C", str(wt), "add", "tests/test_t2.py"], check=True, capture_output=True)
+                    else:
+                        fname, modname = ("feat_a.py", "a") if tid == "T1" else ("feat_b.py", "b")
+                        val = 10 if tid == "T1" else 20
+                        (wt / fname).write_text(f"VAL = {val}\n", encoding="utf-8")
+                        (wt / "tests" / f"test_{modname}.py").write_text(f"import unittest\nfrom {fname[:-3]} import VAL\nclass T{modname}(unittest.TestCase):\n    def test_x(self): self.assertEqual(VAL, {val})\n", encoding="utf-8")
+                        subprocess.run(["git", "-C", str(wt), "add", fname, f"tests/test_{modname}.py"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(wt), "commit", "-m", f"feat: {tid}"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(wt), "push", "-u", "origin", ctx["branch"]], check=True, capture_output=True)
+                    return "ok"
+
+                barrier = threading.Barrier(2)
+                watched: set[int] = set()
+                orig_watch = de._ge.watch_pr
+
+                def synced_watch(r: str, pr_n: int, *args: Any, **kwargs: Any) -> Any:
+                    with fg_mu:
+                        first_watch = pr_n not in watched
+                        watched.add(pr_n)
+                    if first_watch:
+                        barrier.wait(timeout=5.0)
+                        if pr_n == 72:
+                            t1_merged.wait(timeout=5.0)
+                    return orig_watch(r, pr_n, *args, **kwargs)
+
+                tcmd = "python3 -B -m unittest discover -s tests"
+                with mock.patch.object(de._ge, "watch_pr", side_effect=synced_watch):
+                    eng = de.DeliveryEngine(
+                        cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(runner_h),
+                        pr_opener=lambda t, b, base_b: pr_nums[b], watch_poll_interval=0, max_fix_rounds=1,
+                    )
+                    report = eng.deliver_plan(
+                        (_make_task("T1", "feat/t1", test_command=tcmd), _make_task("T2", "feat/t2", test_command=tcmd)),
+                        base_branch="staging/wave-1", staging_merge=True, max_parallel=2,
+                    )
+                self.assertEqual(exec_errors, [])
+                subprocess.run(["git", "-C", str(mclone), "fetch", "origin"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(mclone), "checkout", "-B", "verify", "origin/staging/wave-1"], check=True, capture_output=True)
+                if mode == "break_caught":
+                    self.assertFalse((mclone / "tests" / "test_t2.py").exists())
+                else:
+                    self.assertTrue((mclone / "feat_a.py").is_file())
+                    self.assertTrue((mclone / "feat_b.py").is_file())
+                    subprocess.run(["python3", "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=mclone, check=True, capture_output=True)
+                return report, base, exec_errors
+
+        rep_break, _, _ = run_case("break_caught")
+        by_break = {r.task_id: r for r in rep_break.results}
+        self.assertFalse(rep_break.ok)
+        self.assertEqual(by_break["T1"].status, "MERGED")
+        self.assertTrue(by_break["T1"].released)
+        self.assertEqual(by_break["T2"].status, "FIX_CI")
+        self.assertTrue(by_break["T2"].parked)
+
+        rep_clean, _, _ = run_case("clean_both")
+        self.assertTrue(rep_clean.ok)
+        self.assertTrue(all(r.status == "MERGED" and r.released for r in rep_clean.results))
 
 def parse_files(diff_text: str) -> tuple[ChangedFile, ...]:
     from core.diff_policy import parse_unified_diff
