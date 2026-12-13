@@ -1,0 +1,1087 @@
+"""Black-box acceptance and regression tests for Slice S7 delivery engine."""
+from __future__ import annotations
+
+import graphlib
+import hashlib
+import json
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from unittest import mock
+
+from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
+from core import delivery_engine as de
+from core.models import (
+    ChangedFile,
+    CheckResult,
+    CodeownersSnapshot,
+    CommitInfo,
+    ExecResult,
+    ForgeConfig,
+    GateOverride,
+    GatePolicy,
+    PathRule,
+    GateReceipt,
+    MergeOutcome,
+    PRSnapshot,
+    ProjectConfig,
+    ReviewerConfig,
+    ReviewerVerdict,
+    SizePolicy,
+    StagingRecord,
+    TaskNode,
+    WorkspaceConfig,
+    WorkspaceLease,
+)
+from core.state_store import StateStore
+
+SHA_BASE = "0" * 40
+SHA_TW = "1" * 40
+SHA_HEAD = "2" * 40
+SHA_MERGE = "3" * 40
+SECRET_64 = "deadbeef" * 8
+EXEC_BODY = "Summary\n<!-- EXECUTORS:START -->\n- test-agent\n<!-- EXECUTORS:END -->\n"
+
+GOOD_TEST_PATCH = (
+    "diff --git a/tests/test_feature.py b/tests/test_feature.py\n"
+    "--- /dev/null\n"
+    "+++ b/tests/test_feature.py\n"
+    "@@ -0,0 +1,4 @@\n"
+    "+def test_ok():\n"
+    "+    assert 1 + 1 == 2\n"
+)
+
+COMMENT_ONLY_PATCH = (
+    "diff --git a/tests/test_feature.py b/tests/test_feature.py\n"
+    "--- /dev/null\n"
+    "+++ b/tests/test_feature.py\n"
+    "@@ -0,0 +1,3 @@\n"
+    "+def test_commented():\n"
+    "+    # assert False\n"
+    "+    pass\n"
+)
+
+PROD_EDIT_PATCH = (
+    "diff --git a/core/app.py b/core/app.py\n"
+    "--- a/core/app.py\n"
+    "+++ b/core/app.py\n"
+    "@@ -1,1 +1,2 @@\n"
+    " x = 1\n"
+    "+y = 2\n"
+)
+
+DROP_ASSERT_PATCH = (
+    "diff --git a/tests/test_feature.py b/tests/test_feature.py\n"
+    "--- a/tests/test_feature.py\n"
+    "+++ b/tests/test_feature.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " def test_ok():\n"
+    "-    assert 1 + 1 == 2\n"
+    "+    pass\n"
+)
+
+OVERSIZED_DIFF = (
+    "diff --git a/core/big.py b/core/big.py\n"
+    "--- /dev/null\n"
+    "+++ b/core/big.py\n"
+    "@@ -0,0 +1,8 @@\n"
+    + "".join(f"+line_{i} = {i}\n" for i in range(8))
+)
+
+
+def _make_config(
+    root: Path,
+    *,
+    test_agent_required: bool = False,
+    pr_gate_required: bool = True,
+    size: SizePolicy | None = None,
+    reviewers: tuple[ReviewerConfig, ...] = (),
+    path_rules: tuple[PathRule, ...] = (),
+    overrides: tuple[GateOverride, ...] = (),
+) -> ProjectConfig:
+    return ProjectConfig(
+        version=1,
+        kind="repo",
+        project_root=root,
+        workspace=WorkspaceConfig(kind="local-worktree"),
+        forge=ForgeConfig(kind="github", repo="acme/example", default_branch="main"),
+        gates=GatePolicy(
+            pr_gate_required=pr_gate_required,
+            ci_required=True,
+            linter_required=True,
+            lint_check="Lint",
+            task_required=False,
+            test_agent_required=test_agent_required,
+            reviewers=reviewers,
+            size=size or SizePolicy(max_prod_lines=50, max_prod_bytes=4096),
+        ),
+        path_rules=path_rules,
+        overrides=overrides,
+    )
+
+
+def _make_task(
+    task_id: str = "S7",
+    branch: str = "feat/s7-task",
+    depends_on: tuple[str, ...] = (),
+    test_command: str = "",
+    skip_test_writer: bool = False,
+) -> TaskNode:
+    return TaskNode(
+        task_id=task_id,
+        title=f"Deliver {task_id}",
+        branch=branch,
+        depends_on=depends_on,
+        problem=f"Solve {task_id}",
+        boundaries=("core/only",),
+        acceptance_criteria=("passes tests",),
+        test_command=test_command,
+        skip_test_writer=skip_test_writer,
+    )
+
+
+def _make_pr(
+    number: int = 12,
+    *,
+    head_ref: str = "feat/s7-task",
+    base_ref: str = "main",
+    head_sha: str = SHA_HEAD,
+    base_sha: str = SHA_BASE,
+    commits: tuple[CommitInfo, ...] = (),
+    changed_files: tuple[ChangedFile, ...] = (),
+    checks: tuple[CheckResult, ...] | None = None,
+) -> PRSnapshot:
+    default_checks = (
+        CheckResult(name="Unit Tests", status="completed", conclusion="success"),
+        CheckResult(name="Lint", status="completed", conclusion="success"),
+    )
+    return PRSnapshot(
+        repo="acme/example",
+        number=number,
+        state="OPEN",
+        is_draft=False,
+        mergeable="MERGEABLE",
+        head_ref=head_ref,
+        head_sha=head_sha,
+        base_ref=base_ref,
+        base_sha=base_sha,
+        title="PR title",
+        body=EXEC_BODY,
+        author="dev-author",
+        files_status="ok",
+        changed_files=changed_files or (ChangedFile("core/mod.py", 3, 0, 30, "added"),),
+        commits=commits or (CommitInfo(head_sha, "feat: change", (base_sha,)),),
+        checks=default_checks if checks is None else checks,
+    )
+
+
+class FakeWorkspace:
+    def __init__(self, *, diff_text: str = "") -> None:
+        self.diff_text = diff_text
+        self.acquired: list[str] = []
+        self.resumed: list[str] = []
+        self.parked: list[tuple[str, str | None]] = []
+        self.released: list[tuple[str, bool]] = []
+        self.exec_calls: list[tuple[str, list[str]]] = []
+        self.exec_handler: Any = None
+        self.counter = 0
+
+    def resolve_project_root(self, raw_path: str) -> Path:
+        return Path(raw_path)
+
+    def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WorkspaceLease:
+        self.counter += 1
+        wid = f"slot-{self.counter}"
+        self.acquired.append(wid)
+        return WorkspaceLease(wid, project_root, holder, state="active")
+
+    def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WorkspaceLease:
+        self.resumed.append(workspace_id)
+        return WorkspaceLease(workspace_id, project_root, holder, state="active")
+
+    def status(self, project_root: Path, workspace_id: str | None = None) -> Sequence[WorkspaceLease]:
+        return ()
+
+    def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
+        return True
+
+    def exec(self, project_root: Path, workspace_id: str, command: Sequence[str], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult:
+        cmd = list(command)
+        self.exec_calls.append((workspace_id, cmd))
+        if self.exec_handler is not None:
+            res = self.exec_handler(workspace_id, cmd)
+            if res is not None:
+                return res
+        return ExecResult(0, "", "")
+
+    def fs_read(self, project_root: Path, workspace_id: str, path: str, *, offset_line: int = 1, limit_lines: int = 400) -> dict[str, Any]:
+        return {"ok": True, "path": path, "content": "", "sha256": "0" * 64, "total_lines": 0}
+
+    def fs_grep(self, project_root: Path, workspace_id: str, pattern: str, *, path: str | None = None) -> dict[str, Any]:
+        return {"ok": True, "matches": [], "truncated": False}
+
+    def fs_glob(self, project_root: Path, workspace_id: str, pattern: str) -> dict[str, Any]:
+        return {"ok": True, "paths": [], "truncated": False}
+
+    def fs_diff(self, project_root: Path, workspace_id: str, *, base_ref: str | None = None) -> dict[str, Any]:
+        return {"ok": True, "diff": self.diff_text, "truncated": False}
+
+    def fs_write(self, project_root: Path, workspace_id: str, path: str, content: str, *, expected_sha256: str | None = None) -> dict[str, Any]:
+        return {"ok": True, "path": path, "sha256": "0" * 64, "bytes": len(content)}
+
+    def fs_edit(self, project_root: Path, workspace_id: str, path: str, edits: Sequence[Mapping[str, str]], *, expected_sha256: str | None = None) -> dict[str, Any]:
+        return {"ok": True, "path": path, "sha256": "0" * 64, "replacements": 1}
+
+    def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease:
+        self.parked.append((workspace_id, reason))
+        return WorkspaceLease(workspace_id, project_root, holder, state="parked")
+
+    def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None:
+        self.released.append((workspace_id, discard))
+
+    def guard_rules(self) -> Sequence[Any]:
+        return ()
+
+
+class FakeForge:
+    def __init__(
+        self,
+        snapshots: dict[int, PRSnapshot] | None = None,
+        *,
+        open_by_head: dict[str, list[PRSnapshot]] | None = None,
+        compares: dict[tuple[str, str], Sequence[ChangedFile]] | None = None,
+        merge_outcomes: list[MergeOutcome] | None = None,
+    ) -> None:
+        self.snapshots = snapshots or {}
+        self.seq: dict[int, list[PRSnapshot]] = {}
+        self.open_by_head = open_by_head or {}
+        self.compares = compares or {}
+        self.merge_outcomes = list(merge_outcomes or [])
+        self.merge_calls: list[tuple[str, int, str]] = []
+        self.comments: list[tuple[str, int, str]] = []
+
+    def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot:
+        if pr_number in self.seq and self.seq[pr_number]:
+            q = self.seq[pr_number]
+            return q.pop(0) if len(q) > 1 else q[0]
+        return self.snapshots[pr_number]
+
+    def find_open_prs_by_head(self, repo: str, head_ref: str) -> Sequence[PRSnapshot]:
+        return self.open_by_head.get(head_ref, ())
+
+    def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]:
+        return self.compares.get((base_oid, head_oid), ())
+
+    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
+        return CodeownersSnapshot("ok", ())
+
+    def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
+        return SHA_BASE
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> None:
+        self.comments.append((repo, pr_number, body))
+
+    def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MergeOutcome:
+        self.merge_calls.append((repo, pr_number, expected_head_sha))
+        if self.merge_outcomes:
+            return self.merge_outcomes.pop(0) if len(self.merge_outcomes) > 1 else self.merge_outcomes[0]
+        return MergeOutcome(True, SHA_MERGE)
+
+    def guard_rules(self) -> Sequence[Any]:
+        return ()
+
+
+class FakeRunner:
+    def __init__(self, handler: Any = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.handler = handler
+
+    def run_agent(
+        self,
+        role: str,
+        prompt: str,
+        *,
+        read_only: bool = False,
+        context: Mapping[str, Any] | None = None,
+    ) -> str:
+        rec = {"role": role, "prompt": prompt, "read_only": read_only, "context": dict(context or {})}
+        self.calls.append(rec)
+        if self.handler is not None:
+            return str(self.handler(role, prompt, read_only, rec["context"]))
+        return "done"
+
+
+class FakeReviewer:
+    def __init__(self, verdicts: list[ReviewerVerdict] | None = None) -> None:
+        self.verdicts = list(verdicts or [ReviewerVerdict("CLEAN", "clean")])
+
+    def evaluate(self, pr: PRSnapshot, context: Any) -> ReviewerVerdict:
+        return self.verdicts.pop(0) if len(self.verdicts) > 1 else self.verdicts[0]
+
+    def format_rollup_bypass_marker(self, head_sha: str, slice_count: int) -> str | None:
+        return None
+
+
+class PlanWavesAndParallelismTests(unittest.TestCase):
+    def test_plan_waves_topological_order_and_validation(self) -> None:
+        self.assertEqual(de.plan_waves(()), [])
+        tasks = (
+            _make_task("A", "feat/a"),
+            _make_task("B", "feat/b", depends_on=("A",)),
+            _make_task("C", "feat/c", depends_on=("A",)),
+            _make_task("D", "feat/d", depends_on=("B", "C")),
+        )
+        waves = de.plan_waves(tasks)
+        self.assertEqual([[t.task_id for t in w] for w in waves], [["A"], ["B", "C"], ["D"]])
+
+        bad_cases = (
+            ("empty_id", (_make_task("  ", "feat/a"),), de.DeliveryError),
+            ("duplicate_id", (_make_task("A", "feat/a"), _make_task("A", "feat/a2")), de.DeliveryError),
+            ("unknown_dep", (_make_task("A", "feat/a", depends_on=("Z",)),), de.DeliveryError),
+            ("cycle", (_make_task("A", "feat/a", depends_on=("B",)), _make_task("B", "feat/b", depends_on=("A",))), (de.DeliveryError, graphlib.CycleError)),
+        )
+        for name, bad_tasks, exc in bad_cases:
+            with self.subTest(case=name):
+                with self.assertRaises(exc):
+                    de.plan_waves(bad_tasks)
+
+    def test_validate_parallelism_enforces_default_branch_and_registered_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+
+            self.assertEqual(de.validate_parallelism(cfg, state), ("main", 1))
+            self.assertEqual(de.validate_parallelism(cfg, state, base_branch="feat/other", staging_merge=False, max_parallel=1), ("feat/other", 1))
+
+            for bad_kw in (
+                {"max_parallel": 0},
+                {"base_branch": "   "},
+                {"base_branch": "main", "max_parallel": 2},
+                {"base_branch": "master", "max_parallel": 2},
+                {"base_branch": "release/v1", "max_parallel": 2},
+                {"base_branch": "main", "staging_merge": True},
+                {"base_branch": "release/v1", "staging_merge": True},
+                {"base_branch": "feat/wave1", "staging_merge": False, "max_parallel": 2},
+                {"base_branch": "feat/unreg", "staging_merge": True, "max_parallel": 2},
+            ):
+                with self.subTest(bad_kw=bad_kw):
+                    with self.assertRaises(de.DeliveryError):
+                        de.validate_parallelism(cfg, state, **bad_kw)
+
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "develop", SHA_BASE, SHA_BASE))
+            with self.assertRaises(de.DeliveryError):
+                de.validate_parallelism(cfg, state, base_branch="feat/wave1", staging_merge=True, max_parallel=3)
+
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "main", SHA_BASE, SHA_BASE))
+            self.assertEqual(
+                de.validate_parallelism(cfg, state, base_branch="feat/wave1", staging_merge=True, max_parallel=3),
+                ("feat/wave1", 3),
+            )
+
+    def test_deliver_plan_blocks_downstream_on_upstream_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "main", SHA_BASE, SHA_BASE))
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+
+            def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
+                if cmd[:2] == ["git", "checkout"] and "feat/fail" in cmd:
+                    return ExecResult(1, "", "checkout failed")
+                return ExecResult(0, "", "")
+
+            ws.exec_handler = exec_h
+            fg.snapshots[12] = _make_pr(12, head_ref="feat/ok", base_ref="feat/wave1")
+            pr_map = {"feat/ok": 12}
+
+            def open_pr(task: TaskNode, br: str, base: str) -> int:
+                return pr_map[br]
+
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, pr_opener=open_pr, watch_poll_interval=0)
+            tasks = (
+                _make_task("T1", "feat/ok"),
+                _make_task("T2", "feat/fail"),
+                _make_task("T3", "feat/after-fail", depends_on=("T2",)),
+            )
+            report = eng.deliver_plan(tasks, base_branch="feat/wave1", staging_merge=True, max_parallel=2)
+            self.assertFalse(report.ok)
+            by_id = {r.task_id: r for r in report.results}
+            self.assertEqual(by_id["T1"].status, "MERGED")
+            self.assertTrue(by_id["T1"].released)
+            self.assertEqual(by_id["T2"].status, "BLOCKED_INFRA")
+            self.assertEqual(by_id["T3"].status, "BLOCKED_DEPENDENCY")
+            self.assertEqual(len(ws.acquired), 2)
+
+
+class SyncAndContextSeparationTests(unittest.TestCase):
+    def test_fail_closed_sync_aborts_without_dispatching_workers(self) -> None:
+        for fail_cmd in ("fetch", "checkout"):
+            with self.subTest(fail_cmd=fail_cmd):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root)
+                    ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+                    ws.exec_handler = lambda wid, cmd: ExecResult(1, "", "network error") if cmd[:2] == ["git", fail_cmd] else ExecResult(0, "", "")
+                    eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn)
+                    res = eng.deliver_task(_make_task())
+                    self.assertEqual(res.status, "BLOCKED_INFRA")
+                    self.assertFalse(res.released)
+                    self.assertEqual(ws.released, [("slot-1", True)])
+                    self.assertEqual(rn.calls, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+            ws.exec_handler = lambda wid, cmd: ExecResult(1, "", "fetch failed") if cmd[:2] == ["git", "fetch"] else ExecResult(0, "", "")
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn)
+            res = eng.deliver_task(_make_task(), workspace_id="slot-9")
+            self.assertEqual(res.status, "BLOCKED_INFRA")
+            self.assertTrue(res.parked)
+            self.assertEqual(ws.resumed, ["slot-9"])
+            self.assertEqual(rn.calls, [])
+
+    def test_context_separation_and_zero_lease_token_exposure_scar10(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root, test_agent_required=True)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn)
+
+            with self.assertRaises(de.DeliveryError):
+                eng.deliver_task(_make_task(), test_writer_session="same", implementer_session="same")
+
+            has_tw = False
+
+            def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
+                if cmd[:2] == ["git", "log"]:
+                    if has_tw:
+                        return ExecResult(0, f"{SHA_TW}\x1f[test-writer] add test\x1f{SHA_BASE}\n", "")
+                    return ExecResult(0, "", "")
+                if cmd[:2] == ["git", "diff"] and SHA_TW in cmd[3]:
+                    return ExecResult(0, GOOD_TEST_PATCH, "")
+                return ExecResult(0, "", "")
+
+            ws.exec_handler = exec_h
+            fg.snapshots[15] = _make_pr(
+                15,
+                head_ref="feat/s7-scar10",
+                commits=(
+                    CommitInfo(SHA_TW, "[test-writer] add test", (SHA_BASE,)),
+                    CommitInfo(SHA_HEAD, "impl", (SHA_TW,)),
+                ),
+            )
+            fg.compares[(SHA_BASE, SHA_TW)] = parse_files(GOOD_TEST_PATCH)
+            task = TaskNode(
+                task_id="S7-10",
+                title="Redact secrets",
+                branch="feat/s7-scar10",
+                problem=f"Do not leak lease_token={SECRET_64} or {SECRET_64}",
+                boundaries=(f"token: {SECRET_64}",),
+                acceptance_criteria=("clean prompts",),
+            )
+            seen_sessions: list[tuple[str, str]] = []
+            def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                nonlocal has_tw
+                seen_sessions.append((role, str(ctx.get("session_id"))))
+                self.assertNotIn("lease_token", ctx)
+                self.assertNotIn(SECRET_64, prompt)
+                self.assertNotIn(SECRET_64, json.dumps(ctx))
+                if role == "Test Writer":
+                    has_tw = True
+                return "ok"
+
+            rn2 = FakeRunner(handler=runner_h)
+            eng2 = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn2, pr_opener=lambda t, b, base: 15, watch_poll_interval=0)
+            res2 = eng2.deliver_task(task, test_writer_session="sess-tw", implementer_session="sess-impl")
+            self.assertEqual(res2.status, "MERGED")
+            self.assertEqual(seen_sessions, [("Test Writer", "sess-tw"), ("Implementer", "sess-impl")])
+
+            ws_fail = FakeWorkspace()
+            ws_fail.exec_handler = lambda wid, cmd: ExecResult(1, "", f"fatal: lease_token={SECRET_64}") if cmd[:2] == ["git", "fetch"] else ExecResult(0, "", "")
+            res_fail = de.DeliveryEngine(cfg, workspace=ws_fail, forge=fg, state=state, runner=FakeRunner()).deliver_task(task)
+            self.assertEqual(res_fail.status, "BLOCKED_INFRA")
+            self.assertNotIn(SECRET_64, res_fail.reason)
+
+            sanitized = de.sanitize_prompt_text(f'lease_token="{SECRET_64}" and raw {SECRET_64}')
+            self.assertNotIn(SECRET_64, sanitized)
+            self.assertIn("[REDACTED]", sanitized)
+
+    def test_resume_validates_test_writer_and_rejects_tampering_scar11(self) -> None:
+        tamper_cases = (
+            ("missing_tw", (CommitInfo(SHA_HEAD, "feat: no tw", (SHA_BASE,)),), {}, {}),
+            ("prod_edit_in_tw", (CommitInfo(SHA_TW, "[test-writer] prod", (SHA_BASE,)),), {(SHA_BASE, SHA_TW): parse_files(PROD_EDIT_PATCH)}, {}),
+            ("commented_assert_in_tw", (CommitInfo(SHA_TW, "[test-writer] cmt", (SHA_BASE,)),), {(SHA_BASE, SHA_TW): parse_files(COMMENT_ONLY_PATCH)}, {}),
+            (
+                "deleted_assert_in_t_to_head",
+                (CommitInfo(SHA_TW, "[test-writer] ok", (SHA_BASE,)), CommitInfo(SHA_HEAD, "impl", (SHA_TW,))),
+                {(SHA_BASE, SHA_TW): parse_files(GOOD_TEST_PATCH), (SHA_TW, SHA_HEAD): parse_files(DROP_ASSERT_PATCH)},
+                {},
+            ),
+        )
+        for name, commits, compares, _ in tamper_cases:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, test_agent_required=True)
+                    ws, fg, rn = FakeWorkspace(), FakeForge(compares=compares), FakeRunner()
+                    fg.snapshots[21] = _make_pr(21, commits=commits)
+                    eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+                    if name == "missing_tw":
+                        ws.exec_handler = lambda wid, cmd: ExecResult(0, f"{SHA_HEAD}\x1ffeat: no tw\x1f{SHA_BASE}\n", "") if cmd[:2] == ["git", "log"] else ExecResult(0, "", "")
+                    res = eng.deliver_task(_make_task(), workspace_id="slot-2", pr_number=21)
+                    self.assertEqual(res.status, "FIX_CONTRACT")
+                    self.assertTrue(res.parked)
+                    self.assertEqual(len(ws.parked), 1)
+                    if name != "missing_tw":
+                        self.assertEqual(rn.calls, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root, test_agent_required=True)
+            ws, fg, rn = FakeWorkspace(), FakeForge(
+                compares={(SHA_BASE, SHA_TW): parse_files(GOOD_TEST_PATCH), (SHA_TW, SHA_HEAD): ()}
+            ), FakeRunner()
+            fg.snapshots[22] = _make_pr(22, commits=(CommitInfo(SHA_TW, "[test-writer] ok", (SHA_BASE,)), CommitInfo(SHA_HEAD, "impl", (SHA_TW,))))
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+            res = eng.deliver_task(_make_task(), workspace_id="slot-3", pr_number=22)
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual(rn.calls, [])
+
+    def test_resume_git_query_failures_fail_closed_as_blocked_infra(self) -> None:
+        log_out = (
+            f"{SHA_TW}\x1f[test-writer] add test\x1f{SHA_BASE}\n"
+            f"{SHA_HEAD}\x1ffeat: impl\x1f{SHA_TW}\n"
+        )
+        for fail_mode in ("diff_t_to_head", "git_log", "diff_base_to_tw"):
+            with self.subTest(fail_mode=fail_mode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, test_agent_required=True)
+                    ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+
+                    def exec_h(wid: str, cmd: list[str], mode: str = fail_mode) -> ExecResult | None:
+                        if cmd[:2] == ["git", "log"]:
+                            if mode == "git_log":
+                                return ExecResult(1, "", "git log failed")
+                            return ExecResult(0, log_out, "")
+                        if cmd[:2] == ["git", "diff"] and f"origin/main...{SHA_TW}" in cmd:
+                            if mode == "diff_base_to_tw":
+                                return ExecResult(1, "", "diff base..tw failed")
+                            return ExecResult(0, GOOD_TEST_PATCH, "")
+                        if cmd[:2] == ["git", "diff"] and f"{SHA_TW}..HEAD" in cmd:
+                            if mode == "diff_t_to_head":
+                                return ExecResult(1, "", "diff t..head failed")
+                            return ExecResult(0, "", "")
+                        return ExecResult(0, "", "")
+
+                    ws.exec_handler = exec_h
+                    if fail_mode == "diff_t_to_head":
+                        with self.assertRaises(de.DeliveryError):
+                            de._val_ws_tw(ws, root, "slot-70", "main", cfg.gates.size)
+
+                    eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+                    res = eng.deliver_task(_make_task(), workspace_id="slot-70")
+                    self.assertEqual(res.status, "BLOCKED_INFRA")
+                    self.assertTrue(res.parked)
+                    self.assertFalse(res.released)
+                    self.assertEqual(len(ws.parked), 1)
+                    self.assertEqual(rn.calls, [])
+
+    def test_real_git_local_worktree_validates_test_writer_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            remote, repo = base / "remote.git", base / "repo"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+            for args in (
+                ["config", "user.email", "dev@example.com"],
+                ["config", "user.name", "Dev"],
+                ["checkout", "-b", "main"],
+            ):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            (repo / ".handbook").mkdir()
+            (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            state = StateStore(base / "state")
+            cfg = _make_config(repo, test_agent_required=True)
+            ws = LocalWorktreeWorkspace(state_dir=base / "state", config=cfg)
+            fg = FakeForge()
+
+            def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                wid = ctx["workspace_id"]
+                wt = next(l.worktree_path for l in ws.status(repo, wid) if l.workspace_id == wid)
+                assert wt is not None
+                if role == "Test Writer":
+                    (wt / "tests").mkdir(exist_ok=True)
+                    (wt / "tests" / "test_real.py").write_text("def test_r():\n    assert 2 == 2\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(wt), "add", "tests/test_real.py"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(wt), "commit", "-m", "[test-writer] real test"], check=True, capture_output=True)
+                elif role == "Implementer":
+                    tw_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+                    base_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "origin/main"], text=True).strip()
+                    (wt / "app.py").write_text("X = 1\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(wt), "add", "app.py"], check=True, capture_output=True)
+                    subprocess.run(["git", "-C", str(wt), "commit", "-m", "feat: impl"], check=True, capture_output=True)
+                    head_sha = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+                    b2t = subprocess.check_output(["git", "-C", str(wt), "diff", "-M", f"{base_sha}...{tw_sha}"], text=True)
+                    t2h = subprocess.check_output(["git", "-C", str(wt), "diff", "-M", f"{tw_sha}..{head_sha}"], text=True)
+                    fg.compares[(base_sha, tw_sha)] = parse_files(b2t)
+                    fg.compares[(tw_sha, head_sha)] = parse_files(t2h)
+                    fg.snapshots[31] = _make_pr(
+                        31,
+                        head_ref="feat/real-git",
+                        head_sha=head_sha,
+                        base_sha=base_sha,
+                        commits=(
+                            CommitInfo(tw_sha, "[test-writer] real test", (base_sha,)),
+                            CommitInfo(head_sha, "feat: impl", (tw_sha,)),
+                        ),
+                    )
+                return "ok"
+
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(runner_h), pr_opener=lambda t, b, base_b: 31, watch_poll_interval=0)
+            res = eng.deliver_task(_make_task("R1", "feat/real-git"))
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+
+
+class TriageAndMergeSerializationTests(unittest.TestCase):
+    def test_slice_too_large_triage_outcomes_without_reset_or_pr(self) -> None:
+        cfg_size = SizePolicy(max_prod_lines=3, max_prod_bytes=200)
+        split_resp = json.dumps({
+            "decision": "SPLIT_TASK",
+            "tasks": [
+                {"task_id": "S7-a", "title": "Part A", "branch": "feat/s7-a", "problem": "Scope A"},
+                {"task_id": "S7-b", "title": "Part B", "branch": "feat/s7-b", "problem": "Scope B", "depends_on": ["S7-a"]},
+            ],
+        })
+        rewrite_resp = json.dumps({
+            "decision": "REWRITE_TASK",
+            "task": {"task_id": "S7", "title": "Tightened", "branch": "feat/s7-task", "problem": "Only core helper"},
+        })
+        override_resp = json.dumps({
+            "decision": "REQUEST_OVERRIDE",
+            "justification": "\n".join(f"Line {i} reason" for i in range(1, 8)),
+        })
+
+        for expected, payload in (("SPLIT_TASK", split_resp), ("REWRITE_TASK", rewrite_resp), ("REQUEST_OVERRIDE", override_resp)):
+            with self.subTest(decision=expected):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, size=cfg_size)
+                    ws = FakeWorkspace(diff_text=OVERSIZED_DIFF + f"\n# lease_token={SECRET_64}\n")
+                    pr_opened: list[int] = []
+
+                    def r_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                        if role == "Slice Triage Auditor":
+                            self.assertTrue(read_only)
+                            self.assertNotIn(SECRET_64, prompt)
+                            return payload
+                        return "ok"
+
+                    eng = de.DeliveryEngine(
+                        cfg, workspace=ws, forge=FakeForge(), state=state,
+                        runner=FakeRunner(r_h), pr_opener=lambda t, b, base: pr_opened.append(1) or 99,
+                    )
+                    res = eng.deliver_task(_make_task())
+                    self.assertEqual(res.status, expected)
+                    self.assertEqual(pr_opened, [])
+                    self.assertFalse(any("reset" in cmd and "--hard" in cmd for _, cmd in ws.exec_calls))
+                    self.assertIsNotNone(res.triage)
+                    assert res.triage is not None
+                    self.assertNotIn(SECRET_64, res.triage.diff_snapshot)
+                    if expected == "REQUEST_OVERRIDE":
+                        self.assertTrue(res.parked)
+                        self.assertFalse(res.released)
+                        self.assertEqual(ws.released, [])
+                        self.assertEqual(len(res.triage.justification.splitlines()), 5)
+                    else:
+                        self.assertTrue(res.released)
+                        self.assertEqual(ws.released, [("slot-1", True)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root, size=cfg_size)
+            ws = FakeWorkspace(diff_text=OVERSIZED_DIFF)
+            unchanged = json.dumps({
+                "decision": "REWRITE_TASK",
+                "task": {
+                    "task_id": "S7", "title": "Deliver S7", "branch": "feat/s7-task",
+                    "problem": "Solve S7", "boundaries": ["core/only"], "acceptance_criteria": ["passes tests"],
+                },
+            })
+            rn = FakeRunner(lambda role, p, ro, ctx: unchanged if role == "Slice Triage Auditor" else "ok")
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=FakeForge(), state=state, runner=rn)
+            with self.assertRaises(de.DeliveryError):
+                eng.deliver_task(_make_task())
+
+        for bad_payload in (
+            json.dumps({"decision": "SPLIT_TASK", "tasks": [{"task_id": "A", "title": "A", "problem": "P"}]}),
+            json.dumps({"decision": "SPLIT_TASK", "tasks": [
+                {"task_id": "A", "title": "A", "problem": "P1"},
+                {"task_id": "A", "title": "B", "problem": "P2"},
+            ]}),
+            json.dumps({"decision": "REQUEST_OVERRIDE", "justification": "   \n  "}),
+        ):
+            with self.subTest(bad_payload=bad_payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, size=cfg_size)
+                    ws = FakeWorkspace(diff_text=OVERSIZED_DIFF)
+                    rn = FakeRunner(lambda role, p, ro, ctx, pl=bad_payload: pl if role == "Slice Triage Auditor" else "ok")
+                    with self.assertRaises(de.DeliveryError):
+                        de.DeliveryEngine(cfg, workspace=ws, forge=FakeForge(), state=state, runner=rn).deliver_task(_make_task())
+
+    def test_zero_token_rebase_and_merge_lock_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "main", SHA_BASE, SHA_BASE))
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+            fg.snapshots[41] = _make_pr(41, head_ref="feat/t1", base_ref="feat/wave1")
+            fg.snapshots[42] = _make_pr(42, head_ref="feat/t2", base_ref="feat/wave1")
+
+            lock_events: list[tuple[str, str]] = []
+            orig_lock = state.merge_lock
+
+            def tracked_lock(repo: str, branch: str = "default"):
+                cm = orig_lock(repo, branch)
+                class _Wrap:
+                    def __enter__(self_inner):
+                        r = cm.__enter__()
+                        lock_events.append(("enter", threading.current_thread().name))
+                        time.sleep(0.03)
+                        return r
+                    def __exit__(self_inner, *exc):
+                        lock_events.append(("exit", threading.current_thread().name))
+                        return cm.__exit__(*exc)
+                return _Wrap()
+
+            state.merge_lock = tracked_lock  # type: ignore[method-assign]
+
+            rebased: set[str] = set()
+
+            def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return ExecResult(0, "", "") if wid in rebased else ExecResult(1, "", "")
+                if cmd[:2] == ["git", "rebase"]:
+                    rebased.add(wid)
+                    return ExecResult(0, "", "")
+                return ExecResult(0, "", "")
+
+            ws.exec_handler = exec_h
+            pr_map = {"feat/t1": 41, "feat/t2": 42}
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                pr_opener=lambda t, b, base: pr_map[b], watch_poll_interval=0,
+            )
+            report = eng.deliver_plan(
+                (_make_task("T1", "feat/t1", test_command="pytest -q"), _make_task("T2", "feat/t2", test_command="pytest -q")),
+                base_branch="feat/wave1", staging_merge=True, max_parallel=2,
+            )
+            self.assertTrue(report.ok)
+            self.assertEqual(len(rn.calls), 2)
+            self.assertTrue(all(c["role"] == "Implementer" for c in rn.calls))
+            cmds = [cmd for _, cmd in ws.exec_calls]
+            self.assertIn(["git", "rebase", "origin/feat/wave1"], cmds)
+            self.assertIn(["sh", "-lc", "pytest -q"], cmds)
+            self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t1"], cmds)
+            self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t2"], cmds)
+            self.assertEqual([ev for ev, _ in lock_events], ["enter", "exit"] * 6)
+
+    def test_gate_fixer_and_watch_verdict_parking_or_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root, reviewers=(ReviewerConfig("auto-review"),))
+            ws = FakeWorkspace()
+            fg = FakeForge({51: _make_pr(51)})
+            rv = FakeReviewer([ReviewerVerdict("FINDINGS", "fix bug"), ReviewerVerdict("CLEAN", "ok")])
+            rn = FakeRunner()
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                reviewers=(rv,), pr_opener=lambda t, b, base: 51, watch_poll_interval=0, max_fix_rounds=2,
+            )
+            res = eng.deliver_task(_make_task())
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual([c["role"] for c in rn.calls], ["Implementer", "Gate Fixer"])
+
+        for bad_verdict, expected_status in (
+            (ReviewerVerdict("FINDINGS", "round1"), "CIRCUIT_BREAKER"),
+            (ReviewerVerdict("BLOCKED_INFRA", "daemon down"), "BLOCKED_INFRA"),
+            ("NO_CHECKS", "NEEDS_META"),
+            ("REFUSED_SIZE", "SPLIT_TASK"),
+        ):
+            with self.subTest(expected=expected_status):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, reviewers=(ReviewerConfig("auto-review"),))
+                    ws = FakeWorkspace(diff_text=OVERSIZED_DIFF if bad_verdict == "REFUSED_SIZE" else "")
+                    pr = _make_pr(52, checks=()) if bad_verdict == "NO_CHECKS" else _make_pr(52)
+                    fg = FakeForge({52: pr})
+                    triage_json = json.dumps({
+                        "decision": "SPLIT_TASK",
+                        "tasks": [
+                            {"task_id": "S7-1", "title": "Part 1", "problem": "Scope 1"},
+                            {"task_id": "S7-2", "title": "Part 2", "problem": "Scope 2"},
+                        ],
+                    })
+                    rn = FakeRunner(lambda role, p, ro, ctx, tj=triage_json: tj if role == "Slice Triage Auditor" else "ok")
+                    if expected_status == "CIRCUIT_BREAKER":
+                        rv = FakeReviewer([
+                            ReviewerVerdict("FINDINGS", "bad", finding_commits=frozenset({SHA_BASE, SHA_TW, SHA_HEAD})),
+                        ])
+                    elif bad_verdict == "REFUSED_SIZE":
+                        rv = FakeReviewer([ReviewerVerdict("REFUSED_SIZE", "too big")])
+                    elif bad_verdict == "NO_CHECKS":
+                        rv = FakeReviewer([ReviewerVerdict("CLEAN", "ok")])
+                    else:
+                        rv = FakeReviewer([bad_verdict])
+                    eng = de.DeliveryEngine(
+                        cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                        reviewers=(rv,), pr_opener=lambda t, b, base: 52, watch_poll_interval=0,
+                    )
+                    res = eng.deliver_task(_make_task())
+                    self.assertEqual(res.status, expected_status)
+                    if expected_status == "SPLIT_TASK":
+                        self.assertTrue(res.released)
+                        self.assertFalse(res.parked)
+                    else:
+                        self.assertTrue(res.parked)
+                        self.assertFalse(res.released)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge({55: _make_pr(55)}), FakeRunner()
+            ws.exec_handler = lambda wid, cmd: ExecResult(1, "", "conflict") if cmd[:2] in (["git", "merge-base"], ["git", "rebase"]) else ExecResult(0, "", "")
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                pr_opener=lambda t, b, base: 55, watch_poll_interval=0, max_fix_rounds=1,
+            )
+            res = eng.deliver_task(_make_task())
+            self.assertEqual(res.status, "FIX_CONFLICTS")
+            self.assertTrue(res.parked)
+            self.assertEqual([c["role"] for c in rn.calls], ["Implementer", "Gate Fixer"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws = FakeWorkspace()
+            fg = FakeForge({53: _make_pr(53, changed_files=(ChangedFile(".github/workflows/ci.yml", 1, 0, 10),))})
+            fg.protected_path_globs = (".github/workflows/**",)
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(), pr_opener=lambda t, b, base: 53, watch_poll_interval=0)
+            res = eng.deliver_task(_make_task())
+            self.assertEqual(res.status, "NEEDS_OWNER")
+            self.assertTrue(res.released)
+            rcpt = state.read_receipt("acme/example", SHA_HEAD)
+            self.assertIsNotNone(rcpt)
+            assert rcpt is not None
+            self.assertTrue(rcpt.allow_release)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws = FakeWorkspace()
+            fg = FakeForge({54: _make_pr(54)}, merge_outcomes=[MergeOutcome(False, "", drifted=True, error="head drifted")])
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(), pr_opener=lambda t, b, base: 54, watch_poll_interval=0, max_fix_rounds=1)
+            res = eng.deliver_task(_make_task())
+            self.assertEqual(res.status, "HEAD_DRIFTED")
+            self.assertTrue(res.parked)
+            self.assertFalse(res.released)
+
+
+    def test_parallel_watch_pr_runs_outside_merge_lock_without_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "main", SHA_BASE, SHA_BASE))
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+            fg.snapshots[43] = _make_pr(43, head_ref="feat/p1", base_ref="feat/wave1")
+            fg.snapshots[44] = _make_pr(44, head_ref="feat/p2", base_ref="feat/wave1")
+            barrier = threading.Barrier(2)
+            lock_depth = 0
+            depth_mu = threading.Lock()
+            orig_lock = state.merge_lock
+            orig_watch = de._ge.watch_pr
+            watch_lock_depths: list[int] = []
+
+            def tracked_lock(repo: str, branch: str = "default"):
+                cm = orig_lock(repo, branch)
+                class _Wrap:
+                    def __enter__(self_inner):
+                        nonlocal lock_depth
+                        r = cm.__enter__()
+                        with depth_mu:
+                            lock_depth += 1
+                        return r
+                    def __exit__(self_inner, *exc):
+                        nonlocal lock_depth
+                        with depth_mu:
+                            lock_depth -= 1
+                        return cm.__exit__(*exc)
+                return _Wrap()
+
+            state.merge_lock = tracked_lock  # type: ignore[method-assign]
+
+            def concurrent_watch(*args: Any, **kwargs: Any) -> Any:
+                with depth_mu:
+                    watch_lock_depths.append(lock_depth)
+                barrier.wait(timeout=2.0)
+                return orig_watch(*args, **kwargs)
+
+            pr_map = {"feat/p1": 43, "feat/p2": 44}
+            with mock.patch.object(de._ge, "watch_pr", side_effect=concurrent_watch):
+                eng = de.DeliveryEngine(
+                    cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                    pr_opener=lambda t, b, base: pr_map[b], watch_poll_interval=0,
+                )
+                report = eng.deliver_plan(
+                    (_make_task("P1", "feat/p1"), _make_task("P2", "feat/p2")),
+                    base_branch="feat/wave1", staging_merge=True, max_parallel=2,
+                )
+            self.assertTrue(report.ok)
+            self.assertEqual(watch_lock_depths, [0, 0])
+            self.assertEqual(len(fg.merge_calls), 2)
+
+    def test_need_push_persists_across_gate_fixer_until_test_command_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, fg = FakeWorkspace(), FakeForge({45: _make_pr(45)})
+            events: list[str] = []
+            rebased = False
+            test_runs = 0
+
+            def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
+                nonlocal rebased, test_runs
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return ExecResult(0, "", "") if rebased else ExecResult(1, "", "")
+                if cmd[:2] == ["git", "rebase"]:
+                    rebased = True
+                    events.append("rebase")
+                    return ExecResult(0, "", "")
+                if cmd[:2] == ["sh", "-lc"]:
+                    test_runs += 1
+                    if test_runs == 1:
+                        events.append("test_fail")
+                        return ExecResult(1, "", "unit failure")
+                    events.append("test_pass")
+                    return ExecResult(0, "", "")
+                if cmd[:2] == ["git", "push"]:
+                    events.append("push")
+                    return ExecResult(0, "", "")
+                return ExecResult(0, "", "")
+
+            ws.exec_handler = exec_h
+            orig_watch = de._ge.watch_pr
+
+            def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                if role == "Gate Fixer":
+                    events.append("gate_fixer")
+                return "ok"
+
+            def watch_wrap(*args: Any, **kwargs: Any) -> Any:
+                events.append("watch_pr")
+                return orig_watch(*args, **kwargs)
+
+            with mock.patch.object(de._ge, "watch_pr", side_effect=watch_wrap):
+                eng = de.DeliveryEngine(
+                    cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(runner_h),
+                    pr_opener=lambda t, b, base: 45, watch_poll_interval=0, max_fix_rounds=2,
+                )
+                res = eng.deliver_task(_make_task(test_command="pytest -q"))
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual(events, ["rebase", "test_fail", "gate_fixer", "test_pass", "push", "watch_pr"])
+
+    def test_open_pr_before_checkout_and_resume_effective_gates_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, rn = FakeWorkspace(), FakeRunner()
+            pr61 = _make_pr(61, head_ref="feat/existing-pr")
+            fg = FakeForge({61: pr61}, open_by_head={"feat/existing-pr": [pr61]})
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                pr_opener=lambda t, b, base: self.fail("pr_opener must not run"), watch_poll_interval=0,
+            )
+            res = eng.deliver_task(_make_task("S7-61", "feat/existing-pr"))
+            self.assertEqual(res.status, "MERGED")
+            self.assertEqual(res.pr_number, 61)
+            self.assertEqual(rn.calls, [])
+            cmds = [cmd for _, cmd in ws.exec_calls]
+            self.assertIn(["git", "fetch", "origin", "feat/existing-pr"], cmds)
+            self.assertIn(["git", "checkout", "-B", "feat/existing-pr", "origin/feat/existing-pr"], cmds)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            docs_rule = PathRule(
+                "docs-only",
+                ("docs/**",),
+                {"docs_only": True, "test_agent_required": False, "ci_required": False, "linter_required": False},
+            )
+            cfg = _make_config(root, test_agent_required=True, path_rules=(docs_rule,))
+            ws, rn = FakeWorkspace(), FakeRunner()
+            pr62 = _make_pr(
+                62,
+                head_ref="feat/docs-only",
+                changed_files=(ChangedFile("docs/guide.md", 4, 0, 40, "modified"),),
+                commits=(CommitInfo(SHA_HEAD, "docs: update", (SHA_BASE,)),),
+                checks=(),
+            )
+            fg = FakeForge({62: pr62})
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+            res = eng.deliver_task(_make_task("S7-62", "feat/docs-only"), workspace_id="slot-62", pr_number=62)
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual(rn.calls, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            sess_sha = hashlib.sha256(b"sess-ovr").hexdigest()
+            exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+            ovr = GateOverride(
+                id="ovr-tw",
+                scope={"pr": 63, "head_ref": "feat/ovr", "session_sha256": sess_sha},
+                gates={"test_agent_required": False},
+                reason="resume override",
+                expires_at=exp,
+                session_sha256=sess_sha,
+            )
+            cfg = _make_config(root, test_agent_required=True, overrides=(ovr,))
+            pr63 = _make_pr(63, head_ref="feat/ovr", commits=(CommitInfo(SHA_HEAD, "feat: no tw", (SHA_BASE,)),))
+
+            ws_ok, fg_ok, rn_ok = FakeWorkspace(), FakeForge({63: pr63}), FakeRunner()
+            eng_ok = de.DeliveryEngine(cfg, workspace=ws_ok, forge=fg_ok, state=state, runner=rn_ok, session_id="sess-ovr", watch_poll_interval=0)
+            res_ok = eng_ok.deliver_task(_make_task("S7-63", "feat/ovr"), workspace_id="slot-63", pr_number=63)
+            self.assertEqual(res_ok.status, "MERGED")
+            self.assertTrue(res_ok.released)
+            self.assertEqual(rn_ok.calls, [])
+
+            ws_bad, fg_bad, rn_bad = FakeWorkspace(), FakeForge({63: pr63}), FakeRunner()
+            eng_bad = de.DeliveryEngine(cfg, workspace=ws_bad, forge=fg_bad, state=state, runner=rn_bad, session_id="sess-other", watch_poll_interval=0)
+            res_bad = eng_bad.deliver_task(_make_task("S7-63", "feat/ovr"), workspace_id="slot-64", pr_number=63)
+            self.assertEqual(res_bad.status, "FIX_CONTRACT")
+            self.assertTrue(res_bad.parked)
+
+
+def parse_files(diff_text: str) -> tuple[ChangedFile, ...]:
+    from core.diff_policy import parse_unified_diff
+    return parse_unified_diff(diff_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
