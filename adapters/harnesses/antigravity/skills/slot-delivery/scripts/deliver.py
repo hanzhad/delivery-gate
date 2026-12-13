@@ -12,12 +12,20 @@ from core import config as cfg_mod; from core.delivery_engine import DeliveryEng
 from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
 
 class AntigravitySubagentRunner:
-    def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit") -> None: self._agent, self._loop, self._model = agent_fn, loop, model
-    def run_agent(self, role: str, prompt: str, *, read_only: bool = False, context: Mapping[str, Any] | None = None) -> str:
+    def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit", read_only_type_name: str | None = "teamwork_reviewer") -> None: self._agent, self._loop, self._model, self._ro_type = agent_fn, loop, model, (str(read_only_type_name).strip() or None if read_only_type_name else None)
+    def _kw(self, role: str, prompt: str, read_only: bool, context: Mapping[str, Any] | None) -> dict[str, Any]:
         ctx = {str(k): sanitize_prompt_text(v) if isinstance(v, str) else v for k, v in (context or {}).items() if str(k).lower() != "lease_token"}
-        full = sanitize_prompt_text(prompt if not ctx else f"{prompt}\n\nContext: {json.dumps(ctx, sort_keys=True)}")
-        async def _call() -> Any: r = self._agent(prompt=full, role=role, type_name="self", model=self._model, schema={"type": "string"}); return await r if inspect.isawaitable(r) else r
-        res = asyncio.run_coroutine_threadsafe(_call(), self._loop).result() if self._loop and self._loop.is_running() else (asyncio.run(r) if inspect.isawaitable(r := self._agent(prompt=full, role=role, type_name="self", model=self._model, schema={"type": "string"})) else r)
+        kw: dict[str, Any] = {"prompt": sanitize_prompt_text(prompt if not ctx else f"{prompt}\n\nContext: {json.dumps(ctx, sort_keys=True)}"), "role": role, "type_name": "self", "model": self._model, "schema": {"type": "string"}}
+        if not read_only: return kw
+        try: ps = inspect.signature(self._agent).parameters
+        except (TypeError, ValueError): ps = {}
+        ar, rt = ("read_only" in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())), (self._ro_type if self._ro_type and self._ro_type != "self" else None)
+        if not rt and not ar: raise RuntimeError("read_only subagent restriction unsupported")
+        return {**kw, **({"type_name": rt} if rt else {}), **({"read_only": True} if ar else {})}
+    def run_agent(self, role: str, prompt: str, *, read_only: bool = False, context: Mapping[str, Any] | None = None) -> str:
+        kw = self._kw(role, prompt, read_only, context)
+        async def _call() -> Any: r = self._agent(**kw); return await r if inspect.isawaitable(r) else r
+        res = asyncio.run_coroutine_threadsafe(_call(), self._loop).result() if self._loop and self._loop.is_running() else (asyncio.run(r) if inspect.isawaitable(r := self._agent(**kw)) else r)
         return res if isinstance(res, str) else json.dumps(res)
 
 _task = lambda raw, dc="": TaskNode(str(raw.get("task_id") or raw.get("branch") or "task-1").strip(), str(raw.get("title") or raw.get("branch") or "Task").strip(), str(raw.get("branch") or "").strip(), tuple(str(x) for x in (raw.get("depends_on") or ())), str(raw.get("problem") or "").strip(), tuple(str(x) for x in (raw.get("boundaries") or ())), tuple(str(x) for x in (raw.get("acceptance_criteria") or ())), str(raw.get("test_command") or dc).strip(), bool(raw.get("skip_test_writer", False)))
