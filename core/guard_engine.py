@@ -27,16 +27,12 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None
  cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0
-_gd, _is = GuardDecision, isinstance
-_pr = lambda s: _gd("deny", f"protected: {s}")
-_seq = lambda v: _is(v, Sequence) and not _is(v, (str, bytes))
-_sx = lambda t: next((t[:-len(e)] for e in _EXT if t.lower().endswith(e)), t)
-_cmd = lambda t: _sx(t.replace("\\", "/").rsplit("/", 1)[-1].lower())
-_pk = lambda c, x: x if x is not None and _RK[x.action] > _RK[c.action] else c
-_np = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstrip("/")
-_rp = lambda w, b: os.path.normpath(str(b / p if not (p := Path(w).expanduser()).is_absolute() and b is not None else p)).replace("\\", "/").rstrip("/").lower()
-_in = lambda p, r: p == r or p.startswith(r + "/")
-_base = lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
+_gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
+_seq, _sx = lambda v: _is(v, Sequence) and not _is(v, (str, bytes)), lambda t: next((t[:-len(e)] for e in _EXT if t.lower().endswith(e)), t)
+_cmd, _pk = lambda t: _sx(t.replace("\\", "/").rsplit("/", 1)[-1].lower()), lambda c, x: x if x is not None and _RK[x.action] > _RK[c.action] else c
+_np, _in = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstrip("/"), lambda p, r: p == r or p.startswith(r + "/")
+_ap = lambda w, b: os.path.normpath(str(b / p if not (p := Path(w).expanduser()).is_absolute() and b is not None else p)).replace("\\", "/").rstrip("/")
+_rp, _base = lambda w, b: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
 def _sp(t, posix=True, sh=False):
  try:
   if not sh: return shlex.split(t, posix=posix)
@@ -124,16 +120,20 @@ def _cpush(tk, c):
 def _cperim(ps, m, c):
  if not m: return None
  b, sd, xd = _base(c), (_rp(c.state_dir, None) if c.state_dir else None), _rp("~/.ssh", None)
+ wt, rts = sd and f"{sd}/worktrees", [_ap(r, None) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
   if not raw or raw.startswith("-"): continue
   lo = raw.replace("\\", "/").lower()
   if _HB.search(lo): return _pr(".handbook")
-  rp, np = _rp(raw, b), _np(raw)
-  if "pr_gate_state_dir" in lo or (sd and (_in(rp, sd) or len(sd) > 3 and sd in lo)): return _pr("state_dir")
+  ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
+  if not (".." not in lo and ((wt and rp.startswith(wt + "/")) or ("pr_gate_state_dir" in lo and "/worktrees/" in lo))) and ("pr_gate_state_dir" in lo or (sd and (_in(rp, sd) or len(sd) > 3 and sd in lo))): return _pr("state_dir")
   if "/.ssh" in lo or _in(rp, xd): return _pr("~/.ssh")
-  for prt in c.protected_paths:
-   pn = _np(prt)
-   if (("*" in pn or "?" in pn) and match_glob(np, pn)) or _in(rp, _rp(prt, b)): return _pr(prt)
+  if c.protected_paths:
+   cands = [np, ap, *(ap[len(r) + 1:] for r in rts if rp.startswith(r.lower() + "/")), *([t.split("/", 1)[1]] if "/worktrees/" in ap and "/" in (t := ap.split("/worktrees/", 1)[1]) else [])]
+   if not rts and ap.startswith("/"): pts = ap.lstrip("/").split("/"); cands += ["/".join(pts[i:]) for i in range(len(pts))]
+   for prt in c.protected_paths:
+    pn = _np(prt)
+    if _in(rp, _rp(prt, b)) or any(match_glob(k, pn) or _in(k, pn) for k in cands): return _pr(prt)
  return None
 def _lcfg(c, ldr):
  if c.project_root is None: return None
