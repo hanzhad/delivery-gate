@@ -555,6 +555,46 @@ class SyncAndContextSeparationTests(unittest.TestCase):
             self.assertTrue(res.released)
             self.assertEqual(rn.calls, [])
 
+    def test_resume_git_query_failures_fail_closed_as_blocked_infra(self) -> None:
+        log_out = (
+            f"{SHA_TW}\x1f[test-writer] add test\x1f{SHA_BASE}\n"
+            f"{SHA_HEAD}\x1ffeat: impl\x1f{SHA_TW}\n"
+        )
+        for fail_mode in ("diff_t_to_head", "git_log", "diff_base_to_tw"):
+            with self.subTest(fail_mode=fail_mode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+                    cfg = _make_config(root, test_agent_required=True)
+                    ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+
+                    def exec_h(wid: str, cmd: list[str], mode: str = fail_mode) -> ExecResult | None:
+                        if cmd[:2] == ["git", "log"]:
+                            if mode == "git_log":
+                                return ExecResult(1, "", "git log failed")
+                            return ExecResult(0, log_out, "")
+                        if cmd[:2] == ["git", "diff"] and f"origin/main...{SHA_TW}" in cmd:
+                            if mode == "diff_base_to_tw":
+                                return ExecResult(1, "", "diff base..tw failed")
+                            return ExecResult(0, GOOD_TEST_PATCH, "")
+                        if cmd[:2] == ["git", "diff"] and f"{SHA_TW}..HEAD" in cmd:
+                            if mode == "diff_t_to_head":
+                                return ExecResult(1, "", "diff t..head failed")
+                            return ExecResult(0, "", "")
+                        return ExecResult(0, "", "")
+
+                    ws.exec_handler = exec_h
+                    if fail_mode == "diff_t_to_head":
+                        with self.assertRaises(de.DeliveryError):
+                            de._val_ws_tw(ws, root, "slot-70", "main", cfg.gates.size)
+
+                    eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+                    res = eng.deliver_task(_make_task(), workspace_id="slot-70")
+                    self.assertEqual(res.status, "BLOCKED_INFRA")
+                    self.assertTrue(res.parked)
+                    self.assertFalse(res.released)
+                    self.assertEqual(len(ws.parked), 1)
+                    self.assertEqual(rn.calls, [])
+
     def test_real_git_local_worktree_validates_test_writer_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
