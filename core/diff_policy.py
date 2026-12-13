@@ -36,7 +36,7 @@ class TestWriterValidation:
     added_assertions: int = 0
 
 def _split_lines(text: str) -> list[str]:
-    return [l[:-1] if l.endswith("\r") else l for l in (text[:-1] if text.endswith("\n") else text).split("\n")] if text else []
+    return (text[:-1] if text.endswith("\n") else text).split("\n") if text else []
 
 def _norm_path(path: str) -> str:
     return re.sub(r"^(?:\./)+", "", path.replace("\\", "/").strip()).lstrip("/")

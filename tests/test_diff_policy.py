@@ -236,6 +236,24 @@ class DiffBudgetTests(unittest.TestCase):
                 ok_res = validate_test_writer(tw_commits, (ChangedFile("tests/test_sep.py", 2, 0, 20, "added", None, ok_patch),))
                 self.assertTrue(ok_res.valid, ok_res.reason)
 
+        crlf_diff = "\n".join(
+            [
+                "diff --git a/core/crlf.py b/core/crlf.py",
+                "new file mode 100644",
+                "--- /dev/null",
+                "+++ b/core/crlf.py",
+                "@@ -0,0 +1,2 @@",
+                "+a\r",
+                "+b\r",
+            ]
+        )
+        crlf_parsed = parse_unified_diff(crlf_diff)
+        self.assertEqual((len(crlf_parsed), crlf_parsed[0].additions, crlf_parsed[0].added_bytes), (1, 2, 4))
+        crlf_summary = evaluate_diff_budget(
+            (ChangedFile("core/crlf.py", 2, 0, 0, "added", None, "@@ -0,0 +1,2 @@\n+a\r\n+b\r\n"),)
+        )
+        self.assertEqual(crlf_summary.prod_bytes, 4)
+
 
 class TestWriterContractTests(unittest.TestCase):
     def test_writer_commit_history_and_assertion_regex(self) -> None:
