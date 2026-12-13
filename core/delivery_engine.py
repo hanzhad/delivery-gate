@@ -154,11 +154,11 @@ def _base_moved(ws: WorkspacePort, rt: Path, wid: str, base: str) -> bool:
   if c in (0, 1): return c == 1
   raise DeliveryError(f"git merge-base failed: {sanitize_prompt_text((e or o or str(c)).strip())}")
 def _val_ws_tw(ws: WorkspacePort, rt: Path, wid: str, base: str, pol: SizePolicy) -> TestWriterValidation | None:
-  c, out, _ = _ex(ws, rt, wid, ["git", "log", "--reverse", "--format=%H%x1f%s%x1f%P", f"origin/{base}..HEAD"])
-  cs = tuple(CommitInfo(p[0].strip(), p[1], tuple(p[2].split()) if len(p) > 2 and p[2].strip() else ()) for ln in out.splitlines() if c == 0 and len(p := ln.split("\x1f")) >= 2 and p[0].strip())
+  out = _ok(ws, rt, wid, ["git", "log", "--reverse", "--format=%H%x1f%s%x1f%P", f"origin/{base}..HEAD"], "git log")
+  cs = tuple(CommitInfo(p[0].strip(), p[1], tuple(p[2].split()) if len(p) > 2 and p[2].strip() else ()) for ln in out.splitlines() if len(p := ln.split("\x1f")) >= 2 and p[0].strip())
   if (tw := find_test_writer_commit(cs)) is None: return None
-  b2t = _ex(ws, rt, wid, ["git", "diff", "-M", f"origin/{base}...{tw.sha}"])[1]
-  t2h = "" if tw.sha == cs[-1].sha else _ex(ws, rt, wid, ["git", "diff", "-M", f"{tw.sha}..HEAD"])[1]
+  b2t = _ok(ws, rt, wid, ["git", "diff", "-M", f"origin/{base}...{tw.sha}"], "git diff")
+  t2h = "" if tw.sha == cs[-1].sha else _ok(ws, rt, wid, ["git", "diff", "-M", f"{tw.sha}..HEAD"], "git diff")
   return validate_test_writer(cs, parse_unified_diff(b2t), parse_unified_diff(t2h), pol)
 def _val_pr_tw(fg: ForgePort, repo: str, pr: PRSnapshot, pol: SizePolicy) -> TestWriterValidation | None:
   if (tw := find_test_writer_commit(pr.commits)) is None: return None
@@ -241,18 +241,22 @@ class DeliveryEngine:
         return TaskDeliveryResult(task.task_id, br, "BLOCKED_INFRA", wid, pr_number, reason=str(err))
     eff = self._eff(task, wid, br, base, pr_number, snap)
     if eff.test_agent_required and not task.skip_test_writer:
-      tv = (_val_pr_tw(self.forge, repo, snap, eff.size) if snap else None) or _val_ws_tw(self.workspace, rt, wid, base, eff.size)
+      try: tv = (_val_pr_tw(self.forge, repo, snap, eff.size) if snap else None) or _val_ws_tw(self.workspace, rt, wid, base, eff.size)
+      except DeliveryError as err: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "BLOCKED_INFRA", str(err))
       if tv is not None and not tv.valid: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "FIX_CONTRACT", tv.reason)
       if tv is None:
         tw_out = self._agent("Test Writer", "test-writer", task, wid, br, base, tw_s, "Commit failing tests prefixed with [test-writer] .")
         if tr := self._triage_large(task, wid, br, base, pr_number, tw_out): return tr
-        tv = _val_ws_tw(self.workspace, rt, wid, base, self._eff(task, wid, br, base, pr_number, snap).size)
+        try: tv = _val_ws_tw(self.workspace, rt, wid, base, self._eff(task, wid, br, base, pr_number, snap).size)
+        except DeliveryError as err: return self._park(task, br, wid, pr_number, snap.head_sha if snap else "", "BLOCKED_INFRA", str(err))
         if tv is None or not tv.valid: return self._park(task, br, wid, pr_number, "", "FIX_CONTRACT", tv.reason if tv else "missing [test-writer] commit")
     if pr_number is None:
       im_out = self._agent("Implementer", "implementer", task, wid, br, base, im_s, "Implement task without weakening [test-writer] assertions.")
       eff = self._eff(task, wid, br, base, None)
-      if eff.test_agent_required and not task.skip_test_writer and ((ta := _val_ws_tw(self.workspace, rt, wid, base, eff.size)) is None or not ta.valid):
-        return self._park(task, br, wid, None, "", "FIX_CONTRACT", ta.reason if ta else "missing [test-writer] commit")
+      if eff.test_agent_required and not task.skip_test_writer:
+        try: ta = _val_ws_tw(self.workspace, rt, wid, base, eff.size)
+        except DeliveryError as err: return self._park(task, br, wid, None, "", "BLOCKED_INFRA", str(err))
+        if ta is None or not ta.valid: return self._park(task, br, wid, None, "", "FIX_CONTRACT", ta.reason if ta else "missing [test-writer] commit")
       if tr := self._triage_large(task, wid, br, base, None, im_out): return tr
       if found := self.forge.find_open_prs_by_head(repo, br): pr_number = found[0].number
       elif self.pr_opener is not None: pr_number = self.pr_opener(task, br, base)
