@@ -32,6 +32,9 @@ FORBIDDEN_SUBSTRINGS = (
     "transcriptpath",
     "swarm",
     "run_workflow",
+    "claude",
+    "cursor",
+    "codex",
 )
 FORBIDDEN_WORD_PATTERNS = (
     ("gh", re.compile(r"\bgh\b", re.IGNORECASE)),
@@ -75,6 +78,8 @@ class CorePurityTests(unittest.TestCase):
 
     def test_domain_models_are_frozen_dataclasses(self) -> None:
         expected = (
+            "PresetRef",
+            "HookSpec",
             "ProjectConfig",
             "PRSnapshot",
             "ChangedFile",
