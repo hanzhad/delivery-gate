@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
+import io
+import json
 import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-from core import __version__, models, ports
+from core import __version__, cli, models, ports
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "core"
@@ -128,15 +131,31 @@ class CliSmokeTests(unittest.TestCase):
         for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
             self.assertIn(sub, proc.stdout)
 
-    def test_unwired_subcommand_returns_structured_error(self) -> None:
-        proc = subprocess.run(
-            [str(REPO_ROOT / "bin" / "pr-gate"), "--format", "json", "config"],
-            capture_output=True,
-            text=True,
-            check=False,
+    def test_format_flag_works_before_and_after_subcommand(self) -> None:
+        cases = (
+            ["--format", "json", "config"],
+            ["config", "--format", "json"],
+            ["config", "get", "--format", "json"],
+            ["config", "get", "--format=json"],
         )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn('"code": "NOT_IMPLEMENTED"', proc.stdout)
+        for argv in cases:
+            with self.subTest(argv=argv):
+                out = io.StringIO()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 1)
+                self.assertEqual(err.getvalue(), "")
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["code"], "NOT_IMPLEMENTED")
+                self.assertEqual(payload["command"], "config")
+
+    def test_invalid_format_flag_is_rejected_after_subcommand(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                cli.main(["config", "--format", "yaml"])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

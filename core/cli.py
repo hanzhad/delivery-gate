@@ -11,6 +11,7 @@ from core import __version__
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 
+FORMAT_CHOICES = ("text", "json", "ndjson")
 SUBCOMMANDS = (
     "config",
     "diff-check",
@@ -22,15 +23,32 @@ SUBCOMMANDS = (
 )
 
 
+def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tuple[str, list[str]]:
+    """Parse --format anywhere before `--` in trailing subcommand arguments."""
+    before_sep = list(rest)
+    after_sep: list[str] = []
+    if "--" in before_sep:
+        idx = before_sep.index("--")
+        after_sep = before_sep[idx:]
+        before_sep = before_sep[:idx]
+
+    fmt_parser = argparse.ArgumentParser(prog="pr-gate", add_help=False)
+    fmt_parser.add_argument("--format", choices=FORMAT_CHOICES, default=None)
+    parsed, remaining = fmt_parser.parse_known_args(before_sep)
+    resolved = parsed.format or inherited or "text"
+    return resolved, remaining + after_sep
+
+
 def _not_wired(name: str) -> SubcommandHandler:
     def _handler(args: argparse.Namespace) -> int:
+        fmt, _ = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
         payload = {
             "ok": False,
             "code": "NOT_IMPLEMENTED",
             "command": name,
             "error": f"Command '{name}' is not wired in this build.",
         }
-        if getattr(args, "format", "text") in ("json", "ndjson"):
+        if fmt in ("json", "ndjson"):
             print(json.dumps(payload, sort_keys=True))
         else:
             print(f"1|ERROR|0|{payload['error']}", file=sys.stderr)
@@ -51,13 +69,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "ndjson"),
-        default="text",
+        choices=FORMAT_CHOICES,
+        default=None,
         help="Output format (default: text).",
     )
     subparsers = parser.add_subparsers(dest="command")
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
+        sub.add_argument(
+            "--format",
+            choices=FORMAT_CHOICES,
+            default=argparse.SUPPRESS,
+            help="Output format (default: text).",
+        )
         sub.add_argument("rest", nargs=argparse.REMAINDER)
         sub.set_defaults(handler=_not_wired(name))
     return parser
