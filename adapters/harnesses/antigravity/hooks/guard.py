@@ -14,7 +14,8 @@ from core.state_store import StateStore, _slug
 _GC, _SS = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)"), re.compile(r"\b(CIRCUIT_BREAKER|PR_TOO_LARGE|SLICE_TOO_LARGE|NEEDS_META|BLOCKED_INFRA|NEEDS_OWNER|READY_NO_MERGE|MERGED)\b")
 _LC, _WF = re.compile(r"\b(?:dev-container|pr-gate\s+workspace)\s+(acquire|resume|park|release)\b(.*)"), re.compile(r"(?:--workspace-id|--slot)(?:=|\s+)([A-Za-z0-9._-]+)")
 _WO = re.compile(r'(?:"(?:workspace_id|slot|id)"\s*:\s*"([A-Za-z0-9._-]+)"|slot\s+\'([^\']+)\'\s+leased)')
-_MS, _PK = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
+_MS, _RO = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get")
+_PK = ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
 _VF = ("-i", "-l", "-o", "-p", "-L", "-F", "-J", "-B", "-b", "-c", "-D", "-E", "-e", "-I", "-m", "-O", "-Q", "-R", "-S", "-W", "-w")
 
 def _is_coord(tp: Any) -> bool:
@@ -29,7 +30,7 @@ def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
     for mk in (".handbook/config.json", ".git"):
         for r in cs:
             p = Path(r).expanduser(); d = Path(cwd) / p if not p.is_absolute() and cwd else p; d = d if d.is_dir() else d.parent
-            while not (d / mk).exists():
+            while not ((d / mk).exists() or (d / mk).is_symlink()):
                 if d.parent == d: break
                 d = d.parent
             else: return d
@@ -58,9 +59,11 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
     tn = next((s for s in _MS if tn.startswith("mcp_") and tn.endswith("_" + s)), tn)
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
     rt, env, rls, prot = _root(cwd, args), resolve_cli_env(), list(_rules()), ()
-    if rt and (rt / ".handbook" / "config.json").is_file():
+    ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
+    if rt and ((rt / ".handbook").is_symlink() or (cp := rt / ".handbook" / "config.json").exists() or cp.is_symlink()):
         try: reg = build_adapters(cfg_mod.load_config(rt), env); prot = reg.protected_path_globs; rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
-        except Exception: pass
+        except Exception as exc:
+            if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
     ctx = ge.GuardContext(sid, _is_coord(payload.get("transcriptPath")), rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot)
     dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls)
     if tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):

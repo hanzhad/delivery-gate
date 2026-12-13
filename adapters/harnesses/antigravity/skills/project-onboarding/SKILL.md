@@ -39,4 +39,4 @@ Before enabling `"linter_required": true` in `gates`:
 
 ## 5. Enable Optional Reviewers
 
-Ask the owner before enabling `auto-review`, `check-run`, or `human-approval` in `gates`:reviewers`.
+Ask the owner before enabling `auto-review`, `check-run`, or `human-approval` in `gates.reviewers`.
