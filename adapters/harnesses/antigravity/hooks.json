@@ -1,0 +1,4 @@
+{"pr-gate-guard":{
+  "PreToolUse":[{"matcher":"run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_.*|swarm","hooks":[{"type":"command","command":"python -B ./hooks/guard.py || python3 -B ./hooks/guard.py","timeout":15}]}],
+  "Stop":[{"hooks":[{"type":"command","command":"python -B ./hooks/guard.py || python3 -B ./hooks/guard.py","timeout":15}]}]
+}}

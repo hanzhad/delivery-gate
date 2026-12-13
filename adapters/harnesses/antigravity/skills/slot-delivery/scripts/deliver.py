@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Antigravity run_workflow bridge to core.delivery_engine.DeliveryEngine."""
+from __future__ import annotations
+import asyncio, inspect, json, sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any, Callable, Mapping
+sys.dont_write_bytecode = True
+if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_dir()), None)) and str(_r) not in sys.path: sys.path.insert(0, str(_r))
+from adapters.cli_env import build_adapters, resolve_cli_env
+from core import config as cfg_mod; from core.delivery_engine import DeliveryEngine, sanitize_prompt_text
+from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
+
+class AntigravitySubagentRunner:
+    def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit") -> None: self._agent, self._loop, self._model = agent_fn, loop, model
+    def _kw(self, role: str, prompt: str, read_only: bool, context: Mapping[str, Any] | None) -> dict[str, Any]:
+        ctx = {str(k): sanitize_prompt_text(v) if isinstance(v, str) else v for k, v in (context or {}).items() if str(k).lower() != "lease_token"}
+        kw: dict[str, Any] = {"prompt": sanitize_prompt_text(prompt if not ctx else f"{prompt}\n\nContext: {json.dumps(ctx, sort_keys=True)}"), "role": role, "type_name": "self", "model": self._model, "schema": {"type": "string"}}
+        if not read_only: return kw
+        try: ps = inspect.signature(self._agent).parameters
+        except (TypeError, ValueError): ps = {}
+        if "read_only" not in ps and not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values()): raise RuntimeError("read_only subagent restriction unsupported")
+        return {**kw, "read_only": True}
+    def run_agent(self, role: str, prompt: str, *, read_only: bool = False, context: Mapping[str, Any] | None = None) -> str:
+        kw = self._kw(role, prompt, read_only, context)
+        async def _call() -> Any: r = self._agent(**kw); return await r if inspect.isawaitable(r) else r
+        res = asyncio.run_coroutine_threadsafe(_call(), self._loop).result() if self._loop and self._loop.is_running() else (asyncio.run(r) if inspect.isawaitable(r := self._agent(**kw)) else r)
+        return res if isinstance(res, str) else json.dumps(res)
+
+_task = lambda raw, dc="": TaskNode(str(raw.get("task_id") or raw.get("branch") or "task-1").strip(), str(raw.get("title") or raw.get("branch") or "Task").strip(), str(raw.get("branch") or "").strip(), tuple(str(x) for x in (raw.get("depends_on") or ())), str(raw.get("problem") or "").strip(), tuple(str(x) for x in (raw.get("boundaries") or ())), tuple(str(x) for x in (raw.get("acceptance_criteria") or ())), str(raw.get("test_command") or dc).strip(), bool(raw.get("skip_test_writer", False)))
+
+def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None) -> dict[str, Any]:
+    env = resolve_cli_env(); cfg = cfg_mod.load_config(Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"]))); reg = build_adapters(cfg, env)
+    if not reg.workspace or not reg.forge: raise RuntimeError("workspace and forge adapters required")
+    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=session_id or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)))  # type: ignore[arg-type]
+    base, stg = raw_args.get("base_branch"), bool(raw_args.get("staging_merge", False))
+    if isinstance(raw_args.get("tasks"), list):
+        rep = eng.deliver_plan([_task(t, str(raw_args.get("test_command") or "")) for t in raw_args["tasks"]], base_branch=base, staging_merge=stg, max_parallel=int(raw_args.get("max_parallel", 1)))
+        return {"ok": rep.ok, "waves": [list(w) for w in rep.waves], "results": [asdict(r) for r in rep.results]}
+    res = eng.deliver_task(_task(raw_args), base_branch=base, staging_merge=stg, workspace_id=raw_args.get("workspace_id") or raw_args.get("slot"), pr_number=raw_args.get("pr_number"))
+    return {"ok": res.released and res.status in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"), "result": asdict(res)}
+
+async def run_delivery_workflow() -> dict[str, Any]:
+    return await asyncio.to_thread(run_delivery, globals().get("args") or {}, agent_fn=globals()["agent"], session_id=str(globals().get("CONVERSATION_ID") or ""), loop=asyncio.get_running_loop())
+
+if "agent" in globals():
+    try: asyncio.get_running_loop(); asyncio.ensure_future(run_delivery_workflow())
+    except RuntimeError: print(json.dumps(asyncio.run(run_delivery_workflow()), ensure_ascii=False, indent=2))

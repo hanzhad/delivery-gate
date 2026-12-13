@@ -1,0 +1,179 @@
+"""11-step gate engine, watch/merge, staging, and receipt verification."""
+from __future__ import annotations
+import re, time
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+from core import models as M
+from core.config import extract_pr_strengthen_directives as _pr_str, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_gates as _res_g
+from core.diff_policy import evaluate_diff_budget as _budget, find_test_writer_commit as _find_tw, match_glob, validate_test_writer as _val_tw
+from core.state_store import StateStoreError
+
+EXEC_RE = re.compile(r"<!--\s*EXECUTORS:START\s*-->(.+?)<!--\s*EXECUTORS:END\s*-->", re.DOTALL)
+LINT_RE, SHA40_RE, HEX64_RE = re.compile(r"\blint(?:er|ing)?\b", re.I), re.compile(r"^[0-9a-fA-F]{40}$"), re.compile(r"^[0-9a-f]{64}$")
+MAX_INFRA_FAILURES = 6
+_RV = {"ERROR": (1, "ERROR"), "BLOCKED_INFRA": (7, "BLOCKED_INFRA"), "REFUSED_SIZE": (5, "PR_TOO_LARGE"), "FINDINGS": (3, "FIX_FINDINGS"), "WAIT": (2, "WAIT_REVIEW")}
+_iso = lambda t=None: (t or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+format_verdict = lambda v: f"{v.exit_code}|{v.status}|{int(v.allow_admin)}|{v.reason}"
+_v = lambda c, s, r, **d: M.GateVerdict(c, s, False, r, d)
+_fc, _er = (lambda r, **d: _v(3, "FIX_CONTRACT", r, **d)), (lambda r, **d: _v(1, "ERROR", r, **d))
+_bad_st = lambda b, df: not (s := b.strip()) or s in ("main", "master", df) or s.startswith("release/")
+_is_h = lambda r: getattr(r, "kind", "") == "human-approval"
+def _is_rollup(pr, rec, df):
+  if not rec or (rec.repo, rec.staging_branch, rec.default_branch) != (pr.repo, pr.head_ref, df) or not rec.verified_commits or not pr.commits: return False, 0
+  ver, shas, kn, mg, n = set(rec.verified_commits), {c.sha for c in pr.commits}, {rec.initial_base_oid, *rec.verified_commits}, [], 0
+  for c in pr.commits:
+    if len(c.parents) <= 1:
+      if c.sha not in ver: return False, 0
+      n += 1
+    elif c.sha in ver: kn.add(c.sha)
+    else: mg.append(c)
+  bok = {pr.base_sha, rec.initial_base_oid}
+  while mg:
+    nxt = [c for c in mg if len(c.parents) != 2 or not any(p in kn and q in bok and q not in shas for p, q in (c.parents, c.parents[::-1]))]
+    if len(nxt) == len(mg): return False, 0
+    kn.update(c.sha for c in mg if c not in nxt); mg = nxt
+  return n >= 1, n
+def _cst(st, c): s, k = (st or "").lower(), (c or "").lower(); return "pending" if s not in ("completed", "complete") or not k else ("success" if k == "success" else "skipped" if k in ("skipped", "neutral") else "failed")
+_ci_v = lambda st, l: _v(3, "FIX_CI", f"{l} fail") if "failed" in st else _v(2, "WAIT_CI", f"{l} wait") if "pending" in st else (None if "success" in st else _v(4, "NEEDS_META", f"{l} needs success"))
+def _eval_ci(chks, ci, lint, lchk):
+  if ci and (v := _ci_v([_cst(c.status, c.conclusion) for c in chks], "CI")): return v
+  if not lint: return None
+  t = lchk.strip().lower() if lchk else None; hit = (lambda n: n.strip().lower() == t) if t else (lambda n: bool(LINT_RE.search(n)))
+  return _ci_v([_cst(c.status, c.conclusion) for c in chks if hit(c.name)] + [_cst(str(s.get("status") or ("completed" if s.get("conclusion") else "in_progress")), None if s.get("conclusion") is None else str(s.get("conclusion"))) for c in chks for s in c.steps if hit(str(s.get("name", "")))], "lint")
+def _co_hit(paths, rules):
+  ps = [(a[0], a[1:]) for raw in rules if (ln := raw.strip()) and not ln.startswith("#") and (a := ln.split())]
+  oa = any(o for _, o in ps)
+  for path in paths:
+    owned = False
+    for pat, own in ps:
+      p = pat.strip().replace("\\", "/"); anch, d, p = p.startswith("/"), p.endswith("/"), p.strip("/")
+      if p and any(match_glob(path, g) for g in (((f"{p}/**", f"**/{p}/**") if d else (p, f"{p}/**", f"**/{p}/**")) if ("/" not in p and not anch) else ((f"{p}/**",) if d else (p, f"{p}/**")))): owned = bool(own) if oa else True
+    if owned: return path
+  return None
+def _pglobs(exp, fg, cfg):
+  a, o = getattr(fg, "protected_path_globs", ()), cfg.forge.options
+  return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), o.get("protected_path_globs", ()), o.get("protected_workflow_globs", ())) for g in s if isinstance(g, str) and g))
+def _audit_rcpt(fg, st, pr, status, v, ts, oid=None):
+  for o in v.details.get("weakening_overrides", ()):
+    b = f"<!-- gate-override-audit --> Applied override {o['id']} ({','.join(sorted(o.get('gates', {})))}): {o['reason']}"
+    if not any(b in c.body for c in pr.comments): fg.post_comment(pr.repo, pr.number, b)
+  d = v.details; st.save_receipt(M.GateReceipt(1, True, status, pr.repo, pr.number, pr.head_sha, pr.base_ref, oid, d.get("override_id"), d.get("override_session_sha256"), _iso(ts)))
+_bad_prs = lambda fg, r, br, df: next((f"{br}->{o.base_ref}" for o in fg.find_open_prs_by_head(r, br) if o.state.upper() == "OPEN" and o.base_ref != df), None)
+def _st_reg(st, fg, r, br, df):
+  if _bad_st(br, df): return None, f"bad '{br}'"
+  if not (rec := st.read_staging(r, br)) or rec.default_branch != df: return None, f"unregistered '{br}'"
+  return (None, bad) if (fg and (bad := _bad_prs(fg, r, br, df))) else (rec, None)
+def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None):
+  ts, df, r, n, sha, hr, br = now or datetime.now(timezone.utc), config.forge.default_branch, pr.repo, pr.number, pr.head_sha, pr.head_ref, pr.base_ref
+  try:
+    mg = (pr.mergeable or "").upper()
+    if pr.state.upper() != "OPEN": return _v(3, "NOT_OPEN", pr.state)
+    if pr.is_draft: return _v(3, "DRAFT", "draft")
+    if mg in ("CONFLICTING", "DIRTY"): return _v(3, "FIX_CONFLICTS", "conflicts")
+    if mg not in ("MERGEABLE", "CLEAN"): return _v(2, "WAIT_MERGEABLE", mg or "UNKNOWN")
+    ext = [(tr, ref) for tr in trackers for ref in tr.extract_refs(f"{pr.title}\n{pr.body}")]
+    tids = {ref.key for _, ref in ext} | ({task_id} if task_id else set())
+    if cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb))
+    rollup, slices = False, 0
+    if staging_base is None:
+      if br != df: return _fc("base!=default")
+      rollup, slices = _is_rollup(pr, state.read_staging(r, hr), df)
+    else:
+      if br != staging_base: return _fc("base!=staging")
+      if se := _st_reg(state, forge, r, staging_base, df)[1]: return _fc(se)
+    if pr.files_status != "ok": return _er(f"files={pr.files_status}")
+    paths, ot = [f.path for f in pr.changed_files], {o.scope["task"] for o in config.overrides if "task" in o.scope}
+    eff, meta = _res_g(config, changed_files=paths, pr_number=n, task_id=next((t for t in sorted(tids) if t in ot), task_id or next(iter(sorted(tids)), None)), session_id=session_id, head_ref=hr, workspace=workspace, now=ts)
+    wk = [o for o in meta["applied_overrides"] if _is_wk(o["gates"], config.gates)]
+    cm = {"is_rollup": rollup, "weakening_overrides": wk, "override_id": wk[0]["id"] if wk else None, "override_session_sha256": wk[0].get("session_sha256") if wk else None, **meta}
+    ret, fc = (lambda c, s, m, **kw: _v(c, s, m, **cm, **kw)), (lambda m: _v(3, "FIX_CONTRACT", m, **cm))
+    if not eff.docs_only and not ((m := EXEC_RE.search(pr.body or "")) and m.group(1).strip()): return fc("no EXECUTORS")
+    vtask = task_id or (ext[0][1].key if ext else "")
+    if eff.task_required:
+      if not trackers or not ext: return fc("no task")
+      if not (vr := next((ref for tr, ref in ext if tr.validate_open(ref).valid), None)): return fc("no OPEN task")
+      vtask = vr.key
+    if eff.test_agent_required and not rollup:
+      if not (tc := _find_tw(pr.commits)): return fc("no [test-writer]")
+      if not (tw := _val_tw(pr.commits, forge.compare_commits(r, pr.base_sha, tc.sha), () if tc.sha == sha else forge.compare_commits(r, tc.sha, sha), eff.size)).valid: return fc(tw.reason)
+    if not rollup and (bg := _budget(pr.changed_files, eff.size)).exceeded_bucket: return ret(5, "PR_TOO_LARGE", bg.exceeded_bucket, diff_budget=asdict(bg))
+    if cv := _eval_ci([c for c in pr.checks if eff.allow_commit_status or not c.is_commit_status], eff.ci_required, eff.linter_required, eff.lint_check): return replace(cv, details={**cm, **cv.details})
+    fcs, causes, ctx = set(), [], M.ReviewEvalContext(r, n, sha, eff.docs_only, rollup, config)
+    for rev in [x for x in reviewers if not _is_h(x)] + [x for x in reviewers if _is_h(x)]:
+      if rollup and not _is_h(rev) and (mk := rev.format_rollup_bypass_marker(sha, slices)) is not None:
+        if not read_only and not any(mk in c.body for c in pr.comments): forge.post_comment(r, n, mk)
+        continue
+      rv = rev.evaluate(pr, ctx); fcs |= set(rv.finding_commits) | ({sha} if rv.status == "FINDINGS" else set())
+      if len(fcs) >= 3:
+        rec = M.CircuitBreakerRecord(1, r, n, hr, workspace_id, vtask, _hsid(session_id) if session_id else "", len(fcs), _iso(ts))
+        if not read_only: state.save_circuit_breaker(rec)
+        return ret(5, "CIRCUIT_BREAKER", f"{len(fcs)} commits", circuit_breaker=asdict(rec))
+      if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
+      if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
+    if h := next((p for g in _pglobs(protected_path_globs, forge, config) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
+    if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
+    if ch := _co_hit(paths, co.rules): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
+    if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
+    if causes: return ret(5, "NEEDS_OWNER", ";".join(x for _, x in causes), owner_causes=[k for k, _ in causes], receipt_eligible=all(k != "no_review_label" for k, _ in causes))
+    mp = eff.merge_policy
+    return ret(0, "READY_NO_MERGE", mp, receipt_eligible=True) if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels).get("merge_policy") == "manual" else ret(0, "OK", "ok")
+  except StateStoreError as err: return _er(str(err))
+_eval_rw = lambda pr, cfg, fg, st, ts, kw: decide_pr_gate(pr, cfg, forge=fg, state=st, read_only=False, now=ts, **kw)
+def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_polls=None, sleep_fn=time.sleep, on_tick=None, now_fn=None, **opts):
+  sha0, infra, polls, pr = None, 0, 0, None
+  while True:
+    polls += 1; ts = now_fn() if now_fn else datetime.now(timezone.utc)
+    try:
+      pr = forge.fetch_pr_snapshot(repo, pr_number)
+      if sha0 is None: sha0 = pr.head_sha
+      elif pr.head_sha != sha0: return _v(6, "HEAD_DRIFTED", f"{sha0}->{pr.head_sha}")
+      v = _eval_rw(pr, config, forge, state, ts, opts)
+    except StateStoreError as err: return _er(str(err))
+    except Exception as err: v = _v(7, "BLOCKED_INFRA", str(err))  # noqa: BLE001
+    infra = (infra + 1) if v.exit_code == 7 else 0
+    if infra >= MAX_INFRA_FAILURES: return _v(7, "BLOCKED_INFRA", f"{infra} infra fails")
+    if v.exit_code in (2, 7):
+      if on_tick: on_tick(v)
+      if max_polls is not None and polls >= max_polls: return v
+      sleep_fn(poll_interval); continue
+    if pr and (v.status == "READY_NO_MERGE" or (v.status == "NEEDS_OWNER" and v.details.get("receipt_eligible"))): _audit_rcpt(forge, state, pr, v.status, v, ts)
+    return v
+def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
+  ts, sb = now or datetime.now(timezone.utc), opts.get("staging_base")
+  with state.merge_lock(repo, sb or config.forge.default_branch):
+    pr = forge.fetch_pr_snapshot(repo, pr_number); v = _eval_rw(pr, config, forge, state, ts, opts)
+    if v.exit_code or v.status != "OK": return v
+    out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
+    if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
+    if not out.merged: return _er(out.error or "merge failed")
+    if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
+    _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
+    if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
+    return _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
+def init_staging(repo, branch, config, *, forge, state, now=None):
+  df = config.forge.default_branch
+  if _bad_st(branch, df): raise ValueError(f"disallowed '{branch}'")
+  if bad := _bad_prs(forge, repo, branch, df): raise ValueError(bad)
+  with state.merge_lock(repo, branch):
+    if ex := state.read_staging(repo, branch):
+      if ex.default_branch != df: raise ValueError("default mismatch")
+      return ex
+    if not (oid := forge.ensure_remote_branch(repo, branch, df)): raise ValueError("empty OID")
+    rec = M.StagingRecord(1, repo, branch, df, oid, oid, (), _iso(now)); state.save_staging(rec); return rec
+def check_staging(repo, branch, config, *, state, forge=None):
+  rec, err = _st_reg(state, forge, repo, branch, config.forge.default_branch)
+  return _fc(err) if err or not rec else _v(0, "OK", "ok", staging=asdict(rec))
+def verify_receipt(config, *, state, workspace_id=None, branch=None, head_sha=None, holder_session_sha256=None):
+  rp, hs = config.forge.repo, holder_session_sha256
+  try:
+    if cb := state.find_circuit_breaker(repo=rp, branch=branch, workspace_id=workspace_id): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb))
+    if not config.gates.pr_gate_required: return _v(0, "NOT_REQUIRED", "not required")
+    if bool(branch) != bool(head_sha) or (hs is not None and not HEX64_RE.fullmatch(hs)): return _er("bad args")
+    if not (branch and head_sha): return _v(0, "OK", "ok")
+    if not SHA40_RE.fullmatch(head_sha): return _er("bad sha")
+    sh = head_sha.lower()
+    if st := state.read_staging(rp, branch): return _v(0, "VERIFIED", "staging", staging=asdict(st)) if sh == st.latest_verified_tip.lower() else _v(3, "RECEIPT_MISSING", "tip mismatch")
+    if not (r := state.read_receipt(rp, head_sha)): return _v(3, "RECEIPT_MISSING", "no receipt")
+    if not r.allow_release or r.repo != rp or r.head_sha.lower() != sh or r.status not in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"): return _v(3, "RECEIPT_INVALID", "invalid")
+    return _v(3, "SESSION_MISMATCH", "session mismatch") if r.override_session_sha256 and r.override_session_sha256 != hs else _v(0, "VERIFIED", r.status, receipt=asdict(r))
+  except StateStoreError as err: return _er(str(err))

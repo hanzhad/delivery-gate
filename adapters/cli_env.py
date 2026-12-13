@@ -1,0 +1,50 @@
+"""CLI environment resolution and adapter factory scaffold."""
+from __future__ import annotations
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+from adapters.forges.github import GitHubForge
+from adapters.reviewers.auto_review import AutoReviewReviewer
+from adapters.reviewers.check_run import CheckRunReviewer
+from adapters.reviewers.human_approval import HumanApprovalReviewer
+from adapters.trackers.github_issues import GitHubIssuesTracker
+from adapters.trackers.linear import LinearTracker
+from core.models import ProjectConfig
+from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
+
+from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
+
+WORKSPACE_FACTORIES: dict[str, Any] = {"dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
+FORGE_FACTORIES: dict[str, Any] = {"github": GitHubForge.from_config}
+TRACKER_FACTORIES: dict[str, Any] = {"linear": LinearTracker, "github-issues": GitHubIssuesTracker}
+REVIEWER_FACTORIES: dict[str, Any] = {"auto-review": AutoReviewReviewer, "check-run": CheckRunReviewer, "human-approval": HumanApprovalReviewer}
+FORGE_PROTECTED_PATH_GLOBS: dict[str, tuple[str, ...]] = {"github": (".github/workflows/**",)}
+@dataclass(frozen=True)
+class CliEnv:
+    state_dir: Path
+    projects_root: Path
+@dataclass(frozen=True)
+class AdapterRegistry:
+    workspace: WorkspacePort | None = None
+    forge: ForgePort | None = None
+    trackers: tuple[TrackerPort, ...] = ()
+    reviewers: tuple[ReviewerPort, ...] = ()
+    protected_path_globs: tuple[str, ...] = ()
+    def collect_reviewer_health(self, config: ProjectConfig) -> dict[str, Any]:
+        h: dict[str, Any] = {}
+        for rev in self.reviewers:
+            if callable(p := getattr(rev, "health", None)) and isinstance(d := p(config), Mapping): h.update(d)
+        if any(r.kind == "auto-review" for r in config.gates.reviewers) and "auto_review" not in h:
+            h["auto_review"] = {"registered": False, "enabled": False, "paused": False}
+        return h
+
+def _env_path(env: Mapping[str, str] | None, keys: tuple[str, ...], default: Path) -> Path:
+    src = os.environ if env is None else env
+    return next((Path(v).expanduser() for k in keys if (v := src.get(k, "").strip())), default)
+resolve_state_dir = lambda env=None: _env_path(env, ("PR_GATE_STATE_DIR", "DEV_CONTAINER_HOME"), Path.home() / ".pr-gate")
+resolve_projects_root = lambda env=None: _env_path(env, ("PR_GATE_PROJECTS_ROOT", "DEV_CONTAINER_PROJECTS_ROOT"), Path.home() / "Projects")
+resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), resolve_projects_root(env))
+def build_adapters(config: ProjectConfig, env: CliEnv | None = None) -> AdapterRegistry:
+    ce, wf, ff = env or resolve_cli_env(), WORKSPACE_FACTORIES.get(config.workspace.kind), FORGE_FACTORIES.get(config.forge.kind)
+    return AdapterRegistry(wf(config, ce) if wf else None, ff(config, ce) if ff else None, tuple(TRACKER_FACTORIES[t.kind](t, ce) for t in config.trackers if t.kind in TRACKER_FACTORIES), tuple(REVIEWER_FACTORIES[r.kind](r, ce) for r in config.gates.reviewers if r.kind in REVIEWER_FACTORIES), FORGE_PROTECTED_PATH_GLOBS.get(config.forge.kind, ()))
