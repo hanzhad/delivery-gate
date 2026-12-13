@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Antigravity PreToolUse and Stop hook adapter for pr-gate."""
+from __future__ import annotations
+import hashlib, json, os, re, shlex, subprocess, sys
+from pathlib import Path
+from typing import Any
+sys.dont_write_bytecode = True
+if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_dir()), None)) and str(_r) not in sys.path: sys.path.insert(0, str(_r))
+from adapters.cli_env import build_adapters, resolve_cli_env
+from core import config as cfg_mod, guard_engine as ge
+from core.models import CommandGuardRule, GuardDecision
+from core.state_store import StateStore, _slug
+
+_GC, _SS = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)"), re.compile(r"\b(CIRCUIT_BREAKER|PR_TOO_LARGE|SLICE_TOO_LARGE|NEEDS_META|BLOCKED_INFRA|NEEDS_OWNER|READY_NO_MERGE|MERGED)\b")
+_LC, _WF = re.compile(r"\b(?:dev-container|pr-gate\s+workspace)\s+(acquire|resume|park|release)\b(.*)"), re.compile(r"(?:--workspace-id|--slot)(?:=|\s+)([A-Za-z0-9._-]+)")
+_WO = re.compile(r'(?:"(?:workspace_id|slot|id)"\s*:\s*"([A-Za-z0-9._-]+)"|slot\s+\'([^\']+)\'\s+leased)')
+_MS, _RO = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get")
+_PK = ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
+_VF = ("-i", "-l", "-o", "-p", "-L", "-F", "-J", "-B", "-b", "-c", "-D", "-E", "-e", "-I", "-m", "-O", "-Q", "-R", "-S", "-W", "-w")
+
+def _is_coord(tp: Any) -> bool:
+    if not isinstance(tp, str) or not tp.strip(): return False
+    try:
+        with open(tp, encoding="utf-8", errors="replace") as f: d = json.loads(f.readline() or "{}")
+        return isinstance(d, dict) and d.get("step_index", 0) == 0 and str(d.get("source") or "").upper() == "USER_EXPLICIT"
+    except (OSError, ValueError): return False
+
+def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
+    cs = [args[k] for k in _PK if args and isinstance(args.get(k), str) and args[k].strip()] + ([cwd] if cwd else [])
+    for mk in (".handbook/config.json", ".git"):
+        for r in cs:
+            p = Path(r).expanduser(); d = Path(cwd) / p if not p.is_absolute() and cwd else p; d = d if d.is_dir() else d.parent
+            while not ((d / mk).exists() or (d / mk).is_symlink()):
+                if d.parent == d: break
+                d = d.parent
+            else: return d
+    return None
+
+def _rules() -> tuple[CommandGuardRule, ...]:
+    return (
+        CommandGuardRule("ag-gemini-cfg", lambda t, v: GuardDecision("deny", "~/.gemini/config/** protected") if (t in ge._MT or ge._mut(list(v))) and any(_GC.search(str(a).replace("\\", "/").lower()) for a in v) else None),
+        CommandGuardRule("ag-installer", lambda t, v: GuardDecision("ask", "install-antigravity.py requires confirmation") if t == "run_command" and any("install-antigravity" in str(a).replace("\\", "/").lower() for a in v) else None),
+    )
+
+def _win_ssh(cmd: str, host_os: str | None = None) -> bool:
+    if ((host_os or os.name) != "nt" and sys.platform != "win32") or not cmd.strip() or len(ge._st(ge._sp(cmd, sh=True))) != 1: return False
+    try: tk = shlex.split(cmd, posix=True)
+    except ValueError: return False
+    return len(tk) >= 3 and tk[0].replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe") and "-T" in tk[1:-1] and not any(t.startswith("<") for t in tk)
+
+def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> dict[str, Any]:
+    tc = payload.get("toolCall")
+    if not isinstance(tc, dict) or not str(tc.get("name") or "").strip() or (tc.get("args") is not None and not isinstance(tc.get("args"), dict)): return {"decision": "deny", "reason": "guard failed closed: invalid toolCall"}
+    tn, args = str(tc["name"]).strip(), dict(tc.get("args") or {})
+    if tn == "swarm": return {"decision": "deny", "reason": "swarm workspace must be 'inherit'"} if str(args.get("action") or args.get("Action") or "").strip().lower() == "add" and str(args.get("workspace") or args.get("Workspace") or "inherit").strip().lower() in ("share", "branch") else {"decision": "allow"}
+    if tn == "call_mcp_tool" and isinstance(args.get("Arguments"), str):
+        try: args["Arguments"] = p if isinstance(p := json.loads(args["Arguments"]), dict) else args["Arguments"]
+        except ValueError: pass
+    tn = next((s for s in _MS if tn.startswith("mcp_") and tn.endswith("_" + s)), tn)
+    sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
+    rt, env, rls, prot = _root(cwd, args), resolve_cli_env(), list(_rules()), ()
+    ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
+    if rt and ((rt / ".handbook").is_symlink() or (cp := rt / ".handbook" / "config.json").exists() or cp.is_symlink()):
+        try: reg = build_adapters(cfg_mod.load_config(rt), env); prot = reg.protected_path_globs; rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
+        except Exception as exc:
+            if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
+    ctx = ge.GuardContext(sid, _is_coord(payload.get("transcriptPath")), rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot)
+    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls)
+    if tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
+        try: tk = shlex.split(rc, posix=True)
+        except ValueError: tk = []
+        if tk and tk[0].replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe") and 0 < (i := next((j + 1 for j in range(1, len(tk) - 1) if not tk[j].startswith("-") and tk[j - 1] not in _VF), -1)) < len(tk):
+            if (rd := ge.evaluate_pre_tool("run_command", {"CommandLine": " ".join(tk[i:])}, ctx, adapter_rules=rls)).action in ("deny", "ask"): dec = rd
+    if dec.action in ("deny", "ask"): return {"decision": "deny" if dec.action == "deny" else "force_ask", "reason": dec.reason}
+    ow: dict[str, Any] = {"CommandLine": dec.rewritten_command} if dec.action == "rewrite" and dec.rewritten_command else {}
+    if tn == "run_command" and _win_ssh(ow.get("CommandLine") or str(args.get("CommandLine") or ""), host_os) and args.get("BypassSandbox") is not True: ow["BypassSandbox"] = True
+    return {"decision": "allow", **({"overwrite": ow} if ow else {})}
+
+def parse_transcript_events(path: Path) -> list[ge.SessionLeaseEvent]:
+    evs, lw, pa = [], "", False
+    if not path.is_file(): return evs
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try: obj = json.loads(raw) if raw.strip() else None
+        except ValueError: continue
+        if not isinstance(obj, dict): continue
+        if ev := (obj if "workspace_id" in obj and "action" in obj else next((obj[k] for k in ("event", "lease_event") if isinstance(obj.get(k), dict) and "workspace_id" in obj[k] and "action" in obj[k]), None)):
+            w = str(ev["workspace_id"]).strip(); evs.append(ge.SessionLeaseEvent(w, str(ev["action"]).strip(), str(ev.get("stop_status") or "").strip())); lw, pa = (w or lw), False; continue
+        cmd = str(((obj.get("toolCall") or {}).get("args") or {}).get("CommandLine") or obj.get("commandLine") or obj.get("CommandLine") or obj.get("cmd") or "")
+        out = str(obj.get("output") or obj.get("stdout") or obj.get("result") or "")
+        if m := _LC.search(cmd):
+            act, rst = m.group(1), m.group(2); wm = _WF.search(rst) or (re.search(r"^\s+([A-Za-z0-9][A-Za-z0-9._-]*)", rst) if act != "acquire" else None) or (_WO.search(out) if act == "acquire" and obj.get("exitCode") in (None, 0) else None)
+            if w := (next((g for g in wm.groups() if g), "") if wm else ""): evs.append(ge.SessionLeaseEvent(w, act)); lw, pa = w, False
+            elif act == "acquire": pa = True
+        elif pa and obj.get("exitCode") in (None, 0) and (wm := _WO.search(out)) and (w := next((g for g in wm.groups() if g), "")): evs.append(ge.SessionLeaseEvent(w, "acquire")); lw, pa = w, False
+        if lw and (sm := _SS.search(out)): evs.append(ge.SessionLeaseEvent(lw, "status", sm.group(1)))
+    return evs
+
+def _head_sha(cwd: str | None, rt: Path | None, env: Any, wid: str) -> str:
+    git_h = lambda d: p.stdout.strip() if (p := subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0 else ""
+    try:
+        if rt and (rt / ".handbook" / "config.json").is_file() and (ws := build_adapters(cfg_mod.load_config(rt), env).workspace):
+            for st in ws.status(rt, wid):
+                if st.worktree_path and st.worktree_path.is_dir() and (s := git_h(st.worktree_path)): return s
+            if (r := ws.exec(rt, wid, ["git", "rev-parse", "HEAD"], timeout=5)).exit_code == 0 and r.stdout.strip(): return r.stdout.strip()
+        if cwd and Path(cwd).is_dir(): return git_h(cwd)
+    except Exception: pass
+    return ""
+
+def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
+    if payload.get("fullyIdle") is False or not isinstance(tp := payload.get("fullTranscriptPath") or payload.get("transcriptFullPath") or payload.get("transcriptPath"), str) or not tp.strip(): return {}
+    fp = Path(tp).with_name("transcript_full.jsonl"); evs = parse_transcript_events(fp if fp.is_file() else Path(tp))
+    if not evs or ge.evaluate_stop("", evs, retry_counts={}, head_sha="", max_retries=1).action == "allow": return {}
+    sid, env = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), resolve_cli_env()
+    st, ssha, wids, rc, ld = StateStore(env.state_dir), hashlib.sha256(sid.encode()).hexdigest(), list(dict.fromkeys(e.workspace_id.strip() for e in evs if e.workspace_id.strip())), {}, {}
+    for w in wids:
+        rp = st.state_dir / "stop-retries" / f"{ssha}--{_slug(w)}.json"; cnts = {str(k): int(v) for k, v in ((st._r(rp) or {}).get("counts") or {}).items()}; ld[w] = (rp, cnts); rc.update({(w, sk): c for sk, c in cnts.items()})
+    cwd = payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None
+    sha, bef = _head_sha(cwd, _root(cwd), env, wids[-1]), dict(rc); dec = ge.evaluate_stop(sid, evs, retry_counts=rc, head_sha=sha, max_retries=3)
+    for w, (rp, cnts) in ld.items():
+        if rc.get((w, sha), 0) != bef.get((w, sha), 0): cnts[sha] = rc[(w, sha)]; st._w(rp, {"schema": 1, "session_sha256": ssha, "workspace_id": w, "counts": cnts})
+    return {} if dec.action == "allow" else {"decision": "block", "reason": dec.reason}
+
+evaluate_hook = lambda p, *, host_os=None: (handle_pre_tool(p, host_os=host_os) if "toolCall" in p else handle_stop(p)) if isinstance(p, dict) else {"decision": "deny", "reason": "guard failed closed: invalid payload"}
+
+def main() -> int:
+    try: raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").strip(); res = evaluate_hook(json.loads(raw)) if raw else {"decision": "deny", "reason": "empty stdin"}
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)): raise
+        sys.stderr.write(f"[pr-gate-guard] {type(exc).__name__}: {exc}\n"); res = {"decision": "deny", "reason": f"guard failed closed ({type(exc).__name__})"}
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n"); sys.stdout.flush(); return 0
+
+if __name__ == "__main__": raise SystemExit(main())

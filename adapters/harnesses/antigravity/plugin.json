@@ -1,0 +1,1 @@
+{"name":"pr-gate","displayName":"PR Gate & Workspace Delivery","version":"0.1.0","description":"Ports-and-adapters PR merge gate and isolated workspace delivery harness for Antigravity.","logo":"assets/logo.svg","repository":"https://github.com/hanzhad/delivery-gate"}
