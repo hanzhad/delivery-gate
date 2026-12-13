@@ -86,6 +86,25 @@ class GateOverride:
 
 
 @dataclass(frozen=True)
+class PresetRef:
+    app: str
+    name: str
+
+
+@dataclass(frozen=True)
+class HookSpec:
+    id: str
+    stage: str
+    when: str
+    mode: str
+    app: str
+    action: str
+    timeout_sec: int = 30
+    enabled: bool = True
+    options: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     version: int
     kind: Literal["repo", "workspace"]
@@ -96,6 +115,8 @@ class ProjectConfig:
     gates: GatePolicy = field(default_factory=GatePolicy)
     path_rules: tuple[PathRule, ...] = ()
     overrides: tuple[GateOverride, ...] = ()
+    presets: tuple[PresetRef, ...] = ()
+    hooks: tuple[HookSpec, ...] = ()
 
 
 @dataclass(frozen=True)

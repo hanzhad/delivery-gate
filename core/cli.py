@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from adapters.cli_env import build_adapters, resolve_cli_env
+from adapters.registry import ExtensionRegistry
 from core import __version__, config as cfg_mod, gate_engine as ge
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommitInfo, GateVerdict, SizePolicy
@@ -20,6 +21,7 @@ SubcommandHandler = Callable[[argparse.Namespace], int]
 
 FORMAT_CHOICES = ("text", "json", "ndjson")
 SUBCOMMANDS = (
+    "app",
     "config",
     "diff-check",
     "override",
@@ -68,21 +70,28 @@ def _dispatch(args: argparse.Namespace, fn: Callable[[list[str]], tuple[dict[str
     except (cfg_mod.ConfigError, json.JSONDecodeError) as err:
         return _emit(fmt, {"ok": False, "code": err.code if isinstance(err, cfg_mod.ConfigError) else "INVALID_JSON", "error": str(err)}, 1)
 
+def _run_app(rem: list[str]) -> tuple[dict[str, Any], str]:
+    p = argparse.ArgumentParser(prog="pr-gate app"); p.add_subparsers(dest="action", required=True).add_parser("list").add_argument("--project-root", type=Path)
+    reg = ExtensionRegistry.from_env(resolve_cli_env(), project_root=p.parse_args(rem).project_root)
+    apps = [{"name": a.name, "source": a.source, "roles": list(a.roles), "actions": sorted(a.actions), "description": a.description} for a in reg.list_apps()]
+    txt = "\n".join(a["name"] + "\t" + a["source"] + "\t" + (",".join(a["roles"]) or "-") for a in apps) or "no apps"
+    return {"ok": True, "apps": apps, "preset_providers": list(reg.list_preset_providers()), "harnesses": list(reg.list_harnesses())}, txt
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = argparse.ArgumentParser(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
     g = pg.add_mutually_exclusive_group(); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
-    for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
+    for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--resolved", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
     ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
     ns = p.parse_args(rem)
     if ns.action == "get":
         env = resolve_cli_env()
-        cfg = cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
+        rt = cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd())
+        reg = ExtensionRegistry.from_env(env, project_root=rt); cfg = cfg_mod.load_config(rt, preset_loader=reg.load_preset)
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
         eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
-        h = build_adapters(cfg, env).collect_reviewer_health(cfg)
-        return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
-    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()))
+        h = build_adapters(cfg, env, registry=reg).collect_reviewer_health(cfg)
+        return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=ns.project_root).load_preset)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
@@ -155,7 +164,7 @@ def _emit_v(f, v):
   print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
   return v.exit_code
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
-_lcfg = lambda e, ns: cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
+_lcfg = lambda e, ns: (rt := cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()), cfg_mod.load_config(rt, preset_loader=ExtensionRegistry.from_env(e, project_root=rt).load_preset))[1]
 def _lw(p, loc=None, ws=0, opts=()):
   mx = p.add_mutually_exclusive_group
   if loc is not None: g = mx(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
@@ -254,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {"app": lambda a: _dispatch(a, _run_app), "config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
