@@ -10,8 +10,10 @@ import threading
 import time
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from unittest import mock
 
 from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
 from core import delivery_engine as de
@@ -22,7 +24,9 @@ from core.models import (
     CommitInfo,
     ExecResult,
     ForgeConfig,
+    GateOverride,
     GatePolicy,
+    PathRule,
     GateReceipt,
     MergeOutcome,
     PRSnapshot,
@@ -98,6 +102,8 @@ def _make_config(
     pr_gate_required: bool = True,
     size: SizePolicy | None = None,
     reviewers: tuple[ReviewerConfig, ...] = (),
+    path_rules: tuple[PathRule, ...] = (),
+    overrides: tuple[GateOverride, ...] = (),
 ) -> ProjectConfig:
     return ProjectConfig(
         version=1,
@@ -115,6 +121,8 @@ def _make_config(
             reviewers=reviewers,
             size=size or SizePolicy(max_prod_lines=50, max_prod_bytes=4096),
         ),
+        path_rules=path_rules,
+        overrides=overrides,
     )
 
 
@@ -723,9 +731,14 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
 
             state.merge_lock = tracked_lock  # type: ignore[method-assign]
 
+            rebased: set[str] = set()
+
             def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
                 if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
-                    return ExecResult(1, "", "")
+                    return ExecResult(0, "", "") if wid in rebased else ExecResult(1, "", "")
+                if cmd[:2] == ["git", "rebase"]:
+                    rebased.add(wid)
+                    return ExecResult(0, "", "")
                 return ExecResult(0, "", "")
 
             ws.exec_handler = exec_h
@@ -745,7 +758,8 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
             self.assertIn(["git", "rebase", "origin/feat/wave1"], cmds)
             self.assertIn(["sh", "-lc", "pytest -q"], cmds)
             self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t1"], cmds)
-            self.assertEqual([ev for ev, _ in lock_events], ["enter", "exit"] * 4)
+            self.assertIn(["git", "push", "--force-with-lease", "origin", "feat/t2"], cmds)
+            self.assertEqual([ev for ev, _ in lock_events], ["enter", "exit"] * 6)
 
     def test_gate_fixer_and_watch_verdict_parking_or_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -847,6 +861,181 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
             self.assertEqual(res.status, "HEAD_DRIFTED")
             self.assertTrue(res.parked)
             self.assertFalse(res.released)
+
+
+    def test_parallel_watch_pr_runs_outside_merge_lock_without_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            state.save_staging(StagingRecord(1, "acme/example", "feat/wave1", "main", SHA_BASE, SHA_BASE))
+            cfg = _make_config(root)
+            ws, fg, rn = FakeWorkspace(), FakeForge(), FakeRunner()
+            fg.snapshots[43] = _make_pr(43, head_ref="feat/p1", base_ref="feat/wave1")
+            fg.snapshots[44] = _make_pr(44, head_ref="feat/p2", base_ref="feat/wave1")
+            barrier = threading.Barrier(2)
+            lock_depth = 0
+            depth_mu = threading.Lock()
+            orig_lock = state.merge_lock
+            orig_watch = de._ge.watch_pr
+            watch_lock_depths: list[int] = []
+
+            def tracked_lock(repo: str, branch: str = "default"):
+                cm = orig_lock(repo, branch)
+                class _Wrap:
+                    def __enter__(self_inner):
+                        nonlocal lock_depth
+                        r = cm.__enter__()
+                        with depth_mu:
+                            lock_depth += 1
+                        return r
+                    def __exit__(self_inner, *exc):
+                        nonlocal lock_depth
+                        with depth_mu:
+                            lock_depth -= 1
+                        return cm.__exit__(*exc)
+                return _Wrap()
+
+            state.merge_lock = tracked_lock  # type: ignore[method-assign]
+
+            def concurrent_watch(*args: Any, **kwargs: Any) -> Any:
+                with depth_mu:
+                    watch_lock_depths.append(lock_depth)
+                barrier.wait(timeout=2.0)
+                return orig_watch(*args, **kwargs)
+
+            pr_map = {"feat/p1": 43, "feat/p2": 44}
+            with mock.patch.object(de._ge, "watch_pr", side_effect=concurrent_watch):
+                eng = de.DeliveryEngine(
+                    cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                    pr_opener=lambda t, b, base: pr_map[b], watch_poll_interval=0,
+                )
+                report = eng.deliver_plan(
+                    (_make_task("P1", "feat/p1"), _make_task("P2", "feat/p2")),
+                    base_branch="feat/wave1", staging_merge=True, max_parallel=2,
+                )
+            self.assertTrue(report.ok)
+            self.assertEqual(watch_lock_depths, [0, 0])
+            self.assertEqual(len(fg.merge_calls), 2)
+
+    def test_need_push_persists_across_gate_fixer_until_test_command_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, fg = FakeWorkspace(), FakeForge({45: _make_pr(45)})
+            events: list[str] = []
+            rebased = False
+            test_runs = 0
+
+            def exec_h(wid: str, cmd: list[str]) -> ExecResult | None:
+                nonlocal rebased, test_runs
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return ExecResult(0, "", "") if rebased else ExecResult(1, "", "")
+                if cmd[:2] == ["git", "rebase"]:
+                    rebased = True
+                    events.append("rebase")
+                    return ExecResult(0, "", "")
+                if cmd[:2] == ["sh", "-lc"]:
+                    test_runs += 1
+                    if test_runs == 1:
+                        events.append("test_fail")
+                        return ExecResult(1, "", "unit failure")
+                    events.append("test_pass")
+                    return ExecResult(0, "", "")
+                if cmd[:2] == ["git", "push"]:
+                    events.append("push")
+                    return ExecResult(0, "", "")
+                return ExecResult(0, "", "")
+
+            ws.exec_handler = exec_h
+            orig_watch = de._ge.watch_pr
+
+            def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
+                if role == "Gate Fixer":
+                    events.append("gate_fixer")
+                return "ok"
+
+            def watch_wrap(*args: Any, **kwargs: Any) -> Any:
+                events.append("watch_pr")
+                return orig_watch(*args, **kwargs)
+
+            with mock.patch.object(de._ge, "watch_pr", side_effect=watch_wrap):
+                eng = de.DeliveryEngine(
+                    cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(runner_h),
+                    pr_opener=lambda t, b, base: 45, watch_poll_interval=0, max_fix_rounds=2,
+                )
+                res = eng.deliver_task(_make_task(test_command="pytest -q"))
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual(events, ["rebase", "test_fail", "gate_fixer", "test_pass", "push", "watch_pr"])
+
+    def test_open_pr_before_checkout_and_resume_effective_gates_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            cfg = _make_config(root)
+            ws, rn = FakeWorkspace(), FakeRunner()
+            pr61 = _make_pr(61, head_ref="feat/existing-pr")
+            fg = FakeForge({61: pr61}, open_by_head={"feat/existing-pr": [pr61]})
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=rn,
+                pr_opener=lambda t, b, base: self.fail("pr_opener must not run"), watch_poll_interval=0,
+            )
+            res = eng.deliver_task(_make_task("S7-61", "feat/existing-pr"))
+            self.assertEqual(res.status, "MERGED")
+            self.assertEqual(res.pr_number, 61)
+            self.assertEqual(rn.calls, [])
+            cmds = [cmd for _, cmd in ws.exec_calls]
+            self.assertIn(["git", "fetch", "origin", "feat/existing-pr"], cmds)
+            self.assertIn(["git", "checkout", "-B", "feat/existing-pr", "origin/feat/existing-pr"], cmds)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            docs_rule = PathRule(
+                "docs-only",
+                ("docs/**",),
+                {"docs_only": True, "test_agent_required": False, "ci_required": False, "linter_required": False},
+            )
+            cfg = _make_config(root, test_agent_required=True, path_rules=(docs_rule,))
+            ws, rn = FakeWorkspace(), FakeRunner()
+            pr62 = _make_pr(
+                62,
+                head_ref="feat/docs-only",
+                changed_files=(ChangedFile("docs/guide.md", 4, 0, 40, "modified"),),
+                commits=(CommitInfo(SHA_HEAD, "docs: update", (SHA_BASE,)),),
+                checks=(),
+            )
+            fg = FakeForge({62: pr62})
+            eng = de.DeliveryEngine(cfg, workspace=ws, forge=fg, state=state, runner=rn, watch_poll_interval=0)
+            res = eng.deliver_task(_make_task("S7-62", "feat/docs-only"), workspace_id="slot-62", pr_number=62)
+            self.assertEqual(res.status, "MERGED")
+            self.assertTrue(res.released)
+            self.assertEqual(rn.calls, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", StateStore(Path(tmp) / "state")
+            sess_sha = hashlib.sha256(b"sess-ovr").hexdigest()
+            exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+            ovr = GateOverride(
+                id="ovr-tw",
+                scope={"pr": 63, "head_ref": "feat/ovr", "session_sha256": sess_sha},
+                gates={"test_agent_required": False},
+                reason="resume override",
+                expires_at=exp,
+                session_sha256=sess_sha,
+            )
+            cfg = _make_config(root, test_agent_required=True, overrides=(ovr,))
+            pr63 = _make_pr(63, head_ref="feat/ovr", commits=(CommitInfo(SHA_HEAD, "feat: no tw", (SHA_BASE,)),))
+
+            ws_ok, fg_ok, rn_ok = FakeWorkspace(), FakeForge({63: pr63}), FakeRunner()
+            eng_ok = de.DeliveryEngine(cfg, workspace=ws_ok, forge=fg_ok, state=state, runner=rn_ok, session_id="sess-ovr", watch_poll_interval=0)
+            res_ok = eng_ok.deliver_task(_make_task("S7-63", "feat/ovr"), workspace_id="slot-63", pr_number=63)
+            self.assertEqual(res_ok.status, "MERGED")
+            self.assertTrue(res_ok.released)
+            self.assertEqual(rn_ok.calls, [])
+
+            ws_bad, fg_bad, rn_bad = FakeWorkspace(), FakeForge({63: pr63}), FakeRunner()
+            eng_bad = de.DeliveryEngine(cfg, workspace=ws_bad, forge=fg_bad, state=state, runner=rn_bad, session_id="sess-other", watch_poll_interval=0)
+            res_bad = eng_bad.deliver_task(_make_task("S7-63", "feat/ovr"), workspace_id="slot-64", pr_number=63)
+            self.assertEqual(res_bad.status, "FIX_CONTRACT")
+            self.assertTrue(res_bad.parked)
 
 
 def parse_files(diff_text: str) -> tuple[ChangedFile, ...]:
