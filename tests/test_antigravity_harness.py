@@ -662,14 +662,19 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
             return "ok-kwargs-async"
 
         self.assertEqual(
-            deliver_mod.AntigravitySubagentRunner(_strict_sync).run_agent("Slice Triage Auditor", "x", read_only=True),
+            deliver_mod.AntigravitySubagentRunner(_strict_sync).run_agent("Implementer", "x", read_only=False),
             "ok-strict",
         )
-        self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+        self.assertEqual(calls[-1]["type_name"], "self")
+
+        before = len(calls)
+        with self.assertRaises(RuntimeError):
+            deliver_mod.AntigravitySubagentRunner(_strict_sync).run_agent("Slice Triage Auditor", "x", read_only=True)
+        self.assertEqual(len(calls), before)
 
         for fn in (_ro_sync, _kwargs_sync):
             deliver_mod.AntigravitySubagentRunner(fn).run_agent("Slice Triage Auditor", "x", read_only=True)
-            self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+            self.assertEqual(calls[-1]["type_name"], "self")
             self.assertIs(calls[-1]["read_only"], True)
 
         async def _run_async_ro() -> None:
@@ -681,17 +686,10 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
                     "x",
                     read_only=True,
                 )
-                self.assertEqual(calls[-1]["type_name"], "teamwork_reviewer")
+                self.assertEqual(calls[-1]["type_name"], "self")
                 self.assertIs(calls[-1]["read_only"], True)
 
         asyncio.run(_run_async_ro())
-
-        before = len(calls)
-        with self.assertRaises(RuntimeError):
-            deliver_mod.AntigravitySubagentRunner(_strict_sync, read_only_type_name=None).run_agent(
-                "Slice Triage Auditor", "x", read_only=True
-            )
-        self.assertEqual(len(calls), before)
 
 
 class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
