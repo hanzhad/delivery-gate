@@ -18,6 +18,7 @@ from adapters.reviewers.check_run import CheckRunReviewer
 from adapters.reviewers.human_approval import HumanApprovalReviewer
 from adapters.trackers.github_issues import GitHubIssuesTracker
 from adapters.trackers.linear import LinearTracker
+from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
 from core import models as M
 from core.ports import ForgePort, ReviewerPort, TrackerPort
 
@@ -620,6 +621,117 @@ class TrackerAdaptersTests(unittest.TestCase):
         self.assertEqual(m4_again.slice_tickets, m4.slice_tickets)
         self.assertEqual(len(posts), 7)
 
+    def test_ensure_plan_tickets_exact_matching_with_prefixes_and_newest_first_order(self) -> None:
+        plan = [
+            M.TaskNode("S1", "First", "b1"),
+            M.TaskNode("S2", "Second", "b2", depends_on=("S1",)),
+            M.TaskNode("S3", "Third", "b3"),
+            M.TaskNode("S10", "Tenth", "b10"),
+        ]
+
+        # GitHubIssuesTracker: newest-first listing, feat/s1 vs feat/s10, Part of #1 vs Part of #12, S1 vs S10
+        gh_issues: list[dict[str, object]] = [
+            {"number": 12, "title": "[feat/other] Plan", "body": "<!-- plan:feat/other -->\nfeat/other", "state": "open"},
+            {"number": 13, "title": "[S1] Other", "body": "<!-- task:#12:S1 -->\nPart of #12\nS1", "state": "open"},
+            {"number": 14, "title": "[feat/s10] Plan", "body": "<!-- plan:feat/s10 -->\nfeat/s10", "state": "open"},
+            {"number": 15, "title": "[S10] Ten", "body": "<!-- task:#14:S10 -->\nPart of #14\nS10", "state": "open"},
+        ]
+        gh_next = [1]
+        gh_posts: list[dict[str, object]] = []
+
+        def gh_runner(cmd: list[str], input_text: str | None = None) -> M.ExecResult:
+            if "-X" in cmd and "POST" in cmd:
+                body = json.loads(input_text or "{}")
+                gh_posts.append(body)
+                num = gh_next[0]
+                gh_next[0] += 1
+                item = {"number": num, "title": body["title"], "body": body["body"], "state": "open"}
+                gh_issues.append(item)
+                return M.ExecResult(0, json.dumps(item), "")
+            return M.ExecResult(0, json.dumps([list(reversed(gh_issues))]), "")
+
+        gh_tr = GitHubIssuesTracker(M.TrackerConfig("github-issues", {"repos": ["acme/example"]}), runner=gh_runner)
+        gm1 = gh_tr.ensure_plan_tickets(plan, "feat/s1")
+        self.assertEqual(gm1.parent_id, "#1")
+        self.assertEqual(gm1.slice_tickets, {"S1": "#2", "S2": "#3", "S3": "#4", "S10": "#5"})
+        self.assertEqual(len(gh_posts), 5)
+
+        gm2 = gh_tr.ensure_plan_tickets(plan, "feat/s1")
+        self.assertEqual(gm2.parent_id, gm1.parent_id)
+        self.assertEqual(gm2.slice_tickets, gm1.slice_tickets)
+        self.assertEqual(len(gh_posts), 5)
+
+        # LinearTracker: newest-first listing, feat/s1 vs feat/s10, Part of ENG-1 vs Part of ENG-12, S1 vs S10
+        lin_state: dict[str, object] = {
+            "parents": [
+                {
+                    "id": "u-12",
+                    "identifier": "ENG-12",
+                    "title": "[feat/other] Plan",
+                    "description": "<!-- plan:feat/other -->\nfeat/other",
+                    "state": {"type": "started"},
+                    "team": {"id": "team-1"},
+                    "children": {"nodes": [{"id": "u-13", "identifier": "ENG-13", "title": "[S1] Other", "description": "<!-- task:ENG-12:S1 -->\nPart of ENG-12\nS1"}]},
+                },
+                {
+                    "id": "u-14",
+                    "identifier": "ENG-14",
+                    "title": "[feat/s10] Plan",
+                    "description": "<!-- plan:feat/s10 -->\nfeat/s10",
+                    "state": {"type": "started"},
+                    "team": {"id": "team-1"},
+                    "children": {"nodes": [{"id": "u-15", "identifier": "ENG-15", "title": "[S10] Ten", "description": "<!-- task:ENG-14:S10 -->\nPart of ENG-14\nS10"}]},
+                },
+            ],
+            "children_by_parent": {},
+            "next_num": 1,
+            "created": 0,
+        }
+
+        def lin_gql(q: str, v: dict[str, object]) -> dict[str, object]:
+            if "issues(filter:" in q:
+                nodes = []
+                for par in reversed(lin_state["parents"]):  # type: ignore[arg-type]
+                    nd = dict(par)
+                    if par["id"] in lin_state["children_by_parent"]:  # type: ignore[operator]
+                        nd["children"] = {"nodes": list(reversed(lin_state["children_by_parent"][par["id"]]))}  # type: ignore[index]
+                    nodes.append(nd)
+                return {"data": {"issues": {"nodes": nodes}}}
+            if "teams{" in q:
+                return {"data": {"teams": {"nodes": [{"id": "team-1", "key": "ENG"}]}}}
+            if "issueCreate" in q:
+                inp = v["i"]
+                num = int(lin_state["next_num"])  # type: ignore[arg-type]
+                lin_state["next_num"] = num + 1
+                lin_state["created"] = int(lin_state["created"]) + 1  # type: ignore[arg-type]
+                iss = {
+                    "id": f"uid-{num}",
+                    "identifier": f"ENG-{num}",
+                    "title": inp["title"],
+                    "description": inp["description"],
+                    "state": {"type": "started"},
+                    "team": {"id": "team-1"},
+                }
+                if "parentId" in inp:
+                    lin_state["children_by_parent"].setdefault(inp["parentId"], []).append(iss)  # type: ignore[attr-defined]
+                else:
+                    lin_state["parents"].append(iss)  # type: ignore[attr-defined]
+                return {"data": {"issueCreate": {"issue": iss}}}
+            if "issueRelationCreate" in q:
+                return {"data": {"issueRelationCreate": {"success": True}}}
+            raise AssertionError(q)
+
+        lin_tr = LinearTracker(M.TrackerConfig("linear", {"teams": ["ENG"], "default_team": "ENG"}), transport=lin_gql)
+        lm1 = lin_tr.ensure_plan_tickets(plan, "feat/s1")
+        self.assertEqual(lm1.parent_id, "ENG-1")
+        self.assertEqual(lm1.slice_tickets, {"S1": "ENG-2", "S2": "ENG-3", "S3": "ENG-4", "S10": "ENG-5"})
+        self.assertEqual(lin_state["created"], 5)
+
+        lm2 = lin_tr.ensure_plan_tickets(plan, "feat/s1")
+        self.assertEqual(lm2.parent_id, lm1.parent_id)
+        self.assertEqual(lm2.slice_tickets, lm1.slice_tickets)
+        self.assertEqual(lin_state["created"], 5)
+
 
 class ReviewerAdaptersAndWiringTests(unittest.TestCase):
     def test_auto_review_r2_owner_scoped_tokens_health_and_markers(self) -> None:
@@ -765,6 +877,20 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         self.assertEqual(reg.protected_path_globs, (".github/workflows/**",))
         self.assertEqual([type(t) for t in reg.trackers], [LinearTracker, GitHubIssuesTracker])
         self.assertEqual([type(r) for r in reg.reviewers], [AutoReviewReviewer, CheckRunReviewer, HumanApprovalReviewer])
+        self.assertGreaterEqual(set(cli_env.WORKSPACE_FACTORIES), {"dev-slots", "local-worktree"})
+        self.assertIsInstance(reg.workspace, DevSlotsWorkspace)
+        cfg_lw = M.ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig(kind="local-worktree"),
+            forge=cfg.forge,
+            trackers=cfg.trackers,
+            gates=cfg.gates,
+        )
+        reg_lw = cli_env.build_adapters(cfg_lw, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
+        self.assertIsInstance(reg_lw.workspace, LocalWorktreeWorkspace)
+        self.assertIsInstance(reg_lw.forge, GitHubForge)
 
         with mock.patch.dict(cli_env.FORGE_FACTORIES, {"github": lambda _c, _e: "custom-forge"}, clear=False):
             reg2 = cli_env.build_adapters(cfg, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
