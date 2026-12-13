@@ -35,6 +35,9 @@ class TestWriterValidation:
     test_files: tuple[str, ...] = ()
     added_assertions: int = 0
 
+def _split_lines(text: str) -> list[str]:
+    return [l[:-1] if l.endswith("\r") else l for l in (text[:-1] if text.endswith("\n") else text).split("\n")] if text else []
+
 def _norm_path(path: str) -> str:
     return re.sub(r"^(?:\./)+", "", path.replace("\\", "/").strip()).lstrip("/")
 
@@ -69,7 +72,7 @@ def parse_unified_diff(diff_text: str) -> tuple[ChangedFile, ...]:
         in_hunk, old_rem, new_rem = False, 0, 0
         cur = {"ho": ho, "hn": hn, "old": "", "new": "", "prev": None, "st": "modified", "add": 0, "del": 0, "bytes": 0, "lines": []}
         return cur
-    for line in diff_text.splitlines():
+    for line in _split_lines(diff_text):
         if line.startswith("diff --git "):
             m = GIT_HDR_RE.match(line)
             push(_unquote_git_path(m.group(1) or m.group(2)) if m else "", _unquote_git_path(m.group(3) or m.group(4)) if m else "")["lines"].append(line)
@@ -109,7 +112,7 @@ def evaluate_diff_budget(files: Sequence[ChangedFile], policy: SizePolicy | None
     for cf in files:
         bucket, add_l, add_b = classify_path(cf.path, cfg), max(0, cf.additions), max(0, cf.added_bytes)
         if add_b == 0 and add_l > 0 and "@@ " in cf.patch:
-            add_b = sum(len(l[1:].encode("utf-8")) for l in ("\n" + cf.patch).split("\n@@ ", 1)[1].splitlines() if l.startswith("+"))
+            add_b = sum(len(l[1:].encode("utf-8")) for l in _split_lines(("\n" + cf.patch).split("\n@@ ", 1)[1]) if l.startswith("+"))
         totals[bucket][0], totals[bucket][1] = totals[bucket][0] + add_l, totals[bucket][1] + add_b
         if add_l > 0 or add_b > 0:
             entries.append({"path": _norm_path(cf.path), "bucket": bucket, "additions": add_l, "deletions": max(0, cf.deletions), "added_bytes": add_b})
@@ -139,7 +142,7 @@ def _strip_comments(line: str, ext: str, state: list[str | None]) -> str:
 
 def _analyze_patch(patch: str, path: str) -> tuple[int, int, int, bool]:
     ext, old_st, new_st, old_a, new_a, skips, shebang, in_hunk = PurePosixPath(path).suffix.lower(), [None], [None], 0, 0, 0, False, False
-    for line in patch.splitlines():
+    for line in _split_lines(patch):
         if line.startswith("@@ "):
             in_hunk, old_st[0], new_st[0] = True, None, None
         elif in_hunk and line[:1] in ("+", "-", " "):

@@ -62,10 +62,10 @@ def _not_wired(name: str) -> SubcommandHandler:
 
 
 def _git_out(cwd: str, *git_args: str) -> str:
-    proc = subprocess.run(["git", "-C", cwd, *git_args], capture_output=True, text=True, check=False)
+    proc = subprocess.run(["git", "-C", cwd, *git_args], capture_output=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"git {git_args[0]} failed")
-    return proc.stdout
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or f"git {git_args[0]} failed")
+    return proc.stdout.decode("utf-8", errors="replace")
 
 def _load_size_policy(args: argparse.Namespace) -> SizePolicy:
     base, raw = SizePolicy(), {}
@@ -89,7 +89,8 @@ def _handle_diff_check(args: argparse.Namespace) -> int:
     fmt = getattr(args, "format", None) or "text"
     try:
         policy = _load_size_policy(args)
-        summary = evaluate_diff_budget(parse_unified_diff(_git_out(args.cwd, "diff", "-M", args.range) if args.range else sys.stdin.read()), policy)
+        diff_text = _git_out(args.cwd, "diff", "-M", args.range) if args.range else (sys.stdin.buffer.read().decode("utf-8", errors="replace") if hasattr(sys.stdin, "buffer") else sys.stdin.read())
+        summary = evaluate_diff_budget(parse_unified_diff(diff_text), policy)
         tw = None
         if args.check_test_writer:
             if not args.range or ".." not in args.range:

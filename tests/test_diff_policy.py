@@ -205,6 +205,37 @@ class DiffBudgetTests(unittest.TestCase):
         self.assertEqual((parsed[2].path, parsed[2].status, parsed[2].additions, parsed[2].deletions), ("core/gone.py", "removed", 0, 2))
         self.assertEqual((parsed[3].path, parsed[3].status, parsed[3].added_bytes), ("docs/my file.md", "added", 5))
 
+    def test_parser_and_test_writer_split_only_on_lf(self) -> None:
+        for label, sep in (("form_feed", "\x0c"), ("line_sep", "\u2028"), ("lone_cr", "\r")):
+            with self.subTest(sep=label):
+                line1 = f"a{sep}b"
+                diff = "\n".join(
+                    [
+                        "diff --git a/core/m.py b/core/m.py",
+                        "new file mode 100644",
+                        "--- /dev/null",
+                        "+++ b/core/m.py",
+                        "@@ -0,0 +1,3 @@",
+                        f"+{line1}",
+                        "+c",
+                        "+d",
+                    ]
+                )
+                parsed = parse_unified_diff(diff)
+                self.assertEqual(len(parsed), 1)
+                self.assertEqual(parsed[0].additions, 3)
+                expected_bytes = sum(len(s.encode("utf-8")) for s in (line1, "c", "d"))
+                self.assertEqual(parsed[0].added_bytes, expected_bytes)
+
+                # _analyze_patch must not split on non-LF line separators either.
+                tw_commits = (CommitInfo("aaa111", "[test-writer] spec"),)
+                skip_patch = f"@@ -0,0 +1,2 @@\n+x = '{line1}'\n+pytest.skip('wip')\n"
+                skip_res = validate_test_writer(tw_commits, (ChangedFile("tests/test_sep.py", 2, 0, 20, "added", None, skip_patch),))
+                self.assertFalse(skip_res.valid)
+                ok_patch = f"@@ -0,0 +1,2 @@\n+x = '{line1}'\n+assert x\n"
+                ok_res = validate_test_writer(tw_commits, (ChangedFile("tests/test_sep.py", 2, 0, 20, "added", None, ok_patch),))
+                self.assertTrue(ok_res.valid, ok_res.reason)
+
 
 class TestWriterContractTests(unittest.TestCase):
     def test_writer_commit_history_and_assertion_regex(self) -> None:
