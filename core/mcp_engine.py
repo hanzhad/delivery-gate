@@ -105,7 +105,7 @@ class McpServer:
     return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
    rt = Path(a["project_root"]) if g("project_root") else (self._root or Path.cwd())
    if name == "gate_config_set": return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
-   return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess))}
+   return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}
   except Exception as err: return _er(getattr(err, "code", "ERROR"), _red(str(err)))
 def _rmsg(st):
  dec = lambda x: (x.decode(errors="replace") if isinstance(x, bytes) else x).strip()

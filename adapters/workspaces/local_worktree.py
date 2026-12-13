@@ -132,7 +132,9 @@ class LocalWorktreeWorkspace:
   root,l,wt=self._l(project_root,workspace_id,0,holder)
   if not discard:
    if _git(wt,"status","--porcelain").stdout:raise RuntimeError("dirty worktree")
-   cfg,hsha=self._cfg or cfg_mod.load_config(root),l.get("session_sha256") or None
+   from adapters.cli_env import resolve_cli_env
+   from adapters.registry import ExtensionRegistry
+   cfg,hsha=self._cfg or cfg_mod.load_config(root,preset_loader=ExtensionRegistry.from_env(resolve_cli_env(),project_root=root).load_preset),l.get("session_sha256") or None
    def _chk(br=None,sha=None):
     if (v:=ge.verify_receipt(cfg,state=self._st,workspace_id=workspace_id,branch=br,head_sha=sha,holder_session_sha256=hsha if br else None)).exit_code:raise RuntimeError(ge.format_verdict(v))
    _chk();df=l.get("default_branch",self.default_branch);base=_base(root,df);hg,cur=_git(wt,"rev-parse","HEAD").stdout.strip(),_br(wt)

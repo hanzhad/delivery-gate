@@ -8,6 +8,7 @@ from typing import Any, Callable, Mapping
 sys.dont_write_bytecode = True
 if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_dir()), None)) and str(_r) not in sys.path: sys.path.insert(0, str(_r))
 from adapters.cli_env import build_adapters, resolve_cli_env
+from adapters.registry import ExtensionRegistry
 from core import config as cfg_mod; from core.delivery_engine import DeliveryEngine, sanitize_prompt_text
 from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
 
@@ -39,11 +40,11 @@ class AntigravitySubagentRunner:
 _task = lambda raw, dc="": TaskNode(str(raw.get("task_id") or raw.get("branch") or "task-1").strip(), str(raw.get("title") or raw.get("branch") or "Task").strip(), str(raw.get("branch") or "").strip(), tuple(str(x) for x in (raw.get("depends_on") or ())), str(raw.get("problem") or "").strip(), tuple(str(x) for x in (raw.get("boundaries") or ())), tuple(str(x) for x in (raw.get("acceptance_criteria") or ())), str(raw.get("test_command") or dc).strip(), bool(raw.get("skip_test_writer", False)))
 
 def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", transcript_path: str | Path | None = None, loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None) -> dict[str, Any]:
-    env = resolve_cli_env(); cfg = cfg_mod.load_config(Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"]))); reg = build_adapters(cfg, env)
+    env = resolve_cli_env(); rt = Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"])); ext_reg = ExtensionRegistry.from_env(env, project_root=rt); cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset); reg = build_adapters(cfg, env, registry=ext_reg)
     if not reg.workspace or not reg.forge: raise RuntimeError("workspace and forge adapters required")
     tp = transcript_path or raw_args.get("transcript_path") or raw_args.get("transcriptPath")
     eff_sid = resolve_session_lineage(tp, session_id, state_dir=env.state_dir)[0] if session_id else ""
-    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=eff_sid or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)))  # type: ignore[arg-type]
+    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=eff_sid or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)), action_resolver=reg.action_resolver)  # type: ignore[arg-type]
     base, stg = raw_args.get("base_branch"), bool(raw_args.get("staging_merge", False))
     if isinstance(raw_args.get("tasks"), list):
         rep = eng.deliver_plan([_task(t, str(raw_args.get("test_command") or "")) for t in raw_args["tasks"]], base_branch=base, staging_merge=stg, max_parallel=int(raw_args.get("max_parallel", 1)))

@@ -806,6 +806,18 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
 
         calls.clear()
         fg_ok = FakeForge({42: ok_pr}, merge_outcome=MergeOutcome(True, SHA_MERGE))
+        # 6. sync hook failure/timeout at gate_evaluate/after and merge/before never preserves 0|OK.
+        fg_err_ge = FakeForge({42: ok_pr})
+        cfg_err_ge = replace(_make_config(self.root), hooks=(HookSpec('ge-boom', 'gate_evaluate', 'after', 'sync', 'ext', 'boom'),))
+        v_err_ge = ge.decide_pr_gate(ok_pr, cfg_err_ge, forge=fg_err_ge, state=self.state, read_only=False, action_resolver=lambda _a, _k: (lambda _e: (_ for _ in ()).throw(RuntimeError('boom'))))
+        self.assertEqual((v_err_ge.exit_code, v_err_ge.status), (1, 'ERROR'))
+
+        fg_err_mg = FakeForge({42: ok_pr})
+        cfg_err_mg = replace(_make_config(self.root), hooks=(HookSpec('mg-boom', 'merge', 'before', 'sync', 'ext', 'boom'),))
+        v_err_mg = ge.merge_pr('acme/example', 42, cfg_err_mg, forge=fg_err_mg, state=self.state, action_resolver=lambda _a, _k: (lambda _e: (_ for _ in ()).throw(RuntimeError('merge boom'))))
+        self.assertEqual((v_err_mg.exit_code, v_err_mg.status), (1, 'ERROR'))
+        self.assertEqual(fg_err_mg.merge_calls, [])
+
         v_mok = ge.merge_pr('acme/example', 42, cfg, forge=fg_ok, state=self.state, action_resolver=lambda _a, k: res_map[k])
         self.assertEqual((v_mok.exit_code, v_mok.status), (0, 'MERGED'))
         self.assertIn('mut:merge:before', calls)

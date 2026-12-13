@@ -101,7 +101,7 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
     ns = p.parse_args(rem)
     if ns.action == "add":
-        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session)
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=ns.project_root).load_preset)
         return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
     return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 

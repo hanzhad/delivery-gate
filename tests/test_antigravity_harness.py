@@ -974,5 +974,53 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
             )
 
 
+
+    def test_v2_presets_work_in_guard_deliver_and_override_add(self) -> None:
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp)
+            dg_home = tmp / 'dg_home'
+            (dg_home / 'presets').mkdir(parents=True)
+            (dg_home / 'presets' / 'x.json').write_text(json.dumps({
+                'workspace': {'kind': 'local-worktree'},
+                'forge': {'kind': 'github', 'repo': 'acme/example', 'default_branch': 'main'},
+                'gates': {'pr_gate_required': True, 'ci_required': False, 'linter_required': False},
+            }), encoding='utf-8')
+            (repo / '.delivery-gate').mkdir(parents=True, exist_ok=True)
+            (repo / '.delivery-gate' / 'config.json').write_text(json.dumps({
+                'version': 2, 'kind': 'repo',
+                'presets': [{'app': 'local', 'name': 'x'}],
+            }), encoding='utf-8')
+            sub_tp = tmp / 'sub.jsonl'
+            sub_tp.write_text(json.dumps({'step_index': 0, 'source': 'SYSTEM'}) + '\n', encoding='utf-8')
+            guard_mod = _load_module('ag_guard_presets', GUARD_PY)
+            with mock.patch.dict(os.environ, {'DELIVERY_GATE_HOME': str(dg_home), 'PR_GATE_STATE_DIR': str(dg_home / 'state')}, clear=False):
+                res = guard_mod.evaluate_hook({
+                    'conversationId': 'sub-p1',
+                    'cwd': str(repo),
+                    'transcriptPath': str(sub_tp),
+                    'toolCall': {'name': 'slot_write', 'args': {'slot': 'slot-1', 'path': 'core/x.py', 'content': 'x'}},
+                })
+                self.assertEqual(res['decision'], 'allow', res)
+
+                from core import cli as core_cli
+                from datetime import datetime, timedelta, timezone
+                exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace('+00:00', 'Z')
+                ovr_json = json.dumps({'id': 'o1', 'scope': {'repo': 'acme/example'}, 'gates': {'pr_gate_required': False}, 'reason': 'test', 'expires_at': exp})
+                with mock.patch('sys.stdin', io.StringIO(ovr_json)), contextlib.redirect_stdout(io.StringIO()):
+                    rc = core_cli.main(['override', 'add', '--project-root', str(repo), '--session', 'coord-p1', '--stdin-json'])
+                self.assertEqual(rc, 0)
+                coord_tp = tmp / 'coord.jsonl'
+                coord_tp.write_text(json.dumps({'step_index': 0, 'source': 'USER_EXPLICIT'}) + chr(10), encoding='utf-8')
+                res_c = guard_mod.evaluate_hook({'conversationId': 'coord-p1', 'cwd': str(repo), 'transcriptPath': str(coord_tp), 'toolCall': {'name': 'write_file', 'args': {'Path': str(dg_home / 'state' / 'worktrees' / 'wt1' / 'a.py')}}})
+                self.assertEqual(res_c['decision'], 'allow', res_c)
+
+                deliver_mod = _load_module('ag_deliver_presets', DELIVER_PY)
+                with self.assertRaises(Exception) as ctx:
+                    deliver_mod.run_delivery({'project_root': str(repo), 'branch': 'feat/x', 'problem': 'p'}, runner_override=mock.MagicMock())
+                self.assertNotIn('no preset_loader', str(ctx.exception))
+                self.assertNotIn('CONFIG_ERROR', str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()

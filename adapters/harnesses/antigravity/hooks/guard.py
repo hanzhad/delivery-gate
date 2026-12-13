@@ -7,6 +7,7 @@ from typing import Any
 sys.dont_write_bytecode = True
 if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_dir()), None)) and str(_r) not in sys.path: sys.path.insert(0, str(_r))
 from adapters.cli_env import build_adapters, resolve_cli_env
+from adapters.registry import ExtensionRegistry
 from core import config as cfg_mod, guard_engine as ge
 from core.models import CommandGuardRule, GuardDecision
 from core.state_store import StateStore, StateStoreError, _slug
@@ -125,15 +126,19 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
         except ValueError: pass
     tn = next((s for s in _MS if tn.startswith("mcp_") and tn.endswith("_" + s)), tn)
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
-    rt, env, rls, prot = _root(cwd, args), resolve_cli_env(), list(_rules()), ()
+    rt, env, rls, prot, loaded_cfg = _root(cwd, args), resolve_cli_env(), list(_rules()), (), None
     ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
     if rt and ((rt / ".delivery-gate").is_symlink() or (cp := rt / ".delivery-gate" / "config.json").exists() or cp.is_symlink()):
-        try: reg = build_adapters(cfg_mod.load_config(rt), env); prot = reg.protected_path_globs; rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
+        try:
+            ext_reg = ExtensionRegistry.from_env(env, project_root=rt)
+            loaded_cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset)
+            reg = build_adapters(loaded_cfg, env, registry=ext_reg); prot = reg.protected_path_globs; rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
         except Exception as exc:
             if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
     root_sid, is_coord = resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
     ctx = ge.GuardContext(sid, is_coord, rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot, home_dir=env.home_dir, root_session_id=root_sid)
-    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls)
+    cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset))
+    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
     if tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
         try: tk = shlex.split(rc, posix=True)
         except ValueError: tk = []
@@ -171,7 +176,7 @@ def parse_transcript_events(path: Path) -> list[ge.SessionLeaseEvent]:
 def _head_sha(cwd: str | None, rt: Path | None, env: Any, wid: str) -> str:
     git_h = lambda d: p.stdout.strip() if (p := subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0 else ""
     try:
-        if rt and (rt / ".delivery-gate" / "config.json").is_file() and (ws := build_adapters(cfg_mod.load_config(rt), env).workspace):
+        if rt and (rt / ".delivery-gate" / "config.json").is_file() and (ws := build_adapters(cfg_mod.load_config(rt, preset_loader=(ext_r := ExtensionRegistry.from_env(env, project_root=rt)).load_preset), env, registry=ext_r).workspace):
             for st in ws.status(rt, wid):
                 if st.worktree_path and st.worktree_path.is_dir() and (s := git_h(st.worktree_path)): return s
             if (r := ws.exec(rt, wid, ["git", "rev-parse", "HEAD"], timeout=5)).exit_code == 0 and r.stdout.strip(): return r.stdout.strip()

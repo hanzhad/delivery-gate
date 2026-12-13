@@ -146,9 +146,13 @@ def _cperim(ps, m, c):
    for prt in c.protected_paths:
     if _in(rp, _rp(prt, b)) or ((pn := _np(prt)) and any(match_glob(k, pn) or _in(k, pn) for k in cands)): return _pr(prt)
  return None
+def _dlcfg(rt):
+ from adapters.cli_env import resolve_cli_env
+ from adapters.registry import ExtensionRegistry
+ return _cg.load_config(rt, preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=rt).load_preset)
 def _lcfg(c, ldr):
  if not c.project_root: return None
- rt, fn, now = Path(c.project_root), ldr or _cg.load_config, time.monotonic(); k = (str(rt), id(fn))
+ rt, fn, now = Path(c.project_root), ldr or _dlcfg, time.monotonic(); k = (str(rt), id(fn))
  if c.config_cache_ttl > 0 and k in _CC and _CC[k][2] is fn and now - _CC[k][0] < c.config_cache_ttl: return _CC[k][1]
  try: g = fn(rt)
  except Exception: g = None
