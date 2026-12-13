@@ -6,13 +6,15 @@ import argparse
 import json
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from adapters.cli_env import build_adapters, resolve_cli_env
-from core import __version__, config as cfg_mod
+from core import __version__, config as cfg_mod, gate_engine as ge
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
-from core.models import CommitInfo, SizePolicy
+from core.models import CommitInfo, GateVerdict, SizePolicy
+from core.state_store import StateStore, StateStoreError
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 
@@ -148,6 +150,62 @@ def _handle_diff_check(args: argparse.Namespace) -> int:
     return code
 
 
+_AP, _GERR = argparse.ArgumentParser, (cfg_mod.ConfigError, StateStoreError, ValueError, RuntimeError, OSError)
+def _emit_v(f, v):
+  print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
+  return v.exit_code
+_ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
+_lcfg = lambda e, ns: cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
+def _lw(p, loc=None, ws=0, opts=()):
+  if loc is not None: g = p.add_mutually_exclusive_group(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
+  if ws: w = p.add_mutually_exclusive_group(); w.add_argument("--workspace-id"); w.add_argument("--slot")
+  for o in opts: p.add_argument(o)
+def _dispatch_rc(cmd):
+  def _h(args):
+    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
+    try:
+      p = _AP(prog=f"pr-gate {cmd}"); sp = p.add_subparsers(dest="action", required=True)
+      if cmd == "staging":
+        for a in ("init", "check"): s = sp.add_parser(a); s.add_argument("branch"); _lw(s, 1)
+      elif cmd == "breaker":
+        s = sp.add_parser("clear"); _lw(s, 0); g = s.add_mutually_exclusive_group(required=True); g.add_argument("--pr", type=int)
+        for f in ("--workspace-id", "--slot", "--task"): g.add_argument(f)
+      else: _lw(sp.add_parser("verify"), 1, 1, ("--branch", "--head-sha", "--holder-session-sha256"))
+      ns, env = p.parse_args(rem), resolve_cli_env(); st, ws = StateStore(env.state_dir), _ws(ns)
+      if cmd == "breaker":
+        rp = ns.repo or _lcfg(env, ns).forge.repo; cl = st.clear_circuit_breakers(repo=rp, pr=ns.pr, workspace_id=ws, task_id=ns.task)
+        return _emit(fmt, {"ok": True, "repo": rp, "cleared_count": len(cl), "cleared": [asdict(r) for r in cl]}, 0, f"cleared {len(cl)}")
+      cfg = _lcfg(env, ns)
+      if cmd == "receipt": return _emit_v(fmt, ge.verify_receipt(cfg, state=st, workspace_id=ws, branch=ns.branch, head_sha=ns.head_sha, holder_session_sha256=ns.holder_session_sha256))
+      reg, rp = build_adapters(cfg, env), ns.repo or cfg.forge.repo
+      if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(rec := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{rec.staging_branch}")
+      return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge))
+    except _GERR as e: return _emit(fmt, {"ok": False, "code": getattr(e, "code", "ERROR"), "error": str(e)}, 1)
+  return _h
+def _run_pr_gate(argv):
+  p = _AP(prog="pr-gate"); pa = p.add_argument; pa("pr_pos", nargs="?", type=int); pa("--pr", type=int); _lw(p, 0, 1, ("--staging-base", "--session"))
+  pa("--watch", action="store_true"); pa("--merge", action="store_true"); pa("--format", choices=FORMAT_CHOICES, default="text")
+  ns = p.parse_args(argv); fmt, n = ns.format, (ns.pr if ns.pr is not None else ns.pr_pos)
+  if (ns.pr_pos is not None and ns.pr is not None and ns.pr_pos != ns.pr) or not n or n <= 0: return _ev(fmt, "PR required")
+  try:
+    env = resolve_cli_env(); cfg = _lcfg(env, ns); reg = build_adapters(cfg, env)
+    if not reg.forge: return _ev(fmt, "no forge")
+    kw, rp = {**vars(reg), "state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
+    if ns.watch:
+      v = ge.watch_pr(rp, n, cfg, on_tick=(lambda tv: _emit_v("ndjson", tv)) if fmt == "ndjson" else None, **kw)
+      if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, **kw)
+    else: v = ge.merge_pr(rp, n, cfg, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
+    return _emit_v(fmt, v)
+  except _GERR as e: return _ev(fmt, str(e))
+def _is_pr_gate(argv):
+  i = 0
+  while i < len(argv):
+    if argv[i] == "--format": i += 2
+    elif argv[i].startswith("--format="): i += 1
+    else: return argv[i] not in ("-h", "--help", "--version", *SUBCOMMANDS)
+  return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pr-gate",
@@ -165,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override)}
+    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
@@ -189,8 +247,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if _is_pr_gate(raw): return _run_pr_gate(raw)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     handler: SubcommandHandler | None = getattr(args, "handler", None)
     if handler is None:
         parser.print_help()
