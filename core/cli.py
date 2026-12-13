@@ -203,7 +203,7 @@ def _run_pr_gate(argv):
     kw, rp = {**vars(reg), "state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
     if ns.watch:
       v = ge.watch_pr(rp, n, cfg, on_tick=(lambda t: _emit_v("ndjson", t)) if fmt == "ndjson" else None, **kw)
-      if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, **kw)
+      if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, _run_eval_hooks=False, **kw)
     else: v = ge.merge_pr(rp, n, cfg, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
     return _emit_v(fmt, v)
   except _GERR as e: return _ev(fmt, str(e))

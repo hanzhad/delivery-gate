@@ -18,7 +18,13 @@ _WO = re.compile(r'(?:"(?:workspace_id|slot|id)"\s*:\s*"([A-Za-z0-9._-]+)"|slot\
 _MS, _RO = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get")
 _PK = ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
 _VF = ("-i", "-l", "-o", "-p", "-L", "-F", "-J", "-B", "-b", "-c", "-D", "-E", "-e", "-I", "-m", "-O", "-Q", "-R", "-S", "-W", "-w")
-_SN = re.compile(r"\bsender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})")
+_SN = re.compile(r"^(?:[^\n]*<SYSTEM_MESSAGE>\s*)?\[Message\]\s+(?:[a-zA-Z_]+=\S+\s+)*sender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b")
+_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+def _msg_sender(d: dict[str, Any]) -> str:
+    if str(d.get("source") or "").upper() != "SYSTEM": return ""
+    if isinstance(sv := d.get("sender"), str) and _SID_RE.fullmatch(sv.strip()): return sv.strip()
+    m = _SN.match(str(d.get("content") or d.get("text") or ""))
+    return m.group(1) if m else ""
 
 def _line0(tp: Any) -> dict[str, Any] | None:
     if not isinstance(tp, (str, Path)) or not str(tp).strip(): return None
@@ -43,11 +49,11 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
     if d0 and str(d0.get("source") or "").upper() == "USER_EXPLICIT": return sid, True
     if d0 and isinstance(transcript_path, (str, Path)):
         tp = Path(transcript_path)
-        brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" else None
+        brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(x.is_symlink() for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
         seen, cur = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0
         for _ in range(8):
-            if brain is None or not (m := _SN.search(str(cur.get("content") or cur.get("text") or ""))): break
-            if (pid := m.group(1)) in seen: break
+            if brain is None or not (pid := _msg_sender(cur)): break
+            if pid in seen: break
             seen.add(pid)
             sib = brain / pid / ".system_generated" / "logs" / "transcript.jsonl"
             if any(x.is_symlink() for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break

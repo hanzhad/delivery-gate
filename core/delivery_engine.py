@@ -344,7 +344,7 @@ class DeliveryEngine:
               recheck = True
             else:
               sn = self.forge.fetch_pr_snapshot(repo, pr_number)
-              mv = _ge.merge_pr(repo, pr_number, self.config, **gkw)
+              mv = _ge.merge_pr(repo, pr_number, self.config, _run_eval_hooks=False, **gkw)
         except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
         if recheck: continue
         if mv.exit_code == 0 and mv.status == "MERGED": return self._rel(task, br, wid, pr_number, sn.head_sha, mv)

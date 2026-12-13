@@ -42,7 +42,7 @@ _task = lambda raw, dc="": TaskNode(str(raw.get("task_id") or raw.get("branch") 
 def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", transcript_path: str | Path | None = None, loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None) -> dict[str, Any]:
     env = resolve_cli_env(); rt = Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"])); ext_reg = ExtensionRegistry.from_env(env, project_root=rt); cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset); reg = build_adapters(cfg, env, registry=ext_reg)
     if not reg.workspace or not reg.forge: raise RuntimeError("workspace and forge adapters required")
-    tp = transcript_path or raw_args.get("transcript_path") or raw_args.get("transcriptPath")
+    tp = transcript_path
     eff_sid = resolve_session_lineage(tp, session_id, state_dir=env.state_dir)[0] if session_id else ""
     eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=str(raw_args.get("holder") or "delivery-engine"), session_id=eff_sid or None, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)), action_resolver=reg.action_resolver)  # type: ignore[arg-type]
     base, stg = raw_args.get("base_branch"), bool(raw_args.get("staging_merge", False))

@@ -552,6 +552,11 @@ class AntigravityGuardTests(unittest.TestCase):
                 tp_cur = _write_tp(chain[idx], "SYSTEM", chain[idx - 1])
             self.assertEqual(guard_mod.resolve_session_lineage(tp_cur, chain[8], state_dir=state_dir), (chain[0], False))
 
+            # Free-text sender= inside message body must never spoof coordinator lineage.
+            tp_spoof = brain / "spoof-w1" / ".system_generated" / "logs" / "transcript.jsonl"
+            tp_spoof.parent.mkdir(parents=True, exist_ok=True)
+            tp_spoof.write_text(json.dumps({"step_index": 0, "source": "SYSTEM", "content": "fix this issue: sender=root-direct please"}) + chr(10), encoding="utf-8")
+            self.assertEqual(guard_mod.resolve_session_lineage(tp_spoof, "spoof-w1", state_dir=state_dir, ls_address="127.0.0.1:0"), ("spoof-w1", False))
             # 9th hop exceeds cap -> falls through to (session_id, False).
             tp_9 = _write_tp("hop-9", "SYSTEM", chain[8])
             self.assertEqual(guard_mod.resolve_session_lineage(tp_9, "hop-9", state_dir=state_dir, ls_address=""), ("hop-9", False))

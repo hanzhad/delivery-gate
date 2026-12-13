@@ -154,11 +154,12 @@ def _run_sync(label: str, fn: Any, ev: StageHookEvent, timeout_sec: float) -> tu
 
 def dispatch_hooks(hooks: Sequence[HookSpec], event: StageHookEvent, *, action_resolver: Callable[[str, str], Any] | None = None, base_verdict: GateVerdict | None = None) -> HookDispatchResult:
     matching = [h for h in hooks if h.enabled and h.stage == event.stage and h.when == event.when]
-    if not matching or action_resolver is None: return HookDispatchResult(True, HookOutcome('continue'))
+    if not matching: return HookDispatchResult(True, HookOutcome('continue'))
     ex, sup, rej, hdls, cur, final = [], [], [], [], base_verdict, HookOutcome('continue')
     for h in matching:
         lbl = h.id or f'{h.app}:{h.action}'
-        if event.read_only and h.mode == 'async': sup.append(lbl); continue
+        if event.read_only and (h.mode == 'async' or h.options.get('mutating') is True or h.options.get('read_only') is False): sup.append(lbl); continue
+        if action_resolver is None: return HookDispatchResult(False, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls), f'hook {lbl} missing action_resolver')
         try: fn = action_resolver(h.app, h.action)
         except Exception as exc:
             if h.mode == 'async': sup.append(lbl); continue

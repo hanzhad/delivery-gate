@@ -57,6 +57,10 @@ class HookEngineTests(unittest.TestCase):
         self.assertTrue(res_none.ok)
         self.assertEqual(res_none.outcome.decision, 'continue')
 
+        res_no_ar = he.dispatch_hooks((h_ok,), ev, action_resolver=None)
+        self.assertFalse(res_no_ar.ok)
+        self.assertIn('missing action_resolver', res_no_ar.error)
+
     def test_async_bounded_timeout_and_subprocess_reaping(self) -> None:
         procs: list[subprocess.Popen[bytes]] = []
 
@@ -151,6 +155,32 @@ class HookEngineTests(unittest.TestCase):
             reg = cli_env.build_adapters(mock.MagicMock(project_root=Path(tmp), workspace=mock.MagicMock(kind='local-worktree', options={}), forge=mock.MagicMock(kind='github', repo='a/b', default_branch='main', options={}), trackers=(), gates=mock.MagicMock(reviewers=())))
             assert reg.action_resolver is not None
             self.assertIs(reg.action_resolver('self-review', 'run'), self_review.run)
+
+
+    def test_mcp_pr_gate_status_runs_self_review_hook(self) -> None:
+        from core import mcp_engine as mcp
+        from core.models import CheckResult, ForgeConfig, GatePolicy, ProjectConfig, WorkspaceConfig
+        from core.state_store import StateStore
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            cfg = ProjectConfig(
+                version=2, kind='repo', project_root=root,
+                workspace=WorkspaceConfig('local-worktree'),
+                forge=ForgeConfig('github', 'acme/api', 'main'),
+                gates=GatePolicy(ci_required=False, linter_required=False),
+                hooks=(HookSpec('sr', 'gate_evaluate', 'after', 'sync', 'self-review', 'run', options={'require_clean': True}),),
+            )
+            pr = PRSnapshot('acme/api', 7, 'OPEN', False, 'MERGEABLE', 'feat/x', 'a' * 40, 'main', 'b' * 40, 't', '<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->', 'u', changed_files=(
+                ChangedFile('core/x.py', 1, 0, patch='@@ -1 +1,2 @@\n x = 1\n+breakpoint()'),
+            ), checks=(CheckResult('ci', 'completed', 'success'),))
+            fake_fg = mock.MagicMock()
+            fake_fg.fetch_pr_snapshot.return_value = pr
+            fake_fg.fetch_codeowners.return_value = mock.MagicMock(status='ok', rules=())
+            fake_fg.protected_path_globs = ()
+            srv = mcp.McpServer(mode='ro', project_root=root, config=cfg, forge=fake_fg, state=StateStore(Path(tmp) / 'st'))
+            res = srv.call_tool('pr_gate_status', {'pr': 7})
+            self.assertEqual((res['exit_code'], res['status']), (3, 'FIX_FINDINGS'))
 
 
 if __name__ == '__main__':

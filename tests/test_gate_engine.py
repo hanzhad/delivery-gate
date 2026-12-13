@@ -824,5 +824,41 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertIn('mut:merge:after', calls)
 
 
+    def test_watch_then_merge_fires_gate_evaluate_hooks_once_outside_lock(self) -> None:
+        calls: list[tuple[str, str, bool]] = []
+        in_lock = False
+        orig_lock = self.state.merge_lock
+        @contextlib.contextmanager
+        def tracked_lock(repo: str, branch: str = 'default'):
+            nonlocal in_lock
+            with orig_lock(repo, branch):
+                in_lock = True
+                try: yield
+                finally: in_lock = False
+        self.state.merge_lock = tracked_lock  # type: ignore[method-assign]
+        def count_act(ev: he.StageHookEvent) -> he.HookOutcome:
+            calls.append((ev.stage, ev.when, in_lock))
+            return he.HookOutcome('continue')
+        hooks = (
+            HookSpec('ge-b', 'gate_evaluate', 'before', 'sync', 'ext', 'c'),
+            HookSpec('ge-a', 'gate_evaluate', 'after', 'sync', 'ext', 'c'),
+            HookSpec('mg-b', 'merge', 'before', 'sync', 'ext', 'c'),
+            HookSpec('mg-a', 'merge', 'after', 'sync', 'ext', 'c'),
+        )
+        cfg = replace(_make_config(self.root), hooks=hooks)
+        ok_pr = _make_pr()
+        fg = FakeForge({42: ok_pr})
+        vw = ge.watch_pr('acme/example', 42, cfg, forge=fg, state=self.state, poll_interval=0.0, sleep_fn=lambda _t: None, action_resolver=lambda _a, _k: count_act)
+        self.assertEqual((vw.exit_code, vw.status), (0, 'OK'))
+        vm = ge.merge_pr('acme/example', 42, cfg, forge=fg, state=self.state, action_resolver=lambda _a, _k: count_act)
+        self.assertEqual((vm.exit_code, vm.status), (0, 'MERGED'))
+        self.assertEqual(calls, [
+            ('gate_evaluate', 'before', False),
+            ('gate_evaluate', 'after', False),
+            ('merge', 'before', False),
+            ('merge', 'after', False),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

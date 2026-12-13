@@ -43,11 +43,11 @@ def _ucf(old, new, nm):
  return p[0] if ls and (p := _pd("".join(ls))) else ChangedFile(nm, 0, 0, 0)
 _bv = lambda s, p, b: (getattr(s, f"{b}_lines"), getattr(s, f"{b}_bytes"), getattr(p, f"max_{b}_lines", 0), getattr(p, "max_zero_bucket_bytes" if b == "zero" else f"max_{b}_bytes"))
 class McpServer:
- def __init__(self, mode: Literal["ro", "rw"] = "ro", *, project_root: Path | None = None, config: ProjectConfig | None = None, workspace: WorkspacePort | None = None, forge: ForgePort | None = None, state: StateStore | None = None, config_loader: Callable[[Path], ProjectConfig] | None = None, adapter_factory: Callable[[ProjectConfig], Any] | None = None, projects_root: Path | None = None, session_id: str | None = None, preset_loader: Callable[[str, str], Mapping[str, Any]] | None = None) -> None:
+ def __init__(self, mode: Literal["ro", "rw"] = "ro", *, project_root: Path | None = None, config: ProjectConfig | None = None, workspace: WorkspacePort | None = None, forge: ForgePort | None = None, state: StateStore | None = None, config_loader: Callable[[Path], ProjectConfig] | None = None, adapter_factory: Callable[[ProjectConfig], Any] | None = None, projects_root: Path | None = None, session_id: str | None = None, preset_loader: Callable[[str, str], Mapping[str, Any]] | None = None, action_resolver: Callable[[str, str], Any] | None = None) -> None:
   if mode not in _MAPS: raise ValueError(mode)
   self.mode, self._cfg, self._ws, self._fg, self._st, self._pl = mode, config, workspace, forge, state, preset_loader
   self._root, self._ldr = Path(project_root) if project_root else (config and config.project_root), config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader)))
-  self._fac, self._proot, self.session_id = adapter_factory, projects_root, session_id
+  self._fac, self._proot, self.session_id, self._ar = adapter_factory, projects_root, session_id, action_resolver
  def list_tools(self) -> list[dict[str, Any]]: return [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
  def _ctx(self, a, rw=False):
   rt = (Path(a["project_root"]) if a.get("project_root") else (_cg.discover_project_root_by_repo(self._proot, str(a["repo"])) if a.get("repo") and self._proot else self._root)) or Path.cwd()
@@ -101,7 +101,7 @@ class McpServer:
      return {**_cout(c), "resolved": True, "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
     if (fg := self._fg or _ga(rg, "forge")) is None: raise RuntimeError("no forge")
     pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
-    v = _ge.decide_pr_gate(fg.fetch_pr_snapshot(str(g("repo") or c.forge.repo), pn), c, forge=fg, trackers=_ga(rg, "trackers", ()), reviewers=_ga(rg, "reviewers", ()), workspace=self._ws or _ga(rg, "workspace"), state=self._st, read_only=True, staging_base=g("staging_base"), session_id=sess, workspace_id=str(g("slot") or ""))
+    v = _ge.decide_pr_gate(fg.fetch_pr_snapshot(str(g("repo") or c.forge.repo), pn), c, forge=fg, trackers=_ga(rg, "trackers", ()), reviewers=_ga(rg, "reviewers", ()), workspace=self._ws or _ga(rg, "workspace"), state=self._st, read_only=True, staging_base=g("staging_base"), session_id=sess, workspace_id=str(g("slot") or ""), action_resolver=self._ar or _ga(rg, "action_resolver"))
     return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
    rt = Path(a["project_root"]) if g("project_root") else (self._root or Path.cwd())
    if name == "gate_config_set": return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
