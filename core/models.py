@@ -131,6 +131,7 @@ class ReviewRecord:
     state: str
     commit_oid: str = ""
     is_bot: bool = False
+    body: str = ""
 
 
 @dataclass(frozen=True)
