@@ -7,7 +7,9 @@ from typing import Any, Mapping
 from core.models import ProjectConfig
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
 
-WORKSPACE_FACTORIES: dict[str, Any] = {}
+from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
+
+WORKSPACE_FACTORIES: dict[str, Any] = {"dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
 FORGE_FACTORIES: dict[str, Any] = {}
 TRACKER_FACTORIES: dict[str, Any] = {}
 REVIEWER_FACTORIES: dict[str, Any] = {}

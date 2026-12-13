@@ -132,23 +132,34 @@ class CliSmokeTests(unittest.TestCase):
             self.assertIn(sub, proc.stdout)
 
     def test_format_flag_works_before_and_after_subcommand(self) -> None:
-        cases = (
-            ["--format", "json", "workspace"],
-            ["workspace", "--format", "json"],
-            ["workspace", "status", "--format", "json"],
-            ["workspace", "status", "--format=json"],
-        )
-        for argv in cases:
-            with self.subTest(argv=argv):
-                out = io.StringIO()
-                err = io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = cli.main(argv)
-                self.assertEqual(rc, 1)
-                self.assertEqual(err.getvalue(), "")
-                payload = json.loads(out.getvalue())
-                self.assertEqual(payload["code"], "NOT_IMPLEMENTED")
-                self.assertEqual(payload["command"], "workspace")
+        import os, tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / ".handbook").mkdir(parents=True)
+            (root / ".handbook" / "config.json").write_text(json.dumps({
+                "version": 1, "kind": "repo",
+                "workspace": {"kind": "local-worktree"},
+                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+            }), encoding="utf-8")
+            cases = (
+                ["--format", "json", "workspace", "status", "--project-root", str(root)],
+                ["workspace", "--format", "json", "status", "--project-root", str(root)],
+                ["workspace", "status", "--format", "json", "--project-root", str(root)],
+                ["workspace", "status", "--project-root", str(root), "--format=json"],
+            )
+            with mock.patch.dict(os.environ, {"PR_GATE_STATE_DIR": str(Path(tmp) / "state")}, clear=False):
+                for argv in cases:
+                    with self.subTest(argv=argv):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main(argv)
+                        self.assertEqual(rc, 0, err.getvalue())
+                        self.assertEqual(err.getvalue(), "")
+                        payload = json.loads(out.getvalue())
+                        self.assertTrue(payload["ok"])
+                        self.assertEqual(payload["workspaces"], [])
 
     def test_invalid_format_flag_is_rejected_after_subcommand(self) -> None:
         err = io.StringIO()
