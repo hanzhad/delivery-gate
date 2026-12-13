@@ -94,7 +94,7 @@ def _mut(tk):
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
  if c == "git": return _gsub(tk)[0] in _MG
- if _PY.match(c) and "-c" in tk[1:]: return any(k in " ".join(tk[1:]) for k in "write open( unlink rmdir mkdir replace( rename( rmtree chmod".split())
+ if _PY.match(c) and "-c" in tk[1:]: return any(k in " ".join(tk) for k in "write open( unlink rmdir mkdir replace( rename( rmtree chmod".split())
  return c in ("node", "ruby", "perl") and any(f in tk[1:] for f in ("-e", "-p"))
 def _cpush(tk, c):
  if not tk or _cmd(tk[0]) != "git" or (gs := _gsub(tk))[0] != "push": return None
@@ -102,7 +102,7 @@ def _cpush(tk, c):
  if c.state_dir:
   for p in Path(c.state_dir, "gate-receipts").glob("staging-*.json"):
    try:
-    if _is(d := json.loads(p.read_text()), dict) and _is(b := d.get("staging_branch"), str): st.add(b.strip())
+    if _is(b := json.loads(p.read_text()).get("staging_branch"), str): st.add(b.strip())
    except Exception: pass
  if not st: return None
  pos, sk = [], False
@@ -111,8 +111,8 @@ def _cpush(tk, c):
   elif x in ("--all", "--mirror", "--tags"): return _gd("deny", x)
   elif x in "--repo --receive-pack --exec -o --push-option".split(): sk = True
   elif x[:1] != "-": pos.append(x)
- dsts = [ref.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for ref in pos[1:]]
- if hit := next((x for x in dsts if x in st), 0): return _gd("deny", f"push staging '{hit}'")
+ dsts = [r.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for r in pos[1:]]
+ if hit := next((d or ":" for d in dsts if not d or any(q in d for q in "*?[") or d in st), 0): return _gd("deny", f"push staging '{hit}'")
  if dsts and "HEAD" not in dsts: return None
  gd_, br = (Path(_ap(gs[2], c.cwd)) if gs[2] else c.cwd), ""
  if gd_:
