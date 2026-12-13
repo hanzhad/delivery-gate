@@ -638,6 +638,35 @@ class LocalWorktreeWorkspaceTests(unittest.TestCase):
             self.assertIsNone(_eval_rules(rules, "write_file", [str(wt_dir / "wt-1" / "src" / "a.py")]))
 
 
+    def test_fs_write_and_edit_preserve_executable_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo, _origin, cfg = _init_git_repo(tmp)
+            script = repo / "bin" / "run.sh"
+            script.parent.mkdir()
+            script.write_text("#!/bin/sh\necho one\n", encoding="utf-8")
+            script.chmod(0o755)
+            _git(repo, "add", "bin/run.sh")
+            _git(repo, "commit", "-m", "chore: add executable script")
+            _git(repo, "push", "origin", "main")
+
+            ws = LocalWorktreeWorkspace(state_dir=tmp / "state", default_branch="main", config=cfg)
+            lease = ws.acquire(repo, "alice", session_id="s1")
+            wt = lease.worktree_path
+            assert wt is not None
+            wt_script = wt / "bin" / "run.sh"
+            self.assertEqual(stat.S_IMODE(wt_script.stat().st_mode), 0o755)
+
+            ws.fs_edit(repo, lease.workspace_id, "bin/run.sh", [{"old_string": "one", "new_string": "two"}])
+            self.assertEqual(stat.S_IMODE(wt_script.stat().st_mode), 0o755)
+
+            ws.fs_write(repo, lease.workspace_id, "bin/run.sh", "#!/bin/sh\necho three\n")
+            self.assertEqual(stat.S_IMODE(wt_script.stat().st_mode), 0o755)
+
+            ws.fs_write(repo, lease.workspace_id, "new_file.txt", "plain\n")
+            self.assertEqual(stat.S_IMODE((wt / "new_file.txt").stat().st_mode) & 0o111, 0)
+
+
 class WorkspaceCliTests(unittest.TestCase):
     def _run_cli(self, env_vars: dict[str, str], argv: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
