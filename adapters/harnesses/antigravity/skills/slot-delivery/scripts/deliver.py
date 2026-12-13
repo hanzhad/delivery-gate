@@ -12,16 +12,15 @@ from core import config as cfg_mod; from core.delivery_engine import DeliveryEng
 from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
 
 class AntigravitySubagentRunner:
-    def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit", read_only_type_name: str | None = "teamwork_reviewer") -> None: self._agent, self._loop, self._model, self._ro_type = agent_fn, loop, model, (str(read_only_type_name).strip() or None if read_only_type_name else None)
+    def __init__(self, agent_fn: Callable[..., Any], *, loop: asyncio.AbstractEventLoop | None = None, model: str = "inherit") -> None: self._agent, self._loop, self._model = agent_fn, loop, model
     def _kw(self, role: str, prompt: str, read_only: bool, context: Mapping[str, Any] | None) -> dict[str, Any]:
         ctx = {str(k): sanitize_prompt_text(v) if isinstance(v, str) else v for k, v in (context or {}).items() if str(k).lower() != "lease_token"}
         kw: dict[str, Any] = {"prompt": sanitize_prompt_text(prompt if not ctx else f"{prompt}\n\nContext: {json.dumps(ctx, sort_keys=True)}"), "role": role, "type_name": "self", "model": self._model, "schema": {"type": "string"}}
         if not read_only: return kw
         try: ps = inspect.signature(self._agent).parameters
         except (TypeError, ValueError): ps = {}
-        ar, rt = ("read_only" in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())), (self._ro_type if self._ro_type and self._ro_type != "self" else None)
-        if not rt and not ar: raise RuntimeError("read_only subagent restriction unsupported")
-        return {**kw, **({"type_name": rt} if rt else {}), **({"read_only": True} if ar else {})}
+        if "read_only" not in ps and not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values()): raise RuntimeError("read_only subagent restriction unsupported")
+        return {**kw, "read_only": True}
     def run_agent(self, role: str, prompt: str, *, read_only: bool = False, context: Mapping[str, Any] | None = None) -> str:
         kw = self._kw(role, prompt, read_only, context)
         async def _call() -> Any: r = self._agent(**kw); return await r if inspect.isawaitable(r) else r
