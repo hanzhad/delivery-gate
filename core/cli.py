@@ -7,9 +7,10 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
-from core import __version__
+from adapters.cli_env import build_adapters, resolve_cli_env
+from core import __version__, config as cfg_mod
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommitInfo, SizePolicy
 
@@ -43,22 +44,55 @@ def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tupl
     return resolved, remaining + after_sep
 
 
+def _emit(fmt: str, payload: dict[str, Any], rc: int, text: str | None = None) -> int:
+    if fmt in ("json", "ndjson"): print(json.dumps(payload, sort_keys=True))
+    elif rc == 0: print(text or json.dumps(payload, sort_keys=True))
+    else: print(f"1|ERROR|0|{payload.get('error', 'error')}", file=sys.stderr)
+    return rc
+
+
 def _not_wired(name: str) -> SubcommandHandler:
     def _handler(args: argparse.Namespace) -> int:
         fmt, _ = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
-        payload = {
-            "ok": False,
-            "code": "NOT_IMPLEMENTED",
-            "command": name,
-            "error": f"Command '{name}' is not wired in this build.",
-        }
-        if fmt in ("json", "ndjson"):
-            print(json.dumps(payload, sort_keys=True))
-        else:
-            print(f"1|ERROR|0|{payload['error']}", file=sys.stderr)
-        return 1
+        return _emit(fmt, {"ok": False, "code": "NOT_IMPLEMENTED", "command": name,
+                           "error": f"Command '{name}' is not wired in this build."}, 1)
 
     return _handler
+
+
+def _dispatch(args: argparse.Namespace, fn: Callable[[list[str]], tuple[dict[str, Any], str]]) -> int:
+    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
+    try: payload, text = fn(rem); return _emit(fmt, payload, 0, text)
+    except (cfg_mod.ConfigError, json.JSONDecodeError) as err:
+        return _emit(fmt, {"ok": False, "code": err.code if isinstance(err, cfg_mod.ConfigError) else "INVALID_JSON", "error": str(err)}, 1)
+
+def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
+    p = argparse.ArgumentParser(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
+    pg, ps = sp.add_parser("get"), sp.add_parser("set")
+    g = pg.add_mutually_exclusive_group(); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
+    for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
+    ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
+    ns = p.parse_args(rem)
+    if ns.action == "get":
+        env = resolve_cli_env()
+        cfg = cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
+        files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
+        eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
+        h = build_adapters(cfg, env).collect_reviewer_health(cfg)
+        return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()))
+    return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.handbook' / 'config.json'}"
+
+def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
+    p = argparse.ArgumentParser(prog="pr-gate override"); sp = p.add_subparsers(dest="action", required=True)
+    pa, pc = sp.add_parser("add"), sp.add_parser("clear")
+    pa.add_argument("--project-root", type=Path, required=True); pa.add_argument("--session"); pa.add_argument("--stdin-json", action="store_true", required=True)
+    pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
+    ns = p.parse_args(rem)
+    if ns.action == "add":
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session)
+        return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
+    return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
 
 def _git_out(cwd: str, *git_args: str) -> str:
@@ -131,6 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text).",
     )
     subparsers = parser.add_subparsers(dest="command")
+    handlers = {"config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override)}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
@@ -149,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
             sub.set_defaults(handler=_handle_diff_check)
         else:
             sub.add_argument("rest", nargs=argparse.REMAINDER)
-            sub.set_defaults(handler=_not_wired(name))
+            sub.set_defaults(handler=handlers.get(name, _not_wired(name)))
     return parser
 
 
