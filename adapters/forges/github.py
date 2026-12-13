@@ -7,13 +7,13 @@ from core import models as M
 Runner = Callable[..., M.ExecResult]
 SHA40_RE, API_MUT_RE, _j = re.compile(r"\b([0-9a-fA-F]{40})\b"), re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
 class ForgeError(RuntimeError): pass
-def run_cmd(cmd, inp=None):
-  p = subprocess.run(list(cmd), input=inp, capture_output=True, text=True, check=False)
+def run_cmd(cmd, input_text=None):
+  p = subprocess.run(list(cmd), input=input_text, capture_output=True, text=True, check=False)
   return M.ExecResult(p.returncode, p.stdout, p.stderr)
 def _inv(r, cmd, inp=None):
   if inp is None: return r(cmd)
   try: return r(cmd, input_text=inp)
-  except TypeError: return r(cmd)
+  except TypeError: return r(cmd, inp)
 def gh_api(r, ep, *, paginate=False, method="GET", payload=None):
   cmd = ["gh", "api"] + (["--paginate", "--slurp"] if paginate else []) + (["-X", method] if method != "GET" else []) + (["--input", "-"] if payload is not None else []) + [ep]
   res = _inv(r, cmd, json.dumps(payload) if payload is not None else None)
