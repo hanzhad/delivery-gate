@@ -548,6 +548,14 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         self.assertIn(SHA_MERGE, st.verified_commits)
         self.assertTrue(any("<!-- gate-override-audit --> Applied override ovr-9" in c[2] for c in forge.comments))
 
+        # Re-running init_staging on an already-registered branch preserves verified provenance.
+        again = ge.init_staging("acme/example", "feat/wave", cfg, forge=forge, state=self.state)
+        self.assertEqual(again, st)
+        self.assertEqual(self.state.read_staging("acme/example", "feat/wave"), st)
+        self.assertEqual(len(forge.created_branches), 1)
+        with self.assertRaises(ValueError):
+            ge.init_staging("acme/example", "feat/wave", replace(cfg, forge=replace(cfg.forge, default_branch="develop")), forge=forge, state=self.state)
+
     def test_watch_head_drift_infra_limit_and_receipt_rules(self) -> None:
         cfg_ok = _make_config(self.repo_root)
         # Head drift during watch -> 6|HEAD_DRIFTED.

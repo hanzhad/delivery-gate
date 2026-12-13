@@ -157,8 +157,9 @@ def _emit_v(f, v):
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
 _lcfg = lambda e, ns: cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
 def _lw(p, loc=None, ws=0, opts=()):
-  if loc is not None: g = p.add_mutually_exclusive_group(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
-  if ws: w = p.add_mutually_exclusive_group(); w.add_argument("--workspace-id"); w.add_argument("--slot")
+  mx = p.add_mutually_exclusive_group
+  if loc is not None: g = mx(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
+  if ws: w = mx(); w.add_argument("--workspace-id"); w.add_argument("--slot")
   for o in opts: p.add_argument(o)
 def _dispatch_rc(cmd):
   def _h(args):
@@ -178,21 +179,21 @@ def _dispatch_rc(cmd):
       cfg = _lcfg(env, ns)
       if cmd == "receipt": return _emit_v(fmt, ge.verify_receipt(cfg, state=st, workspace_id=ws, branch=ns.branch, head_sha=ns.head_sha, holder_session_sha256=ns.holder_session_sha256))
       reg, rp = build_adapters(cfg, env), ns.repo or cfg.forge.repo
-      if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(rec := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{rec.staging_branch}")
+      if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(r := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{r.staging_branch}")
       return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge))
     except _GERR as e: return _emit(fmt, {"ok": False, "code": getattr(e, "code", "ERROR"), "error": str(e)}, 1)
   return _h
 def _run_pr_gate(argv):
   p = _AP(prog="pr-gate"); pa = p.add_argument; pa("pr_pos", nargs="?", type=int); pa("--pr", type=int); _lw(p, 0, 1, ("--staging-base", "--session"))
   pa("--watch", action="store_true"); pa("--merge", action="store_true"); pa("--format", choices=FORMAT_CHOICES, default="text")
-  ns = p.parse_args(argv); fmt, n = ns.format, (ns.pr if ns.pr is not None else ns.pr_pos)
-  if (ns.pr_pos is not None and ns.pr is not None and ns.pr_pos != ns.pr) or not n or n <= 0: return _ev(fmt, "PR required")
+  ns = p.parse_args(argv); fmt, n = ns.format, ns.pr if ns.pr is not None else ns.pr_pos
+  if (ns.pr_pos and ns.pr and ns.pr_pos != ns.pr) or not n or n <= 0: return _ev(fmt, "PR required")
   try:
     env = resolve_cli_env(); cfg = _lcfg(env, ns); reg = build_adapters(cfg, env)
     if not reg.forge: return _ev(fmt, "no forge")
     kw, rp = {**vars(reg), "state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
     if ns.watch:
-      v = ge.watch_pr(rp, n, cfg, on_tick=(lambda tv: _emit_v("ndjson", tv)) if fmt == "ndjson" else None, **kw)
+      v = ge.watch_pr(rp, n, cfg, on_tick=(lambda t: _emit_v("ndjson", t)) if fmt == "ndjson" else None, **kw)
       if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, **kw)
     else: v = ge.merge_pr(rp, n, cfg, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
     return _emit_v(fmt, v)
