@@ -69,7 +69,7 @@ def _dispatch(args: argparse.Namespace, fn: Callable[[list[str]], tuple[dict[str
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = argparse.ArgumentParser(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
-    grp = pg.add_mutually_exclusive_group(); grp.add_argument("--project-root", type=Path); grp.add_argument("--repo")
+    g = pg.add_mutually_exclusive_group(); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
     for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
     ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
     ns = p.parse_args(rem)
@@ -78,9 +78,8 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
         cfg = cfg_mod.load_config(cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()))
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
         eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
-        health = build_adapters(cfg, env).collect_reviewer_health(cfg)
-        return ({"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": health, **health},
-                f"repo={cfg.forge.repo} merge_policy={eff.merge_policy} pr_gate_required={eff.pr_gate_required}")
+        h = build_adapters(cfg, env).collect_reviewer_health(cfg)
+        return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
     cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()))
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.handbook' / 'config.json'}"
 
@@ -92,8 +91,8 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     ns = p.parse_args(rem)
     if ns.action == "add":
         ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session)
-        return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added override {ovr.id}"
-    return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared override {ns.id}"
+        return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
+    return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
 
 def _git_out(cwd: str, *git_args: str) -> str:

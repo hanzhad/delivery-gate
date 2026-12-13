@@ -199,6 +199,16 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             self.assertFalse(empty_gates.docs_only)
             self.assertEqual(empty_meta["matched_path_rules"], [])
 
+            # Dot-prefixed and parent-prefixed paths must never collide with docs/**
+            self.assertFalse(cfg_mod._glob_match(".docs/run.py", "docs/**"))
+            self.assertFalse(cfg_mod._glob_match("../docs/a.md", "docs/**"))
+            self.assertFalse(cfg_mod._glob_match(".github/workflows/ci.yml", "github/**"))
+            self.assertTrue(cfg_mod._glob_match("./docs/a.md", "docs/**"))
+            hidden_gates, hidden_meta = cfg_mod.resolve_effective_gates(cfg, changed_files=[".docs/run.py"], now=NOW)
+            self.assertFalse(hidden_gates.docs_only)
+            self.assertTrue(hidden_gates.ci_required)
+            self.assertEqual(hidden_meta["matched_path_rules"], [])
+
     def test_symlink_rejection_on_read_and_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -405,6 +415,13 @@ class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
             for item in meta_ok["applied_overrides"]:
                 self.assertNotIn(raw_session, json.dumps(item))
 
+            # Missing workspace verifier or head_ref -> fail-closed
+            eff_noverify, meta_noverify = cfg_mod.resolve_effective_gates(
+                cfg, session_id=raw_session, pr_number=7, now=NOW
+            )
+            self.assertTrue(eff_noverify.task_required)
+            self.assertEqual(meta_noverify["rejected_overrides"], [{"id": "ovr-hotfix", "reason": "session_lease_mismatch"}])
+
             # Foreign workspace lease -> weakening session override DENIED
             eff_denied, meta_denied = cfg_mod.resolve_effective_gates(
                 cfg, session_id=raw_session, head_ref="feat/hotfix", workspace=ws_foreign, now=NOW
@@ -517,7 +534,7 @@ class CliEnvAndWiringTests(unittest.TestCase):
             self.assertNotIn(raw_sess, out)
             self.assertEqual(json.loads(out)["override"]["session_sha256"], cfg_mod.hash_session_id(raw_sess))
 
-            # config get with --session activates override and never leaks raw session
+            # config get with --session never leaks raw session and fails closed without workspace lease verifier
             rc, out, err = _run_cli(
                 ["config", "get", "--project-root", str(root), "--session", raw_sess, "--format", "json"],
                 env_patch=env_patch,
@@ -525,7 +542,8 @@ class CliEnvAndWiringTests(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertNotIn(raw_sess, out)
             data = json.loads(out)
-            self.assertFalse(data["effective_gates"]["task_required"])
+            self.assertTrue(data["effective_gates"]["task_required"])
+            self.assertEqual(data["rejected_overrides"], [{"id": "ovr-cli", "reason": "session_lease_mismatch"}])
 
             # override clear
             rc, out, err = _run_cli(
