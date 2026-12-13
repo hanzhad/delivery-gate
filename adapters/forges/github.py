@@ -1,5 +1,5 @@
 """GitHub ForgePort."""
-import base64, json, re, subprocess
+import base64, inspect, json, re, subprocess
 from typing import Any, Callable, Sequence
 from urllib.parse import quote as _q
 from core import models as M
@@ -12,11 +12,11 @@ def run_cmd(cmd, input_text=None):
   return M.ExecResult(p.returncode, p.stdout, p.stderr)
 def _inv(r, cmd, inp=None):
   if inp is None: return r(cmd)
-  try: return r(cmd, input_text=inp)
-  except TypeError: return r(cmd, inp)
+  ps = inspect.signature(r).parameters
+  return r(cmd, input_text=inp) if "input_text" in ps or any(p.kind == p.VAR_KEYWORD for p in ps.values()) else r(cmd, inp)
 def gh_api(r, ep, *, paginate=False, method="GET", payload=None):
-  cmd = ["gh", "api"] + (["--paginate", "--slurp"] if paginate else []) + (["-X", method] if method != "GET" else []) + (["--input", "-"] if payload is not None else []) + [ep]
-  res = _inv(r, cmd, json.dumps(payload) if payload is not None else None)
+  cmd = ["gh", "api"] + (["--paginate", "--slurp"] if paginate else []) + (["-X", method] if method != "GET" else []) + (["--input", "-"] if (pl := payload is not None) else []) + [ep]
+  res = _inv(r, cmd, json.dumps(payload) if pl else None)
   if res.exit_code: raise ForgeError((res.stderr or res.stdout).strip() or str(res.exit_code))
   return _j(res.stdout) if res.stdout.strip() else None
 def gh_list(r, ep, key=None):
@@ -30,7 +30,7 @@ _s = lambda m, k, df="": str((m or {}).get(k) or df)
 _404 = lambda m: "404" in (l := m.lower()) or "not found" in l
 _pb = lambda p: sum(len(l[1:].encode()) for l in ("\n" + p).split("\n@@ ", 1)[1].splitlines() if l.startswith("+")) if "@@ " in p else 0
 _cf = lambda i: M.ChangedFile(str(i["filename"]), int(i.get("additions") or 0), int(i.get("deletions") or 0), _pb(p := _s(i, "patch")), _s(i, "status", "modified"), i.get("previous_filename"), p)
-_mg = lambda pr: pr["mergeable"].upper() if isinstance(pr.get("mergeable"), str) and pr["mergeable"].upper() in ("MERGEABLE", "CONFLICTING", "UNKNOWN") else ("MERGEABLE" if pr.get("mergeable") is True else ("CONFLICTING" if pr.get("mergeable") is False or _s(pr, "mergeable_state").lower() == "dirty" else "UNKNOWN"))
+_mg = lambda pr: u if (u := _s(pr, "mergeable").upper()) in ("MERGEABLE", "CONFLICTING", "UNKNOWN") else ("MERGEABLE" if pr.get("mergeable") is True else ("CONFLICTING" if pr.get("mergeable") is False or _s(pr, "mergeable_state").lower() == "dirty" else "UNKNOWN"))
 def _snap(repo, p, **kw):
   hd, bs = p.get("head") or {}, p.get("base") or {}
   lbs = tuple(str(x["name"]) for x in p.get("labels") or () if isinstance(x, dict) and x.get("name"))
