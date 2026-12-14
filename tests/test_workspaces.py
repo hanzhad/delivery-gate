@@ -650,6 +650,100 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
         self.assertNotIn("encoding", seen_kwargs[1])
         self.assertNotIn("errors", seen_kwargs[1])
 
+    def test_remote_project_root_option_resolution_and_validation(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd, **_kw):
+            calls.append(list(cmd))
+            return _cp(cmd, 0, '{"slots": []}')
+
+        win_env = cli_env.CliEnv(Path("/tmp/st"), PureWindowsPath("C:/Users/user/IdeaProjects"))
+        nested_win_path = r"C:\Users\user\IdeaProjects\acme\platform\crm"
+
+        # Remote SSH target uses remote_project_root directly
+        ws_remote = DevSlotsWorkspace(
+            ssh_target="dev-engine",
+            projects_root="~/Projects",
+            remote_project_root="~/Projects/acme/crm",
+            runner=fake_runner,
+        )
+        self.assertEqual(ws_remote.remote_project_root, PurePosixPath("~/Projects/acme/crm"))
+        self.assertEqual(ws_remote.resolve_project_root(nested_win_path), PurePosixPath("~/Projects/acme/crm"))
+        self.assertEqual(ws_remote.resolve_project_root("/any/local/path"), PurePosixPath("~/Projects/acme/crm"))
+        with self.assertRaises(ValueError):
+            ws_remote.resolve_project_root("../escape")
+
+        ws_remote.status(nested_win_path)
+        self.assertEqual(
+            calls[-1][5],
+            'cd "$HOME"/Projects/acme/crm && dev-container status --json --project "$HOME"/Projects/acme/crm',
+        )
+
+        # Absolute POSIX remote_project_root via from_config
+        cfg_remote = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig(
+                "dev-slots",
+                {"ssh_target": "dev-engine", "remote_project_root": "/srv/projects/acme/crm"},
+            ),
+            forge=ForgeConfig("github", "acme/crm", "main"),
+        )
+        ws_from_cfg = DevSlotsWorkspace.from_config(cfg_remote, win_env)
+        self.assertEqual(ws_from_cfg.remote_project_root, PurePosixPath("/srv/projects/acme/crm"))
+        self.assertEqual(ws_from_cfg.resolve_project_root(nested_win_path), PurePosixPath("/srv/projects/acme/crm"))
+
+        # Local ssh_target ignores valid remote_project_root and preserves local resolution
+        cfg_local = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig(
+                "dev-slots",
+                {"ssh_target": "local", "remote_project_root": "~/Projects/acme/crm"},
+            ),
+            forge=ForgeConfig("github", "acme/crm", "main"),
+        )
+        ws_local = DevSlotsWorkspace.from_config(cfg_local, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/local-projects")))
+        self.assertEqual(ws_local.ssh_target, "local")
+        self.assertEqual(
+            ws_local.resolve_project_root(nested_win_path),
+            Path("/tmp/local-projects/acme/platform/crm"),
+        )
+
+        # Invalid remote_project_root values fail closed with ValueError for both remote and local targets
+        invalid_roots = (
+            "",
+            "   ",
+            "Projects/acme/crm",
+            r"C:\Users\user\Projects\acme\crm",
+            "C:/Users/user/Projects/acme/crm",
+            "~/Projects/../escape",
+            "/home/user/../../etc",
+            "//wsl.localhost/Ubuntu/home/user/crm",
+            "/mnt/c/Users/user/crm",
+            "~/Projects/acme\\crm",
+            123,
+            True,
+            ["~/Projects/crm"],
+        )
+        for bad in invalid_roots:
+            for target in ("dev-engine", "local"):
+                with self.subTest(bad=bad, target=target):
+                    with self.assertRaises(ValueError):
+                        DevSlotsWorkspace(ssh_target=target, remote_project_root=bad)
+                    bad_cfg = ProjectConfig(
+                        version=1,
+                        kind="repo",
+                        project_root=Path("/tmp/repo"),
+                        workspace=WorkspaceConfig("dev-slots", {"ssh_target": target, "remote_project_root": bad}),
+                        forge=ForgeConfig("github", "acme/crm", "main"),
+                    )
+                    with self.assertRaises(ValueError):
+                        DevSlotsWorkspace.from_config(bad_cfg, win_env)
+
+
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
     def test_acquire_creates_worktree_and_0600_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
