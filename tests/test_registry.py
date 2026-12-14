@@ -1,9 +1,10 @@
 """Tests for ExtensionRegistry trust boundaries, entry_points, local extensions, and CLI app list."""
 from __future__ import annotations
-import contextlib, io, json, os, tempfile, unittest
+import contextlib, io, json, os, stat, tempfile, types, unittest
 from pathlib import Path
 from unittest import mock
 from adapters import cli_env
+from adapters import registry
 from adapters.registry import AppPlugin, ExtensionRegistry, RegistryError
 from core import cli
 
@@ -177,6 +178,69 @@ class ExtensionRegistryTests(unittest.TestCase):
             bad_env = cli_env.CliEnv(base / 'st', base, fake_repo / '.delivery-gate', fake_repo / '.delivery-gate' / 'apps', fake_repo / '.delivery-gate' / 'presets')
             with self.assertRaises(RegistryError):
                 ExtensionRegistry.from_env(bad_env, entry_points_fn=lambda *, group: ())
+
+    def test_windows_mode_synthesis_allows_regular_paths_and_rejects_links_and_junctions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / ".delivery-gate"
+            (home / "apps").mkdir(parents=True)
+            (home / "presets").mkdir(parents=True)
+            preset = home / "presets" / "p.json"
+            preset.write_text(json.dumps({"gates": {"ci_required": True}}), encoding="utf-8")
+            sym = home / "presets" / "s.json"
+            sym.symlink_to(preset)
+            junc = home / "presets" / "junc"
+            junc.mkdir()
+            junc_child = junc / "child.json"
+            junc_child.write_text("{}", encoding="utf-8")
+
+            orig_lstat = os.lstat
+
+            def fake_lstat_win(p: os.PathLike[str] | str):
+                st = orig_lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    return st
+                mode = 0o040777 if stat.S_ISDIR(st.st_mode) else 0o100666
+                return types.SimpleNamespace(st_mode=mode)
+
+            # Accept synthesized 0o777/0o666 modes on regular dirs and files on Windows (os.name == "nt").
+            with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "lstat", side_effect=fake_lstat_win):
+                registry._trusted(home, home_dir=home)
+                registry._trusted(preset, home_dir=home)
+
+                # Reject symlinks on Windows.
+                with self.assertRaisesRegex(RegistryError, "symlink"):
+                    registry._trusted(sym, home_dir=home)
+
+                # Reject TOCTOU symlink stat mode on Windows.
+                with (
+                    mock.patch.object(type(preset), "is_symlink", return_value=False),
+                    mock.patch.object(type(preset), "resolve", lambda s, strict=False: s),
+                    mock.patch.object(os, "lstat", return_value=types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)),
+                ):
+                    with self.assertRaisesRegex(RegistryError, "bad mode"):
+                        registry._trusted(preset, home_dir=home)
+
+                # Reject Windows junctions and descendant paths.
+                with mock.patch.object(type(junc), "is_junction", lambda s: s == junc, create=True):
+                    with self.assertRaises(RegistryError):
+                        registry._trusted(junc, home_dir=home)
+                    with self.assertRaises(RegistryError):
+                        registry._trusted(junc_child, home_dir=home)
+
+            # Load ExtensionRegistry end-to-end on Windows with synthesized 0o777/0o666 modes.
+            sym.unlink()
+            env = cli_env.CliEnv(base / "st", base, home, home / "apps", home / "presets")
+            with mock.patch.object(registry, "_is_windows", return_value=True), mock.patch.object(os, "lstat", side_effect=fake_lstat_win):
+                reg = ExtensionRegistry.from_env(env, entry_points_fn=lambda *, group: ())
+                self.assertEqual(reg.load_preset("local", "p"), {"gates": {"ci_required": True}})
+
+            # Reject group/world-writable 0o022 bits on POSIX (os.name != "nt").
+            with mock.patch.object(os, "name", "posix"), mock.patch.object(os, "lstat", side_effect=fake_lstat_win):
+                with self.assertRaises(RegistryError):
+                    registry._trusted(home, home_dir=home)
+                with self.assertRaises(RegistryError):
+                    registry._trusted(preset, home_dir=home)
 
 if __name__ == "__main__":
     unittest.main()

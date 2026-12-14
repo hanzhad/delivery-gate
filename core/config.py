@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 from core.models import ForgeConfig, GateOverride, GatePolicy, HookSpec, PathRule, PresetRef, ProjectConfig, ReviewerConfig, TrackerConfig, WorkspaceConfig
 from core.ports import WorkspacePort
+from core.state_store import is_path_link
 
 PresetLoader = Callable[[str, str], Mapping[str, Any]]
 SUPPORTED_VERSIONS, CONFIG_VERSION, MAX_OVERRIDE_TTL, MAX_PRESET_DEPTH = (1, 2), 1, timedelta(days=7), 3
@@ -46,7 +47,7 @@ def parse_utc_timestamp(raw: Any) -> datetime:
     _req(dt.tzinfo is not None, f"needs UTC: {raw}"); return dt.astimezone(timezone.utc)
 def _check_symlinks(root: Path, code: str = "CONFIG_ERROR") -> Path:
     dg = root / ".delivery-gate"
-    for p in (root, dg, dg / "config.json", dg / ".gitignore"): _req(not p.is_symlink(), f"symlink: {p}", code)
+    for p in (root, dg, dg / "config.json", dg / ".gitignore"): _req(not is_path_link(p), f"symlink: {p}", code)
     return dg / "config.json"
 def _read_json(path: Path, code: str = "CONFIG_ERROR") -> dict[str, Any]:
     _req(path.is_file(), f"missing: {path}", code)
@@ -284,9 +285,9 @@ def _opt_json(path: Path) -> dict[str, Any]:
     try: d = json.loads(path.read_text(encoding="utf-8")); return d if isinstance(d, dict) else {}
     except (OSError, json.JSONDecodeError): return {}
 def discover_project_root_by_repo(projects_root: Path, repo: str) -> Path:
-    _req(projects_root.exists() and not projects_root.is_symlink() and projects_root.is_dir(), f"bad root: {projects_root}", "NEEDS_OWNER")
+    _req(projects_root.exists() and not is_path_link(projects_root) and projects_root.is_dir(), f"bad root: {projects_root}", "NEEDS_OWNER")
     matches, seen = [], set()
-    cands = [d for d1 in sorted(projects_root.iterdir()) if not d1.name.startswith(".") for d in ([d1] + ([d2 for d2 in sorted(d1.iterdir()) if not d2.name.startswith(".")] if not d1.is_symlink() and d1.is_dir() else []))]
+    cands = [d for d1 in sorted(projects_root.iterdir()) if not d1.name.startswith(".") for d in ([d1] + ([d2 for d2 in sorted(d1.iterdir()) if not d2.name.startswith(".")] if not is_path_link(d1) and d1.is_dir() else []))]
     for cand in cands:
         d = _opt_json(cand / ".delivery-gate" / "config.json")
         if d.get("kind") == "workspace" and isinstance(d.get("repos"), Mapping):
@@ -297,7 +298,7 @@ def discover_project_root_by_repo(projects_root: Path, repo: str) -> Path:
         if not hits: continue
         _check_symlinks(cand, "NEEDS_OWNER")
         for hit in hits:
-            _req(not hit.is_symlink() and hit.is_dir(), f"bad path: {hit}", "NEEDS_OWNER")
+            _req(not is_path_link(hit) and hit.is_dir(), f"bad path: {hit}", "NEEDS_OWNER")
             _check_symlinks(hit, "NEEDS_OWNER"); _merge_parent(hit, _read_json(hit / ".delivery-gate" / "config.json", "NEEDS_OWNER"), "NEEDS_OWNER")
             if hit.resolve() not in seen: seen.add(hit.resolve()); matches.append(hit)
     _req(len(matches) == 1, f"missing '{repo}'" if not matches else f"collision '{repo}'", "NEEDS_OWNER")

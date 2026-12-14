@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from core.config import ConfigError
+from core.state_store import is_path_link
 
 APP_ENTRY_GROUP, PRESET_ENTRY_GROUP, HARNESS_ENTRY_GROUP = "delivery_gate.apps", "delivery_gate.presets", "delivery_gate.harnesses"
 BUILTIN_HARNESSES, _SAFE_RE = ("antigravity",), re.compile(r"^[A-Za-z0-9._-]+$")
@@ -24,10 +25,11 @@ class AppPlugin:
 
 def _fail(m: str) -> Any: raise RegistryError(m)
 def _sid(v: Any, k: str) -> str: return v if isinstance(v, str) and v and v not in (".", "..") and _SAFE_RE.fullmatch(v) else _fail(f"bad {k}: {v!r}")
+def _is_windows() -> bool: return os.name == "nt"
 def _no_sym(p: Path) -> None:
   c = p
   while True:
-    if c.is_symlink(): _fail(f"symlink: {c}")
+    if is_path_link(c): _fail(f"symlink: {c}")
     if c == c.parent: break
     c = c.parent
 def _trusted(p: Path, pr: Path | None = None, *, home_dir: Path | None = None) -> None:
@@ -36,11 +38,11 @@ def _trusted(p: Path, pr: Path | None = None, *, home_dir: Path | None = None) -
     _no_sym(pr); rpr = pr.resolve(strict=False)
     if rp == rpr or rpr in rp.parents: _fail(f"in project: {p}")
   for a in (rp, *rp.parents):
-    if (a / ".git").exists() or (a / ".git").is_symlink(): _fail(f"in checkout: {p}")
+    if (a / ".git").exists() or is_path_link(a / ".git"): _fail(f"in checkout: {p}")
     dg = a / ".delivery-gate"
-    if (dg.exists() or dg.is_symlink()) and ((dg / "config.json").exists() or (dg / "config.json").is_symlink() or rhd is None or dg.resolve(strict=False) != rhd): _fail(f"in checkout: {p}")
+    if (dg.exists() or is_path_link(dg)) and ((dg / "config.json").exists() or is_path_link(dg / "config.json") or rhd is None or dg.resolve(strict=False) != rhd): _fail(f"in checkout: {p}")
   st = os.lstat(p)
-  if stat.S_ISLNK(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o022): _fail(f"bad mode: {p}")
+  if stat.S_ISLNK(st.st_mode) or (not _is_windows() and (stat.S_IMODE(st.st_mode) & 0o022)): _fail(f"bad mode: {p}")
 def _coerce(raw: Any, dn: str, src: str) -> AppPlugin:
   if isinstance(raw, AppPlugin): return replace(raw, name=_sid(raw.name or dn, "app"), source=src)
   if not isinstance(raw, Mapping) or (set(raw) - _APP_KEYS): _fail(f"bad app: {dn}")
@@ -91,7 +93,7 @@ class ExtensionRegistry:
       if not base.is_dir(): _fail(f"not dir: {base}")
       _trusted(base, project_root, home_dir=hd)
       for it in sorted(base.iterdir()):
-        if it.is_symlink(): _fail(f"symlink: {it}")
+        if is_path_link(it): _fail(f"symlink: {it}")
         if is_app and it.is_file() and it.suffix == ".py":
           _trusted(it, project_root, home_dir=hd); plug = _py_app(it)
           if plug.name in apps or plug.name == "local": _fail(f"app collision: {plug.name}")
@@ -100,7 +102,7 @@ class ExtensionRegistry:
           if _sid(it.name, "preset_dir") in epp or it.name == "local": _fail(f"preset collision: {it.name}")
           _trusted(it, project_root, home_dir=hd)
           for jf in sorted(it.iterdir()):
-            if jf.is_symlink(): _fail(f"symlink: {jf}")
+            if is_path_link(jf): _fail(f"symlink: {jf}")
             if jf.is_file() and jf.suffix == ".json": _trusted(jf, project_root, home_dir=hd)
         elif not is_app and it.is_file() and it.suffix == ".json": _trusted(it, project_root, home_dir=hd)
     return cls(apps=apps, ep_presets=epp, harnesses=har, presets_dir=pd, project_root=project_root, home_dir=hd)
@@ -109,9 +111,9 @@ class ExtensionRegistry:
   def list_apps(self) -> tuple[AppPlugin, ...]: return tuple(self._apps[k] for k in sorted(self._apps))
   def list_preset_providers(self) -> tuple[dict[str, str], ...]:
     out = {k: "entry_point" for k in self._ep_presets}
-    if self._presets_dir.exists() and not self._presets_dir.is_symlink() and self._presets_dir.is_dir():
+    if self._presets_dir.exists() and not is_path_link(self._presets_dir) and self._presets_dir.is_dir():
       for d in sorted(self._presets_dir.iterdir()):
-        if d.is_dir() and not d.is_symlink(): out.setdefault(d.name, "local")
+        if d.is_dir() and not is_path_link(d): out.setdefault(d.name, "local")
       if any(f.is_file() and f.suffix == ".json" for f in self._presets_dir.iterdir()): out.setdefault("local", "local")
     return tuple({"name": k, "source": out[k]} for k in sorted(out))
   def list_harnesses(self) -> tuple[dict[str, str], ...]: return tuple({"name": k, "source": self._harnesses[k]} for k in sorted(self._harnesses))

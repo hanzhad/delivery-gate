@@ -2,7 +2,7 @@ import os,re,secrets,shutil,stat
 from pathlib import Path
 from adapters.workspaces import CGR,ER,GD,WL,_cr,_mc,_mg,_mw,_ne,_nl,_nm,_rp,_sb,_ss,_tr
 from core import config as cfg_mod,gate_engine as ge
-from core.state_store import StateStore
+from core.state_store import StateStore, is_path_link
 
 _BLK=(".git",".handbook",".delivery-gate")
 def _git(cwd,*args,check=1):
@@ -23,7 +23,7 @@ def _safe(base,rel,allow_dir=0):
  ps,br,cur=_parts(rel),os.path.realpath(base),base
  for pt in ps:
   cur=cur/pt
-  if cur.is_symlink():raise PermissionError(f"sym:{cur}")
+  if is_path_link(cur):raise PermissionError(f"sym:{cur}")
  tr=os.path.realpath(cur)
  if not (tr.startswith(br+os.sep) or (allow_dir and tr==br)):raise PermissionError(f"esc:{rel!r}")
  return cur
@@ -98,7 +98,7 @@ class LocalWorktreeWorkspace:
   else:
    wt,rx=self._w(root,workspace_id),re.compile(pattern)
    for fp in ([_safe(wt,path)] if path else [wt/r for r in _ls(wt) if _nb(r)]):
-    if fp.is_file() and not fp.is_symlink() and b"\0" not in (raw:=fp.read_bytes())[:8000]:
+    if fp.is_file() and not is_path_link(fp) and b"\0" not in (raw:=fp.read_bytes())[:8000]:
      rel=fp.relative_to(wt).as_posix();ms.extend({"path":rel,"line":n,"text":ln} for n,ln in enumerate(_dec(raw).splitlines(),1) if rx.search(ln))
   return _tr("matches",ms,200)
  def fs_glob(self,project_root,workspace_id,pattern):
