@@ -149,6 +149,13 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
         guard_hooks = hooks["pr-gate-guard"]
         self.assertIn("PreToolUse", guard_hooks)
         self.assertIn("Stop", guard_hooks)
+        self.assertIsInstance(guard_hooks["Stop"], list)
+        self.assertGreaterEqual(len(guard_hooks["Stop"]), 1)
+        for handler in guard_hooks["Stop"]:
+            self.assertIsInstance(handler, dict)
+            self.assertNotIn("hooks", handler)
+            self.assertEqual(handler.get("type"), "command")
+            self.assertIn("guard.py", handler.get("command", ""))
         matcher = guard_hooks["PreToolUse"][0]["matcher"]
         for expected in ("run_command", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "call_mcp_tool", "mcp_.*", "swarm"):
             self.assertIn(expected, matcher)
@@ -504,14 +511,40 @@ class AntigravityGuardTests(unittest.TestCase):
             rw_pg = _eval('ssh -T dev-engine "pr-gate 42 --repo acme/example"')
             self.assertIn(f"--session {root_id}", rw_pg["overwrite"]["CommandLine"])
 
-            # Spoofed --as (foreign, worker's own id, duplicate, missing ref) and chained/unrewritable SSH fail closed with deny.
+            # Strictly `cd <single_path_arg> && dev-container acquire ...` rewrites cleanly and is idempotent on re-eval.
+            for cd_cmd, expect_cd, expect_as in (
+                ('ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2"', "cd /repo && ", f"--as 'm3-v2 [{root_id}]'"),
+                ('ssh -T dev-engine "cd ~/Projects/delivery-gate && dev-container acquire --for wave4"', "cd ~/Projects/delivery-gate && ", f"--as 'wave4 [{root_id}]'"),
+                ("ssh -T dev-engine \"cd '~/My Projects/repo' && dev-container acquire --for wave4\"", "cd ~/'My Projects/repo' && ", f"--as 'wave4 [{root_id}]'"),
+                ("ssh -T dev-engine 'cd \"$HOME/Projects/delivery-gate\" && dev-container acquire --for wave4'", 'cd "$HOME"/Projects/delivery-gate && ', f"wave4 [{root_id}]"),
+            ):
+                with self.subTest(cd_cmd=cd_cmd):
+                    rw_cd = _eval(cd_cmd)
+                    self.assertEqual(rw_cd["decision"], "allow", rw_cd)
+                    rw_cd_cmd = rw_cd["overwrite"]["CommandLine"]
+                    self.assertIn(expect_cd, rw_cd_cmd)
+                    self.assertIn(expect_as, rw_cd_cmd)
+                    re_cd = _eval(rw_cd_cmd)
+                    self.assertEqual(re_cd["decision"], "allow", re_cd)
+                    self.assertNotIn("CommandLine", re_cd.get("overwrite") or {})
+
+            # Spoofed --as (foreign, worker's own id, duplicate, missing ref) and unsafe chained/injected SSH fail closed with deny.
             for bad_cmd in (
                 'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [spoofed]\'"',
                 f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{worker_id}]\'"',
                 f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\' --as \'m3-v2 [evil]\'"',
                 'ssh -T dev-engine "dev-container acquire --for m3-v2 --as m3-v2"',
-                'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2"',
                 'ssh -T dev-engine "cd /repo && pr-gate 42"',
+                'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2 && echo pwn"',
+                'ssh -T dev-engine "cd /repo || dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd /repo; dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd /repo | dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd $(id) && dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd `id` && dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd /repo && dev-container acquire --for $(id)"',
+                'ssh -T dev-engine "cd /repo && dev-container acquire --for x > /tmp/pwn"',
+                'ssh -T dev-engine "cd -P /repo && dev-container acquire --for m3-v2"',
+                'ssh -T dev-engine "cd /repo && bash -c \'dev-container acquire --for m3-v2\'"',
                 'ssh -T dev-engine "dev-container acquire --for m3-v2',
             ):
                 with self.subTest(bad_cmd=bad_cmd):
@@ -629,6 +662,57 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertTrue((state_dir / "stop-retries" / f"{w_hash}--slot-9.json").is_file())
             self.assertFalse((state_dir / "stop-retries" / f"{r_hash}--slot-9.json").exists())
 
+
+    def test_guard_allows_workflows_by_default_and_honors_guard_protected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp)
+            state_dir = tmp / "state"
+            sub_tp = tmp / "sub.jsonl"
+            sub_tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            guard_mod = _load_module("ag_guard_wf", GUARD_PY)
+            env = _clean_env(state_dir, tmp)
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                # By default, editing .github/workflows/** inside a slot is allowed at edit time (enforced at merge gate).
+                ok_wf = guard_mod.evaluate_hook({
+                    "conversationId": "sub-wf-1",
+                    "cwd": str(repo),
+                    "transcriptPath": str(sub_tp),
+                    "toolCall": {"name": "mcp_delivery-gate-rw_slot_write", "args": {"slot": "slot-1", "path": ".github/workflows/ci.yml", "content": "name: ci\n"}},
+                })
+                self.assertEqual(ok_wf["decision"], "allow", ok_wf)
+
+                # Local config perimeter (.delivery-gate/**, ~/.gemini/config/**) stays denied.
+                deny_cfg = guard_mod.evaluate_hook({
+                    "conversationId": "sub-wf-1",
+                    "cwd": str(repo),
+                    "transcriptPath": str(sub_tp),
+                    "toolCall": {"name": "mcp_delivery-gate-rw_slot_write", "args": {"slot": "slot-1", "path": ".delivery-gate/config.json", "content": "{}"}},
+                })
+                self.assertEqual(deny_cfg["decision"], "deny", deny_cfg)
+
+                # Explicit forge.options.guard_protected_paths is honored by guard.py.
+                cfg_path = repo / ".delivery-gate" / "config.json"
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg_data["forge"]["guard_protected_paths"] = [".github/workflows/**", "secrets/**"]
+                cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+                deny_wf = guard_mod.evaluate_hook({
+                    "conversationId": "sub-wf-1",
+                    "cwd": str(repo),
+                    "transcriptPath": str(sub_tp),
+                    "toolCall": {"name": "mcp_delivery-gate-rw_slot_write", "args": {"slot": "slot-1", "path": ".github/workflows/ci.yml", "content": "name: ci\n"}},
+                })
+                self.assertEqual(deny_wf["decision"], "deny", deny_wf)
+
+                allow_code = guard_mod.evaluate_hook({
+                    "conversationId": "sub-wf-1",
+                    "cwd": str(repo),
+                    "transcriptPath": str(sub_tp),
+                    "toolCall": {"name": "mcp_delivery-gate-rw_slot_write", "args": {"slot": "slot-1", "path": "core/app.py", "content": "x = 1\n"}},
+                })
+                self.assertEqual(allow_code["decision"], "allow", allow_code)
 
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:

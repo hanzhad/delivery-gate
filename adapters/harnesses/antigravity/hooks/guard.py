@@ -104,15 +104,67 @@ def _rules() -> tuple[CommandGuardRule, ...]:
 
 _is_ssh_exe = lambda t: t.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe")
 
+_CD_META = frozenset("`();|&<>\n\r\x00*?[]{}\"'!")
+
+def _parse_sh_strict(s: str) -> list[str] | None:
+    try:
+        lx = shlex.shlex(s, posix=True, punctuation_chars=";&|")
+        lx.whitespace_split, lx.commenters = True, ""
+        return list(lx)
+    except ValueError:
+        return None
+
+def _quote_cd_path(path_arg: str) -> str | None:
+    if not path_arg or path_arg.startswith("-") or any(c in _CD_META for c in path_arg):
+        return None
+    if "$" in path_arg:
+        if path_arg == "$HOME":
+            return '"$HOME"'
+        if path_arg.startswith("$HOME/") and "$" not in path_arg[6:]:
+            tail = path_arg[6:]
+            return '"$HOME"/' + shlex.quote(tail) if tail else '"$HOME"/'
+        return None
+    if "~" in path_arg:
+        if path_arg == "~":
+            return "~"
+        if path_arg.startswith("~/") and "~" not in path_arg[2:]:
+            tail = path_arg[2:]
+            return "~/" + shlex.quote(tail) if tail else "~/"
+        return None
+    return shlex.quote(path_arg)
+
 def _fwd_ssh_rewrite(rc: str, tk: list[str], i: int, rem: str, rd: GuardDecision, *, wrapped: bool = False) -> GuardDecision:
     rw = rd.rewritten_command or ""
-    if wrapped or len(ge._st(ge._sp(rc, sh=True))) != 1 or len(rs := ge._st(ge._sp(rem, sh=True))) != 1 or len(ge._st(ge._uk(rs[0]))) != 1:
+    toks = None if wrapped or len(ge._st(ge._sp(rc, sh=True))) != 1 else _parse_sh_strict(rem)
+    if not toks:
         return GuardDecision("deny", f"cannot rewrite chained ssh command; pass explicit flag: {rw}")
-    q_rw = f'"{rw}"' if not any(c in rw for c in ('"', "$", "`", "\\", "\n")) else shlex.quote(rw)
+    ops, rs = [t for t in toks if t in ge._OPS], ge._st(toks)
+    if not ops and len(rs) == 1 and len(ge._st(ge._uk(rs[0]))) == 1:
+        full_rw = rw
+    elif (
+        ops == ["&&"]
+        and len(rs) == 2
+        and len(rs[0]) == 2
+        and toks[2] == "&&"
+        and rs[0][0] == "cd"
+        and not any(c in rem for c in ("\n", "\r", "\x00", "`", "$(", "<(", ">(", "(", ")", "<", ">", ";", "|"))
+        and (q_path := _quote_cd_path(rs[0][1])) is not None
+        and len(rs[1]) >= 2
+        and rs[1][0].rsplit("/", 1)[-1] == "dev-container"
+        and rs[1][1] == "acquire"
+        and len(ge._st(ge._uk(rs[1]))) == 1
+        and not any(any(c in _CD_META or c == "$" for c in tok) for tok in rs[1])
+        and (rw_tk := _parse_sh_strict(rw)) is not None
+        and rw_tk[:len(rs[1])] == rs[1]
+    ):
+        full_rw = f"cd {q_path} && {rw}"
+    else:
+        return GuardDecision("deny", f"cannot rewrite chained ssh command; pass explicit flag: {rw}")
+    q_rw = f'"{full_rw}"' if not any(c in full_rw for c in ('"', "$", "`", "\\", "\n")) else shlex.quote(full_rw)
     out = f"{shlex.join(tk[:i])} {q_rw}"
     try: chk = shlex.split(out, posix=True)
     except ValueError: chk = []
-    if chk[:i] != tk[:i] or " ".join(chk[i:]) != rw:
+    if chk[:i] != tk[:i] or " ".join(chk[i:]) != full_rw:
         return GuardDecision("deny", f"unrewritable ssh command quoting; pass explicit flag: {rw}")
     return GuardDecision("rewrite", rd.reason, out)
 
@@ -138,7 +190,7 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
         try:
             ext_reg = ExtensionRegistry.from_env(env, project_root=rt)
             loaded_cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset)
-            reg = build_adapters(loaded_cfg, env, registry=ext_reg); prot = reg.protected_path_globs; rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
+            reg = build_adapters(loaded_cfg, env, registry=ext_reg); raw_gp = loaded_cfg.forge.options.get("guard_protected_paths"); prot = tuple(g for g in raw_gp if isinstance(g, str) and g) if isinstance(raw_gp, (list, tuple)) else (); rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
         except Exception as exc:
             if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
     root_sid, is_coord = resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)

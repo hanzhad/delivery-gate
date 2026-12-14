@@ -8,7 +8,7 @@ _sb=lambda b:hashlib.sha256(b).hexdigest()
 _ss=lambda s:_sb(s.encode()) if s else ""
 _mw=lambda w:w in ("@main","main","")
 _mc=lambda t,a:t in _MT or any(x.rsplit("/",1)[-1] in _MC_S or x in (">",">>") for x in a)
-_rp=lambda c,cwd=None,inp=None,to=None,txt=True:subprocess.run(c,cwd=cwd,input=inp,capture_output=True,text=txt,timeout=to,check=False)
+_rp=lambda c,cwd=None,inp=None,to=None,txt=True:subprocess.run(c,cwd=cwd,input=inp,capture_output=True,text=txt,**({"encoding":"utf-8","errors":"replace"} if txt else {}),timeout=to,check=False)
 _nl=lambda p:str(p).replace("\\","/").rstrip("/").lower()
 _es=lambda s:{"expected_sha256":s} if s else {}
 _tr=lambda k,v,m:{"ok":True,k:v[:m],"truncated":len(v)>m}

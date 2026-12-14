@@ -1,7 +1,7 @@
 """CLI environment resolution and adapter factory scaffold."""
 from __future__ import annotations
-import os
-from dataclasses import dataclass
+import os, shutil
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from adapters.apps.self_review import run as self_review_run
@@ -68,6 +68,16 @@ def build_adapters(config: ProjectConfig, env: CliEnv | None = None, *, registry
     reg = registry or ExtensionRegistry.from_env(ce, builtin_apps=builtin_app_plugins(), project_root=config.project_root)
     wa = reg.get_app(config.workspace.kind) if reg.has_app(config.workspace.kind) else None
     fa = reg.get_app(config.forge.kind) if reg.has_app(config.forge.kind) else None
+    ws = wa.workspace(config, ce) if wa and wa.workspace else None
+    fg = fa.forge(config, ce) if fa and fa.forge else None
     trs = tuple(a.tracker(t, ce) for t in config.trackers if reg.has_app(t.kind) and (a := reg.get_app(t.kind)).tracker)
-    revs = tuple(a.reviewer(r, ce) for r in config.gates.reviewers if reg.has_app(r.kind) and (a := reg.get_app(r.kind)).reviewer)
-    return AdapterRegistry(wa.workspace(config, ce) if wa and wa.workspace else None, fa.forge(config, ce) if fa and fa.forge else None, trs, revs, fa.protected_path_globs if fa else (), reg.resolve_action)
+    ar_ssh = (str(config.workspace.options.get("ssh_target") or getattr(ws, "ssh_target", "") or "").strip() if config.workspace.kind == "dev-slots" and shutil.which("auto-review") is None else "")
+    revs = []
+    for r in config.gates.reviewers:
+        if reg.has_app(r.kind) and (a := reg.get_app(r.kind)).reviewer:
+            rc = replace(r, options={**r.options, "ssh_target": ar_ssh}) if r.kind == "auto-review" and not r.options.get("ssh_target") and ar_ssh else r
+            revs.append(a.reviewer(rc, ce))
+    globs = fa.protected_path_globs if fa else ()
+    if not bool(config.forge.options.get("protect_workflows", True)):
+        globs = tuple(g for g in globs if g != ".github/workflows/**")
+    return AdapterRegistry(ws, fg, trs, tuple(revs), globs, reg.resolve_action)

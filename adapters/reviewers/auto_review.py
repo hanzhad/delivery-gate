@@ -1,6 +1,6 @@
 """AutoReview ReviewerPort."""
 from datetime import datetime, timezone
-import json, os, re
+import json, os, re, shutil
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from adapters.forges.github import run_cmd
@@ -19,20 +19,27 @@ def _ts_key(raw: str) -> tuple[int, float]:
 V = M.ReviewerVerdict
 class AutoReviewReviewer:
   kind = "auto-review"
-  def __init__(self, config: M.ReviewerConfig | None = None, _env: Any = None, *, runner: Runner | None = None, projects_file: Path | None = None) -> None:
+  def __init__(self, config: M.ReviewerConfig | None = None, _env: Any = None, *, runner: Runner | None = None, projects_file: Path | None = None, ssh_target: str | None = None) -> None:
     o = config.options if config else {}
     raw = o.get("trusted_logins") or o.get("trusted_authors") or o.get("author")
+    raw_ssh = ssh_target if ssh_target is not None else o.get("ssh_target")
     self._h, self._r, self._pf = o.get("harness"), runner or run_cmd, projects_file
+    self._ssh = str(raw_ssh).strip() if raw_ssh is not None else ""
     self._tr = {s for x in ([raw] if isinstance(raw, str) else raw or ()) if (s := _lw(x).strip())}
-  def _reg(self):
+  def _cmd(self, sub: str, config: M.ProjectConfig | None = None) -> list[str]:
+    tg = self._ssh
+    if not tg and config is not None and config.workspace.kind == "dev-slots" and shutil.which("auto-review") is None:
+      tg = str(config.workspace.options.get("ssh_target") or "").strip()
+    return ["ssh", "-T", tg, f"auto-review {sub} --json"] if tg and tg != "local" else ["auto-review", sub, "--json"]
+  def _reg(self, config: M.ProjectConfig | None = None):
     pf = self._pf or (Path(p) if (p := os.environ.get("AUTO_REVIEW_PROJECTS_FILE", "").strip()) else None)
-    if pf and pf.is_file(): return _j(pf.read_text())
-    r = self._r(["auto-review", "list", "--json"])
+    if pf and pf.is_file(): return _j(pf.read_text(encoding="utf-8"))
+    r = self._r(self._cmd("list", config))
     if r.exit_code: raise RuntimeError(r.stderr or "list")
     return _j(r.stdout)
   def health(self, config: M.ProjectConfig) -> dict[str, Any]:
     df = {"registered": False, "enabled": False, "paused": False}
-    try: d = self._reg()
+    try: d = self._reg(config)
     except (OSError, RuntimeError, ValueError): return {"auto_review": df}
     rl, ent = config.forge.repo.lower(), (d.get("projects", d) if isinstance(d, dict) else d)
     hit = next((v for k, v in ent.items() if k.lower() == rl and isinstance(v, dict)), None) if isinstance(ent, dict) else next((e for e in (ent if isinstance(ent, list) else ()) if isinstance(e, dict) and _lw(e.get("repo")) == rl), None)
@@ -41,7 +48,7 @@ class AutoReviewReviewer:
     h = self.health(context.config); ar = h["auto_review"]; bi = lambda m: V("BLOCKED_INFRA", m, health=h)
     if not (ar["registered"] and ar["enabled"] and not ar["paused"]): return bi("unavailable")
     try:
-      r = self._r(["auto-review", "status", "--json"])
+      r = self._r(self._cmd("status", context.config))
       if r.exit_code: return bi(r.stderr or "status")
       st = _j(r.stdout)
     except (OSError, ValueError) as e: return bi(str(e))
