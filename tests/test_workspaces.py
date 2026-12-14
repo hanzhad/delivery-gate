@@ -630,6 +630,26 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             self.assertFalse(marker.exists())
 
 
+    def test_rp_uses_utf8_encoding_for_text_mode_and_omits_for_bytes(self) -> None:
+        from adapters.workspaces import _rp
+
+        seen_kwargs: list[dict[str, object]] = []
+
+        def fake_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[object]:
+            seen_kwargs.append(dict(kw))
+            return subprocess.CompletedProcess(cmd, 0, "ok — utf8" if kw.get("text") else b"ok", "" if kw.get("text") else b"")
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            res_txt = _rp(["echo", "hi"], txt=True)
+            res_bin = _rp(["echo", "hi"], txt=False)
+
+        self.assertEqual(res_txt.stdout, "ok — utf8")
+        self.assertEqual(seen_kwargs[0].get("encoding"), "utf-8")
+        self.assertEqual(seen_kwargs[0].get("errors"), "replace")
+        self.assertEqual(res_bin.stdout, b"ok")
+        self.assertNotIn("encoding", seen_kwargs[1])
+        self.assertNotIn("errors", seen_kwargs[1])
+
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
     def test_acquire_creates_worktree_and_0600_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

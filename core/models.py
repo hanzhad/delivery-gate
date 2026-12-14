@@ -185,6 +185,7 @@ class PRSnapshot:
     checks: tuple[CheckResult, ...] = ()
     reviews: tuple[ReviewRecord, ...] = ()
     comments: tuple[CommentRecord, ...] = ()
+    review_decision: str = ""
 
 
 @dataclass(frozen=True)

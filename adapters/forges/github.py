@@ -9,7 +9,7 @@ API_MUT_RE, _j = re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json
 class ForgeError(RuntimeError): pass
 CR, MO, CS = M.CheckResult, M.MergeOutcome, M.CodeownersSnapshot
 def run_cmd(cmd, input_text=None):
-  p = subprocess.run(list(cmd), input=input_text, capture_output=True, text=True, check=False)
+  p = subprocess.run(list(cmd), input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
   return M.ExecResult(p.returncode, p.stdout, p.stderr)
 def _inv(r, cmd, inp=None):
   if inp is None: return r(cmd)
@@ -54,9 +54,21 @@ def _guard_gh(_t: str, tokens: Sequence[str]) -> M.GuardDecision | None:
   return D() if m in _M and any(API_MUT_RE.search(a) for a in r1) else None
 class GitHubForge:
   kind, protected_path_globs = "github", (".github/workflows/**",)
-  def __init__(self, runner: Runner | None = None, default_repo: str = "", sleep_fn: Callable[[float], None] = time.sleep) -> None: self._r, self.default_repo, self._sleep = runner or run_cmd, default_repo, sleep_fn
+  def __init__(self, runner: Runner | None = None, default_repo: str = "", sleep_fn: Callable[[float], None] = time.sleep, *, protect_workflows: bool = True) -> None:
+    self._r, self.default_repo, self._sleep, self._actor = runner or run_cmd, default_repo, sleep_fn, None
+    self.protected_path_globs = (".github/workflows/**",) if protect_workflows else ()
   @classmethod
-  def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge": return cls(default_repo=config.forge.repo)
+  def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge":
+    return cls(default_repo=config.forge.repo, protect_workflows=bool(config.forge.options.get("protect_workflows", True)))
+  def _review_decision(self, repo: str, pr_number: int, pr: dict) -> str:
+    if rd := (_s(pr, "reviewDecision") or _s(pr, "review_decision")).strip().upper(): return rd
+    r = _inv(self._r, ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "reviewDecision"])
+    if r.exit_code == 0 and r.stdout.strip():
+      try:
+        d = _j(r.stdout)
+        if isinstance(d, dict): return _s(d, "reviewDecision").strip().upper()
+      except ValueError: pass
+    return ""
   def fetch_pr_snapshot(self, repo: str, pr_number: int) -> M.PRSnapshot:
     gl, b = (lambda s, k=None: gh_list(self._r, f"repos/{repo}/{s}", k)), f"pulls/{pr_number}"
     pr = gh_api(self._r, f"repos/{repo}/{b}"); sha = _s(pr.get("head"), "sha")
@@ -65,7 +77,7 @@ class GitHubForge:
     cmts = tuple(M.CommitInfo(c["sha"], _s(c.get("commit"), "message"), tuple(p["sha"] for p in c.get("parents") or () if "sha" in p)) for c in gl(f"{b}/commits"))
     revs = tuple(M.ReviewRecord(_s(u := rv.get("user") or {}, "login"), _s(rv, "state").upper(), _s(rv, "commit_id"), u.get("type") == "Bot" or _s(u, "login").endswith("[bot]"), _s(rv, "body"), _s(rv, "submitted_at") or _s(rv, "submittedAt")) for rv in gl(f"{b}/reviews"))
     coms = tuple(M.CommentRecord(_s(c, "id"), _s(c.get("user"), "login"), _s(c, "body"), _s(c, "created_at")) for c in gl(f"issues/{pr_number}/comments"))
-    return _snap(repo, pr, files_status=fst, changed_files=files, commits=cmts, checks=self._checks(gl, sha), reviews=revs, comments=coms)
+    return _snap(repo, pr, files_status=fst, changed_files=files, commits=cmts, checks=self._checks(gl, sha), reviews=revs, comments=coms, review_decision=self._review_decision(repo, pr_number, pr))
   def _checks(self, gl, sha):
     if not sha: return ()
     out = [CR(_s(c, "name"), _s(c, "status"), c.get("conclusion")) for c in gl(f"commits/{sha}/check-runs", "check_runs")]
@@ -125,4 +137,17 @@ class GitHubForge:
       return MO(True, "", error=err or "missing merge_commit_sha")
     m = (r.stderr or r.stdout).strip()
     return MO(False, "", drifted=any(k in m.lower() for k in ("409", "422", "match-head", "mismatch", "modified", "expected head")), error=m or str(r.exit_code))
+  def current_actor(self) -> str:
+    if self._actor is not None: return self._actor
+    try:
+      r = _inv(self._r, ["gh", "api", "user", "--jq", ".login"])
+      if r.exit_code == 0 and (login := r.stdout.strip()):
+        self._actor = login
+        return login
+    except Exception: pass
+    return ""
+  def approve_pr(self, repo: str, pr_number: int, head_sha: str, body: str = "") -> None:
+    msg = body or f"delivery-gate: approved verified head {head_sha[:12]}"
+    r = _inv(self._r, ["gh", "api", f"repos/{repo}/pulls/{pr_number}/reviews", "-X", "POST", "-f", "event=APPROVE", "-f", f"commit_id={head_sha}", "-f", f"body={msg}"])
+    if r.exit_code: raise ForgeError((r.stderr or r.stdout).strip() or str(r.exit_code))
   def guard_rules(self) -> Sequence[M.CommandGuardRule]: return (M.CommandGuardRule("github-forge", _guard_gh),)

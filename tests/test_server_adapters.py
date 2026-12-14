@@ -502,8 +502,10 @@ class GitHubForgeTests(unittest.TestCase):
         seen: list[tuple[list[str], object]] = []
 
         def fake_subproc(
-            cmd: list[str], *, input: str | None = None, **_kw: object
+            cmd: list[str], *, input: str | None = None, **kw: object
         ) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(kw.get("encoding"), "utf-8")
+            self.assertEqual(kw.get("errors"), "replace")
             seen.append((cmd, input))
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
@@ -1084,6 +1086,108 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         with mock.patch.dict(cli_env.FORGE_FACTORIES, {"github": lambda _c, _e: "custom-forge"}, clear=False):
             reg2 = cli_env.build_adapters(cfg, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
             self.assertEqual(reg2.forge, "custom-forge")
+
+    def test_github_forge_review_decision_approve_pr_actor_and_protect_workflows(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], **_kw: object) -> M.ExecResult:
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return M.ExecResult(0, json.dumps({"reviewDecision": "REVIEW_REQUIRED"}), "")
+            if cmd == ["gh", "api", "user", "--jq", ".login"]:
+                return M.ExecResult(0, "reviewer-bot\n", "")
+            if cmd[:3] == ["gh", "api", "repos/acme/example/pulls/42/reviews"] and "-X" in cmd:
+                return M.ExecResult(0, json.dumps({"id": 77, "state": "APPROVED"}), "")
+            if cmd[-1] == "repos/acme/example/pulls/42":
+                return M.ExecResult(0, json.dumps(_pr_payload()), "")
+            return M.ExecResult(0, "[]", "")
+
+        fg = GitHubForge(runner=fake_runner)
+        snap = fg.fetch_pr_snapshot("acme/example", 42)
+        self.assertEqual(snap.review_decision, "REVIEW_REQUIRED")
+
+        # current_actor caches after first lookup and fails closed on error.
+        self.assertEqual(fg.current_actor(), "reviewer-bot")
+        self.assertEqual(fg.current_actor(), "reviewer-bot")
+        self.assertEqual(sum(1 for c in calls if c == ["gh", "api", "user", "--jq", ".login"]), 1)
+
+        fg_err = GitHubForge(runner=lambda _c, **_kw: M.ExecResult(1, "", "unauthorized"))
+        self.assertEqual(fg_err.current_actor(), "")
+
+        # approve_pr is commit-pinned and never passes --admin.
+        fg.approve_pr("acme/example", 42, HEAD, body="verified")
+        approve_cmd = calls[-1]
+        self.assertEqual(
+            approve_cmd,
+            ["gh", "api", "repos/acme/example/pulls/42/reviews", "-X", "POST", "-f", "event=APPROVE", "-f", f"commit_id={HEAD}", "-f", "body=verified"],
+        )
+        self.assertNotIn("--admin", approve_cmd)
+        with self.assertRaises(Exception):
+            fg_err.approve_pr("acme/example", 42, HEAD)
+
+        # protect_workflows opt-out removes .github/workflows/** from GitHubForge and build_adapters.
+        cfg_default = _config()
+        cfg_optout = M.ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig("dev-slots"),
+            forge=M.ForgeConfig("github", "acme/example", "main", {"protect_workflows": False}),
+            gates=M.GatePolicy(),
+        )
+        self.assertEqual(GitHubForge.from_config(cfg_default).protected_path_globs, (".github/workflows/**",))
+        self.assertEqual(GitHubForge.from_config(cfg_optout).protected_path_globs, ())
+        self.assertEqual(cli_env.build_adapters(cfg_default, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr"))).protected_path_globs, (".github/workflows/**",))
+        self.assertEqual(cli_env.build_adapters(cfg_optout, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr"))).protected_path_globs, ())
+
+    def test_auto_review_remote_ssh_fallback_and_explicit_target(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str]) -> M.ExecResult:
+            seen_cmds.append(list(cmd))
+            joined = " ".join(cmd)
+            if "list --json" in joined:
+                return M.ExecResult(0, json.dumps({"projects": {"acme/example": {"enabled": True, "paused": False}}}), "")
+            return M.ExecResult(0, json.dumps({"tokens": [], "harnesses": {"codex": {"state": "ok"}}}), "")
+
+        ar_ssh = AutoReviewReviewer(M.ReviewerConfig("auto-review", {"ssh_target": "dev-engine"}), runner=fake_runner)
+        v = ar_ssh.evaluate(_pr("Acme/Example"), _eval_ctx("Acme/Example"))
+        self.assertEqual(v.status, "WAIT")
+        self.assertEqual(
+            seen_cmds,
+            [
+                ["ssh", "-T", "dev-engine", "auto-review list --json"],
+                ["ssh", "-T", "dev-engine", "auto-review status --json"],
+            ],
+        )
+
+        # Explicit ssh_target="local" stays local even if auto-review is missing locally.
+        seen_cmds.clear()
+        with mock.patch("shutil.which", return_value=None):
+            ar_loc = AutoReviewReviewer(M.ReviewerConfig("auto-review", {"ssh_target": "local"}), runner=fake_runner)
+            ar_loc.evaluate(_pr("Acme/Example"), _eval_ctx("Acme/Example"))
+        self.assertEqual(seen_cmds, [["auto-review", "list", "--json"], ["auto-review", "status", "--json"]])
+
+        # build_adapters propagates dev-slots ssh_target when auto-review is missing locally, and keeps local when installed.
+        cfg_ws = M.ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig("dev-slots", {"ssh_target": "dev-box"}),
+            forge=M.ForgeConfig("github", "acme/example", "main"),
+            gates=M.GatePolicy(reviewers=(M.ReviewerConfig("auto-review"),)),
+        )
+        with mock.patch("shutil.which", return_value=None):
+            reg_rem = cli_env.build_adapters(cfg_ws, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
+            ar_built = reg_rem.reviewers[0]
+            self.assertIsInstance(ar_built, AutoReviewReviewer)
+            self.assertEqual(ar_built._cmd("list", cfg_ws), ["ssh", "-T", "dev-box", "auto-review list --json"])
+            self.assertEqual(ar_built._cmd("status", cfg_ws), ["ssh", "-T", "dev-box", "auto-review status --json"])
+        with mock.patch("shutil.which", return_value="/usr/local/bin/auto-review"):
+            reg_loc = cli_env.build_adapters(cfg_ws, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
+            ar_built_loc = reg_loc.reviewers[0]
+            self.assertIsInstance(ar_built_loc, AutoReviewReviewer)
+            self.assertEqual(ar_built_loc._cmd("list", cfg_ws), ["auto-review", "list", "--json"])
 
 
 if __name__ == "__main__":

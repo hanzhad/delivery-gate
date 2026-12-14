@@ -148,9 +148,23 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
     if ch := _co_hit(paths, co.rules): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
     if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
+    aom = False
+    if (pr.review_decision or "").strip().upper() == "REVIEW_REQUIRED":
+      if not config.forge.options.get("approve_on_merge", False):
+        causes.append(("review_required", "review_required"))
+      elif not causes:
+        ca, ap = getattr(forge, "current_actor", None), getattr(forge, "approve_pr", None)
+        actor = str(ca() if callable(ca) else "").strip()
+        pa = (pr.author or "").strip()
+        if not actor: causes.append(("review_required", "cannot resolve actor"))
+        elif not pa or actor.lower() == pa.lower(): causes.append(("review_required", "cannot self-approve"))
+        elif not callable(ap): causes.append(("review_required", "approve_pr unsupported"))
+        else: aom = True
     if causes: return ret(5, "NEEDS_OWNER", ";".join(x for _, x in causes), owner_causes=[k for k, _ in causes], receipt_eligible=all(k != "no_review_label" for k, _ in causes))
     mp = eff.merge_policy
-    return ret(0, "READY_NO_MERGE", mp, receipt_eligible=True) if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels).get("merge_policy") == "manual" else ret(0, "OK", "ok")
+    if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels).get("merge_policy") == "manual":
+      return ret(0, "READY_NO_MERGE", mp, receipt_eligible=True)
+    return ret(0, "OK", "ok", **({"approve_on_merge": True} if aom else {}))
   except StateStoreError as err: return _er(str(err))
 _eval_rw = lambda pr, cfg, fg, st, ts, kw: decide_pr_gate(pr, cfg, forge=fg, state=st, read_only=False, now=ts, **kw)
 def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_polls=None, sleep_fn=time.sleep, on_tick=None, now_fn=None, **opts):
@@ -200,6 +214,9 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
     if pr.head_sha != pr0.head_sha: return _v(6, "HEAD_DRIFTED", f"{pr0.head_sha}->{pr.head_sha}")
     v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False})
     if v.exit_code or v.status != "OK": return v
+    if v.details.get("approve_on_merge"):
+      try: forge.approve_pr(repo, pr_number, pr.head_sha)
+      except Exception as exc: return _er(f"approve failed: {exc}")
     out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
     if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
     if not out.merged: return _er(out.error or "merge failed")

@@ -910,6 +910,92 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
             ('merge', 'after', False),
         ])
 
+    def test_review_required_needs_owner_and_opt_in_approve_on_merge(self) -> None:
+        class ApprovingForge(FakeForge):
+            def __init__(self, *a: Any, actor: str = "bot-approver", fail_approve: bool = False, **kw: Any) -> None:
+                super().__init__(*a, **kw)
+                self._actor = actor
+                self._fail_approve = fail_approve
+                self.events: list[tuple[str, Any]] = []
+
+            def current_actor(self) -> str:
+                return self._actor
+
+            def approve_pr(self, repo: str, pr_number: int, head_sha: str, body: str = "") -> None:
+                self.events.append(("approve", (repo, pr_number, head_sha)))
+                if self._fail_approve:
+                    raise RuntimeError("422 self-approve")
+
+            def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MergeOutcome:
+                self.events.append(("merge", (repo, pr_number, expected_head_sha)))
+                return super().squash_merge(repo, pr_number, expected_head_sha)
+
+        pr_req = _make_pr(author="dev-author", review_decision="REVIEW_REQUIRED")
+
+        # 1. Default config returns 5|NEEDS_OWNER (review_required, receipt_eligible=True) and writes receipt on watch_pr.
+        cfg_def = _make_config(self.root)
+        fg_def = ApprovingForge({42: pr_req})
+        v_def = ge.decide_pr_gate(pr_req, cfg_def, forge=fg_def, state=self.state)
+        self.assertEqual((v_def.exit_code, v_def.status), (5, "NEEDS_OWNER"))
+        self.assertIn("review_required", v_def.reason)
+        self.assertTrue(v_def.details.get("receipt_eligible"))
+        self.assertEqual(fg_def.events, [])
+        vw = ge.watch_pr("acme/example", 42, cfg_def, forge=fg_def, state=self.state, poll_interval=0.0, sleep_fn=lambda _t: None)
+        self.assertEqual((vw.exit_code, vw.status), (5, "NEEDS_OWNER"))
+        rcpt = self.state.read_receipt("acme/example", pr_req.head_sha)
+        self.assertIsNotNone(rcpt)
+        assert rcpt is not None
+        self.assertEqual(rcpt.status, "NEEDS_OWNER")
+
+        # 2. Opt-in approve_on_merge=True with actor != author returns 0|OK and approves commit-pinned head right before squash_merge.
+        cfg_aom = _make_config(self.root, forge_options={"approve_on_merge": True})
+        fg_ok = ApprovingForge({42: pr_req}, actor="bot-approver")
+        v_ok = ge.decide_pr_gate(pr_req, cfg_aom, forge=fg_ok, state=self.state, read_only=True)
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        self.assertTrue(v_ok.details.get("approve_on_merge"))
+        self.assertEqual(fg_ok.events, [])  # read-only eval never approves
+
+        vm = ge.merge_pr("acme/example", 42, cfg_aom, forge=fg_ok, state=self.state)
+        self.assertEqual((vm.exit_code, vm.status), (0, "MERGED"))
+        self.assertEqual(
+            fg_ok.events,
+            [
+                ("approve", ("acme/example", 42, pr_req.head_sha)),
+                ("merge", ("acme/example", 42, pr_req.head_sha)),
+            ],
+        )
+
+        # 3. Self-approve (author == actor, case-insensitive) and empty actor (fail-closed) return 5|NEEDS_OWNER.
+        for bad_actor, expected_msg in (("Dev-Author", "cannot self-approve"), ("", "cannot resolve actor")):
+            with self.subTest(bad_actor=bad_actor):
+                fg_self = ApprovingForge({42: pr_req}, actor=bad_actor)
+                v_self = ge.decide_pr_gate(pr_req, cfg_aom, forge=fg_self, state=self.state)
+                self.assertEqual((v_self.exit_code, v_self.status), (5, "NEEDS_OWNER"))
+                self.assertIn(expected_msg, v_self.reason)
+                self.assertTrue(v_self.details.get("receipt_eligible"))
+                self.assertEqual(fg_self.events, [])
+
+        # 4. approve_pr error aborts before squash_merge.
+        fg_fail = ApprovingForge({42: pr_req}, actor="bot-approver", fail_approve=True)
+        vm_err = ge.merge_pr("acme/example", 42, cfg_aom, forge=fg_fail, state=self.state)
+        self.assertEqual((vm_err.exit_code, vm_err.status), (1, "ERROR"))
+        self.assertEqual(fg_fail.events, [("approve", ("acme/example", 42, pr_req.head_sha))])
+
+        # 5. Other owner causes (e.g. protected path) still return 5|NEEDS_OWNER without approving.
+        pr_wf = _make_pr(author="dev-author", review_decision="REVIEW_REQUIRED", changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
+        fg_wf = ApprovingForge({42: pr_wf}, actor="bot-approver", protected_path_globs=(".github/workflows/**",))
+        v_wf = ge.merge_pr("acme/example", 42, cfg_aom, forge=fg_wf, state=self.state)
+        self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
+        self.assertEqual(fg_wf.events, [])
+
+        # 6. protect_workflows=False allows workflow edits to pass when paired with GitHubForge.from_config + build_adapters.
+        cfg_nowf = _make_config(self.root, forge_options={"protect_workflows": False})
+        reg_nowf = cli_env.build_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", self.root / "pr"))
+        pr_wf_ok = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
+        fg_nowf = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_nowf.forge.protected_path_globs)
+        v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
+        self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
+
 
 if __name__ == "__main__":
     unittest.main()
