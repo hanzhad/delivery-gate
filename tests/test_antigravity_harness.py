@@ -521,6 +521,21 @@ class AntigravityGuardTests(unittest.TestCase):
             ok_chain = _eval(f'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\'"')
             self.assertEqual(ok_chain["decision"], "allow")
 
+            # --ephemeral without --as is denied (both direct and via ssh -T); with valid --as it prompts (force_ask).
+            for eph_deny in (
+                "dev-container acquire --ephemeral",
+                'ssh -T dev-engine "dev-container acquire --for x --ephemeral"',
+            ):
+                res_d = _eval(eph_deny)
+                self.assertEqual(res_d["decision"], "deny", eph_deny)
+                self.assertIn("--as", res_d.get("reason", ""))
+            for eph_ask in (
+                f"dev-container acquire --ephemeral --as 'agent [{root_id}]'",
+                f'ssh -T dev-engine "dev-container acquire --ephemeral --as \'agent [{root_id}]\'"',
+            ):
+                res_a = _eval(eph_ask)
+                self.assertEqual(res_a["decision"], "force_ask", eph_ask)
+
     def test_root_session_lineage_multi_hop_and_ls_fallback(self) -> None:
         """Security scar #14: multi-hop sender= lineage, cycle guard, session-roots cache, LS fallback, and deliver.py sharing."""
         import io
