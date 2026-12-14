@@ -44,7 +44,9 @@ class DevSlotsWorkspace:
   pr=str(o.get("projects_root") or "").strip()
   if not pr:
    if tg=="local":pr=str(env.projects_root)
-   else:pr=next((v for k in ("PR_GATE_PROJECTS_ROOT","DEV_CONTAINER_PROJECTS_ROOT") if _is_remote_posix_root(v:=os.getenv(k,"").strip())),"~/Projects")
+   else:
+    ov=str(getattr(env,"projects_root_override","") or "").strip()
+    pr=ov if _is_remote_posix_root(ov) else "~/Projects"
   return cls(ssh_target=tg,projects_root=pr)
  def resolve_project_root(self,raw_path):
   n=_cr(raw_path);lo,b=n.lower().rstrip("/"),_nl(self.projects_root)

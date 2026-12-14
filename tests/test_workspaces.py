@@ -552,17 +552,22 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             self.assertEqual(ws.projects_root, PurePosixPath("~/Projects"))
             self.assertEqual(str(ws.projects_root), "~/Projects")
 
-        with mock.patch.dict(os.environ, {"PR_GATE_PROJECTS_ROOT": r"C:\Users\user\Projects"}, clear=True):
-            ws_win_env = DevSlotsWorkspace.from_config(cfg_default, win_env)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env_win_ov = cli_env.resolve_cli_env({"PR_GATE_PROJECTS_ROOT": r"C:\Users\user\Projects"})
+            ws_win_env = DevSlotsWorkspace.from_config(cfg_default, env_win_ov)
             self.assertEqual(ws_win_env.projects_root, PurePosixPath("~/Projects"))
 
-        with mock.patch.dict(os.environ, {"PR_GATE_PROJECTS_ROOT": "/srv/projects"}, clear=True):
-            ws_posix_env = DevSlotsWorkspace.from_config(cfg_default, win_env)
+            env_posix_ov = cli_env.resolve_cli_env({"PR_GATE_PROJECTS_ROOT": "/srv/projects"})
+            ws_posix_env = DevSlotsWorkspace.from_config(cfg_default, env_posix_ov)
             self.assertEqual(ws_posix_env.projects_root, PurePosixPath("/srv/projects"))
 
-        with mock.patch.dict(os.environ, {"DEV_CONTAINER_PROJECTS_ROOT": "~/RemoteProjects"}, clear=True):
-            ws_tilde_env = DevSlotsWorkspace.from_config(cfg_default, win_env)
+            env_tilde_ov = cli_env.resolve_cli_env({"DEV_CONTAINER_PROJECTS_ROOT": "~/RemoteProjects"})
+            ws_tilde_env = DevSlotsWorkspace.from_config(cfg_default, env_tilde_ov)
             self.assertEqual(ws_tilde_env.projects_root, PurePosixPath("~/RemoteProjects"))
+
+            env_empty = cli_env.resolve_cli_env({})
+            ws_empty = DevSlotsWorkspace.from_config(cfg_default, env_empty)
+            self.assertEqual(ws_empty.projects_root, PurePosixPath("~/Projects"))
 
         cfg_opt = ProjectConfig(
             version=1,
