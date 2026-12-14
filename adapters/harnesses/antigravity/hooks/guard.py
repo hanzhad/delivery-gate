@@ -10,7 +10,7 @@ from adapters.cli_env import build_adapters, resolve_cli_env
 from adapters.registry import ExtensionRegistry
 from core import config as cfg_mod, guard_engine as ge
 from core.models import CommandGuardRule, GuardDecision
-from core.state_store import StateStore, StateStoreError, _slug
+from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 
 _GC, _SS = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)"), re.compile(r"\b(CIRCUIT_BREAKER|PR_TOO_LARGE|SLICE_TOO_LARGE|NEEDS_META|BLOCKED_INFRA|NEEDS_OWNER|READY_NO_MERGE|MERGED)\b")
 _LC, _WF = re.compile(r"\b(?:dev-container|(?:pr-gate|delivery-gate)\s+workspace)\s+(acquire|resume|park|release)\b(.*)"), re.compile(r"(?:--workspace-id|--slot)(?:=|\s+)([A-Za-z0-9._-]+)")
@@ -29,7 +29,7 @@ def _msg_sender(d: dict[str, Any]) -> str:
 def _line0(tp: Any) -> dict[str, Any] | None:
     if not isinstance(tp, (str, Path)) or not str(tp).strip(): return None
     p = Path(tp)
-    if p.is_symlink(): return None
+    if is_path_link(p): return None
     try:
         with open(p, encoding="utf-8", errors="replace") as f: d = json.loads(f.readline() or "{}")
         return d if isinstance(d, dict) and d.get("step_index", 0) == 0 else None
@@ -49,14 +49,14 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
     if d0 and str(d0.get("source") or "").upper() == "USER_EXPLICIT": return sid, True
     if d0 and isinstance(transcript_path, (str, Path)):
         tp = Path(transcript_path)
-        brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(x.is_symlink() for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
+        brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(is_path_link(x) for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
         seen, cur = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0
         for _ in range(8):
             if brain is None or not (pid := _msg_sender(cur)): break
             if pid in seen: break
             seen.add(pid)
             sib = brain / pid / ".system_generated" / "logs" / "transcript.jsonl"
-            if any(x.is_symlink() for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break
+            if any(is_path_link(x) for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break
             if str(nd.get("source") or "").upper() == "USER_EXPLICIT": return pid, False
             cur = nd
     if not sid: return "", False
@@ -90,7 +90,7 @@ def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
     for mk in (".delivery-gate/config.json", ".git"):
         for r in cs:
             p = Path(r).expanduser(); d = Path(cwd) / p if not p.is_absolute() and cwd else p; d = d if d.is_dir() else d.parent
-            while not ((d / mk).exists() or (d / mk).is_symlink()):
+            while not ((d / mk).exists() or is_path_link(d / mk)):
                 if d.parent == d: break
                 d = d.parent
             else: return d
@@ -134,7 +134,7 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
     rt, env, rls, prot, loaded_cfg = _root(cwd, args), resolve_cli_env(), list(_rules()), (), None
     ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
-    if rt and ((rt / ".delivery-gate").is_symlink() or (cp := rt / ".delivery-gate" / "config.json").exists() or cp.is_symlink()):
+    if rt and (is_path_link(rt / ".delivery-gate") or (cp := rt / ".delivery-gate" / "config.json").exists() or is_path_link(cp)):
         try:
             ext_reg = ExtensionRegistry.from_env(env, project_root=rt)
             loaded_cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset)

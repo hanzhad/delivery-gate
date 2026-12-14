@@ -268,6 +268,23 @@ class StateStoreTests(unittest.TestCase):
                 if orig_fchmod is not None:
                     setattr(os, "fchmod", orig_fchmod)
 
+    def test_state_store_rejects_windows_junctions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "state"
+            store = StateStore(root)
+            receipt = GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE, None, None, "2026-12-13T00:00:00Z")
+            store.receipts_dir.mkdir(parents=True)
+            with mock.patch.object(type(store.receipts_dir), "is_junction", lambda s: s == store.receipts_dir, create=True):
+                with self.assertRaises(StateStoreError):
+                    store.save_receipt(receipt)
+                with self.assertRaises(StateStoreError):
+                    store.read_receipt("acme/example", SHA_A)
+            store.locks_dir.mkdir(parents=True)
+            with mock.patch.object(type(store.locks_dir), "is_junction", lambda s: s == store.locks_dir, create=True):
+                with self.assertRaises(StateStoreError):
+                    with store.merge_lock("acme/example", "main"):
+                        pass
+
 
 class GateEngineElevenStepsTests(unittest.TestCase):
     def setUp(self) -> None:

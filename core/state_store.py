@@ -17,9 +17,10 @@ _sha = lambda a, b: hashlib.sha256(f"{a}\n{b}".encode()).hexdigest()
 def _slug(v):
   if not (s := _SAFE.sub("__", v.strip()).replace("..", "_").strip("._")): raise StateStoreError(f"bad key:{v!r}")
   return s
+def is_path_link(p: Path) -> bool: return p.is_symlink() or bool(getattr(p, "is_junction", lambda: False)())
 def _ns(*ps):
   for p in ps:
-    if p.is_symlink(): raise StateStoreError(f"symlink:{p}")
+    if is_path_link(p): raise StateStoreError(f"symlink:{p}")
 def _fchmod(fd: int, mode: int) -> None:
   if (fn := getattr(os, "fchmod", None)) is not None: fn(fd, mode)
 def _load(cls, raw, tups=()):
