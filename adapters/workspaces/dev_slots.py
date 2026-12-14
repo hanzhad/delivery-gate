@@ -132,6 +132,7 @@ class DevSlotsWorkspace:
     if len(asv)>1:return GD("deny","duplicate --as in dev-container acquire")
     if len(asv)==1 and (not (m:=_AS.match(asv[0].strip())) or m.group(1) not in (eff,f"local_{eff}")):
      return GD("deny",f"spoofed or missing session ref in --as (expected '[{eff}]')")
+    if "--ephemeral" in r and not asv:return GD("deny",f"dev-container acquire --ephemeral requires --as '{hld} [{eff}]'")
     if "--ephemeral" in r:return GD("ask","ephemeral")
     if not asv:return GD("rewrite","inject --as",shlex.join([*args,"--as",f"{hld} [{eff}]"]))
    if (s=="release" and "--discard" in r) or s in ("evict","clean") or (s=="down" and "--force" in r):return GD("ask",s)

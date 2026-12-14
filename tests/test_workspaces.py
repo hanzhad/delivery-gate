@@ -369,7 +369,8 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             ("write_file", ["/tmp/.dev-container-adopted"], "deny"),
             ("write_file", ["/home/user/Projects/ws/repo/a.py"], "deny"),
             ("run_command", ["rm", "-f", "/opt/IdeaProjects/ws/repo/a.py"], "deny"),
-            ("run_command", ["dev-container", "acquire", "--for", "agent", "--ephemeral"], "ask"),
+            ("run_command", ["dev-container", "acquire", "--for", "agent", "--ephemeral"], "deny"),
+            ("run_command", ["dev-container", "acquire", "--for", "agent", "--ephemeral", "--as", "agent [sess-99]"], "ask"),
             ("run_command", ["dev-container", "acquire", "--for", "agent"], "rewrite"),
             ("run_command", ["dev-container", "release", "slot-1", "--for", "agent", "--discard"], "ask"),
             ("run_command", ["dev-container", "evict", "slot-1"], "ask"),
@@ -406,13 +407,20 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
         r_eq_for = _eval_rules(rules, "run_command", ["dev-container", "acquire", "--for=alice"], ctx=root_ctx)
         self.assertEqual(r_eq_for.action, "rewrite")
         self.assertEqual(r_eq_for.rewritten_command, "dev-container acquire --for=alice --as 'alice [root-1]'")
-        # Matching [root-1] and [local_root-1] are allowed; --ephemeral asks only when --as is valid or absent.
+        # Matching [root-1] and [local_root-1] are allowed; --ephemeral asks only when --as is valid and denies when --as is absent.
         for ok_args in (
             ["dev-container", "acquire", "--for", "alice", "--as", "alice [root-1]"],
             ["dev-container", "acquire", "--for", "alice", "--as=alice [local_root-1]"],
         ):
             self.assertIsNone(_eval_rules(rules, "run_command", ok_args, ctx=root_ctx))
         self.assertEqual(_eval_rules(rules, "run_command", ["dev-container", "acquire", "--for", "alice", "--ephemeral", "--as", "alice [root-1]"], ctx=root_ctx).action, "ask")
+        self.assertEqual(_eval_rules(rules, "run_command", ["dev-container", "acquire", "--ephemeral", "--as", "agent [root-1]"], ctx=root_ctx).action, "ask")
+        eph_no_as = _eval_rules(rules, "run_command", ["dev-container", "acquire", "--ephemeral"], ctx=root_ctx)
+        self.assertEqual(eph_no_as.action, "deny")
+        self.assertIn("--as 'agent [root-1]'", eph_no_as.reason)
+        eph_for_x = _eval_rules(rules, "run_command", ["dev-container", "acquire", "--for", "x", "--ephemeral"], ctx=root_ctx)
+        self.assertEqual(eph_for_x.action, "deny")
+        self.assertIn("--as 'x [root-1]'", eph_for_x.reason)
         # Spoofed, duplicate, missing [<ref>], or empty eff_root must deny (even with --ephemeral).
         for bad_args in (
             ["dev-container", "acquire", "--for", "alice", "--as", "alice [worker-1]"],
