@@ -1,6 +1,6 @@
 import json,os,re,shlex
 from pathlib import Path,PurePath,PurePosixPath
-from adapters.workspaces import CGR,ER,GD,WL,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
+from adapters.workspaces import CGR,ER,GD,WL,_BP,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
@@ -23,6 +23,12 @@ _tg=lambda s=None:(s or os.getenv("DEV_CONTAINER_SSH_TARGET","dev-engine")).stri
 _WD=re.compile(r"^[a-zA-Z]:")
 def _is_remote_posix_root(v):
  return bool(v) and "\\" not in v and not _WD.match(v) and not v.startswith("//") and (v=="~" or v.startswith(("~/","/")))
+def _parse_remote_project_root(raw):
+ if raw is None:return None
+ if not isinstance(raw,(str,PurePosixPath)):raise ValueError(f"bad remote_project_root:{raw!r}")
+ v=str(raw).strip()
+ if not _is_remote_posix_root(v) or ".." in v.split("/") or _BP.match(v):raise ValueError(f"bad remote_project_root:{raw!r}")
+ return PurePosixPath(v)
 def _remote_shell_quote(arg):
  if arg=="~":return '"$HOME"'
  if arg.startswith("~/"):
@@ -31,8 +37,9 @@ def _remote_shell_quote(arg):
  return shlex.quote(arg)
 
 class DevSlotsWorkspace:
- def __init__(self,*,ssh_target=None,projects_root=None,runner=None):
+ def __init__(self,*,ssh_target=None,projects_root=None,remote_project_root=None,runner=None):
   self.ssh_target,self._runner=_tg(ssh_target),runner
+  self.remote_project_root=_parse_remote_project_root(remote_project_root)
   raw=str(projects_root).strip() if projects_root is not None else ""
   if self.ssh_target=="local":self.projects_root=Path(raw or "~/Projects").expanduser()
   else:
@@ -47,9 +54,13 @@ class DevSlotsWorkspace:
    else:
     ov=str(getattr(env,"projects_root_override","") or "").strip()
     pr=ov if _is_remote_posix_root(ov) else "~/Projects"
-  return cls(ssh_target=tg,projects_root=pr)
+  rpr=o.get("remote_project_root")
+  if rpr is not None and not isinstance(rpr,str):raise ValueError(f"bad remote_project_root:{rpr!r}")
+  return cls(ssh_target=tg,projects_root=pr,remote_project_root=rpr)
  def resolve_project_root(self,raw_path):
-  n=_cr(raw_path);lo,b=n.lower().rstrip("/"),_nl(self.projects_root)
+  n=_cr(raw_path)
+  if self.ssh_target!="local" and self.remote_project_root is not None:return self.remote_project_root
+  lo,b=n.lower().rstrip("/"),_nl(self.projects_root)
   if lo==b:return self.projects_root
   if lo.startswith(b+"/"):return self.projects_root/n[len(b)+1:].strip("/")
   for mk in _MK:

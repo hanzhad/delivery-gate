@@ -307,6 +307,258 @@ class ConfigAndInheritanceTests(unittest.TestCase):
                 cfg_mod.discover_project_root_by_repo(projs, "acme/delta")
             self.assertEqual(ctx_sym.exception.code, "NEEDS_OWNER")
 
+    def test_multi_level_relative_inherit_and_repo_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "acme"
+            direct = ws / "crm"
+            nested_exact = ws / "platform" / "crm"
+            nested_fallback = ws / "services" / "crm"
+            deep_fallback = ws / "a" / "b" / "deep"
+            deep_exact = ws / "x" / "y" / "exact"
+            for d in (direct, nested_exact, nested_fallback, deep_fallback, deep_exact):
+                d.mkdir(parents=True)
+
+            ws_cfg = {
+                "version": 1,
+                "kind": "workspace",
+                "workspace": {"kind": "local-worktree", "shared": "yes"},
+                "gates": {"task_required": True, "linter_required": True},
+                "repos": {
+                    "crm": {
+                        "forge": {"kind": "git-forge", "repo": "acme/crm", "default_branch": "main"},
+                        "gates": {"test_agent_required": True},
+                    },
+                    "platform/crm": {
+                        "forge": {"kind": "git-forge", "repo": "acme/platform-crm", "default_branch": "main"},
+                        "gates": {"linter_required": False},
+                    },
+                    "deep": {
+                        "forge": {"kind": "git-forge", "repo": "acme/deep", "default_branch": "main"},
+                    },
+                    "x/y/exact": {
+                        "forge": {"kind": "git-forge", "repo": "acme/exact", "default_branch": "main"},
+                    },
+                },
+            }
+            cfg_mod.write_config(ws, ws_cfg, now=NOW)
+
+            # Depth 1 via ".."
+            cfg_mod.write_config(direct, {"version": 1, "inherit": ".."}, now=NOW)
+            loaded_direct = cfg_mod.load_config(direct, now=NOW)
+            self.assertEqual(loaded_direct.forge.repo, "acme/crm")
+            self.assertTrue(loaded_direct.gates.test_agent_required)
+            self.assertTrue(loaded_direct.gates.linter_required)
+
+            # Depth 2 via "../..": exact subpath "platform/crm" wins over "crm" fallback
+            cfg_mod.write_config(
+                nested_exact,
+                {"version": 1, "inherit": "../..", "workspace": {"remote_project_root": "~/Projects/acme/crm"}},
+                now=NOW,
+            )
+            loaded_exact = cfg_mod.load_config(nested_exact, now=NOW)
+            self.assertEqual(loaded_exact.forge.repo, "acme/platform-crm")
+            self.assertFalse(loaded_exact.gates.linter_required)
+            self.assertEqual(loaded_exact.workspace.options.get("shared"), "yes")
+            self.assertEqual(loaded_exact.workspace.options.get("remote_project_root"), "~/Projects/acme/crm")
+
+            # Depth 2 via "../..": missing "services/crm" falls back to root.name ("crm")
+            cfg_mod.write_config(nested_fallback, {"version": 1, "inherit": "../.."}, now=NOW)
+            loaded_fallback = cfg_mod.load_config(nested_fallback, now=NOW)
+            self.assertEqual(loaded_fallback.forge.repo, "acme/crm")
+            self.assertTrue(loaded_fallback.gates.test_agent_required)
+
+            # Depth 3 via "../../..": fallback and exact subpath
+            cfg_mod.write_config(deep_fallback, {"version": 1, "inherit": "../../.."}, now=NOW)
+            self.assertEqual(cfg_mod.load_config(deep_fallback, now=NOW).forge.repo, "acme/deep")
+            cfg_mod.write_config(deep_exact, {"version": 1, "inherit": "../../.."}, now=NOW)
+            self.assertEqual(cfg_mod.load_config(deep_exact, now=NOW).forge.repo, "acme/exact")
+
+            # Explicit inherit=False remains standalone
+            standalone = ws / "standalone"
+            standalone.mkdir()
+            cfg_mod.write_config(standalone, _sample_repo_config("acme/standalone", inherit=False), now=NOW)
+            self.assertEqual(cfg_mod.load_config(standalone, now=NOW).forge.repo, "acme/standalone")
+
+    def test_multi_level_inherit_rejects_invalid_values_parents_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / "ws"
+            child = ws / "platform" / "crm"
+            child.mkdir(parents=True)
+            ws_cfg = {
+                "version": 1,
+                "kind": "workspace",
+                "workspace": {"kind": "local-worktree"},
+                "repos": {"crm": {"forge": {"kind": "git-forge", "repo": "acme/crm"}}},
+            }
+            cfg_mod.write_config(ws, ws_cfg, now=NOW)
+
+            invalid_inherits = (
+                "../../../..",
+                "../other",
+                "/abs/path",
+                "/..",
+                "../",
+                "..\\..",
+                "",
+                ".. ",
+                ".",
+                1,
+                0,
+                None,
+                [".."],
+            )
+            for bad in invalid_inherits:
+                with self.subTest(bad_inherit=bad):
+                    (child / ".delivery-gate").mkdir(exist_ok=True)
+                    (child / ".delivery-gate" / "config.json").write_text(
+                        json.dumps({"version": 1, "inherit": bad}), encoding="utf-8"
+                    )
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.load_config(child, now=NOW)
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config({**_sample_repo_config(), "inherit": bad}, child, now=NOW)
+
+            # Workspace cannot inherit via relative path
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.write_config(ws, {**ws_cfg, "inherit": ".."}, now=NOW)
+
+            # Parent workspace with inherit enabled must be rejected
+            chained = ws / "subws"
+            chained_child = chained / "pkg" / "crm"
+            chained_child.mkdir(parents=True)
+            (chained / ".delivery-gate").mkdir(parents=True)
+            (chained / ".delivery-gate" / "config.json").write_text(
+                json.dumps({**ws_cfg, "inherit": ".."}), encoding="utf-8"
+            )
+            (chained_child / ".delivery-gate").mkdir(parents=True)
+            (chained_child / ".delivery-gate" / "config.json").write_text(
+                json.dumps({"version": 1, "inherit": "../.."}), encoding="utf-8"
+            )
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.load_config(chained_child, now=NOW)
+
+            # Symlinked intermediate directory must be rejected
+            outside_mid = base / "outside-mid"
+            outside_crm = outside_mid / "crm"
+            (outside_crm / ".delivery-gate").mkdir(parents=True)
+            (outside_crm / ".delivery-gate" / "config.json").write_text(
+                json.dumps({"version": 1, "inherit": "../.."}), encoding="utf-8"
+            )
+            (ws / "linked-mid").symlink_to(outside_mid)
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.load_config(ws / "linked-mid" / "crm", now=NOW)
+
+            # Symlinked parent workspace directory must be rejected
+            ws_link = base / "ws-link"
+            ws_link.symlink_to(ws)
+            cfg_mod.write_config(child, {"version": 1, "inherit": "../.."}, now=NOW)
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.load_config(ws_link / "platform" / "crm", now=NOW)
+
+    def test_discover_project_root_by_repo_nested_workspace_and_inherit_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            projs = Path(tmp) / "Projects"
+            ws = projs / "acme"
+            crm_nested = ws / "platform" / "crm"
+            web_exact = ws / "apps" / "web"
+            deep_exact = ws / "x" / "y" / "deep"
+            for d in (crm_nested, web_exact, deep_exact):
+                d.mkdir(parents=True)
+
+            cfg_mod.write_config(
+                ws,
+                {
+                    "version": 1,
+                    "kind": "workspace",
+                    "workspace": {"kind": "local-worktree"},
+                    "repos": {
+                        "crm": {"forge": {"kind": "git-forge", "repo": "acme/crm"}},
+                        "apps/web": {"forge": {"kind": "git-forge", "repo": "acme/web"}},
+                        "x/y/deep": {"forge": {"kind": "git-forge", "repo": "acme/deep"}},
+                    },
+                },
+                now=NOW,
+            )
+            cfg_mod.write_config(crm_nested, {"version": 1, "inherit": "../.."}, now=NOW)
+            cfg_mod.write_config(web_exact, {"version": 1, "inherit": "../.."}, now=NOW)
+            cfg_mod.write_config(deep_exact, {"version": 1, "inherit": "../../.."}, now=NOW)
+
+            # Depth 3 child using "../.."+fallback key "crm" (acme/crm does not exist)
+            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/crm"), crm_nested)
+            # Multi-segment key "apps/web" + child "../..": no false collision
+            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/web"), web_exact)
+            # Multi-segment key "x/y/deep" at depth 4 under projects_root
+            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/deep"), deep_exact)
+
+            # Disambiguation between root.name and nested subpath
+            dis = projs / "dis"
+            dis_top = dis / "svc"
+            dis_nested = dis / "team" / "svc"
+            dis_top.mkdir(parents=True)
+            dis_nested.mkdir(parents=True)
+            cfg_mod.write_config(
+                dis,
+                {
+                    "version": 1,
+                    "kind": "workspace",
+                    "workspace": {"kind": "local-worktree"},
+                    "repos": {
+                        "svc": {"forge": {"kind": "git-forge", "repo": "org/svc"}},
+                        "team/svc": {"forge": {"kind": "git-forge", "repo": "org/team-svc"}},
+                    },
+                },
+                now=NOW,
+            )
+            cfg_mod.write_config(dis_top, {"version": 1, "inherit": ".."}, now=NOW)
+            cfg_mod.write_config(dis_nested, {"version": 1, "inherit": "../.."}, now=NOW)
+            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "org/svc"), dis_top)
+            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "org/team-svc"), dis_nested)
+
+            # Reject bad workspace repos keys (traversal, absolute, empty segment, backslash, dot)
+            for idx, bad_key in enumerate(("../escape", "/abs/crm", "a//b", "", "a\\b", "./sub")):
+                with self.subTest(bad_key=bad_key):
+                    bad_projs = Path(tmp) / f"bad-key-{idx}"
+                    bad_ws = bad_projs / "ws"
+                    (bad_ws / ".delivery-gate").mkdir(parents=True)
+                    (bad_ws / ".delivery-gate" / "config.json").write_text(
+                        json.dumps({
+                            "version": 1,
+                            "kind": "workspace",
+                            "workspace": {"kind": "local-worktree"},
+                            "repos": {bad_key: {"forge": {"kind": "git-forge", "repo": "org/bad"}}},
+                        }),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(cfg_mod.ConfigError) as ctx_bad:
+                        cfg_mod.discover_project_root_by_repo(bad_projs, "org/bad")
+                    self.assertEqual(ctx_bad.exception.code, "NEEDS_OWNER")
+
+            # Reject symlinked intermediate directory referenced by workspace repos key
+            sym_projs = Path(tmp) / "sym-projs"
+            sym_ws = sym_projs / "ws"
+            sym_ws.mkdir(parents=True)
+            ext_mid = Path(tmp) / "ext-mid"
+            ext_repo = ext_mid / "crm"
+            (ext_repo / ".delivery-gate").mkdir(parents=True)
+            (ext_repo / ".delivery-gate" / "config.json").write_text(
+                json.dumps({"version": 1, "inherit": "../.."}), encoding="utf-8"
+            )
+            (sym_ws / "link-mid").symlink_to(ext_mid)
+            cfg_mod.write_config(
+                sym_ws,
+                {
+                    "version": 1,
+                    "kind": "workspace",
+                    "workspace": {"kind": "local-worktree"},
+                    "repos": {"link-mid/crm": {"forge": {"kind": "git-forge", "repo": "org/sym-crm"}}},
+                },
+                now=NOW,
+            )
+            with self.assertRaises(cfg_mod.ConfigError) as ctx_sym_mid:
+                cfg_mod.discover_project_root_by_repo(sym_projs, "org/sym-crm")
+            self.assertEqual(ctx_sym_mid.exception.code, "NEEDS_OWNER")
+
 
 class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
     def test_asymmetric_overrides_and_session_ownership(self) -> None:
