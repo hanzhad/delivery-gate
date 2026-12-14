@@ -61,14 +61,16 @@ class GitHubForge:
   def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge":
     return cls(default_repo=config.forge.repo, protect_workflows=bool(config.forge.options.get("protect_workflows", True)))
   def _review_decision(self, repo: str, pr_number: int, pr: dict) -> str:
-    if rd := (_s(pr, "reviewDecision") or _s(pr, "review_decision")).strip().upper(): return rd
-    r = _inv(self._r, ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "reviewDecision"])
-    if r.exit_code == 0 and r.stdout.strip():
-      try:
-        d = _j(r.stdout)
-        if isinstance(d, dict): return _s(d, "reviewDecision").strip().upper()
-      except ValueError: pass
-    return ""
+    for k in ("reviewDecision", "review_decision"):
+      if k in pr: return _s(pr, k).strip().upper()
+    try:
+      r = _inv(self._r, ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "reviewDecision"])
+      if r.exit_code != 0 or not r.stdout.strip(): return "ERROR"
+      d = _j(r.stdout)
+      if not isinstance(d, dict) or "reviewDecision" not in d: return "ERROR"
+      return _s(d, "reviewDecision").strip().upper()
+    except Exception:
+      return "ERROR"
   def fetch_pr_snapshot(self, repo: str, pr_number: int) -> M.PRSnapshot:
     gl, b = (lambda s, k=None: gh_list(self._r, f"repos/{repo}/{s}", k)), f"pulls/{pr_number}"
     pr = gh_api(self._r, f"repos/{repo}/{b}"); sha = _s(pr.get("head"), "sha")

@@ -981,6 +981,16 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertEqual((vm_err.exit_code, vm_err.status), (1, "ERROR"))
         self.assertEqual(fg_fail.events, [("approve", ("acme/example", 42, pr_req.head_sha))])
 
+        # 4b. Failed review_decision lookup ("ERROR") fails closed as 1|ERROR (even with approve_on_merge=True).
+        pr_rd_err = _make_pr(author="dev-author", review_decision="ERROR")
+        fg_rd_err = ApprovingForge({42: pr_rd_err}, actor="bot-approver")
+        v_rd_err = ge.decide_pr_gate(pr_rd_err, cfg_aom, forge=fg_rd_err, state=self.state)
+        self.assertEqual((v_rd_err.exit_code, v_rd_err.status), (1, "ERROR"))
+        self.assertIn("review_decision=error", v_rd_err.reason)
+        vm_rd_err = ge.merge_pr("acme/example", 42, cfg_aom, forge=fg_rd_err, state=self.state)
+        self.assertEqual((vm_rd_err.exit_code, vm_rd_err.status), (1, "ERROR"))
+        self.assertEqual(fg_rd_err.events, [])
+
         # 5. Other owner causes (e.g. protected path) still return 5|NEEDS_OWNER without approving.
         pr_wf = _make_pr(author="dev-author", review_decision="REVIEW_REQUIRED", changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
         fg_wf = ApprovingForge({42: pr_wf}, actor="bot-approver", protected_path_globs=(".github/workflows/**",))

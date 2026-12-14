@@ -1106,6 +1106,36 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         snap = fg.fetch_pr_snapshot("acme/example", 42)
         self.assertEqual(snap.review_decision, "REVIEW_REQUIRED")
 
+        # Failed, empty, malformed, or key-missing gh pr view responses fail closed as "ERROR" (never "").
+        for bad_res in (
+            M.ExecResult(1, "", "boom"),
+            M.ExecResult(0, "", ""),
+            M.ExecResult(0, "not-json", ""),
+            M.ExecResult(0, "[]", ""),
+            M.ExecResult(0, "{}", ""),
+        ):
+            def _bad_rd_runner(cmd: list[str], _r: M.ExecResult = bad_res, **_kw: object) -> M.ExecResult:
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return _r
+                if cmd[-1] == "repos/acme/example/pulls/42":
+                    return M.ExecResult(0, json.dumps(_pr_payload()), "")
+                return M.ExecResult(0, "[]", "")
+
+            with self.subTest(bad_res=bad_res):
+                bad_snap = GitHubForge(runner=_bad_rd_runner).fetch_pr_snapshot("acme/example", 42)
+                self.assertEqual(bad_snap.review_decision, "ERROR")
+
+        # Explicit empty/null reviewDecision from gh pr view means no requirement ("").
+        for ok_empty in ('{"reviewDecision":""}', '{"reviewDecision":null}'):
+            def _empty_rd_runner(cmd: list[str], _out: str = ok_empty, **_kw: object) -> M.ExecResult:
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return M.ExecResult(0, _out, "")
+                if cmd[-1] == "repos/acme/example/pulls/42":
+                    return M.ExecResult(0, json.dumps(_pr_payload()), "")
+                return M.ExecResult(0, "[]", "")
+
+            self.assertEqual(GitHubForge(runner=_empty_rd_runner).fetch_pr_snapshot("acme/example", 42).review_decision, "")
+
         # current_actor caches after first lookup and fails closed on error.
         self.assertEqual(fg.current_actor(), "reviewer-bot")
         self.assertEqual(fg.current_actor(), "reviewer-bot")

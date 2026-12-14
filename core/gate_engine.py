@@ -148,8 +148,10 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
     if ch := _co_hit(paths, co.rules): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
     if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
+    rd = (pr.review_decision or "").strip().upper()
+    if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
     aom = False
-    if (pr.review_decision or "").strip().upper() == "REVIEW_REQUIRED":
+    if rd == "REVIEW_REQUIRED":
       if not config.forge.options.get("approve_on_merge", False):
         causes.append(("review_required", "review_required"))
       elif not causes:
