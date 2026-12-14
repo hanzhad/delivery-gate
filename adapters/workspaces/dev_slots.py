@@ -1,5 +1,5 @@
 import json,os,re,shlex
-from pathlib import Path
+from pathlib import Path,PurePath,PurePosixPath
 from adapters.workspaces import CGR,ER,GD,WL,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
@@ -20,23 +20,52 @@ _HLP=(
 _red=lambda t,s=None:_H64.sub("[REDACTED]",_LT.sub(r"\1[REDACTED]\3",t.replace(s,"[REDACTED]") if s else t))
 _sm=lambda sl,w:not w or sl==w or sl.endswith(f"-{w}") or f"-{w}-" in sl
 _tg=lambda s=None:(s or os.getenv("DEV_CONTAINER_SSH_TARGET","dev-engine")).strip() or "dev-engine"
+_WD=re.compile(r"^[a-zA-Z]:")
+def _is_remote_posix_root(v):
+ return bool(v) and "\\" not in v and not _WD.match(v) and not v.startswith("//") and (v=="~" or v.startswith(("~/","/")))
+def _remote_shell_quote(arg):
+ if arg=="~":return '"$HOME"'
+ if arg.startswith("~/"):
+  tail=arg[2:]
+  return '"$HOME"/'+shlex.quote(tail) if tail else '"$HOME"/'
+ return shlex.quote(arg)
 
 class DevSlotsWorkspace:
  def __init__(self,*,ssh_target=None,projects_root=None,runner=None):
-  self.ssh_target,self.projects_root,self._runner=_tg(ssh_target),Path(projects_root or "~/Projects").expanduser(),runner
+  self.ssh_target,self._runner=_tg(ssh_target),runner
+  raw=str(projects_root).strip() if projects_root is not None else ""
+  if self.ssh_target=="local":self.projects_root=Path(raw or "~/Projects").expanduser()
+  else:
+   norm=raw.replace("\\","/") if raw else "~/Projects"
+   self.projects_root=PurePosixPath("~/Projects" if (not norm or _WD.match(norm) or norm.startswith("//")) else norm)
  @classmethod
  def from_config(cls,config,env):
-  o=config.workspace.options;return cls(ssh_target=str(o.get("ssh_target") or _tg()),projects_root=str(o.get("projects_root") or env.projects_root))
+  o=config.workspace.options;tg=_tg(str(o.get("ssh_target") or ""))
+  pr=str(o.get("projects_root") or "").strip()
+  if not pr:
+   if tg=="local":pr=str(env.projects_root)
+   else:
+    ov=str(getattr(env,"projects_root_override","") or "").strip()
+    pr=ov if _is_remote_posix_root(ov) else "~/Projects"
+  return cls(ssh_target=tg,projects_root=pr)
  def resolve_project_root(self,raw_path):
   n=_cr(raw_path);lo,b=n.lower().rstrip("/"),_nl(self.projects_root)
+  if lo==b:return self.projects_root
   if lo.startswith(b+"/"):return self.projects_root/n[len(b)+1:].strip("/")
   for mk in _MK:
    if (i:=lo.find(mk))>=0 and (t:=n[i+len(mk):].strip("/")):return self.projects_root/t
-  return (self.projects_root/n.strip("/")) if not n.startswith(("/","~")) and not (len(n)>1 and n[1]==":") else Path(n).expanduser()
+  if self.ssh_target=="local":
+   return (self.projects_root/n.strip("/")) if not n.startswith(("/","~")) and not _WD.match(n) else Path(n).expanduser()
+  if _WD.match(n):
+   if not (t:=n.split(":",1)[1].strip("/")):raise ValueError(f"disallowed:{raw_path!r}")
+   return self.projects_root/PurePosixPath(t).name
+  return PurePosixPath(n) if n.startswith(("/","~")) else (self.projects_root/n.strip("/"))
  def _r(self,p):return self.resolve_project_root(str(p))
  def _ex(self,argv,*,root=None,stdin=None,timeout=None):
-  if self.ssh_target=="local":cmd,cwd=list(argv),(str(root) if root else None)
-  else:j=" ".join(shlex.quote(a) for a in argv);cmd,cwd=["ssh","-T","-o","BatchMode=yes",self.ssh_target,f"cd {shlex.quote(str(root))} && {j}" if root else j],None
+  if self.ssh_target=="local":cmd,cwd=[str(a) for a in argv],(str(root) if root else None)
+  else:
+   j=" ".join(_remote_shell_quote(str(a)) if isinstance(a,PurePath) else shlex.quote(str(a)) for a in argv)
+   cmd,cwd=["ssh","-T","-o","BatchMode=yes",self.ssh_target,f"cd {_remote_shell_quote(str(root))} && {j}" if root else j],None
   return self._runner(cmd,cwd=cwd,input=stdin,capture_output=True,text=True,timeout=timeout,check=False) if self._runner else _rp(cmd,cwd,stdin,timeout)
  def _dc(self,args,*,root=None,timeout=None):
   p=self._ex([_DC,*args],root=root,timeout=timeout)
@@ -60,11 +89,12 @@ class DevSlotsWorkspace:
   if ex:=self.status(root,workspace_id):c=ex[0];return WL(c.workspace_id,root,holder or c.holder,ss or c.session_sha256,c.branch,"active")
   self._dc(["resume",workspace_id],root=root);return WL(workspace_id,root,holder,ss,state="active")
  def status(self,project_root,workspace_id=None):
-  root=self._r(project_root);data=json.loads(self._dc(["status","--json","--project",str(root)],root=root) or "{}")
-  return tuple(WL(sid,Path(s.get("repo_root") or root),s.get("holder") or "",s.get("session_sha256") or "",s.get("branch") or "",s.get("state") or "active") for s in data.get("slots",()) if _sm(sid:=str(s.get("slot") or s.get("id") or ""),workspace_id))
+  root=self._r(project_root);data=json.loads(self._dc(["status","--json","--project",root],root=root) or "{}")
+  mkp=Path if self.ssh_target=="local" else PurePosixPath
+  return tuple(WL(sid,mkp(s.get("repo_root") or root),s.get("holder") or "",s.get("session_sha256") or "",s.get("branch") or "",s.get("state") or "active") for s in data.get("slots",()) if _sm(sid:=str(s.get("slot") or s.get("id") or ""),workspace_id))
  def verify_session_lease(self,project_root,head_ref,session_id):
   if not session_id:return False
-  root=self._r(project_root);p=self._ex([_DC,"status","--json","--project",str(root)],root=root)
+  root=self._r(project_root);p=self._ex([_DC,"status","--json","--project",root],root=root)
   if p.returncode:return False
   try:slots=json.loads(p.stdout or "{}").get("slots",())
   except ValueError:return False
@@ -72,7 +102,7 @@ class DevSlotsWorkspace:
   for s in slots:
    if head_ref and ((s.get("branch") and s["branch"]!=head_ref) or (s.get("branches") and head_ref not in s["branches"])):continue
    if any(t in f"{s.get('holder','')} {s.get('owner','')}" for t in tags):return True
-   if (sid:=s.get("slot") or "") and self._ex([_DC,"lease-check",sid,"--project-root",str(root),"--session",session_id],root=root).returncode==0:return True
+   if (sid:=s.get("slot") or "") and self._ex([_DC,"lease-check",sid,"--project-root",root,"--session",session_id],root=root).returncode==0:return True
   return False
  def exec(self,project_root,workspace_id,command,*,cwd=None,timeout=None):
   cmd=["sh","-lc",f"cd {shlex.quote(cwd)} && "+" ".join(shlex.quote(c) for c in command)] if cwd else list(command)

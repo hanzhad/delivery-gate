@@ -11,11 +11,12 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 from adapters import cli_env
 from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
+from adapters.workspaces.dev_slots import _remote_shell_quote
 from core import cli, gate_engine as ge
 from core.guard_engine import GuardContext
 from core.models import (
@@ -442,6 +443,191 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             ["dev-container", "acquire", "--for", "alice", "--as", "alice [x]"],
         ):
             self.assertEqual(_eval_rules(rules, "run_command", args, ctx=empty_ctx).action, "deny")
+
+    def test_remote_ssh_windows_paths_and_tilde_expansion(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd, **_kw):
+            calls.append(list(cmd))
+            remote = cmd[5] if len(cmd) > 5 else ""
+            if "status --json" in remote:
+                return _cp(
+                    cmd,
+                    0,
+                    json.dumps(
+                        {
+                            "slots": [
+                                {
+                                    "slot": "slot-1",
+                                    "holder": "agent",
+                                    "repo_root": "/home/user/Projects/pr-auto-review",
+                                    "branch": "feat/x",
+                                    "state": "active",
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if "fs read" in remote:
+                return _cp(
+                    cmd,
+                    0,
+                    json.dumps({"ok": True, "path": "README.md", "content": "hi\n", "sha256": FILE_SHA, "total_lines": 1}),
+                )
+            return _cp(cmd, 0, "")
+
+        ws = DevSlotsWorkspace(ssh_target="dev-engine", projects_root="~/Projects", runner=fake_runner)
+        self.assertEqual(ws.projects_root, PurePosixPath("~/Projects"))
+        self.assertEqual(str(ws.projects_root), "~/Projects")
+
+        cases = (
+            (r"C:\Users\user\IdeaProjects\pr-auto-review", PurePosixPath("~/Projects/pr-auto-review")),
+            (r"C:\Users\user\IdeaProjects\firmledger\api", PurePosixPath("~/Projects/firmledger/api")),
+            ("C:/Users/user/Projects/foo", PurePosixPath("~/Projects/foo")),
+            ("pr-auto-review", PurePosixPath("~/Projects/pr-auto-review")),
+            ("~/Projects/pr-auto-review", PurePosixPath("~/Projects/pr-auto-review")),
+            (r"D:\work\standalone", PurePosixPath("~/Projects/standalone")),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                resolved = ws.resolve_project_root(raw)
+                self.assertEqual(resolved, expected)
+                self.assertEqual(str(resolved), expected.as_posix())
+                self.assertNotIn("\\", str(resolved))
+
+        for bad in ("C:\\", "C:"):
+            with self.assertRaises(ValueError):
+                ws.resolve_project_root(bad)
+
+        statuses = ws.status(r"C:\Users\user\IdeaProjects\pr-auto-review")
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(str(statuses[0].project_root), "/home/user/Projects/pr-auto-review")
+        status_cmd = calls[-1][5]
+        self.assertEqual(
+            status_cmd,
+            'cd "$HOME"/Projects/pr-auto-review && dev-container status --json --project "$HOME"/Projects/pr-auto-review',
+        )
+        self.assertNotIn("C:\\", status_cmd)
+        self.assertNotIn("\\", status_cmd)
+        self.assertNotIn("'~/", status_cmd)
+
+        ws.fs_read(r"C:\Users\user\IdeaProjects\firmledger\api", "@main", "README.md")
+        self.assertEqual(
+            calls[-1][5],
+            'cd "$HOME"/Projects/firmledger/api && dev-container fs read @main --stdin-json',
+        )
+
+        self.assertTrue(ws.verify_session_lease(r"C:\Users\user\IdeaProjects\pr-auto-review", "feat/x", "sess-1"))
+        self.assertEqual(
+            calls[-2][5],
+            'cd "$HOME"/Projects/pr-auto-review && dev-container status --json --project "$HOME"/Projects/pr-auto-review',
+        )
+        self.assertEqual(
+            calls[-1][5],
+            'cd "$HOME"/Projects/pr-auto-review && dev-container lease-check slot-1 --project-root "$HOME"/Projects/pr-auto-review --session sess-1',
+        )
+
+        ws.exec(r"C:\Users\user\IdeaProjects\pr-auto-review", "slot-1", ["grep", "~/literal", "a.py"])
+        self.assertEqual(
+            calls[-1][5],
+            'cd "$HOME"/Projects/pr-auto-review && dev-container run slot-1 -- grep \'~/literal\' a.py',
+        )
+
+        ws_abs = DevSlotsWorkspace(ssh_target="dev-engine", projects_root="/srv/projects", runner=fake_runner)
+        self.assertEqual(ws_abs.resolve_project_root("C:/Users/user/Projects/foo"), PurePosixPath("/srv/projects/foo"))
+
+    def test_remote_from_config_defaults_to_tilde_projects_on_windows(self) -> None:
+        win_env = cli_env.CliEnv(Path("/tmp/st"), PureWindowsPath("C:/Users/user/Projects"))
+        cfg_default = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig("dev-slots", {}),
+            forge=ForgeConfig("github", "acme/example", "main"),
+        )
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            ws = DevSlotsWorkspace.from_config(cfg_default, win_env)
+            self.assertEqual(ws.ssh_target, "dev-engine")
+            self.assertEqual(ws.projects_root, PurePosixPath("~/Projects"))
+            self.assertEqual(str(ws.projects_root), "~/Projects")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env_win_ov = cli_env.resolve_cli_env({"PR_GATE_PROJECTS_ROOT": r"C:\Users\user\Projects"})
+            ws_win_env = DevSlotsWorkspace.from_config(cfg_default, env_win_ov)
+            self.assertEqual(ws_win_env.projects_root, PurePosixPath("~/Projects"))
+
+            env_posix_ov = cli_env.resolve_cli_env({"PR_GATE_PROJECTS_ROOT": "/srv/projects"})
+            ws_posix_env = DevSlotsWorkspace.from_config(cfg_default, env_posix_ov)
+            self.assertEqual(ws_posix_env.projects_root, PurePosixPath("/srv/projects"))
+
+            env_tilde_ov = cli_env.resolve_cli_env({"DEV_CONTAINER_PROJECTS_ROOT": "~/RemoteProjects"})
+            ws_tilde_env = DevSlotsWorkspace.from_config(cfg_default, env_tilde_ov)
+            self.assertEqual(ws_tilde_env.projects_root, PurePosixPath("~/RemoteProjects"))
+
+            env_empty = cli_env.resolve_cli_env({})
+            ws_empty = DevSlotsWorkspace.from_config(cfg_default, env_empty)
+            self.assertEqual(ws_empty.projects_root, PurePosixPath("~/Projects"))
+
+        cfg_opt = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig("dev-slots", {"projects_root": "~/Projects"}),
+            forge=ForgeConfig("github", "acme/example", "main"),
+        )
+        ws_opt = DevSlotsWorkspace.from_config(cfg_opt, win_env)
+        self.assertEqual(ws_opt.projects_root, PurePosixPath("~/Projects"))
+
+        ws_win_direct = DevSlotsWorkspace(ssh_target="dev-engine", projects_root=r"C:\Users\user\Projects")
+        self.assertEqual(ws_win_direct.projects_root, PurePosixPath("~/Projects"))
+
+        cfg_local = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig("dev-slots", {"ssh_target": "local"}),
+            forge=ForgeConfig("github", "acme/example", "main"),
+        )
+        ws_local = DevSlotsWorkspace.from_config(cfg_local, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/local-projects")))
+        self.assertEqual(ws_local.ssh_target, "local")
+        self.assertEqual(ws_local.projects_root, Path("/tmp/local-projects"))
+
+    def test_remote_shell_quote_spaces_and_metacharacters(self) -> None:
+        self.assertEqual(_remote_shell_quote("~"), '"$HOME"')
+        self.assertEqual(_remote_shell_quote("~/"), '"$HOME"/')
+        self.assertEqual(_remote_shell_quote("~/Projects/pr-auto-review"), '"$HOME"/Projects/pr-auto-review')
+        self.assertEqual(_remote_shell_quote("~/Projects/my repo; rm -rf /"), '"$HOME"/\'Projects/my repo; rm -rf /\'')
+        self.assertEqual(_remote_shell_quote("~/Projects/$(touch /tmp/pwn)"), '"$HOME"/\'Projects/$(touch /tmp/pwn)\'')
+        self.assertEqual(_remote_shell_quote("~other/repo"), "'~other/repo'")
+        self.assertEqual(_remote_shell_quote("/srv/my repo; id"), "'/srv/my repo; id'")
+
+        calls: list[list[str]] = []
+
+        def fake_runner(cmd, **_kw):
+            calls.append(list(cmd))
+            return _cp(cmd, 0, '{"slots": []}')
+
+        ws = DevSlotsWorkspace(ssh_target="dev-engine", projects_root="~/Projects", runner=fake_runner)
+        ws.status(r"C:\Users\user\IdeaProjects\my repo; rm -rf /tmp")
+        self.assertEqual(
+            calls[-1][5],
+            'cd "$HOME"/\'Projects/my repo; rm -rf /tmp\' && dev-container status --json --project "$HOME"/\'Projects/my repo; rm -rf /tmp\'',
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "pwned"
+            quoted = _remote_shell_quote(f"~/Projects/my repo; touch {marker}; $(id)")
+            proc = subprocess.run(
+                ["/bin/sh", "-c", f"printf '%s' {quoted}"],
+                env={**os.environ, "HOME": "/tmp/fakehome"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, f"/tmp/fakehome/Projects/my repo; touch {marker}; $(id)")
+            self.assertFalse(marker.exists())
 
 
 class LocalWorktreeWorkspaceTests(unittest.TestCase):

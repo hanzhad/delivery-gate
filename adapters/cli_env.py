@@ -30,6 +30,7 @@ class CliEnv:
     home_dir: Path = Path.home() / ".delivery-gate"
     apps_dir: Path = Path.home() / ".delivery-gate" / "apps"
     presets_dir: Path = Path.home() / ".delivery-gate" / "presets"
+    projects_root_override: str = ""
 @dataclass(frozen=True)
 class AdapterRegistry:
     workspace: WorkspacePort | None = None
@@ -46,15 +47,18 @@ class AdapterRegistry:
             h["auto_review"] = {"registered": False, "enabled": False, "paused": False}
         return h
 
-def _env_path(env: Mapping[str, str] | None, keys: tuple[str, ...], default: Path) -> Path:
+_PROJECTS_ROOT_KEYS = ("PR_GATE_PROJECTS_ROOT", "DEV_CONTAINER_PROJECTS_ROOT")
+def _env_str(env: Mapping[str, str] | None, keys: tuple[str, ...]) -> str:
     src = os.environ if env is None else env
-    return next((Path(v).expanduser() for k in keys if (v := src.get(k, "").strip())), default)
+    return next((v for k in keys if (v := src.get(k, "").strip())), "")
+def _env_path(env: Mapping[str, str] | None, keys: tuple[str, ...], default: Path) -> Path:
+    return Path(v).expanduser() if (v := _env_str(env, keys)) else default
 resolve_home_dir = lambda env=None: _env_path(env, ("DELIVERY_GATE_HOME",), Path.home() / ".delivery-gate")
 resolve_state_dir = lambda env=None: _env_path(env, ("PR_GATE_STATE_DIR",), resolve_home_dir(env) / "state")
-resolve_projects_root = lambda env=None: _env_path(env, ("PR_GATE_PROJECTS_ROOT", "DEV_CONTAINER_PROJECTS_ROOT"), Path.home() / "Projects")
+resolve_projects_root = lambda env=None: _env_path(env, _PROJECTS_ROOT_KEYS, Path.home() / "Projects")
 def resolve_cli_env(env: Mapping[str, str] | None = None) -> CliEnv:
     hd = resolve_home_dir(env)
-    return CliEnv(resolve_state_dir(env), resolve_projects_root(env), hd, hd / "apps", hd / "presets")
+    return CliEnv(resolve_state_dir(env), resolve_projects_root(env), hd, hd / "apps", hd / "presets", _env_str(env, _PROJECTS_ROOT_KEYS))
 def builtin_app_plugins() -> tuple[AppPlugin, ...]:
     names = sorted(set(WORKSPACE_FACTORIES) | set(FORGE_FACTORIES) | set(TRACKER_FACTORIES) | set(REVIEWER_FACTORIES) | set(ACTION_APPS))
     return tuple(AppPlugin(n, "builtin", WORKSPACE_FACTORIES.get(n), FORGE_FACTORIES.get(n), TRACKER_FACTORIES.get(n), REVIEWER_FACTORIES.get(n), actions=ACTION_APPS.get(n, {}).get("actions", {}), protected_path_globs=FORGE_PROTECTED_PATH_GLOBS.get(n, ()), description=ACTION_APPS.get(n, {}).get("description", "")) for n in names)
