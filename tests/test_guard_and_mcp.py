@@ -34,7 +34,7 @@ from core.models import (
     WorkspaceConfig,
     WorkspaceLease,
 )
-from core.state_store import StateStore
+from core.state_store import StateStore, StateStoreError
 
 SHA_40 = "a" * 40
 SHA_64 = "ab" * 32
@@ -272,6 +272,8 @@ class GuardEngineTests(unittest.TestCase):
         ctx = ge.GuardContext(session_id="owner-sess-1")
         rewrite_cmds = (
             "pr-gate 42",
+            "delivery-gate 42",
+            "bash delivery-gate.sh config get --format json",
             "bash pr-gate.sh config get --format json",
             "python3 -m core.cli workspace acquire --holder dev",
             "pr-gate workspace resume --slot slot-1 --holder dev",
@@ -284,6 +286,7 @@ class GuardEngineTests(unittest.TestCase):
 
         for foreign_cmd in (
             "pr-gate 42 --session foreign-sess",
+            "delivery-gate 42 --session foreign-sess",
             "pr-gate config get --session=foreign-sess",
             "pr-gate override add --session foreign-sess --id o1",
             "pr-gate workspace acquire --holder dev --session foreign-sess",
@@ -298,6 +301,7 @@ class GuardEngineTests(unittest.TestCase):
 
         for ask_cmd in (
             "pr-gate config set --key gates.ci_required --value false",
+            "delivery-gate config set --key gates.ci_required --value false",
             "pr-gate override add --id ovr1 --session owner-sess-1 --gates '{}' --reason fix",
             "pr-gate override clear --id ovr1",
             "pr-gate breaker clear --repo acme/example --pr 1",
@@ -305,7 +309,7 @@ class GuardEngineTests(unittest.TestCase):
             with self.subTest(ask_cmd=ask_cmd):
                 self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx).action, "ask")
 
-        for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set"):
+        for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set", "mcp_delivery-gate-rw__gate_override_set"):
             with self.subTest(mcp_tool=mcp_tool):
                 self.assertEqual(ge.evaluate_pre_tool(mcp_tool, {}, ctx).action, "ask")
 
@@ -317,16 +321,26 @@ class GuardEngineTests(unittest.TestCase):
             StateStore(state_dir).save_staging(
                 StagingRecord(1, "acme/example", "feat/wave-s6", "main", SHA_40, SHA_40)
             )
+            home_dir = Path(tmp) / "dg-home"
+            dg_state = home_dir / "state"
             ctx = ge.GuardContext(
                 session_id="sess-p",
                 project_root=root,
                 state_dir=state_dir,
                 staging_branches=("feat/direct-stage",),
                 protected_paths=(".github/workflows/**", "secrets/prod.key"),
+                home_dir=home_dir,
             )
 
             deny_cases = (
                 ("write_file", {"TargetFile": str(root / ".handbook" / "config.json")}),
+                ("write_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}),
+                ("slot_write", {"path": ".delivery-gate/config.json"}),
+                ("run_command", {"CommandLine": "rm -f .delivery-gate/config.json"}),
+                ("write_file", {"TargetFile": str(home_dir / "apps" / "custom.py")}),
+                ("write_file", {"TargetFile": str(home_dir / "presets" / "p.json")}),
+                ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/evil.py"}),
+                ("write_file", {"TargetFile": "~/.delivery-gate/presets/p.json"}),
                 ("slot_write", {"path": ".handbook/override.json"}),
                 ("run_command", {"CommandLine": "rm -f .handbook/config.json"}),
                 ("run_command", {"CommandLine": "echo '{}' > .handbook/config.json"}),
@@ -353,6 +367,7 @@ class GuardEngineTests(unittest.TestCase):
 
             allow_cases = (
                 ("slot_read", {"path": ".handbook/config.json"}),
+                ("slot_read", {"path": ".delivery-gate/config.json"}),
                 ("run_command", {"CommandLine": "cat ~/.ssh/known_hosts"}),
                 ("run_command", {"CommandLine": "git push -u origin feat/worker-branch"}),
                 ("write_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}),
@@ -360,6 +375,9 @@ class GuardEngineTests(unittest.TestCase):
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
+            ctx_n = ge.GuardContext(session_id="sess-n", project_root=root, state_dir=dg_state, home_dir=home_dir)
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}, ctx_n).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / ".delivery-gate" / "config.json")}, ctx_n).action, "deny")
 
     def test_staging_push_implicit_refspecs_and_branch_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -579,6 +597,53 @@ class GuardEngineTests(unittest.TestCase):
                 self.assertEqual(dec.action, "allow")
                 self.assertEqual(local_retries, {})
 
+    def test_root_session_id_context_and_session_root_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state_dir = Path(tmp) / "state"
+            root.mkdir()
+            # effective_root = root_session_id or session_id in _cpg and _cblk.
+            ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=True, project_root=root, state_dir=state_dir)
+            rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx)
+            self.assertEqual(rw_pg.action, "rewrite")
+            self.assertTrue((rw_pg.rewritten_command or "").endswith("--session root-1"))
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx).action, "deny")
+
+            cfg_worker_only = _make_config(root, overrides=(GateOverride(id="o-w", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="w", expires_at=_future_iso(), session_sha256=_sha256("worker-1")),))
+            cfg_root_ok = _make_config(root, overrides=(GateOverride(id="o-r", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="r", expires_at=_future_iso(), session_sha256=_sha256("root-1")),))
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_worker_only).action, "deny")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_root_ok).action, "allow")
+
+            # CommandGuardRule supports both 2-arg and 3-arg matchers.
+            seen_calls: list[tuple[str, str]] = []
+            r2 = CommandGuardRule("two-arg", lambda t, v: seen_calls.append(("2", t)) or None)
+            r3 = CommandGuardRule("three-arg", lambda t, v, c: seen_calls.append(("3", c.root_session_id)) or GuardDecision("ask", c.root_session_id) if "probe" in v else None)
+            dec3 = ge.evaluate_pre_tool("run_command", {"CommandLine": "probe"}, ctx, adapter_rules=(r2, r3))
+            self.assertEqual(dec3.action, "ask")
+            self.assertEqual(dec3.reason, "root-1")
+            self.assertIn(("2", "run_command"), seen_calls)
+            self.assertIn(("3", "root-1"), seen_calls)
+
+            # StateStore session-roots cache: 0600, sha256 key, corrupt & symlink rejection.
+            store = StateStore(state_dir)
+            saved = store.save_session_root("worker-1", "root-1")
+            self.assertEqual(saved.name, f"{_sha256('worker-1')}.json")
+            self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
+            self.assertEqual(store.read_session_root("worker-1"), "root-1")
+            with self.assertRaises(StateStoreError):
+                store.save_session_root("", "root-1")
+            bad = store.session_root_path("worker-2")
+            bad.write_text("{bad", encoding="utf-8")
+            with self.assertRaises(StateStoreError):
+                store.read_session_root("worker-2")
+            bad.unlink()
+            outside = Path(tmp) / "outside.json"
+            outside.write_text('{"root_session_id": "evil"}', encoding="utf-8")
+            bad.symlink_to(outside)
+            with self.assertRaises(StateStoreError):
+                store.read_session_root("worker-2")
+
 
 class McpEngineTests(unittest.TestCase):
     def test_zero_lease_token_exposure_and_redaction(self) -> None:
@@ -782,7 +847,7 @@ class McpEngineTests(unittest.TestCase):
                 self.assertEqual(framed_out.readline(), b"\r\n")
                 parsed_framed.append(json.loads(framed_out.read(n).decode("utf-8")))
             self.assertEqual([m["id"] for m in parsed_framed], [1, 2, 3, 4, 5, 6])
-            self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "pr-gate-ro")
+            self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
             self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 7)
             self.assertFalse(parsed_framed[3]["result"]["isError"])
             self.assertTrue(parsed_framed[4]["result"]["isError"])

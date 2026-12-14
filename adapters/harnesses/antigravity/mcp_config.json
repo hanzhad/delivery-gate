@@ -1,4 +1,4 @@
 {"mcpServers":{
-  "pr-gate-ro":{"command":"python3","args":["-B","${PLUGIN_ROOT}/mcp/ro_mcp.py"]},
-  "pr-gate-rw":{"command":"python3","args":["-B","${PLUGIN_ROOT}/mcp/rw_mcp.py"]}
+  "delivery-gate-ro":{"command":"python3","args":["-B","${PLUGIN_ROOT}/mcp/ro_mcp.py"]},
+  "delivery-gate-rw":{"command":"python3","args":["-B","${PLUGIN_ROOT}/mcp/rw_mcp.py"]}
 }}

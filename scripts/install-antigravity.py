@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotent installer for the Antigravity pr-gate plugin with dual-hook barrier."""
+"""Idempotent installer for the Antigravity delivery-gate plugin with dual-hook barrier."""
 from __future__ import annotations
 import argparse, json, os, shutil, sys
 from pathlib import Path
@@ -17,8 +17,8 @@ def render_mcp_config(raw_json: str, python_cmd: str) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 def check_dual_hook_barrier(target_dir: Path) -> str | None:
-    hb = target_dir / "config" / "plugins" / "handbook"
-    return next((f"Dual-hook barrier: remove legacy {p}; upgrade handbook to v3.0.0 (0 hooks) first." for n in ("hooks.json", "mcp_config.json") if (p := hb / n).exists() or p.is_symlink()), None)
+    plugins = target_dir / "config" / "plugins"
+    return next((f"Dual-hook barrier: remove legacy {p}; upgrade {leg} first." for leg in ("handbook", "pr-gate") for n in ("hooks.json", "mcp_config.json") if (p := plugins / leg / n).exists() or p.is_symlink()), None)
 
 def _read_norm(path: Path) -> bytes:
     raw = path.read_bytes()
@@ -42,7 +42,7 @@ def collect_expected_files(repo_root: Path, python_cmd: str) -> dict[str, bytes]
 
 def sync_plugin(*, repo_root: Path, target_dir: Path, python_cmd: str, mode: str = "install") -> tuple[int, list[str]]:
     if bar := check_dual_hook_barrier(target_dir): return 1, [bar]
-    dest = target_dir / "config" / "plugins" / "pr-gate"
+    dest = target_dir / "config" / "plugins" / "delivery-gate"
     if any(c.is_symlink() for c in (target_dir, target_dir / "config", target_dir / "config" / "plugins", dest)): return 1, ["Symlink forbidden in install path"]
     exp, notes, drifted, cur = collect_expected_files(repo_root, python_cmd), [], False, set()
     if dest.is_dir():
@@ -65,14 +65,14 @@ def sync_plugin(*, repo_root: Path, target_dir: Path, python_cmd: str, mode: str
     return (1 if drifted else 0) if mode == "check" else 0, notes
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Install or verify Antigravity pr-gate plugin.")
+    ap = argparse.ArgumentParser(description="Install or verify Antigravity delivery-gate plugin.")
     ap.add_argument("--target", default=""); ap.add_argument("--python-cmd", default=""); ap.add_argument("--check", action="store_true"); ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     if args.check and args.dry_run: sys.stderr.write("ERROR: cannot combine --check and --dry-run\n"); return 2
     tgt = Path(args.target).expanduser().resolve() if args.target else (Path.home() / ".gemini")
     rc, notes = sync_plugin(repo_root=REPO_ROOT, target_dir=tgt, python_cmd=args.python_cmd.strip() or default_python_command(), mode="check" if args.check else ("dry-run" if args.dry_run else "install"))
     bad = rc and notes and notes[0].startswith(("Dual-hook", "Symlink"))
-    (sys.stderr if bad else sys.stdout).write((notes[0] if bad else f"pr-gate plugin ({tgt / 'config' / 'plugins' / 'pr-gate'}): {', '.join(notes) or 'up to date'}") + "\n")
+    (sys.stderr if bad else sys.stdout).write((notes[0] if bad else f"delivery-gate plugin ({tgt / 'config' / 'plugins' / 'delivery-gate'}): {', '.join(notes) or 'up to date'}") + "\n")
     return rc
 
 if __name__ == "__main__": raise SystemExit(main())

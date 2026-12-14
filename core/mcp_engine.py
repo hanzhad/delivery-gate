@@ -43,11 +43,11 @@ def _ucf(old, new, nm):
  return p[0] if ls and (p := _pd("".join(ls))) else ChangedFile(nm, 0, 0, 0)
 _bv = lambda s, p, b: (getattr(s, f"{b}_lines"), getattr(s, f"{b}_bytes"), getattr(p, f"max_{b}_lines", 0), getattr(p, "max_zero_bucket_bytes" if b == "zero" else f"max_{b}_bytes"))
 class McpServer:
- def __init__(self, mode: Literal["ro", "rw"] = "ro", *, project_root: Path | None = None, config: ProjectConfig | None = None, workspace: WorkspacePort | None = None, forge: ForgePort | None = None, state: StateStore | None = None, config_loader: Callable[[Path], ProjectConfig] | None = None, adapter_factory: Callable[[ProjectConfig], Any] | None = None, projects_root: Path | None = None, session_id: str | None = None) -> None:
+ def __init__(self, mode: Literal["ro", "rw"] = "ro", *, project_root: Path | None = None, config: ProjectConfig | None = None, workspace: WorkspacePort | None = None, forge: ForgePort | None = None, state: StateStore | None = None, config_loader: Callable[[Path], ProjectConfig] | None = None, adapter_factory: Callable[[ProjectConfig], Any] | None = None, projects_root: Path | None = None, session_id: str | None = None, preset_loader: Callable[[str, str], Mapping[str, Any]] | None = None, action_resolver: Callable[[str, str], Any] | None = None) -> None:
   if mode not in _MAPS: raise ValueError(mode)
-  self.mode, self._cfg, self._ws, self._fg, self._st = mode, config, workspace, forge, state
-  self._root, self._ldr = Path(project_root) if project_root else (config and config.project_root), config_loader or ((lambda _r: config) if config else _cg.load_config)
-  self._fac, self._proot, self.session_id = adapter_factory, projects_root, session_id
+  self.mode, self._cfg, self._ws, self._fg, self._st, self._pl = mode, config, workspace, forge, state, preset_loader
+  self._root, self._ldr = Path(project_root) if project_root else (config and config.project_root), config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader)))
+  self._fac, self._proot, self.session_id, self._ar = adapter_factory, projects_root, session_id, action_resolver
  def list_tools(self) -> list[dict[str, Any]]: return [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
  def _ctx(self, a, rw=False):
   rt = (Path(a["project_root"]) if a.get("project_root") else (_cg.discover_project_root_by_repo(self._proot, str(a["repo"])) if a.get("repo") and self._proot else self._root)) or Path.cwd()
@@ -98,14 +98,14 @@ class McpServer:
     if name == "gate_config_get":
      eff, meta = _cg.resolve_effective_gates(c, changed_files=g("files"), pr_number=g("pr"), task_id=g("task"), session_id=sess)
      h = rg.collect_reviewer_health(c) if callable(_ga(rg, "collect_reviewer_health")) else {}
-     return {**_cout(c), "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
+     return {**_cout(c), "resolved": True, "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
     if (fg := self._fg or _ga(rg, "forge")) is None: raise RuntimeError("no forge")
     pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
-    v = _ge.decide_pr_gate(fg.fetch_pr_snapshot(str(g("repo") or c.forge.repo), pn), c, forge=fg, trackers=_ga(rg, "trackers", ()), reviewers=_ga(rg, "reviewers", ()), workspace=self._ws or _ga(rg, "workspace"), state=self._st, read_only=True, staging_base=g("staging_base"), session_id=sess, workspace_id=str(g("slot") or ""))
+    v = _ge.decide_pr_gate(fg.fetch_pr_snapshot(str(g("repo") or c.forge.repo), pn), c, forge=fg, trackers=_ga(rg, "trackers", ()), reviewers=_ga(rg, "reviewers", ()), workspace=self._ws or _ga(rg, "workspace"), state=self._st, read_only=True, staging_base=g("staging_base"), session_id=sess, workspace_id=str(g("slot") or ""), action_resolver=self._ar or _ga(rg, "action_resolver"))
     return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
    rt = Path(a["project_root"]) if g("project_root") else (self._root or Path.cwd())
-   if name == "gate_config_set": return _cout(_cg.write_config(rt, a["config"]))
-   return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess))}
+   if name == "gate_config_set": return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
+   return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}
   except Exception as err: return _er(getattr(err, "code", "ERROR"), _red(str(err)))
 def _rmsg(st):
  dec = lambda x: (x.decode(errors="replace") if isinstance(x, bytes) else x).strip()
@@ -131,7 +131,9 @@ def _wmsg(st, rid, fr, res=None, err=None):
 def serve_stdio(mode: Literal["ro", "rw"], *, server: McpServer | None = None, stdin: BinaryIO | TextIO | None = None, stdout: BinaryIO | TextIO | None = None) -> int:
  if server is None:
   from adapters.cli_env import build_adapters, resolve_cli_env
-  env = resolve_cli_env(); server = McpServer(mode=mode, projects_root=env.projects_root, state=StateStore(env.state_dir), adapter_factory=lambda c: build_adapters(c, env))
+  from adapters.registry import ExtensionRegistry
+  env = resolve_cli_env(); reg = ExtensionRegistry.from_env(env)
+  server = McpServer(mode=mode, projects_root=env.projects_root, state=StateStore(env.state_dir), preset_loader=reg.load_preset, adapter_factory=lambda c: build_adapters(c, env, registry=reg))
  inp, out = stdin or sys.stdin.buffer, stdout or sys.stdout.buffer
  je = lambda i, fr, c, m: _wmsg(out, i, fr, err={"code": c, "message": m})
  while (rf := _rmsg(inp))[0] is not None:
@@ -140,7 +142,7 @@ def serve_stdio(mode: Literal["ro", "rw"], *, server: McpServer | None = None, s
   except json.JSONDecodeError: je(None, fr, -32700, "Parse error"); continue
   if not isinstance(req, Mapping) or "id" not in req: continue
   rid, m, p = req["id"], req.get("method"), req.get("params") or {}
-  if m == "initialize": res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": f"pr-gate-{server.mode}", "version": __version__}}
+  if m == "initialize": res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": f"delivery-gate-{server.mode}", "version": __version__}}
   elif m == "ping": res = {}
   elif m == "tools/list": res = {"tools": server.list_tools()}
   elif m == "tools/call": r = server.call_tool(str(p.get("name") or ""), p.get("arguments") or {}); res = {"content": [{"type": "text", "text": json.dumps(r, sort_keys=True)}], "structuredContent": r, "isError": not r.get("ok", True)}

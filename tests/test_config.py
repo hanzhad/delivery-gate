@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from adapters import cli_env
-from core import cli, config as cfg_mod
+from core import cli, config as cfg_mod, mcp_engine
 
 NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -94,10 +94,13 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             root.mkdir()
             written = cfg_mod.write_config(root, _sample_repo_config(), now=NOW)
             self.assertEqual(written.forge.repo, "acme/example")
-            self.assertEqual((root / ".handbook" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+            self.assertEqual((root / ".delivery-gate" / ".gitignore").read_text(encoding="utf-8"), "*\n")
             loaded = cfg_mod.load_config(root, now=NOW)
+            self.assertEqual(loaded.version, 1)
             self.assertEqual(loaded.forge.default_branch, "main")
             self.assertTrue(loaded.gates.task_required)
+            self.assertEqual(cfg_mod.write_config(root, _sample_repo_config(version=2), now=NOW).version, 2)
+            self.assertEqual(cfg_mod.load_config(root, now=NOW).version, 2)
 
     def test_schema_validation_rejects_bad_types(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -105,7 +108,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             root.mkdir()
             bad_cases = [
                 {**_sample_repo_config(), "version": True},
-                {**_sample_repo_config(), "version": 2},
+                {**_sample_repo_config(), "version": 3},
+                {**_sample_repo_config(), "version": 0},
                 {**_sample_repo_config(), "kind": "unknown"},
                 {**_sample_repo_config(), "forge": {"kind": "git-forge", "repo": "no-slash"}},
                 {**_sample_repo_config(), "gates": {"unknown_key": True}},
@@ -159,8 +163,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             self.assertEqual(loaded.overrides[0].id, "ws-freeze")
 
             # 2-level inherit must be rejected
-            (grandchild / ".handbook").mkdir()
-            (grandchild / ".handbook" / "config.json").write_text(
+            (grandchild / ".delivery-gate").mkdir()
+            (grandchild / ".delivery-gate" / "config.json").write_text(
                 json.dumps({"version": 1, "inherit": True}), encoding="utf-8"
             )
             with self.assertRaises(cfg_mod.ConfigError):
@@ -168,8 +172,8 @@ class ConfigAndInheritanceTests(unittest.TestCase):
 
             # Undeclared sibling repo must be rejected
             other = ws / "undeclared"
-            (other / ".handbook").mkdir(parents=True)
-            (other / ".handbook" / "config.json").write_text(
+            (other / ".delivery-gate").mkdir(parents=True)
+            (other / ".delivery-gate" / "config.json").write_text(
                 json.dumps({"version": 1, "inherit": True}), encoding="utf-8"
             )
             with self.assertRaises(cfg_mod.ConfigError):
@@ -224,10 +228,10 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.write_config(link_root, _sample_repo_config(), now=NOW)
 
-            # Symlinked .handbook directory
+            # Symlinked .delivery-gate directory
             repo_hb = base / "repo-hb"
             repo_hb.mkdir()
-            (repo_hb / ".handbook").symlink_to(real / ".handbook")
+            (repo_hb / ".delivery-gate").symlink_to(real / ".delivery-gate")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.load_config(repo_hb, now=NOW)
             with self.assertRaises(cfg_mod.ConfigError):
@@ -235,15 +239,15 @@ class ConfigAndInheritanceTests(unittest.TestCase):
 
             # Symlinked config.json
             repo_cfg = base / "repo-cfg"
-            (repo_cfg / ".handbook").mkdir(parents=True)
-            (repo_cfg / ".handbook" / "config.json").symlink_to(real / ".handbook" / "config.json")
+            (repo_cfg / ".delivery-gate").mkdir(parents=True)
+            (repo_cfg / ".delivery-gate" / "config.json").symlink_to(real / ".delivery-gate" / "config.json")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.load_config(repo_cfg, now=NOW)
 
             # Symlinked .gitignore on write
             repo_gi = base / "repo-gi"
-            (repo_gi / ".handbook").mkdir(parents=True)
-            (repo_gi / ".handbook" / ".gitignore").symlink_to(real / ".handbook" / ".gitignore")
+            (repo_gi / ".delivery-gate").mkdir(parents=True)
+            (repo_gi / ".delivery-gate" / ".gitignore").symlink_to(real / ".delivery-gate" / ".gitignore")
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.write_config(repo_gi, _sample_repo_config(), now=NOW)
 
@@ -396,7 +400,7 @@ class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
             )
             self.assertEqual(added.session_sha256, expected_sha)
             self.assertNotIn("session", added.scope)
-            disk_text = (root / ".handbook" / "config.json").read_text(encoding="utf-8")
+            disk_text = (root / ".delivery-gate" / "config.json").read_text(encoding="utf-8")
             self.assertNotIn(raw_session, disk_text)
             self.assertIn(expected_sha, disk_text)
 
@@ -444,15 +448,12 @@ class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
 
 class CliEnvAndWiringTests(unittest.TestCase):
     def test_cli_env_fallbacks_and_adapter_factory(self) -> None:
-        self.assertEqual(
-            cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "/tmp/pg", "DEV_CONTAINER_HOME": "/tmp/dc"}),
-            Path("/tmp/pg"),
-        )
-        self.assertEqual(
-            cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "  ", "DEV_CONTAINER_HOME": "/tmp/dc"}),
-            Path("/tmp/dc"),
-        )
-        self.assertEqual(cli_env.resolve_state_dir({}), Path.home() / ".pr-gate")
+        self.assertEqual(cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "/tmp/pg", "DELIVERY_GATE_HOME": "/tmp/dg", "DEV_CONTAINER_HOME": "/tmp/dc"}), Path("/tmp/pg"))
+        self.assertEqual(cli_env.resolve_state_dir({"PR_GATE_STATE_DIR": "  ", "DELIVERY_GATE_HOME": "/tmp/dg", "DEV_CONTAINER_HOME": "/tmp/dc"}), Path("/tmp/dg/state"))
+        self.assertEqual(cli_env.resolve_state_dir({"DEV_CONTAINER_HOME": "/tmp/dc"}), Path.home() / ".delivery-gate" / "state")
+        self.assertEqual(cli_env.resolve_state_dir({}), Path.home() / ".delivery-gate" / "state")
+        eo = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": "/tmp/dg-h"})
+        self.assertEqual((eo.home_dir, eo.state_dir, eo.apps_dir, eo.presets_dir), (Path("/tmp/dg-h"), Path("/tmp/dg-h/state"), Path("/tmp/dg-h/apps"), Path("/tmp/dg-h/presets")))
         self.assertEqual(
             cli_env.resolve_projects_root({"PR_GATE_PROJECTS_ROOT": "/tmp/p1", "DEV_CONTAINER_PROJECTS_ROOT": "/tmp/p2"}),
             Path("/tmp/p1"),
@@ -560,6 +561,222 @@ class CliEnvAndWiringTests(unittest.TestCase):
             )
             self.assertEqual(rc, 1)
             self.assertEqual(json.loads(out)["code"], "NOT_FOUND")
+
+
+
+class V2PresetsAndLayerTests(unittest.TestCase):
+    def test_presets_forbid_overrides_cycles_and_depth_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            base_repo = {
+                "version": 2,
+                "kind": "repo",
+                "presets": [{"app": "core-presets", "name": "p1"}],
+                "forge": {"repo": "acme/app"},
+            }
+            for bad_key in ("overrides", "kind", "repos", "inherit", "apps"):
+                bad_preset = {
+                    "workspace": {"kind": "local-worktree"},
+                    "forge": {"kind": "git-forge"},
+                    bad_key: [] if bad_key == "overrides" else ({} if bad_key in ("repos", "apps") else ("repo" if bad_key == "kind" else True)),
+                }
+                with self.subTest(bad_key=bad_key):
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config(base_repo, root, preset_loader=lambda _a, _n: bad_preset)
+
+            # Direct cycle and 2-hop cycle rejected; diamond DAG allowed
+            cyc_map = {
+                ("core-presets", "self"): {"presets": [{"app": "core-presets", "name": "self"}]},
+                ("core-presets", "a"): {"presets": [{"app": "core-presets", "name": "b"}]},
+                ("core-presets", "b"): {"presets": [{"app": "core-presets", "name": "a"}]},
+                ("core-presets", "base"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "git-forge"}},
+                ("core-presets", "left"): {"presets": [{"app": "core-presets", "name": "base"}], "gates": {"ci_required": True}},
+                ("core-presets", "right"): {"presets": [{"app": "core-presets", "name": "base"}], "gates": {"linter_required": True}},
+            }
+            for cname in ("self", "a"):
+                with self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config(
+                        {"version": 2, "kind": "repo", "presets": [{"app": "core-presets", "name": cname}], "forge": {"repo": "acme/app"}},
+                        root,
+                        preset_loader=lambda a, n: cyc_map[(a, n)],
+                    )
+            diamond = cfg_mod.parse_config(
+                {"version": 2, "kind": "repo", "presets": [{"app": "core-presets", "name": "left"}, {"app": "core-presets", "name": "right"}], "forge": {"repo": "acme/app"}},
+                root,
+                preset_loader=lambda a, n: cyc_map[(a, n)],
+            )
+            self.assertEqual(diamond.workspace.kind, "local-worktree")
+
+            # Depth <= 3 allowed (repo -> l1 -> l2 -> l3), depth 4 rejected
+            depth_map = {
+                ("p", "l3"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "git-forge"}},
+                ("p", "l2"): {"presets": [{"app": "p", "name": "l3"}]},
+                ("p", "l1"): {"presets": [{"app": "p", "name": "l2"}]},
+                ("p", "l0"): {"presets": [{"app": "p", "name": "l1"}]},
+            }
+            ok3 = cfg_mod.parse_config(
+                {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "l1"}], "forge": {"repo": "acme/app"}},
+                root,
+                preset_loader=lambda a, n: depth_map[(a, n)],
+            )
+            self.assertEqual(len(ok3.presets), 3)
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.parse_config(
+                    {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "l0"}], "forge": {"repo": "acme/app"}},
+                    root,
+                    preset_loader=lambda a, n: depth_map[(a, n)],
+                )
+
+    def test_v2_presets_composition_and_layer_merge_semantics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "umbrella"
+            child = ws / "api"
+            child.mkdir(parents=True)
+
+            # Reject flat apps dict, string hook DSL, and v1 with presets/hooks
+            for bad in (
+                {**_sample_repo_config(version=2), "apps": {}},
+                {**_sample_repo_config(version=2), "hooks": ["tracker:set_status"]},
+                {**_sample_repo_config(version=1), "presets": []},
+                {**_sample_repo_config(version=1), "hooks": []},
+                {**_sample_repo_config(version=2), "hooks": [{"id": "missing-hook", "enabled": False}]},
+            ):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config(bad, child, preset_loader=lambda _a, _n: {})
+
+            # Preset without id on hook must fail
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.parse_config(
+                    {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "noid"}], "forge": {"repo": "acme/api"}},
+                    child,
+                    preset_loader=lambda _a, _n: {
+                        "workspace": {"kind": "local-worktree"},
+                        "forge": {"kind": "git-forge"},
+                        "hooks": [{"stage": "implement", "when": "before", "mode": "sync", "app": "tracker", "action": "ping"}],
+                    },
+                )
+
+            presets = {
+                ("p", "base"): {
+                    "workspace": {"kind": "local-worktree", "base_opt": 1},
+                    "forge": {"kind": "git-forge", "default_branch": "main", "api_url": "https://example.com"},
+                    "trackers": [{"kind": "tracker-a"}],
+                    "gates": {"ci_required": True, "linter_required": True, "reviewers": [{"kind": "rev-a"}], "size": {"max_prod_lines": 500, "generated_globs": ["dist/**"]}},
+                    "path_rules": [
+                        {"name": "docs-only", "when_all_files_match": ["docs/**"], "gates": {"ci_required": False}},
+                        {"name": "assets", "when_all_files_match": ["assets/**"], "gates": {"linter_required": False}},
+                    ],
+                    "hooks": [
+                        {"id": "h-start", "stage": "implement", "when": "before", "mode": "sync", "app": "tracker", "action": "set_status", "timeout_sec": 10, "options": {"status": "Started", "notify": True}},
+                        {"id": "h-drop", "stage": "open_pr", "when": "before", "mode": "sync", "app": "rev", "action": "check"},
+                    ],
+                },
+                ("p", "overlay"): {
+                    "workspace": {"kind": "dev-slots", "slot_pool": "default"},
+                    "forge": {"default_branch": "trunk"},
+                    "trackers": [{"kind": "tracker-b"}],
+                    "gates": {"task_required": True, "reviewers": [{"kind": "rev-b"}], "size": {"max_prod_bytes": 20000}},
+                    "path_rules": [{"name": "assets", "enabled": False}],
+                    "hooks": [{"id": "h-start", "timeout_sec": 20, "options": {"status": "In Progress"}}],
+                },
+            }
+            ws_cfg = {
+                "version": 2,
+                "kind": "workspace",
+                "presets": [{"app": "p", "name": "base"}, {"app": "p", "name": "overlay"}],
+                "gates": {"test_agent_required": True},
+                "repos": {
+                    "api": {
+                        "forge": {"repo": "acme/api"},
+                        "gates": {"linter_required": False},
+                    }
+                },
+            }
+            # Workspace presets resolve before validating workspace/repos
+            parsed_ws = cfg_mod.write_config(ws, ws_cfg, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
+            self.assertEqual(parsed_ws.workspace.kind, "dev-slots")
+            self.assertNotIn("base_opt", parsed_ws.workspace.options)  # workspace kind change replaced dict
+
+            child_raw = {
+                "version": 2,
+                "inherit": True,
+                "hooks": [
+                    {"id": "h-drop", "enabled": False},
+                    {"stage": "release", "when": "after", "mode": "async", "app": "notifier", "action": "send"},
+                ],
+            }
+            cfg_mod.write_config(child, child_raw, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
+            loaded = cfg_mod.load_config(child, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
+            self.assertEqual(loaded.workspace.kind, "dev-slots")
+            self.assertEqual(loaded.workspace.options, {"slot_pool": "default"})
+            self.assertEqual(loaded.forge.kind, "git-forge")
+            self.assertEqual(loaded.forge.default_branch, "trunk")
+            self.assertEqual(loaded.forge.options.get("api_url"), "https://example.com")
+            self.assertEqual([t.kind for t in loaded.trackers], ["tracker-b"])
+            self.assertEqual([r.kind for r in loaded.gates.reviewers], ["rev-b"])
+            self.assertTrue(loaded.gates.ci_required)
+            self.assertTrue(loaded.gates.task_required)
+            self.assertTrue(loaded.gates.test_agent_required)
+            self.assertFalse(loaded.gates.linter_required)
+            self.assertEqual(loaded.gates.size.max_prod_lines, 500)
+            self.assertEqual(loaded.gates.size.max_prod_bytes, 20000)
+            self.assertEqual([r.name for r in loaded.path_rules], ["docs-only"])
+            self.assertEqual([h.id for h in loaded.hooks], ["h-start", "h-drop", ""])
+            self.assertEqual(loaded.hooks[0].timeout_sec, 20)
+            self.assertEqual(loaded.hooks[0].options, {"status": "In Progress", "notify": True})
+            self.assertFalse(loaded.hooks[1].enabled)
+            self.assertEqual(loaded.hooks[2].mode, "async")
+
+            # Invalid patched hook field fails deferred validation
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.parse_config(
+                    {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/api"}, "hooks": [{"id": "h-start", "stage": "not-a-stage"}]},
+                    child,
+                    preset_loader=lambda a, n: presets[(a, n)],
+                )
+
+    def test_cli_and_mcp_return_resolved_preset_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            (home / "presets" / "team").mkdir(parents=True)
+            (home / "presets" / "team" / "base.json").write_text(json.dumps({
+                "workspace": {"kind": "local-worktree"},
+                "forge": {"kind": "git-forge", "default_branch": "main"},
+                "gates": {"task_required": True},
+                "hooks": [{"id": "h1", "stage": "implement", "when": "before", "mode": "sync", "app": "linear", "action": "start"}],
+            }), encoding="utf-8")
+            (home / "presets" / "local-patch.json").write_text(json.dumps({
+                "hooks": [{"id": "h1", "enabled": False}],
+            }), encoding="utf-8")
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env_patch = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(Path(tmp) / "state")}
+            raw = {
+                "version": 2,
+                "kind": "repo",
+                "presets": [{"app": "team", "name": "base"}, {"name": "local-patch"}],
+                "forge": {"repo": "acme/resolved"},
+            }
+            rc, out, err = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--format", "json"], stdin_text=json.dumps(raw), env_patch=env_patch)
+            self.assertEqual(rc, 0, err)
+            rc, out, err = _run_cli(["config", "get", "--project-root", str(repo), "--resolved", "--format", "json"], env_patch=env_patch)
+            self.assertEqual(rc, 0, err)
+            data = json.loads(out)
+            self.assertTrue(data["resolved"])
+            self.assertEqual(data["config"]["workspace"]["kind"], "local-worktree")
+            self.assertEqual(data["config"]["presets"], [{"app": "team", "name": "base"}, {"app": "local", "name": "local-patch"}])
+            self.assertFalse(data["config"]["hooks"][0]["enabled"])
+
+            from adapters.registry import ExtensionRegistry
+            reg = ExtensionRegistry.from_env(cli_env.resolve_cli_env(env_patch), project_root=repo)
+            srv = mcp_engine.McpServer(mode="ro", project_root=repo, preset_loader=reg.load_preset)
+            res = srv.call_tool("gate_config_get", {"project_root": str(repo)})
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["resolved"])
+            self.assertEqual(res["config"]["forge"]["repo"], "acme/resolved")
+            self.assertFalse(res["config"]["hooks"][0]["enabled"])
 
 
 if __name__ == "__main__":

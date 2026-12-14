@@ -17,7 +17,8 @@ from typing import Any, Mapping, Sequence
 from unittest import mock
 
 from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
-from core import delivery_engine as de
+from adapters.apps import self_review
+from core import delivery_engine as de, hook_engine as he
 from core.models import (
     ChangedFile,
     CheckResult,
@@ -26,7 +27,7 @@ from core.models import (
     ExecResult,
     ForgeConfig,
     GateOverride,
-    GatePolicy,
+    GatePolicy, GateVerdict, HookSpec,
     PathRule,
     GateReceipt,
     MergeOutcome,
@@ -608,8 +609,8 @@ class SyncAndContextSeparationTests(unittest.TestCase):
                 ["checkout", "-b", "main"],
             ):
                 subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
-            (repo / ".handbook").mkdir()
-            (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+            (repo / ".delivery-gate").mkdir()
+            (repo / ".delivery-gate" / "config.json").write_text("{}", encoding="utf-8")
             (repo / "README.md").write_text("hi\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
@@ -1151,8 +1152,8 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
                 subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
                 for args in (["config", "user.email", "dev@example.com"], ["config", "user.name", "Dev"], ["checkout", "-b", "main"]):
                     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
-                (repo / ".handbook").mkdir()
-                (repo / ".handbook" / "config.json").write_text("{}", encoding="utf-8")
+                (repo / ".delivery-gate").mkdir()
+                (repo / ".delivery-gate" / "config.json").write_text("{}", encoding="utf-8")
                 (repo / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
                 (repo / "tests").mkdir()
                 (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
@@ -1287,6 +1288,113 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
 def parse_files(diff_text: str) -> tuple[ChangedFile, ...]:
     from core.diff_policy import parse_unified_diff
     return parse_unified_diff(diff_text)
+
+
+
+
+class V4DeliveryStageHooksTests(unittest.TestCase):
+    def test_all_nine_stage_hooks_fire_across_delivery_fix_and_triage(self) -> None:
+        stages = ('acquire', 'test_writer', 'implement', 'open_pr', 'fix', 'triage', 'release', 'gate_evaluate', 'merge')
+        hooks = tuple(
+            HookSpec(f'{st}-{wh}', st, wh, 'sync', 'obs', 'rec')
+            for st in stages for wh in ('before', 'after')
+        )
+        seen: list[tuple[str, str]] = []
+        def rec(ev: he.StageHookEvent) -> he.HookOutcome:
+            seen.append((ev.stage, ev.when))
+            return he.HookOutcome('continue')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            state = StateStore(Path(tmp) / 'state')
+            ws = FakeWorkspace(diff_text=PROD_EDIT_PATCH)
+            st_box = {'tw': False, 'impl': False}
+            def exec_h(_wid: str, cmd: list[str]) -> ExecResult | None:
+                if cmd[:2] == ['git', 'log']:
+                    if not st_box['tw']: return ExecResult(0, '', '')
+                    out = f'{SHA_TW}\x1f[test-writer] add test\x1f{SHA_BASE}\n'
+                    if st_box['impl']: out += f'{SHA_HEAD}\x1fimpl\x1f{SHA_TW}\n'
+                    return ExecResult(0, out, '')
+                if cmd[:3] == ['git', 'diff', '-M']:
+                    return ExecResult(0, GOOD_TEST_PATCH if '...' in cmd[3] else PROD_EDIT_PATCH, '')
+                return None
+            ws.exec_handler = exec_h
+            def run_h(role: str, *_a) -> str:
+                if role == 'Test Writer': st_box['tw'] = True
+                elif role == 'Implementer': st_box['impl'] = True
+                return 'done'
+            commits = (CommitInfo(SHA_TW, '[test-writer] add test', (SHA_BASE,)), CommitInfo(SHA_HEAD, 'impl', (SHA_TW,)))
+            bad_pr = _make_pr(12, commits=commits, checks=(CheckResult('ci', 'completed', 'failure'), CheckResult('Lint', 'completed', 'success')))
+            ok_pr = _make_pr(12, commits=commits)
+            fg = FakeForge(compares={(SHA_BASE, SHA_TW): parse_files(GOOD_TEST_PATCH), (SHA_TW, SHA_HEAD): parse_files(PROD_EDIT_PATCH)})
+            fg.seq[12] = [bad_pr, ok_pr, ok_pr]
+            cfg = replace(_make_config(root, test_agent_required=True), hooks=hooks)
+            eng = de.DeliveryEngine(
+                cfg, workspace=ws, forge=fg, state=state, runner=FakeRunner(run_h),
+                pr_opener=lambda _t, _br, _b: 12, watch_poll_interval=0.0, sleep_fn=lambda _t: None,
+                action_resolver=lambda _a, _act: rec,
+            )
+            res = eng.deliver_task(_make_task('V4-1', 'feat/v4-1'))
+            self.assertEqual(res.status, 'MERGED')
+            self.assertTrue(res.released)
+            for st in ('acquire', 'test_writer', 'implement', 'open_pr', 'fix', 'gate_evaluate', 'merge', 'release'):
+                self.assertIn((st, 'before'), seen)
+                self.assertIn((st, 'after'), seen)
+
+            seen.clear()
+            ws_tri = FakeWorkspace(diff_text=OVERSIZED_DIFF)
+            cfg_tri = replace(_make_config(root, size=SizePolicy(max_prod_lines=2, max_prod_bytes=200)), hooks=hooks)
+            tri_runner = FakeRunner(lambda *_a: json.dumps({'decision': 'REQUEST_OVERRIDE', 'justification': 'needs extra lines'}))
+            eng_tri = de.DeliveryEngine(
+                cfg_tri, workspace=ws_tri, forge=FakeForge(), state=state, runner=tri_runner,
+                pr_opener=lambda _t, _br, _b: 99, action_resolver=lambda _a, _act: rec,
+            )
+            res_tri = eng_tri.deliver_task(_make_task('V4-2', 'feat/v4-2'))
+            self.assertEqual(res_tri.status, 'REQUEST_OVERRIDE')
+            self.assertTrue(res_tri.parked)
+            self.assertIn(('triage', 'before'), seen)
+            self.assertIn(('triage', 'after'), seen)
+
+    def test_sync_hook_failure_timeout_and_self_review_park_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            state = StateStore(Path(tmp) / 'state')
+
+            # 1. self-review on open_pr before detects breakpoint() and parks workspace.
+            dirty_diff = 'diff --git a/core/x.py b/core/x.py\n--- a/core/x.py\n+++ b/core/x.py\n@@ -1 +1,2 @@\n x = 1\n+breakpoint()\n'
+            ws1 = FakeWorkspace(diff_text=dirty_diff)
+            opened: list[int] = []
+            cfg1 = replace(_make_config(root), hooks=(HookSpec('sr', 'open_pr', 'before', 'sync', 'self-review', 'run', options={'require_clean': True}),))
+            eng1 = de.DeliveryEngine(cfg1, workspace=ws1, forge=FakeForge(), state=state, runner=FakeRunner(), pr_opener=lambda *_a: opened.append(1) or 1, action_resolver=lambda a, act: self_review.run if (a, act) == ('self-review', 'run') else None)
+            r1 = eng1.deliver_task(_make_task('V4-SR', 'feat/sr'))
+            self.assertEqual(r1.status, 'FIX_FINDINGS')
+            self.assertTrue(r1.parked)
+            self.assertFalse(r1.released)
+            self.assertEqual(opened, [])
+            self.assertEqual(len(ws1.parked), 1)
+
+            # 2. sync hook timeout on implement before parks workspace.
+            ws2 = FakeWorkspace()
+            cfg2 = replace(_make_config(root), hooks=(HookSpec('to', 'implement', 'before', 'sync', 'ext', 'slow', timeout_sec=0.02),))  # type: ignore[arg-type]
+            eng2 = de.DeliveryEngine(cfg2, workspace=ws2, forge=FakeForge(), state=state, runner=FakeRunner(), action_resolver=lambda _a, _act: (lambda _e: time.sleep(0.25)))
+            r2 = eng2.deliver_task(_make_task('V4-TO', 'feat/to'))
+            self.assertEqual(r2.status, 'BLOCKED_INFRA')
+            self.assertTrue(r2.parked)
+            self.assertEqual(len(ws2.parked), 1)
+
+            # 3. sync hook failure on release before parks without releasing.
+            ws3 = FakeWorkspace()
+            pr3 = _make_pr(15, head_ref='feat/rel')
+            cfg3 = replace(_make_config(root), hooks=(HookSpec('rb', 'release', 'before', 'sync', 'ext', 'fail'),))
+            eng3 = de.DeliveryEngine(cfg3, workspace=ws3, forge=FakeForge({15: pr3}, open_by_head={'feat/rel': [pr3]}), state=state, runner=FakeRunner(), watch_poll_interval=0.0, sleep_fn=lambda _t: None, action_resolver=lambda _a, _act: (lambda _e: (_ for _ in ()).throw(RuntimeError('notify failed'))))
+            r3 = eng3.deliver_task(_make_task('V4-REL', 'feat/rel'))
+            self.assertEqual(r3.status, 'BLOCKED_INFRA')
+            self.assertTrue(r3.parked)
+            self.assertFalse(r3.released)
+            self.assertEqual(ws3.released, [])
+            self.assertEqual(len(ws3.parked), 1)
 
 
 if __name__ == "__main__":

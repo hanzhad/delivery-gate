@@ -5,6 +5,7 @@ from adapters.workspaces import CGR,ER,GD,WL,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
 _IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.)")
+_AS=re.compile(r"^[^\[\]]*\[([^\[\]\s]+)\]\s*$")
 _MK,_DC=("/ideaprojects/","/projects/"),"dev-container"
 _HLP=(
  "import glob,json,os,re,subprocess,sys;o,s=sys.argv[1:3];q=json.load(sys.stdin);"
@@ -112,14 +113,27 @@ class DevSlotsWorkspace:
     if "$dev_container_home" in lo or "/.dev-containers/" in lo:return GD("ask","limits.json") if lo.endswith("/limits.json") else GD("deny","$DEV_CONTAINER_HOME")
     if "/run/dev-container" in lo or ".dev-container-adopted" in lo:return GD("deny","protected")
     if mut and (lo.startswith(pr+"/") or any(m in lo for m in _MK)):return GD("deny","read-only")
-  def _cmd(_t,args):
+  def _cmd(_t,args,ctx=None):
    if any(_IR.search(a.replace("\\","/")) for a in args):return GD("ask","installer")
    di=next((i for i,a in enumerate(args) if a.rsplit("/",1)[-1]==_DC),-1)
    if di<0 or di+1>=len(args):return None
    s,r=args[di+1],args[di+2:]
-   if s=="acquire" and "--ephemeral" in r:return GD("ask","ephemeral")
-   if s=="acquire" and "--as" not in r and "--for" in r:
-    h=r.index("--for")+1;return GD("rewrite","inject --as"," ".join([*args,"--as",f"'{r[h] if h<len(r) else 'agent'} [{os.getenv('PR_GATE_SESSION_ID','session')}]'"]))
+   if s=="acquire":
+    eff=((ctx.root_session_id or ctx.session_id) if ctx else "").strip()
+    hld,asv,j="agent",[],0
+    while j<len(r):
+     tk=r[j]
+     if tk=="--for" and j+1<len(r):hld=r[j+1].strip() or hld;j+=2;continue
+     if tk.startswith("--for="):hld=tk[6:].strip() or hld
+     elif tk=="--as":asv.append(r[j+1] if j+1<len(r) else "");j+=2;continue
+     elif tk.startswith("--as="):asv.append(tk[5:])
+     j+=1
+    if not eff:return GD("deny","missing root_session_id for dev-container acquire")
+    if len(asv)>1:return GD("deny","duplicate --as in dev-container acquire")
+    if len(asv)==1 and (not (m:=_AS.match(asv[0].strip())) or m.group(1) not in (eff,f"local_{eff}")):
+     return GD("deny",f"spoofed or missing session ref in --as (expected '[{eff}]')")
+    if "--ephemeral" in r:return GD("ask","ephemeral")
+    if not asv:return GD("rewrite","inject --as",shlex.join([*args,"--as",f"{hld} [{eff}]"]))
    if (s=="release" and "--discard" in r) or s in ("evict","clean") or (s=="down" and "--force" in r):return GD("ask",s)
    if s=="up" and not ("--toolbox" in r or "--secrets" in r):return GD("ask","bare up")
    if s=="park" and not any(x in r for x in ("--reason","--status","--stop-status")):return GD("ask","park")
