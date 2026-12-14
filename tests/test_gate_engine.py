@@ -249,6 +249,25 @@ class StateStoreTests(unittest.TestCase):
             with self.assertRaises(StateStoreError):
                 store.read_receipt("acme/example", SHA_A)
 
+    def test_state_store_succeeds_without_os_fchmod(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "state"
+            store = StateStore(root)
+            receipt = GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE, None, None, "2026-12-13T00:00:00Z")
+            orig_fchmod = getattr(os, "fchmod", None)
+            if orig_fchmod is not None:
+                delattr(os, "fchmod")
+            try:
+                self.assertFalse(hasattr(os, "fchmod"))
+                r_path = store.save_receipt(receipt)
+                self.assertTrue(r_path.is_file())
+                self.assertEqual(store.read_receipt("acme/example", SHA_A), receipt)
+                with store.merge_lock("acme/example", "main") as lock_path:
+                    self.assertTrue(lock_path.is_file())
+            finally:
+                if orig_fchmod is not None:
+                    setattr(os, "fchmod", orig_fchmod)
+
 
 class GateEngineElevenStepsTests(unittest.TestCase):
     def setUp(self) -> None:

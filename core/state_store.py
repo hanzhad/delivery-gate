@@ -20,6 +20,8 @@ def _slug(v):
 def _ns(*ps):
   for p in ps:
     if p.is_symlink(): raise StateStoreError(f"symlink:{p}")
+def _fchmod(fd: int, mode: int) -> None:
+  if (fn := getattr(os, "fchmod", None)) is not None: fn(fd, mode)
 def _load(cls, raw, tups=()):
   if raw is None: return None
   try: return cls(**{**raw, **{k: tuple(raw.get(k, ())) for k in tups}})
@@ -33,7 +35,7 @@ class StateStore:
   def _w(s, p, data):
     d = s._prep(p); t = d / f".t-{os.getpid()}-{secrets.token_hex(6)}"; fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-      with os.fdopen(fd, "w", encoding="utf-8") as fh: os.fchmod(fh.fileno(), 0o600); json.dump(data, fh, sort_keys=True); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
+      with os.fdopen(fd, "w", encoding="utf-8") as fh: _fchmod(fh.fileno(), 0o600); json.dump(data, fh, sort_keys=True); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
       os.replace(t, p)
     except BaseException:
       with _sup(OSError): os.unlink(t)
@@ -104,7 +106,7 @@ class StateStore:
     if first:
       fd = None
       try:
-        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600); os.fchmod(fd, 0o600)
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600); _fchmod(fd, 0o600)
         if fcntl: fcntl.flock(fd, fcntl.LOCK_EX)
         ent.fd = fd
       except BaseException:
