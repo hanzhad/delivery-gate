@@ -140,7 +140,7 @@ def _uk(argv):
   tk = inl or tk[i:]
  return tk
 _FD_OP = _s("> >> >| >& < << <<<")
-_AMP_OP = _s("&> &>> &>|")
+_RD_OP_RE = re.compile(r"^(?:[012]?(?:>\||>>&?|>&\|?|<+)|&>>?|&>\|)$")
 _ATT_RD = re.compile(r"^(?:[012]?(?:>\||>>&?|>&\|?|<+)|&>>?|&>\|)\S")
 def _strip_rds(tk):
  out, i, n, prot = [], 0, len(tk), False
@@ -148,7 +148,7 @@ def _strip_rds(tk):
   t = tk[i]
   if prot: out.append(t); prot = False; i += 1; continue
   if t in ("0", "1", "2") and i + 2 < n and tk[i + 1] in _FD_OP: i += 3; continue
-  if t in _FD_OP or t in _AMP_OP: i += 2; continue
+  if _RD_OP_RE.match(t): i += 2; continue
   if _ATT_RD.match(t): i += 1; continue
   out.append(t)
   if t.lower() in ("-c", "-e", "-m", "-r", "-p", "/c", "/k", "-command", "--eval", "--print") or (t[:1] == "-" and t[:2] != "--" and any(ch in t[1:] for ch in ("c", "e", "E"))):
