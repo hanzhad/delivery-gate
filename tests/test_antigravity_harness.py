@@ -1390,6 +1390,19 @@ class AntigravityGuardTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
 
+    def test_guard_keeps_quoted_operators_as_literal_args(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+        from core.guard_engine import _mut, _sp, _strip_rds
+        ds_rules, ctx = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules(), GuardContext(session_id="w-1", root_session_id="r-1")
+        IP = "scripts/" + "install.py"
+        for cmd, want in (("grep -n '>' /home/user/Projects/repo/a.py", "allow"), ("grep '>' .delivery-gate/config.json", "allow"), ("find . -exec echo ';'", "allow"), ("echo hi > /home/user/Projects/repo/a.py", "deny")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=ds_rules).action, want)
+        for q in ("'>'", "'>>'", "'2>'", "'&>'"):
+            with self.subTest(q=q):
+                self.assertFalse(_mut(_sp(f"grep {q} f", sh=True)))
+        self.assertIn(IP, _strip_rds(_sp(f"echo '>' {IP}", sh=True)))
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
