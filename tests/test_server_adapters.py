@@ -1331,7 +1331,7 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
             self.assertEqual(ar_from_ws._cmd("list", cfg_wsl), ["wsl.exe", "--", "bash", "-lc", "auto-review list --json"])
 
         # Windows fallback activates when ssh_target is empty, auto-review is absent, wsl.exe exists, and default runner is used.
-        which_wsl_only = lambda name: "C:\Windows\System32\wsl.exe" if name == "wsl.exe" else None
+        which_wsl_only = lambda name: r"C:\Windows\System32\wsl.exe" if name == "wsl.exe" else None
         with (
             mock.patch("adapters.reviewers.auto_review.os.name", "nt"),
             mock.patch("adapters.reviewers.auto_review.shutil.which", side_effect=which_wsl_only),
@@ -1349,7 +1349,7 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         # Installed local auto-review on Windows skips WSL fallback.
         with (
             mock.patch("adapters.reviewers.auto_review.os.name", "nt"),
-            mock.patch("adapters.reviewers.auto_review.shutil.which", side_effect=lambda name: f"C:\bin\{name}"),
+            mock.patch("adapters.reviewers.auto_review.shutil.which", side_effect=lambda name: rf"C:\bin\{name}"),
         ):
             ar_win_native = AutoReviewReviewer(M.ReviewerConfig("auto-review"))
             self.assertEqual(ar_win_native._cmd("list"), ["auto-review", "list", "--json"])
