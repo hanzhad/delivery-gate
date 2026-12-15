@@ -201,7 +201,16 @@ def _layer_b(cfg, sd):
     try: pr_n, st = int(pr_raw), StateStore(sd); r = st.read_receipt(rp, sha) or (st.read_receipt(rp, sha.lower()) if sha != sha.lower() else None)
     except (TypeError, ValueError, StateStoreError): return GD("ask", "unverified receipt")
     return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == pr_n and r.head_sha.lower() == sha.lower()) else GD("ask", f"no OK receipt for {rp}#{pr_n}")
-  return (CGR("b-cmd", lambda t, vs: GD("deny", "gh pr merge forbidden; use gate_merge") if t in ("run_command", "slot_exec") and len(vs) >= 3 and ge._cmd(str(vs[0])) == "gh" and str(vs[1]).lower() == "pr" and str(vs[2]).lower() == "merge" else None), CGR("b-gm", mcp_matcher=_gm))
+  def _bcmd(t, vs):
+    if t not in ("run_command", "slot_exec") or len(vs) < 3 or ge._cmd(str(vs[0])) != "gh" or str(vs[1]).lower() != "pr" or str(vs[2]).lower() != "merge": return None
+    rest = [str(a).lower() for a in vs[3:]]
+    has_auto = any(a == "--auto" or a.startswith("--auto=") for a in rest)
+    has_admin = any(a == "--admin" or a.startswith("--admin=") for a in rest)
+    gg = cfg.forge.options.get("gh_guard") if cfg.forge.kind == "github" else None
+    admin_pol = str(gg.get("pr_merge_admin") or "").strip().lower() if isinstance(gg, Mapping) else ""
+    if has_admin and not has_auto and admin_pol in ("ask", "allow"): return None
+    return GD("deny", "gh pr merge forbidden; use gate_merge")
+  return (CGR("b-cmd", _bcmd), CGR("b-gm", mcp_matcher=_gm))
 
 def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> dict[str, Any]:
     del host_os

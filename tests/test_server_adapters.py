@@ -1296,5 +1296,64 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
             self.assertEqual(ar_built_loc._cmd("list", cfg_ws), ["auto-review", "list", "--json"])
 
 
+    def test_auto_review_wsl_target_and_windows_fallback(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str]) -> M.ExecResult:
+            seen_cmds.append(list(cmd))
+            joined = " ".join(cmd)
+            if "list --json" in joined:
+                return M.ExecResult(0, json.dumps({"projects": {"acme/example": {"enabled": True, "paused": False}}}), "")
+            return M.ExecResult(0, json.dumps({"tokens": [], "harnesses": {"codex": {"state": "ok"}}}), "")
+
+        # Explicit ssh_target="wsl" invokes wsl.exe -- bash -lc "auto-review <subcmd> --json".
+        ar_wsl = AutoReviewReviewer(M.ReviewerConfig("auto-review", {"ssh_target": "wsl"}), runner=fake_runner)
+        self.assertEqual(ar_wsl.evaluate(_pr("Acme/Example"), _eval_ctx("Acme/Example")).status, "WAIT")
+        self.assertEqual(
+            seen_cmds,
+            [
+                ["wsl.exe", "--", "bash", "-lc", "auto-review list --json"],
+                ["wsl.exe", "--", "bash", "-lc", "auto-review status --json"],
+            ],
+        )
+
+        # Workspace transport="wsl" propagates to AutoReviewReviewer when auto-review is missing locally.
+        cfg_wsl = M.ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig("agent-devcontainers", {"transport": "wsl"}),
+            forge=M.ForgeConfig("github", "acme/example", "main"),
+            gates=M.GatePolicy(reviewers=(M.ReviewerConfig("auto-review"),)),
+        )
+        with mock.patch("shutil.which", return_value=None):
+            ar_from_ws = AutoReviewReviewer(M.ReviewerConfig("auto-review"))
+            self.assertEqual(ar_from_ws._cmd("list", cfg_wsl), ["wsl.exe", "--", "bash", "-lc", "auto-review list --json"])
+
+        # Windows fallback activates when ssh_target is empty, auto-review is absent, wsl.exe exists, and default runner is used.
+        which_wsl_only = lambda name: "C:\Windows\System32\wsl.exe" if name == "wsl.exe" else None
+        with (
+            mock.patch("adapters.reviewers.auto_review.os.name", "nt"),
+            mock.patch("adapters.reviewers.auto_review.shutil.which", side_effect=which_wsl_only),
+        ):
+            ar_win_default = AutoReviewReviewer(M.ReviewerConfig("auto-review"))
+            self.assertEqual(ar_win_default._cmd("list"), ["wsl.exe", "--", "bash", "-lc", "auto-review list --json"])
+            self.assertEqual(ar_win_default._cmd("status"), ["wsl.exe", "--", "bash", "-lc", "auto-review status --json"])
+
+            # Explicit ssh_target="local" and injected test runners stay local on Windows.
+            ar_win_local = AutoReviewReviewer(M.ReviewerConfig("auto-review", {"ssh_target": "local"}))
+            self.assertEqual(ar_win_local._cmd("list"), ["auto-review", "list", "--json"])
+            ar_win_custom = AutoReviewReviewer(M.ReviewerConfig("auto-review"), runner=fake_runner)
+            self.assertEqual(ar_win_custom._cmd("list"), ["auto-review", "list", "--json"])
+
+        # Installed local auto-review on Windows skips WSL fallback.
+        with (
+            mock.patch("adapters.reviewers.auto_review.os.name", "nt"),
+            mock.patch("adapters.reviewers.auto_review.shutil.which", side_effect=lambda name: f"C:\bin\{name}"),
+        ):
+            ar_win_native = AutoReviewReviewer(M.ReviewerConfig("auto-review"))
+            self.assertEqual(ar_win_native._cmd("list"), ["auto-review", "list", "--json"])
+
+
 if __name__ == "__main__":
     unittest.main()
