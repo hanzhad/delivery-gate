@@ -25,6 +25,7 @@ from core.models import (
     GateOverride,
     GatePolicy,
     GuardDecision,
+    MergeOutcome,
     PRSnapshot,
     ProjectConfig,
     ReviewerConfig,
@@ -151,17 +152,42 @@ class _FakeWorkspace:
 
 
 class _FakeForge:
-    def __init__(self, snapshot: PRSnapshot) -> None:
+    def __init__(
+        self,
+        snapshot: PRSnapshot,
+        *,
+        codeowners: CodeownersSnapshot | None = None,
+        merge_outcome: MergeOutcome | None = None,
+        fetch_error: Exception | None = None,
+    ) -> None:
         self._snapshot = snapshot
+        self._codeowners = codeowners or CodeownersSnapshot("ok", ())
+        self._merge_outcome = merge_outcome or MergeOutcome(True, SHA_40)
+        self._fetch_error = fetch_error
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+        self.merge_calls: list[tuple[str, int, str]] = []
 
     def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot:
+        self.calls.append(("fetch_pr_snapshot", (repo, pr_number)))
+        if self._fetch_error is not None:
+            raise self._fetch_error
         return self._snapshot
 
     def find_open_prs_by_head(self, repo: str, head_ref: str) -> tuple[PRSnapshot, ...]:
         return ()
 
+    def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> tuple[ChangedFile, ...]:
+        return ()
+
     def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
-        return CodeownersSnapshot("ok", ())
+        return self._codeowners
+
+    def post_comment(self, repo: str, pr_number: int, body: str) -> None:
+        self.calls.append(("post_comment", (repo, pr_number, body)))
+
+    def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MergeOutcome:
+        self.merge_calls.append((repo, pr_number, expected_head_sha))
+        return self._merge_outcome
 
 
 class GuardEngineTests(unittest.TestCase):
@@ -646,22 +672,76 @@ class GuardEngineTests(unittest.TestCase):
 
 
 class McpEngineTests(unittest.TestCase):
+    @staticmethod
+    def _git(repo: Path, *args: str) -> str:
+        proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+        return proc.stdout.strip()
+
+    def _init_git_repo(self, root: Path, *, max_prod_lines: int = 5) -> Path:
+        subprocess.run(["git", "init", "-b", "main", str(root)], capture_output=True, text=True, check=True)
+        self._git(root, "config", "user.name", "Test User")
+        self._git(root, "config", "user.email", "test@example.com")
+        (root / "README.md").write_text("hello\n", encoding="utf-8")
+        (root / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+        (root / ".delivery-gate" / "config.json").write_text(
+            json.dumps({
+                "version": 1,
+                "kind": "repo",
+                "workspace": {"kind": "local-worktree"},
+                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                "gates": {
+                    "pr_gate_required": True,
+                    "ci_required": False,
+                    "linter_required": False,
+                    "size": {"max_prod_lines": max_prod_lines, "max_prod_bytes": 4096, "max_test_lines": 20, "max_test_bytes": 4096},
+                },
+            }),
+            encoding="utf-8",
+        )
+        self._git(root, "add", ".")
+        self._git(root, "commit", "-m", "init")
+        return root
+
+    @staticmethod
+    def _frame(reqs: list[dict[str, object]]) -> bytes:
+        return b"".join(
+            f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+            for body in (json.dumps(r).encode("utf-8") for r in reqs)
+        )
+
+    @staticmethod
+    def _unframe(raw: bytes) -> list[dict[str, object]]:
+        pos, out = 0, []
+        while pos < len(raw):
+            hdr_end = raw.find(b"\r\n\r\n", pos)
+            assert hdr_end != -1, f"missing header terminator in {raw[pos:]!r}"
+            hdr = raw[pos:hdr_end].decode("ascii")
+            n = int(next(ln.split(":", 1)[1].strip() for ln in hdr.splitlines() if ln.lower().startswith("content-length:")))
+            start = hdr_end + 4
+            out.append(json.loads(raw[start:start + n].decode("utf-8")))
+            pos = start + n
+        return out
+
     def test_zero_lease_token_exposure_and_redaction(self) -> None:
-        self.assertEqual(
-            [t["name"] for t in mcp.RO_TOOLS],
-            ["slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get"],
-        )
-        self.assertEqual(
-            [t["name"] for t in mcp.RW_TOOLS],
-            ["slot_write", "slot_edit", "gate_config_set", "gate_override_set"],
-        )
+        ro_names = [t["name"] for t in mcp.RO_TOOLS]
+        rw_names = [t["name"] for t in mcp.RW_TOOLS]
+        self.assertEqual(set(ro_names), {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
+        self.assertEqual(len(ro_names), 4)
+        self.assertEqual(set(rw_names), {"pr_gate_merge", "gate_config_set", "gate_override_set"})
+        self.assertEqual(len(rw_names), 3)
+        self.assertFalse(any(n.startswith("slot_") for n in ro_names + rw_names))
 
         for mode in ("ro", "rw"):
             srv = mcp.McpServer(mode=mode)
             schema_dump = json.dumps(srv.list_tools()).lower()
             self.assertNotIn("lease_token", schema_dump)
 
-        ws = _FakeWorkspace(raise_on_write=RuntimeError(f"boom lease_token=rawtok secret={SHA_64}"))
+        snap = PRSnapshot(
+            repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+            head_ref="feat/d1", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
+            title="d1", body="<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->", author="alice",
+        )
+        boom_forge = _FakeForge(snap, fetch_error=RuntimeError(f"boom lease_token=rawtok secret={SHA_64}"))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -669,101 +749,87 @@ class McpEngineTests(unittest.TestCase):
                 root,
                 {"version": 1, "kind": "repo", "workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "repo": "acme/example"}},
             )
-            srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, workspace=ws, session_id="sess-rw")
+            ro_boom = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=boom_forge, session_id="sess-ro")
+            rw_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=boom_forge, session_id="sess-rw")
 
             for bad_args in (
-                {"slot": "slot-1", "path": "a.py", "content": "x", "lease_token": "secret"},
-                {"slot": "slot-1", "path": "a.py", "edits": [{"old_string": "a", "new_string": "b", "lease_token": "secret"}]},
+                {"pr": 7, "lease_token": "secret"},
                 {"config": {"nested": {"LEASE_TOKEN": "secret"}}},
+                {"override": [{"lease_token": "secret"}]},
             ):
-                res = srv.call_tool("slot_write", bad_args)
+                res = rw_srv.call_tool("gate_config_set", bad_args)
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["code"], "FORBIDDEN_ARG")
-            self.assertEqual(ws.calls, [])
+                res_ro = ro_boom.call_tool("gate_config_get", bad_args)
+                self.assertFalse(res_ro["ok"])
+                self.assertEqual(res_ro["code"], "FORBIDDEN_ARG")
+            self.assertEqual(boom_forge.calls, [])
 
-            err_res = srv.call_tool("slot_write", {"slot": "slot-1", "path": "a.py", "content": "hi\n"})
+            # Removed slot_* tools are unknown in pure gate MCP servers.
+            self.assertEqual(ro_boom.call_tool("slot_read", {"path": "README.md"})["code"], "UNKNOWN_TOOL")
+            self.assertEqual(rw_srv.call_tool("slot_write", {"slot": "s1", "path": "a.py", "content": "x"})["code"], "UNKNOWN_TOOL")
+
+            err_res = ro_boom.call_tool("pr_gate_status", {"pr": 7})
             self.assertFalse(err_res["ok"])
             self.assertNotIn("rawtok", err_res["error"])
             self.assertNotIn(SHA_64, err_res["error"])
             self.assertIn("[REDACTED]", err_res["error"])
 
-            ok_ws = _FakeWorkspace(files={"@main": {}, "slot-1": {"a.py": "hello\n"}})
-            ok_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, workspace=ok_ws, session_id="sess-rw")
-            read_srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, workspace=ok_ws, session_id="sess-rw")
-            r_res = read_srv.call_tool("slot_read", {"slot": "slot-1", "path": "a.py"})
-            w_res = ok_srv.call_tool("slot_write", {"slot": "slot-1", "path": "b.py", "content": "bye\n"})
-            o_res = ok_srv.call_tool(
+            o_res = rw_srv.call_tool(
                 "gate_override_set",
                 {"override": {"id": "ovr-s", "scope": {"session": "sess-rw"}, "gates": {"task_required": False}, "reason": "ok", "expires_at": _future_iso()}},
             )
-            self.assertRegex(r_res["sha256"], r"^[0-9a-f]{64}$")
-            self.assertRegex(w_res["sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(o_res["ok"])
             self.assertRegex(o_res["override"]["session_sha256"], r"^[0-9a-f]{64}$")
 
-    def test_slice_too_large_guard_and_tool_dispatch(self) -> None:
-        base_diff = "\n".join([
-            "diff --git a/src/app.py b/src/app.py",
-            "--- a/src/app.py",
-            "+++ b/src/app.py",
-            "@@ -1 +1,6 @@",
-            " line0",
-            "+line1",
-            "+line2",
-            "+line3",
-            "+line4",
-            "+line5",
-        ]) + "\n"
-        existing = "line0\nline1\nline2\nline3\nline4\nline5\n"
+    def test_pure_gate_tools_diff_check_app_list_and_pr_gate_merge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
+            root = self._init_git_repo(Path(tmp) / "repo", max_prod_lines=5)
             state_dir = Path(tmp) / "state"
-            root.mkdir()
-            size = SizePolicy(max_prod_lines=5, max_prod_bytes=4096, max_test_lines=20, max_test_bytes=4096)
-            cfg = _make_config(root, size=size)
-            ws = _FakeWorkspace(
-                diff_text=base_diff,
-                files={"@main": {"src/app.py": "line0\n"}, "slot-1": {"src/app.py": existing}},
-                leases=(WorkspaceLease("slot-1", root, "agent", _sha256("s1"), "feat/s6"),),
-            )
-            rw = mcp.McpServer(mode="rw", project_root=root, config=cfg, workspace=ws, session_id="s1")
+            dg_home = Path(tmp) / "dg_home"
+            dg_home.mkdir()
+            cfg = cfg_mod.load_config(root)
 
-            blocked_write = rw.call_tool(
-                "slot_write",
-                {"slot": "slot-1", "path": "src/new.py", "content": "a = 1\nb = 2\n"},
-            )
-            self.assertFalse(blocked_write["ok"])
-            self.assertEqual(blocked_write["code"], "SLICE_TOO_LARGE")
-            self.assertEqual(blocked_write["bucket"], "prod")
-            self.assertEqual(blocked_write["current_lines"], 5)
-            self.assertEqual(blocked_write["attempted_delta_lines"], 2)
-            self.assertEqual(blocked_write["limit_lines"], 5)
-            self.assertTrue(any(f["path"] == "src/app.py" for f in blocked_write["top_files"]))
-            self.assertFalse(any(c[0] == "fs_write" for c in ws.calls))
+            # Build small branch commit (3 lines <= 5) without [test-writer], then oversize commit (+4 = 7 > 5).
+            self._git(root, "checkout", "-b", "feat/d1")
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+            self._git(root, "add", "src/app.py")
+            self._git(root, "commit", "-m", "feat: small change")
+            small_sha = self._git(root, "rev-parse", "HEAD")
 
-            blocked_edit = rw.call_tool(
-                "slot_edit",
-                {"slot": "slot-1", "path": "src/app.py", "edits": [{"old_string": "line5", "new_string": "line5\nline6"}]},
-            )
-            self.assertFalse(blocked_edit["ok"])
-            self.assertEqual(blocked_edit["code"], "SLICE_TOO_LARGE")
-            self.assertFalse(any(c[0] == "fs_edit" for c in ws.calls))
+            (root / "src" / "app.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n", encoding="utf-8")
+            self._git(root, "add", "src/app.py")
+            self._git(root, "commit", "-m", "feat: exceed limit")
 
-            reduced = rw.call_tool(
-                "slot_edit",
-                {"slot": "slot-1", "path": "src/app.py", "edits": [{"old_string": "line3\nline4\nline5\n", "new_string": "line3\n"}]},
-            )
-            self.assertTrue(reduced["ok"])
-            self.assertTrue(any(c[0] == "fs_edit" for c in ws.calls))
+            ro = mcp.McpServer(mode="ro", project_root=root, config=cfg, state=StateStore(state_dir), session_id="s1")
 
-            test_bucket_ok = rw.call_tool(
-                "slot_write",
-                {"slot": "slot-1", "path": "tests/test_ok.py", "content": "def test_x():\n    assert True\n"},
-            )
-            self.assertTrue(test_bucket_ok["ok"])
+            dc_ok = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": f"main..{small_sha}"})
+            self.assertTrue(dc_ok["ok"], dc_ok)
+            self.assertEqual(dc_ok["status"], "OK")
+            self.assertIsNone(dc_ok["exceeded_bucket"])
+            self.assertEqual(dc_ok["buckets"]["prod"]["lines"], 3)
 
-            main_deny = rw.call_tool("slot_write", {"slot": "@main", "path": "src/app.py", "content": "x\n"})
-            self.assertFalse(main_deny["ok"])
-            self.assertIn("read-only", main_deny["error"])
+            dc_tw = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": f"main..{small_sha}", "check_test_writer": True})
+            self.assertFalse(dc_tw["ok"])
+            self.assertEqual(dc_tw["status"], "FIX_CONTRACT")
+
+            dc_big = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": "main..HEAD"})
+            self.assertFalse(dc_big["ok"])
+            self.assertEqual(dc_big["status"], "PR_TOO_LARGE")
+            self.assertEqual(dc_big["exceeded_bucket"], "prod")
+            self.assertTrue(any(f["path"] == "src/app.py" for f in dc_big["top_files"]))
+
+            # gate_app_list via serve_stdio wires ExtensionRegistry apps/preset_providers/harnesses.
+            list_req = self._frame([{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(root)}}}])
+            list_out = io.BytesIO()
+            with mock.patch.dict(os.environ, {"DELIVERY_GATE_HOME": str(dg_home), "PR_GATE_STATE_DIR": str(state_dir)}, clear=False):
+                self.assertEqual(mcp.serve_stdio("ro", stdin=io.BytesIO(list_req), stdout=list_out), 0)
+            app_res = self._unframe(list_out.getvalue())[0]["result"]["structuredContent"]
+            self.assertTrue(app_res["ok"], app_res)
+            self.assertIsInstance(app_res["apps"], list)
+            self.assertIsInstance(app_res["preset_providers"], list)
+            self.assertIsInstance(app_res["harnesses"], list)
 
             snap = PRSnapshot(
                 repo="acme/example",
@@ -771,37 +837,51 @@ class McpEngineTests(unittest.TestCase):
                 state="OPEN",
                 is_draft=False,
                 mergeable="MERGEABLE",
-                head_ref="feat/s6",
+                head_ref="feat/d1",
                 head_sha=SHA_40,
                 base_ref="main",
                 base_sha="0" * 40,
-                title="s6",
-                body="<!-- EXECUTORS:START -->\n- implementer: s6 [a]\n<!-- EXECUTORS:END -->",
+                title="d1",
+                body="<!-- EXECUTORS:START -->\n- implementer: d1 [a]\n<!-- EXECUTORS:END -->",
                 author="alice",
                 changed_files=(ChangedFile("src/app.py", 1, 0, 8),),
                 checks=(CheckResult("unit", "completed", "success"),),
             )
-            ro = mcp.McpServer(
-                mode="ro",
-                project_root=root,
-                config=cfg,
-                workspace=ws,
-                forge=_FakeForge(snap),
-                state=StateStore(state_dir),
-                session_id="s1",
-            )
-            self.assertEqual(next(t for t in ro.list_tools() if t["name"] == "slot_diff")["inputSchema"]["properties"]["slot"]["default"], "@main")
-            diff_res = ro.call_tool("slot_diff", {})
-            self.assertTrue(diff_res["ok"])
-            self.assertEqual(ws.calls[-1], ("fs_diff", ("@main", None)))
-            self.assertTrue(ro.call_tool("slot_grep", {"pattern": "line"})["ok"])
-            self.assertTrue(ro.call_tool("slot_glob", {"pattern": "*.py"})["ok"])
-            self.assertTrue(ro.call_tool("slot_status", {})["ok"])
-            self.assertTrue(ro.call_tool("gate_config_get", {})["ok"])
-            pr_res = ro.call_tool("pr_gate_status", {"pr": 7})
-            self.assertEqual(pr_res["status"], "OK")
 
-            cfg_set = rw.call_tool(
+            ro_fg = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=_FakeForge(snap), state=StateStore(state_dir), session_id="s1")
+            self.assertTrue(ro_fg.call_tool("gate_config_get", {})["ok"])
+            self.assertEqual(ro_fg.call_tool("pr_gate_status", {"pr": 7})["status"], "OK")
+
+            # pr_gate_merge: head drift -> exit_code 6, HEAD_DRIFTED without merging.
+            fg_drift = _FakeForge(snap)
+            rw_drift = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_drift, state=StateStore(state_dir), session_id="s1")
+            m_drift = rw_drift.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": "b" * 40})
+            self.assertFalse(m_drift["ok"])
+            self.assertEqual(m_drift["exit_code"], 6)
+            self.assertEqual(m_drift["status"], "HEAD_DRIFTED")
+            self.assertEqual(fg_drift.merge_calls, [])
+
+            # pr_gate_merge: blocked verdict returns ok=False + exit_code without merging.
+            fg_blk = _FakeForge(snap, codeowners=CodeownersSnapshot("ok", ("src/ @owner",)))
+            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=StateStore(state_dir), session_id="s1")
+            m_blk = rw_blk.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
+            self.assertFalse(m_blk["ok"])
+            self.assertEqual(m_blk["exit_code"], 5)
+            self.assertEqual(m_blk["status"], "NEEDS_OWNER")
+            self.assertEqual(m_blk["merge_policy"], "auto")
+            self.assertEqual(fg_blk.merge_calls, [])
+
+            # pr_gate_merge: OK -> MERGED with merge_policy.
+            fg_ok = _FakeForge(snap, merge_outcome=MergeOutcome(True, "f" * 40))
+            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=StateStore(state_dir), session_id="s1")
+            m_ok = rw_ok.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
+            self.assertTrue(m_ok["ok"], m_ok)
+            self.assertEqual(m_ok["exit_code"], 0)
+            self.assertEqual(m_ok["status"], "MERGED")
+            self.assertEqual(m_ok["merge_policy"], "auto")
+            self.assertEqual(fg_ok.merge_calls, [("acme/example", 7, SHA_40)])
+
+            cfg_set = rw_ok.call_tool(
                 "gate_config_set",
                 {"config": {"version": 1, "kind": "repo", "workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "repo": "acme/example"}}},
             )
@@ -809,48 +889,29 @@ class McpEngineTests(unittest.TestCase):
 
     def test_serve_stdio_content_length_and_ndjson(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            root.mkdir()
-            cfg = _make_config(root)
-            ws = _FakeWorkspace(files={"@main": {"README.md": "hi\n"}, "slot-1": {}})
-            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, workspace=ws)
+            root = self._init_git_repo(Path(tmp) / "repo")
+            cfg = cfg_mod.load_config(root)
+            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg)
 
             reqs = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "ping"},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "slot_read", "arguments": {"path": "README.md"}}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "slot_read", "arguments": {"path": "README.md", "lease_token": "bad"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root), "lease_token": "bad"}}},
                 {"jsonrpc": "2.0", "id": 6, "method": "unknown/method"},
             ]
 
-            framed_in = io.BytesIO(
-                b"".join(
-                    f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
-                    for body in (json.dumps(r).encode("utf-8") for r in reqs)
-                )
-            )
             framed_out = io.BytesIO()
-            self.assertEqual(mcp.serve_stdio("ro", server=srv, stdin=framed_in, stdout=framed_out), 0)
-
-            framed_out.seek(0)
-            parsed_framed: list[dict[str, object]] = []
-            while True:
-                line = framed_out.readline()
-                if not line:
-                    break
-                if not line.strip():
-                    continue
-                self.assertTrue(line.startswith(b"Content-Length:"))
-                n = int(line.split(b":", 1)[1].strip())
-                self.assertEqual(framed_out.readline(), b"\r\n")
-                parsed_framed.append(json.loads(framed_out.read(n).decode("utf-8")))
+            self.assertEqual(mcp.serve_stdio("ro", server=srv, stdin=io.BytesIO(self._frame(reqs)), stdout=framed_out), 0)
+            parsed_framed = self._unframe(framed_out.getvalue())
             self.assertEqual([m["id"] for m in parsed_framed], [1, 2, 3, 4, 5, 6])
             self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
-            self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 7)
+            self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 4)
             self.assertFalse(parsed_framed[3]["result"]["isError"])
             self.assertTrue(parsed_framed[4]["result"]["isError"])
+            self.assertEqual(parsed_framed[4]["result"]["structuredContent"]["code"], "FORBIDDEN_ARG")
             self.assertEqual(parsed_framed[5]["error"]["code"], -32601)
 
             nd_in = io.StringIO("".join(json.dumps(r) + "\n" for r in reqs[:4]))
@@ -859,6 +920,32 @@ class McpEngineTests(unittest.TestCase):
             nd_msgs = [json.loads(line) for line in nd_out.getvalue().splitlines() if line.strip()]
             self.assertEqual([m["id"] for m in nd_msgs], [1, 2, 3])
             self.assertEqual(nd_msgs[1]["result"], {})
+
+            # Verify `delivery-gate mcp --mode ro` CLI subcommand over stdio.
+            repo_root = Path(__file__).resolve().parents[1]
+            cli_reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(root)}}},
+            ]
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
+            env["PR_GATE_STATE_DIR"] = str(Path(tmp) / "state")
+            proc = subprocess.run(
+                [str(repo_root / "bin" / "delivery-gate"), "mcp", "--mode", "ro"],
+                input=self._frame(cli_reqs),
+                capture_output=True,
+                cwd=str(root),
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
+            cli_resps = self._unframe(proc.stdout)
+            self.assertEqual(cli_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
+            self.assertEqual({t["name"] for t in cli_resps[1]["result"]["tools"]}, {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
+            self.assertFalse(cli_resps[2]["result"]["isError"])
+            self.assertFalse(cli_resps[3]["result"]["isError"])
 
 
 if __name__ == "__main__":

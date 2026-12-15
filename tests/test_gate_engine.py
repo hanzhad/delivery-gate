@@ -1006,6 +1006,66 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
         self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
 
+    def test_protect_codeowners_default_approved_and_opt_out(self) -> None:
+        class CountingCodeownersForge(FakeForge):
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                super().__init__(*a, **kw)
+                self.codeowners_calls = 0
+
+            def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
+                self.codeowners_calls += 1
+                return super().fetch_codeowners(repo, default_branch)
+
+        co_snap = CodeownersSnapshot("ok", ("/core/ @owner",))
+        pr_unapproved = _make_pr(review_decision="")
+        pr_approved = _make_pr(review_decision="APPROVED")
+
+        # 1. Omitted or True (fail-closed default): blocks non-approved PR with 5|NEEDS_OWNER (CODEOWNERS:...).
+        for opts in ({}, {"protect_codeowners": True}):
+            with self.subTest(forge_options=opts):
+                cfg_on = _make_config(self.root, forge_options=opts)
+                fg_on = CountingCodeownersForge({42: pr_unapproved}, codeowners=co_snap)
+                v_blk = ge.decide_pr_gate(pr_unapproved, cfg_on, forge=fg_on, state=self.state)
+                self.assertEqual((v_blk.exit_code, v_blk.status), (5, "NEEDS_OWNER"))
+                self.assertIn("CODEOWNERS:core/demo.py", v_blk.reason)
+                self.assertEqual(v_blk.details.get("owner_causes"), ["codeowners"])
+                self.assertEqual(fg_on.codeowners_calls, 1)
+
+        # 2. protect_codeowners=True AND pr.review_decision == "APPROVED": does NOT emit blocking codeowners cause.
+        cfg_true = _make_config(self.root, forge_options={"protect_codeowners": True})
+        fg_app = CountingCodeownersForge({42: pr_approved}, codeowners=co_snap)
+        v_app = ge.decide_pr_gate(pr_approved, cfg_true, forge=fg_app, state=self.state)
+        self.assertEqual((v_app.exit_code, v_app.status), (0, "OK"))
+
+        # 3. protect_codeowners=False (v1 config on disk and v2 preset): skips fetch_codeowners and _co_hit.
+        cfg_v1_off = cfg_mod.write_config(
+            self.root,
+            {
+                "version": 1,
+                "kind": "repo",
+                "workspace": {"kind": "local-worktree"},
+                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main", "protect_codeowners": False},
+            },
+        )
+        presets = {("p", "base"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "default_branch": "main", "protect_codeowners": False}}}
+        cfg_v2_off = cfg_mod.parse_config(
+            {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/example"}},
+            self.root,
+            preset_loader=lambda a, n: presets[(a, n)],
+        )
+        for label, cfg_off in (("v1", cfg_v1_off), ("v2", cfg_v2_off)):
+            with self.subTest(cfg=label):
+                fg_err_co = CountingCodeownersForge({42: pr_unapproved}, codeowners=CodeownersSnapshot("error", (), "HTTP 503"))
+                v_off = ge.decide_pr_gate(pr_unapproved, cfg_off, forge=fg_err_co, state=self.state)
+                self.assertEqual((v_off.exit_code, v_off.status), (0, "OK"))
+                self.assertEqual(fg_err_co.codeowners_calls, 0)
+
+                # Other owner causes still block even when protect_codeowners=False.
+                v_nr = ge.decide_pr_gate(_make_pr(labels=("no-review",)), cfg_off, forge=fg_err_co, state=self.state)
+                self.assertEqual((v_nr.exit_code, v_nr.status), (5, "NEEDS_OWNER"))
+                self.assertEqual(v_nr.details.get("owner_causes"), ["no_review_label"])
+                self.assertEqual(fg_err_co.codeowners_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
