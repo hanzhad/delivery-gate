@@ -74,16 +74,40 @@ def _git_out(cwd: Path, *git_args: str) -> str:
     return proc.stdout.decode("utf-8", errors="replace")
 
 
+_REV_RE = re.compile(r"^[A-Za-z0-9._/@^{}~:-]+$")
+
+
+def _validate_rev(ref: str) -> str:
+    if not ref or ref.startswith("-") or "\x00" in ref or any(ch.isspace() for ch in ref) or ".." in ref or not _REV_RE.fullmatch(ref):
+        raise ValueError(f"invalid revision: {ref!r}")
+    return ref
+
+
+def _validate_rev_range(rev_range: str) -> str:
+    if not rev_range or rev_range.startswith("-") or "\x00" in rev_range or any(ch.isspace() for ch in rev_range) or not _REV_RE.fullmatch(rev_range):
+        raise ValueError(f"invalid revision range: {rev_range!r}")
+    if ".." in rev_range:
+        sep = "..." if "..." in rev_range else ".."
+        base_ref, head_ref = rev_range.split(sep, 1)
+        _validate_rev(base_ref)
+        if head_ref:
+            _validate_rev(head_ref)
+    else:
+        _validate_rev(rev_range)
+    return rev_range
+
+
 def _default_diff_provider(cwd: Path, rev_range: str | None) -> str:
-    if rev_range:
-        return _git_out(cwd, "diff", "-M", rev_range)
+    if rev_range is not None:
+        _validate_rev_range(rev_range)
+        return _git_out(cwd, "diff", "-M", rev_range, "--")
     has_head = subprocess.run(
         ["git", "-C", str(cwd), "rev-parse", "--verify", "HEAD"],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
     ).returncode == 0
-    return _git_out(cwd, "diff", "-M", "HEAD") if has_head else _git_out(cwd, "diff", "-M")
+    return _git_out(cwd, "diff", "-M", "HEAD", "--") if has_head else _git_out(cwd, "diff", "-M", "--")
 
 
 class McpServer:
@@ -140,11 +164,12 @@ class McpServer:
         if raw_cwd is not None and str(raw_cwd).strip():
             cp = Path(str(raw_cwd))
             cwd = cp if cp.is_absolute() else (rt / cp)
-            if (g("project_root") or self._root) and not cwd.resolve().is_relative_to(rt.resolve()):
+            if not cwd.resolve().is_relative_to(rt.resolve()):
                 raise ValueError(f"cwd outside project_root: {raw_cwd}")
         else:
             cwd = rt
-        rev_range = str(g("range")) if g("range") else None
+        raw_range = g("range")
+        rev_range = _validate_rev_range(str(raw_range)) if raw_range is not None else None
         check_tw = bool(g("check_test_writer", False))
         if self._dp is not None:
             provided = self._dp(cwd, rev_range)
@@ -161,8 +186,8 @@ class McpServer:
             sep = "..." if "..." in rev_range else ".."
             base_ref, head_ref = rev_range.split(sep, 1)
             head_ref = head_ref or "HEAD"
-            base_sha = _git_out(cwd, "merge-base", base_ref, head_ref).strip() if sep == "..." else base_ref
-            log = _git_out(cwd, "log", "--reverse", "--format=%H%x1f%P%x1f%B%x1e", f"{base_sha}..{head_ref}")
+            base_sha = _validate_rev(_git_out(cwd, "merge-base", base_ref, head_ref).strip()) if sep == "..." else _validate_rev(base_ref)
+            log = _git_out(cwd, "log", "--reverse", "--format=%H%x1f%P%x1f%B%x1e", f"{base_sha}..{head_ref}", "--")
             commits = [
                 CommitInfo(p[0], p[2].strip(), tuple(p[1].split()))
                 for rec in log.split("\x1e")
@@ -171,8 +196,8 @@ class McpServer:
             t_c = _find_tw(commits)
             tw = _val_tw(
                 commits,
-                _pd(_git_out(cwd, "diff", "-M", f"{base_sha}..{t_c.sha}")) if t_c else (),
-                _pd(_git_out(cwd, "diff", "-M", f"{t_c.sha}..{head_ref}")) if t_c else (),
+                _pd(_git_out(cwd, "diff", "-M", f"{base_sha}..{t_c.sha}", "--")) if t_c else (),
+                _pd(_git_out(cwd, "diff", "-M", f"{t_c.sha}..{head_ref}", "--")) if t_c else (),
                 policy,
             )
         code, status, reason = (
