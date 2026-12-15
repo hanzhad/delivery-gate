@@ -132,16 +132,18 @@ class McpServer:
 
     def _diff_check(self, a: Mapping[str, Any]) -> dict[str, Any]:
         g = a.get
-        rt = (
-            Path(a["project_root"])
-            if g("project_root")
-            else (Path(str(g("cwd"))) if g("cwd") else (self._root or Path.cwd()))
-        )
+        rt = Path(str(g("project_root"))) if g("project_root") else (self._root or Path.cwd())
         has_cfg = (rt / ".delivery-gate" / "config.json").exists()
         _, c, _ = self._ctx({**a, **({"project_root": str(rt)} if not g("project_root") else {})}, rw=not has_cfg)
         policy = c.gates.size if c else SizePolicy()
         raw_cwd = g("cwd")
-        cwd = (rt / str(raw_cwd)) if (raw_cwd and not Path(str(raw_cwd)).is_absolute()) else (Path(str(raw_cwd)) if raw_cwd else rt)
+        if raw_cwd is not None and str(raw_cwd).strip():
+            cp = Path(str(raw_cwd))
+            cwd = cp if cp.is_absolute() else (rt / cp)
+            if (g("project_root") or self._root) and not cwd.resolve().is_relative_to(rt.resolve()):
+                raise ValueError(f"cwd outside project_root: {raw_cwd}")
+        else:
+            cwd = rt
         rev_range = str(g("range")) if g("range") else None
         check_tw = bool(g("check_test_writer", False))
         if self._dp is not None:
@@ -308,7 +310,7 @@ def _rmsg(st: BinaryIO | TextIO) -> tuple[str | None, bool]:
     while raw := st.readline():
         if not (s := dec(raw)):
             continue
-        if s.startswith("{"):
+        if s.startswith("{") or ":" not in s:
             return s, False
         hdr: dict[str, str] = {}
         while s:
@@ -316,7 +318,11 @@ def _rmsg(st: BinaryIO | TextIO) -> tuple[str | None, bool]:
                 k, v = s.split(":", 1)
                 hdr[k.strip().lower()] = v.strip()
             s = dec(raw) if (raw := st.readline()) else ""
-        if (n := int(hdr.get("content-length", "0"))) <= 0:
+        try:
+            n = int(hdr.get("content-length", "0"))
+        except ValueError:
+            n = 0
+        if n <= 0:
             return "", True
         if isinstance(raw, bytes):
             return st.read(n).decode("utf-8", errors="replace"), True  # type: ignore[union-attr]
