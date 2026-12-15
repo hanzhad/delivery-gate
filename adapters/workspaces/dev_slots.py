@@ -10,7 +10,8 @@ _INT_SH,_INT_PW,_INT_PY=frozenset(("sh","bash","dash","zsh")),frozenset(("pwsh",
 _RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
 _GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
 _GREP_VAL=frozenset(("-m","--max-count","-A","-B","-C","--after-context","--before-context","--context","-g","--glob","-t","--type","--include","--exclude","--exclude-dir"))
-_RD_TOK=re.compile(r"^(?:[12]?(?:>>?|>\|)|&>|<)(\S*)$")
+_RD_OPS=(">",">>","&>","&>>",">|","1>","2>","1>>","2>>","1>|","2>|","&>|")
+_RD_TOK=re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\||<)(\S*)$")
 def _exe_base(tok):
  b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
  for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
@@ -55,7 +56,7 @@ def _cmd_paths(args):
  out,non_rd,j,n=[],[],1,len(args);c=_exe_base(args[0])
  while j<n:
   tk=args[j]
-  if tk in (">",">>","&>",">|","1>","2>"):
+  if tk in _RD_OPS:
    if j+1<n:out.append(args[j+1]);j+=2;continue
   elif m:=_RD_TOK.match(tk):
    if m.group(1):out.append(m.group(1));j+=1;continue
