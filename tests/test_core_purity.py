@@ -86,6 +86,7 @@ class CorePurityTests(unittest.TestCase):
             "CheckResult",
             "GateVerdict",
             "GateReceipt",
+            "OwnerOverrideRecord",
             "StagingRecord",
             "CircuitBreakerRecord",
             "WorkspaceLease",

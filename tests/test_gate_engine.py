@@ -999,6 +999,63 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
         self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
 
+    def test_owner_override_record_requires_exact_repo_pr_head_sha_and_session(self) -> None:
+        from core.config import hash_session_id
+        from core.models import OwnerOverrideRecord
+
+        cfg = _make_config(self.root)
+        pr_wf = _make_pr(head_sha=SHA_A, changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
+        fg = FakeForge({42: pr_wf}, protected_path_globs=(".github/workflows/**",))
+        s1_sha, s2_sha = hash_session_id("sess-owner"), hash_session_id("sess-other")
+        self.assertNotEqual(
+            self.state.owner_override_path("acme/example", 42, SHA_A, s1_sha),
+            self.state.owner_override_path("acme/example", 42, SHA_A, s2_sha),
+        )
+        self.state.save_owner_override(
+            OwnerOverrideRecord(1, "ovr-owner-1", "acme/example", 42, SHA_A, s1_sha, "confirm_owner", "2026-12-15T00:00:00Z")
+        )
+        # Normal decide_pr_gate and merge_pr(confirm_owner=False) NEVER consult the one-time override even for the same session.
+        v_plain = ge.decide_pr_gate(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-owner")
+        self.assertEqual((v_plain.exit_code, v_plain.status), (5, "NEEDS_OWNER"))
+        v_merge_plain = ge.merge_pr("acme/example", 42, cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=False)
+        self.assertEqual((v_merge_plain.exit_code, v_merge_plain.status), (5, "NEEDS_OWNER"))
+        self.assertEqual(fg.merge_calls, [])
+
+        # Even with confirm_owner=True, mismatched session/head_sha/PR/repo stay NEEDS_OWNER.
+        self.assertEqual(ge._decide_core(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-other", confirm_owner=True).status, "NEEDS_OWNER")
+        self.assertEqual(ge._decide_core(pr_wf, cfg, forge=fg, state=self.state, session_id=None, confirm_owner=True).status, "NEEDS_OWNER")
+        self.assertEqual(ge._decide_core(replace(pr_wf, head_sha=SHA_B), cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True).status, "NEEDS_OWNER")
+        self.assertEqual(ge._decide_core(replace(pr_wf, number=43), cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True).status, "NEEDS_OWNER")
+        self.assertEqual(ge._decide_core(replace(pr_wf, repo="acme/other"), cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True).status, "NEEDS_OWNER")
+
+        # Exact match with confirm_owner=True clears NEEDS_OWNER and carries override audit metadata.
+        v_ok = ge._decide_core(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True)
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        self.assertEqual(v_ok.details["override_id"], "ovr-owner-1")
+        self.assertEqual(v_ok.details["owner_override_cleared_causes"], ["workflows"])
+        self.state.delete_owner_override("acme/example", 42, SHA_A, s1_sha)
+
+        # Regression: while confirm_owner=True merge holds an override under merge_lock,
+        # concurrent decide_pr_gate and merge_pr(confirm_owner=False) from the same session still return 5|NEEDS_OWNER.
+        fg_plain_during = FakeForge({42: pr_wf}, protected_path_globs=(".github/workflows/**",))
+        observed: list[tuple[bool, tuple[int, str], tuple[int, str]]] = []
+        orig_merge = fg.squash_merge
+
+        def _spy_merge(repo_slug: str, pr_num: int, sha: str) -> MergeOutcome:
+            ovr_now = self.state.read_owner_override(repo_slug, pr_num, sha, s1_sha)
+            v_ro = ge.decide_pr_gate(pr_wf, cfg, forge=fg_plain_during, state=self.state, session_id="sess-owner")
+            v_mp = ge.merge_pr(repo_slug, pr_num, cfg, forge=fg_plain_during, state=self.state, session_id="sess-owner", confirm_owner=False)
+            observed.append((ovr_now is not None, (v_ro.exit_code, v_ro.status), (v_mp.exit_code, v_mp.status)))
+            return orig_merge(repo_slug, pr_num, sha)
+
+        fg.squash_merge = _spy_merge  # type: ignore[method-assign]
+        vm = ge.merge_pr("acme/example", 42, cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True)
+        self.assertEqual((vm.exit_code, vm.status), (0, "MERGED"))
+        self.assertEqual(observed, [(True, (5, "NEEDS_OWNER"), (5, "NEEDS_OWNER"))])
+        self.assertEqual(fg_plain_during.merge_calls, [])
+        self.assertIsNone(self.state.read_owner_override("acme/example", 42, SHA_A, s1_sha))
+        self.assertFalse(self.state.owner_override_path("acme/example", 42, SHA_A, s1_sha).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

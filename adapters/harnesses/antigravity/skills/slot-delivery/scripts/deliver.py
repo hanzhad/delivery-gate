@@ -21,6 +21,7 @@ def _resolve_root() -> Path:
 _ROOT = _resolve_root()
 if str(_ROOT) not in sys.path: sys.path.insert(0, str(_ROOT))
 from adapters.cli_env import build_adapters, resolve_cli_env
+from adapters.local_sync import sync_local_checkout
 from adapters.registry import ExtensionRegistry
 from core import config as cfg_mod; from core.delivery_engine import DeliveryEngine, sanitize_prompt_text
 from core.models import TaskNode; from core.ports import SubagentRunner; from core.state_store import StateStore
@@ -64,20 +65,26 @@ def _default_pr_opener(forge: Any, repo: str, holder: str) -> Callable[[TaskNode
         return int(create_pr(repo, title=sanitize_prompt_text(task.title or head), head=head, base=base, body="\n\n".join(p for p in parts if p)))
     return _open
 
-def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", transcript_path: str | Path | None = None, loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None, pr_opener: Callable[[TaskNode, str, str], int] | None = None) -> dict[str, Any]:
+def run_delivery(raw_args: Mapping[str, Any], *, agent_fn: Callable[..., Any] | None = None, session_id: str = "", transcript_path: str | Path | None = None, loop: asyncio.AbstractEventLoop | None = None, runner_override: SubagentRunner | None = None, pr_opener: Callable[[TaskNode, str, str], int] | None = None, post_merge_sync: Callable[[Path, str], str | None] | None = None) -> dict[str, Any]:
     env = resolve_cli_env(); rt = Path(str(raw_args["project_root"])) if raw_args.get("project_root") else cfg_mod.discover_project_root_by_repo(env.projects_root, str(raw_args["repo"])); ext_reg = ExtensionRegistry.from_env(env, project_root=rt); cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset); reg = build_adapters(cfg, env, registry=ext_reg)
     if not reg.workspace or not reg.forge: raise RuntimeError("workspace and forge adapters required")
     tp = transcript_path
     eff_sid = resolve_session_lineage(tp, session_id, state_dir=env.state_dir)[0] if session_id else ""
     holder = str(raw_args.get("holder") or "delivery-engine")
     opener = pr_opener if pr_opener is not None else _default_pr_opener(reg.forge, cfg.forge.repo, holder)
-    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=holder, session_id=eff_sid or None, pr_opener=opener, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)), action_resolver=reg.action_resolver)  # type: ignore[arg-type]
+    sync_fn = post_merge_sync if post_merge_sync is not None else sync_local_checkout
+    eng = DeliveryEngine(cfg, workspace=reg.workspace, forge=reg.forge, state=StateStore(env.state_dir), runner=runner_override or AntigravitySubagentRunner(agent_fn, loop=loop), trackers=reg.trackers, reviewers=reg.reviewers, holder=holder, session_id=eff_sid or None, pr_opener=opener, max_fix_rounds=int(raw_args.get("max_fix_rounds", 3)), action_resolver=reg.action_resolver, post_merge_sync=sync_fn)  # type: ignore[arg-type]
     base, stg = raw_args.get("base_branch"), bool(raw_args.get("staging_merge", False))
     if isinstance(raw_args.get("tasks"), list):
         rep = eng.deliver_plan([_task(t, str(raw_args.get("test_command") or "")) for t in raw_args["tasks"]], base_branch=base, staging_merge=stg, max_parallel=int(raw_args.get("max_parallel", 1)))
-        return {"ok": rep.ok, "waves": [list(w) for w in rep.waves], "results": [asdict(r) for r in rep.results]}
+        out: dict[str, Any] = {"ok": rep.ok, "waves": [list(w) for w in rep.waves], "results": [asdict(r) for r in rep.results]}
+        warns = [sanitize_prompt_text(str(r.verdict.details["sync_warning"])) for r in rep.results if r.verdict and r.verdict.details.get("sync_warning")]
+        if warns: out["sync_warning"] = "; ".join(warns)
+        return out
     res = eng.deliver_task(_task(raw_args), base_branch=base, staging_merge=stg, workspace_id=raw_args.get("workspace_id") or raw_args.get("slot"), pr_number=raw_args.get("pr_number"))
-    return {"ok": res.released and res.status in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"), "result": asdict(res)}
+    out = {"ok": res.released and res.status in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"), "result": asdict(res)}
+    if res.verdict and (warn := res.verdict.details.get("sync_warning")): out["sync_warning"] = sanitize_prompt_text(str(warn))
+    return out
 
 async def run_delivery_workflow() -> dict[str, Any]:
     return await asyncio.to_thread(run_delivery, globals().get("args") or {}, agent_fn=globals()["agent"], session_id=str(globals().get("CONVERSATION_ID") or ""), transcript_path=globals().get("TRANSCRIPT_PATH") or globals().get("transcript_path"), loop=asyncio.get_running_loop())
