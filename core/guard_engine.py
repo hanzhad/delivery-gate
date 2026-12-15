@@ -22,10 +22,10 @@ _WR_NOARG = _s("nohup setsid . source")
 _SCR_INT = _s("node ruby perl php")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
-_MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
+_MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp del erase ren rename move copy xcopy robocopy"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 _PG, _SS = _s("config diff-check override breaker staging receipt workspace"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
-_OPS, _RK, _CC = {"&&", "||", "|&", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
+_OPS, _RK, _CC = {"&&", "||", "|&", ";", "|", "&", "\n", "(", ")"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
 @_dc
 class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
@@ -44,7 +44,7 @@ _np, _in = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstr
 _ap = lambda w, b=None: os.path.normpath(str(b / p if not (p := Path(w).expanduser()).is_absolute() and b else p)).replace("\\", "/").rstrip("/")
 _rp, _base = lambda w, b=None: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
 _tl = lambda s, rg=None: (p := s.split("/")) and ["/".join(p[i:]) for i in (rg or range(len(p))) if i < len(p)]
-_SH_OPS = ("&&", "||", "|&", "&>>", "&>|", "&>", ">>", ">|", ">&", "<<<", "<<", ";", "&", "|", "\n", ">", "<")
+_SH_OPS = ("&&", "||", "|&", "&>>", "&>|", "&>", ">>", ">|", ">&", "<<<", "<<", ";", "&", "|", "\n", ">", "<", "(", ")")
 def _split_sh(t: str, posix: bool = True) -> list[str]:
  out, buf, i, n, q = [], None, 0, len(t), ""
  while i < n:
