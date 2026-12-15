@@ -1281,6 +1281,30 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertEqual(dec.action, "allow", (cmd, dec))
                 self.assertIsNone(_eval_raw(tokens), tokens)
 
+
+    def test_guard_blocks_var_assign_xargs_and_attached_env_s_bypasses(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+
+        guard_mod = _load_module("ag_guard_bypass_vectors", GUARD_PY)
+        rules = (*guard_mod._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules())
+        ctx = GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=False)
+        ENG, IP = "scripts/" + "engine", "scripts/" + "install.py"
+        cases = (
+            ("FOO=1 rm /home/user/Projects/repo/a.py", "deny"),
+            ("FOO=1 rm .delivery-gate/config.json", "deny"),
+            (f"FOO=1 python3 {IP}", "ask"),
+            (f'bash -c "A=1 {ENG}/x"', "ask"),
+            (f"xargs {ENG} install", "ask"),
+            (f"xargs -n 1 {ENG} install", "ask"),
+            (f"echo install | xargs {ENG}", "ask"),
+            (f'env --split-string="sudo {ENG} install"', "ask"),
+            (f'env -S"sudo {ENG} install"', "ask"),
+        )
+        for cmd, want in cases:
+            with self.subTest(cmd=cmd):
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, want, (cmd, dec))
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
