@@ -851,6 +851,15 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
         ):
             with self.subTest(tokens=tokens):
                 self.assertEqual(evaluate_pre_tool("run_command", tokens, ctx, adapter_rules=rules).action, "deny", tokens)
+        for cmd in (
+            "echo hi >|/home/user/Projects/repo/a.py",
+            "echo hi >| /home/user/Projects/repo/a.py",
+            "echo x>|~/.dev-containers/limits.json",
+            "sh -c 'echo x>|~/.dev-containers/limits.json'",
+            "echo x >|.delivery-gate/config.json",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIn(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, ("ask", "deny"), cmd)
 
 
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
