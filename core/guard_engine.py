@@ -183,9 +183,22 @@ def _cpg(tk, c):
  if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
  if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr
+def _norm_tool(name: str) -> str:
+ s = name.rsplit(":", 1)[-1]
+ if "__" in s: return s.rsplit("__", 1)[-1]
+ if s.startswith("mcp_") and "_" in s[4:]: return s[4:].split("_", 1)[1]
+ return s
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None) -> GuardDecision:
- if tool_name == "call_mcp_tool" and _is(args, Mapping): g = args.get; tool_name, args = str(g("ToolName") or g("tool_name") or g("name") or tool_name), g("Arguments") or g("arguments") or {}
- ts = tool_name.rsplit(":", 1)[-1].rsplit("__", 1)[-1]; dec, rc, rt, ps = (_gd("ask", ts) if ts in ("gate_config_set", "gate_override_set") else _gd("allow", "")), "", [], []
+ if tool_name == "call_mcp_tool" and _is(args, Mapping):
+  g = args.get; tool_name = str(g("ToolName") or g("tool_name") or g("name") or tool_name)
+  ra = g("Arguments") if g("Arguments") is not None else g("arguments")
+  if _is(ra, str):
+   try: pa = json.loads(ra); args = pa if _is(pa, Mapping) else {}
+   except ValueError: args = {}
+  elif _is(ra, Mapping): args = ra
+  else: args = {}
+ ts, mcp_args = _norm_tool(tool_name), (args if _is(args, Mapping) else None)
+ dec, rc, rt, ps = (_gd("ask", ts) if ts in ("gate_config_set", "gate_override_set") else _gd("allow", "")), "", [], []
  if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
  elif _is(args, Mapping):
   g = args.get; fv = lambda ks: [v for k in ks.split() if _is(v := g(k), str) and v.strip()]
@@ -207,6 +220,8 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  for r in adapter_rules:
   tc = _takes_ctx(r.matcher)
   for v in views: dec = _pk(dec, r.matcher(ts, v, ctx) if tc else r.matcher(ts, v))
+  if mcp_args is not None and (mm := getattr(r, "mcp_matcher", None)) is not None:
+   dec = _pk(dec, mm(ts, mcp_args, ctx) if _takes_ctx(mm) else mm(ts, mcp_args))
  if ctx.is_coordinator and ((mw := ts in ("slot_write", "slot_edit") or any(_mut(_uk(w)) for w in wrs)) or ts in _WT):
   g = _lcfg(ctx, config_loader)
   if (mw or _in_rw(ps, ctx, g)) and _cblk(ctx, g): dec = _pk(dec, _gd("deny", "coordinator barrier"))

@@ -15,10 +15,12 @@ from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 _GC, _SS = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)"), re.compile(r"\b(CIRCUIT_BREAKER|PR_TOO_LARGE|SLICE_TOO_LARGE|NEEDS_META|BLOCKED_INFRA|NEEDS_OWNER|READY_NO_MERGE|MERGED)\b")
 _LC, _WF = re.compile(r"\b(?:dev-container|(?:pr-gate|delivery-gate)\s+workspace)\s+(acquire|resume|park|release)\b(.*)"), re.compile(r"(?:--workspace-id|--slot)(?:=|\s+)([A-Za-z0-9._-]+)")
 _WO = re.compile(r'(?:"(?:workspace_id|slot|id)"\s*:\s*"([A-Za-z0-9._-]+)"|slot\s+\'([^\']+)\'\s+leased)')
-_MS, _RO = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get")
+_MS = ("pr_gate_merge", "gate_config_set", "gate_override_set", "slot_acquire", "slot_release", "slot_park", "slot_resume", "slot_evict", "slot_limit_set", "slot_exec", "slot_write", "slot_edit")
+_RO = ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "slot_doctor", "slot_limit_get", "pr_gate_status", "diff_check", "gate_config_get", "gate_app_list")
+_MCP_LEASE = {"slot_acquire": "acquire", "slot_release": "release", "slot_park": "park", "slot_resume": "resume"}
 _PK = ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
 _VF = ("-i", "-l", "-o", "-p", "-L", "-F", "-J", "-B", "-b", "-c", "-D", "-E", "-e", "-I", "-m", "-O", "-Q", "-R", "-S", "-W", "-w")
-_SN = re.compile(r"^(?:[^\n]*<SYSTEM_MESSAGE>\s*)?\[Message\]\s+(?:[a-zA-Z_]+=\S+\s+)*sender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b")
+_SN = re.compile(r"^(?:(?:The following is a <SYSTEM_MESSAGE>[\s\S]{0,400}?\n+)?[^\n]*<SYSTEM_MESSAGE>\s*)?\[Message\]\s+(?:[a-zA-Z_]+=\S+\s+)*sender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b")
 _SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 def _msg_sender(d: dict[str, Any]) -> str:
     if str(d.get("source") or "").upper() != "SYSTEM": return ""
@@ -26,14 +28,21 @@ def _msg_sender(d: dict[str, Any]) -> str:
     m = _SN.match(str(d.get("content") or d.get("text") or ""))
     return m.group(1) if m else ""
 
+def _read_l0(p: Path) -> dict[str, Any] | None:
+    if is_path_link(p): return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f: raw = f.readline().strip()
+        d = json.loads(raw) if raw else None
+        return d if isinstance(d, dict) and d.get("step_index", 0) == 0 else None
+    except (OSError, ValueError): return None
+
 def _line0(tp: Any) -> dict[str, Any] | None:
     if not isinstance(tp, (str, Path)) or not str(tp).strip(): return None
     p = Path(tp)
     if is_path_link(p): return None
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f: d = json.loads(f.readline() or "{}")
-        return d if isinstance(d, dict) and d.get("step_index", 0) == 0 else None
-    except (OSError, ValueError): return None
+    d = _read_l0(p)
+    if d is not None: return d
+    return _read_l0(p.with_name("transcript_full.jsonl")) if p.name == "transcript.jsonl" else None
 
 _is_coord = lambda tp: bool((d := _line0(tp)) and str(d.get("source") or "").upper() == "USER_EXPLICIT")
 
@@ -50,15 +59,21 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
     if not is_ue and d0 and isinstance(transcript_path, (str, Path)):
         tp = Path(transcript_path)
         brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(is_path_link(x) for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
-        seen, cur = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0
+        seen, cur, last_pid = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0, ""
         for _ in range(8):
             if brain is None or not (pid := _msg_sender(cur)): break
-            if pid in seen: break
+            if pid in seen:
+                last_pid = ""
+                break
             seen.add(pid)
             sib = brain / pid / ".system_generated" / "logs" / "transcript.jsonl"
-            if any(is_path_link(x) for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break
+            sib_full = sib.with_name("transcript_full.jsonl")
+            if any(is_path_link(x) for x in (sib, sib_full, sib.parent, sib.parents[1], sib.parents[2])): break
+            if not (nd := _line0(sib)):
+                if last_pid: return last_pid, False
+                break
             if str(nd.get("source") or "").upper() == "USER_EXPLICIT": return pid, False
-            cur = nd
+            last_pid, cur = pid, nd
     if not sid: return "", is_ue
     st = StateStore(Path(state_dir)) if state_dir is not None else None
     if st is not None:
@@ -85,8 +100,18 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
         except Exception: pass
     return sid, is_ue
 
+def _mcp_tool(tn: str, args: dict[str, Any] | None = None) -> str:
+    raw = str((args or {}).get("ToolName") or (args or {}).get("tool_name") or (args or {}).get("name") or "") if tn == "call_mcp_tool" else tn
+    s = raw.strip()
+    if not s: return tn
+    if s.startswith("mcp_"):
+        if hit := next((k for k in (*_MS, *_RO) if s.endswith("_" + k)), ""): return hit
+    return ge._norm_tool(s)
+
 def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
-    cs = [args[k] for k in _PK if args and isinstance(args.get(k), str) and args[k].strip()] + ([cwd] if cwd else [])
+    m = args.get("Arguments") if isinstance(args, dict) and isinstance(args.get("Arguments"), dict) else (args.get("arguments") if isinstance(args, dict) and isinstance(args.get("arguments"), dict) else None)
+    src = [d for d in (m, args) if isinstance(d, dict)]
+    cs = [d[k] for d in src for k in _PK if isinstance(d.get(k), str) and d[k].strip()] + ([cwd] if cwd else [])
     for mk in (".delivery-gate/config.json", ".git"):
         for r in cs:
             p = Path(r).expanduser(); d = Path(cwd) / p if not p.is_absolute() and cwd else p; d = d if d.is_dir() else d.parent
@@ -96,10 +121,34 @@ def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
             else: return d
     return None
 
+def _ag_script(v: Any) -> str:
+    if not v: return ""
+    b = str(v[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for e in (".exe", ".cmd", ".bat"):
+        if b.endswith(e): b = b[:-len(e)]
+    if re.match(r"^python(?:3(?:\.\d+)?)?$", b):
+        i = 1
+        while i < len(v):
+            t = str(v[i])
+            if t == "--": return str(v[i + 1]) if i + 1 < len(v) else ""
+            if t in ("-W", "-X"): i += 2; continue
+            if t in ("-c", "-m"): return ""
+            if t.startswith("-"): i += 1; continue
+            return t
+        return ""
+    return str(v[0])
+
+def _ag_inst(t: str, v: Any) -> GuardDecision | None:
+    if t != "run_command": return None
+    c = _ag_script(v).replace("\\", "/").lower()
+    if c in ("install-antigravity.py", "scripts/install.py") or c.endswith(("/install-antigravity.py", "/scripts/install.py")):
+        return GuardDecision("ask", f"{c.rsplit('/', 1)[-1]} requires confirmation")
+    return None
+
 def _rules() -> tuple[CommandGuardRule, ...]:
     return (
         CommandGuardRule("ag-gemini-cfg", lambda t, v: GuardDecision("deny", "~/.gemini/config/** protected") if (t in ge._MT or ge._mut(list(v))) and any(_GC.search(str(a).replace("\\", "/").lower()) for a in v) else None),
-        CommandGuardRule("ag-installer", lambda t, v: GuardDecision("ask", "install-antigravity.py requires confirmation") if t == "run_command" and any("install-antigravity" in str(a).replace("\\", "/").lower() for a in v) else None),
+        CommandGuardRule("ag-installer", _ag_inst),
     )
 
 _is_ssh_exe = lambda t: t.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe")
@@ -177,15 +226,18 @@ def _win_ssh(cmd: str, host_os: str | None = None) -> bool:
 def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> dict[str, Any]:
     tc = payload.get("toolCall")
     if not isinstance(tc, dict) or not str(tc.get("name") or "").strip() or (tc.get("args") is not None and not isinstance(tc.get("args"), dict)): return {"decision": "deny", "reason": "guard failed closed: invalid toolCall"}
-    tn, args = str(tc["name"]).strip(), dict(tc.get("args") or {})
-    if tn == "swarm": return {"decision": "deny", "reason": "swarm workspace must be 'inherit'"} if str(args.get("action") or args.get("Action") or "").strip().lower() == "add" and str(args.get("workspace") or args.get("Workspace") or "inherit").strip().lower() in ("share", "branch") else {"decision": "allow"}
-    if tn == "call_mcp_tool" and isinstance(args.get("Arguments"), str):
-        try: args["Arguments"] = p if isinstance(p := json.loads(args["Arguments"]), dict) else args["Arguments"]
+    orig_tn, args = str(tc["name"]).strip(), dict(tc.get("args") or {})
+    if orig_tn == "swarm": return {"decision": "deny", "reason": "swarm workspace must be 'inherit'"} if str(args.get("action") or args.get("Action") or "").strip().lower() == "add" and str(args.get("workspace") or args.get("Workspace") or "inherit").strip().lower() in ("share", "branch") else {"decision": "allow"}
+    was_call_mcp = orig_tn == "call_mcp_tool"
+    arg_key = "Arguments" if "Arguments" in args else ("arguments" if "arguments" in args else "Arguments")
+    was_arg_str = was_call_mcp and isinstance(args.get(arg_key), str)
+    if was_arg_str:
+        try: args[arg_key] = p if isinstance(p := json.loads(args[arg_key]), dict) else args[arg_key]
         except ValueError: pass
-    tn = next((s for s in _MS if tn.startswith("mcp_") and tn.endswith("_" + s)), tn)
+    eff_tn = _mcp_tool(orig_tn, args)
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
     rt, env, rls, prot, loaded_cfg = _root(cwd, args), resolve_cli_env(), list(_rules()), (), None
-    ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
+    ro = eff_tn in _RO
     if rt and (is_path_link(rt / ".delivery-gate") or (cp := rt / ".delivery-gate" / "config.json").exists() or is_path_link(cp)):
         try:
             ext_reg = ExtensionRegistry.from_env(env, project_root=rt)
@@ -193,11 +245,32 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
             reg = build_adapters(loaded_cfg, env, registry=ext_reg); raw_gp = loaded_cfg.forge.options.get("guard_protected_paths"); prot = tuple(g for g in raw_gp if isinstance(g, str) and g) if isinstance(raw_gp, (list, tuple)) else (); rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
         except Exception as exc:
             if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
+    def _merge_rule(t: str, margs: dict[str, Any], ctx: ge.GuardContext) -> GuardDecision | None:
+        if t != "pr_gate_merge": return None
+        if loaded_cfg is None: return GuardDecision("ask", "pr_gate_merge: missing config")
+        raw_pr = margs.get("pr")
+        if isinstance(raw_pr, bool) or not (isinstance(raw_pr, int) or (isinstance(raw_pr, str) and raw_pr.strip().isdigit())):
+            return GuardDecision("ask", "pr_gate_merge: invalid pr")
+        pr_num, eff_sid = int(raw_pr), (ctx.root_session_id or ctx.session_id or "").strip() or None
+        try: eff_gates, _ = cfg_mod.resolve_effective_gates(loaded_cfg, pr_number=pr_num, session_id=eff_sid)
+        except Exception: return GuardDecision("ask", "pr_gate_merge: failed to resolve effective gates")
+        if eff_gates.merge_policy != "auto": return GuardDecision("ask", f"pr_gate_merge: merge_policy={eff_gates.merge_policy}")
+        sha = str(margs.get("expected_head_sha") or "").strip()
+        if not sha: return GuardDecision("ask", "pr_gate_merge: missing expected_head_sha")
+        repo = str(margs.get("repo") or "").strip() or loaded_cfg.forge.repo
+        if not repo: return GuardDecision("ask", "pr_gate_merge: missing repo")
+        try: rcpt = StateStore(env.state_dir).read_receipt(repo, sha)
+        except StateStoreError as exc:
+            return GuardDecision("deny", f"pr_gate_merge: {exc}") if "symlink:" in str(exc) else GuardDecision("ask", f"pr_gate_merge: {exc}")
+        if rcpt is None or rcpt.repo != repo or rcpt.pr != pr_num or rcpt.head_sha.lower() != sha.lower() or rcpt.status != "OK":
+            return GuardDecision("ask", f"pr_gate_merge: unverified receipt for {repo}#{pr_num}")
+        return GuardDecision("allow", "pr_gate_merge: verified OK receipt")
+    rls.append(CommandGuardRule("ag-pr-gate-merge", lambda _t, _v: None, mcp_matcher=_merge_rule))
     root_sid, is_coord = resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
     ctx = ge.GuardContext(sid, is_coord, rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot, home_dir=env.home_dir, root_session_id=root_sid)
     cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset))
-    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
-    if tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
+    dec = ge.evaluate_pre_tool(orig_tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
+    if orig_tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
         try: tk = shlex.split(rc, posix=True)
         except ValueError: tk = []
         if not tk and rc.split() and _is_ssh_exe(rc.split()[0]): return {"decision": "deny", "reason": "unrewritable ssh command quoting"}
@@ -208,8 +281,14 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
             if rd.action in ("deny", "ask"): dec = rd
             elif rd.action == "rewrite" and rd.rewritten_command: dec = _fwd_ssh_rewrite(rc, ssh_tk, i, rem, rd, wrapped=(ssh_tk is not tk))
     if dec.action in ("deny", "ask"): return {"decision": "deny" if dec.action == "deny" else "force_ask", "reason": dec.reason}
-    ow: dict[str, Any] = {"CommandLine": dec.rewritten_command} if dec.action == "rewrite" and dec.rewritten_command else {}
-    if tn == "run_command" and _win_ssh(ow.get("CommandLine") or str(args.get("CommandLine") or ""), host_os) and args.get("BypassSandbox") is not True: ow["BypassSandbox"] = True
+    ow: dict[str, Any] = {}
+    if dec.action == "rewrite":
+        if dec.rewritten_args is not None:
+            if was_call_mcp:
+                ow = dict(args); ow[arg_key] = json.dumps(dict(dec.rewritten_args)) if was_arg_str else dict(dec.rewritten_args)
+            else: ow = dict(dec.rewritten_args)
+        elif dec.rewritten_command: ow = {"CommandLine": dec.rewritten_command}
+    if orig_tn == "run_command" and _win_ssh(ow.get("CommandLine") or str(args.get("CommandLine") or ""), host_os) and args.get("BypassSandbox") is not True: ow["BypassSandbox"] = True
     return {"decision": "allow", **({"overwrite": ow} if ow else {})}
 
 def parse_transcript_events(path: Path) -> list[ge.SessionLeaseEvent]:
@@ -221,7 +300,31 @@ def parse_transcript_events(path: Path) -> list[ge.SessionLeaseEvent]:
         if not isinstance(obj, dict): continue
         if ev := (obj if "workspace_id" in obj and "action" in obj else next((obj[k] for k in ("event", "lease_event") if isinstance(obj.get(k), dict) and "workspace_id" in obj[k] and "action" in obj[k]), None)):
             w = str(ev["workspace_id"]).strip(); evs.append(ge.SessionLeaseEvent(w, str(ev["action"]).strip(), str(ev.get("stop_status") or "").strip())); lw, pa = (w or lw), False; continue
-        cmd = str(((obj.get("toolCall") or {}).get("args") or {}).get("CommandLine") or obj.get("commandLine") or obj.get("CommandLine") or obj.get("cmd") or "")
+        tc_obj = obj.get("toolCall") if isinstance(obj.get("toolCall"), dict) else {}
+        tc_name, tc_args = str(tc_obj.get("name") or "").strip(), (tc_obj.get("args") if isinstance(tc_obj.get("args"), dict) else {})
+        if tc_name:
+            mtool = _mcp_tool(tc_name, tc_args) if (tc_name == "call_mcp_tool" or tc_name.startswith("mcp_") or tc_name in _MCP_LEASE) else ""
+            if (mact := _MCP_LEASE.get(mtool)) and obj.get("exitCode") in (None, 0):
+                raw_ma = (tc_args.get("Arguments") if tc_args.get("Arguments") is not None else tc_args.get("arguments")) if tc_name == "call_mcp_tool" else tc_args
+                if isinstance(raw_ma, str):
+                    try: margs = pm if isinstance(pm := json.loads(raw_ma), dict) else {}
+                    except ValueError: margs = {}
+                else: margs = raw_ma if isinstance(raw_ma, dict) else {}
+                raw_out = obj.get("output") or obj.get("stdout") or obj.get("result")
+                out_d: dict[str, Any] = raw_out if isinstance(raw_out, dict) else {}
+                if not out_d and isinstance(raw_out, str) and raw_out.strip().startswith("{"):
+                    try: out_d = po if isinstance(po := json.loads(raw_out), dict) else {}
+                    except ValueError: pass
+                if out_d.get("ok") is not False:
+                    if mact == "acquire":
+                        wid = str(out_d.get("id") or out_d.get("slot") or out_d.get("workspace_id") or "").strip()
+                        if not wid and isinstance(raw_out, str) and (wm := _WO.search(raw_out)): wid = next((g for g in wm.groups() if g), "")
+                    elif mact in ("release", "park"):
+                        wid = str(margs.get("slot") or margs.get("workspace_id") or out_d.get("slot") or out_d.get("id") or out_d.get("workspace_id") or "").strip()
+                    else:
+                        wid = str(margs.get("target") or margs.get("slot") or margs.get("workspace_id") or out_d.get("id") or out_d.get("slot") or out_d.get("workspace_id") or "").strip()
+                    if wid: evs.append(ge.SessionLeaseEvent(wid, mact)); lw, pa = wid, False
+        cmd = str(tc_args.get("CommandLine") or obj.get("commandLine") or obj.get("CommandLine") or obj.get("cmd") or "")
         out = str(obj.get("output") or obj.get("stdout") or obj.get("result") or "")
         if m := _LC.search(cmd):
             act, rst = m.group(1), m.group(2); wm = _WF.search(rst) or (re.search(r"^\s+([A-Za-z0-9][A-Za-z0-9._-]*)", rst) if act != "acquire" else None) or (_WO.search(out) if act == "acquire" and obj.get("exitCode") in (None, 0) else None)

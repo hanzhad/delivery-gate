@@ -326,12 +326,14 @@ class GuardDecision:
     action: GuardAction
     reason: str = ""
     rewritten_command: str | None = None
+    rewritten_args: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class CommandGuardRule:
     name: str
     matcher: Callable[[str, Sequence[str]], GuardDecision | None]
+    mcp_matcher: Callable[..., GuardDecision | None] | None = None
 
 
 @dataclass(frozen=True)

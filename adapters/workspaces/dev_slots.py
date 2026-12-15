@@ -4,7 +4,90 @@ from adapters.workspaces import CGR,ER,GD,WL,_BP,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
-_IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.)")
+_IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.[^/\s]+)$")
+_INT_SH,_INT_PW,_INT_PY=frozenset(("sh","bash","dash","zsh")),frozenset(("pwsh","powershell")),re.compile(r"^python(?:3(?:\.\d+)?)?$")
+_RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
+_GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
+_GREP_VAL=frozenset(("-m","--max-count","-A","-B","-C","--after-context","--before-context","--context","-g","--glob","-t","--type","--include","--exclude","--exclude-dir"))
+_RD_TOK=re.compile(r"^(?:[12]?>>?|&>)(\S*)$")
+def _exe_base(tok):
+ b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
+ for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
+  if b.endswith(e):return b[:-len(e)]
+ return b
+def _script_target(args):
+ if not args:return ""
+ ex=_exe_base(args[0])
+ if ex in _INT_SH:
+  i=1
+  while i<len(args):
+   t=args[i]
+   if t=="--":return args[i+1] if i+1<len(args) else ""
+   if t in ("-o","+o"):i+=2;continue
+   if t.startswith("-") and not t.startswith("--") and "c" in t[1:]:return ""
+   if len(t)>1 and t[0] in "-+":i+=1;continue
+   return t
+  return ""
+ if ex in _INT_PW:
+  i=1
+  while i<len(args):
+   lo=args[i].lower()
+   if lo in ("-file","-f"):return args[i+1] if i+1<len(args) else ""
+   if lo in ("-command","-c"):return ""
+   if lo in ("-executionpolicy","-ep"):i+=2;continue
+   if lo.startswith("-"):i+=1;continue
+   return args[i]
+  return ""
+ if _INT_PY.match(ex):
+  i=1
+  while i<len(args):
+   t=args[i]
+   if t=="--":return args[i+1] if i+1<len(args) else ""
+   if t in ("-W","-X"):i+=2;continue
+   if t in ("-c","-m"):return ""
+   if t.startswith("-"):i+=1;continue
+   return t
+  return ""
+ return args[0]
+def _cmd_paths(args):
+ if not args:return ()
+ out,non_rd,j,n=[],[],1,len(args);c=_exe_base(args[0])
+ while j<n:
+  tk=args[j]
+  if tk in (">",">>","&>",">|","1>","2>"):
+   if j+1<n:out.append(args[j+1]);j+=2;continue
+  elif m:=_RD_TOK.match(tk):
+   if m.group(1):out.append(m.group(1));j+=1;continue
+  non_rd.append(tk);j+=1
+ if c in _RO_NO_PATH:return out
+ if c=="git":
+  k=0
+  while k<len(non_rd):
+   tk=non_rd[k]
+   if tk in ("-m","--message") or (tk.startswith("-") and not tk.startswith("--") and tk.endswith("m")):k+=2;continue
+   if tk.startswith("--message="):k+=1;continue
+   out.append(tk);k+=1
+  return out
+ if c in _GREP_CMD:
+  k,saw_pat=0,False
+  while k<len(non_rd):
+   tk=non_rd[k]
+   if tk=="--":
+    if not saw_pat and k+1<len(non_rd):k+=1
+    out.extend(non_rd[k+1:]);break
+   if tk in ("-e","--regexp"):saw_pat=True;k+=2;continue
+   if tk.startswith(("--regexp=","-e")) and len(tk)>2:saw_pat=True;k+=1;continue
+   if tk in ("-f","--file"):
+    saw_pat=True
+    if k+1<len(non_rd):out.append(non_rd[k+1])
+    k+=2;continue
+   if tk in _GREP_VAL:k+=2;continue
+   if tk.startswith("-"):k+=1;continue
+   if not saw_pat:saw_pat=True
+   else:out.append(tk)
+   k+=1
+  return out
+ out.extend(non_rd);return out
 _AS=re.compile(r"^[^\[\]]*\[([^\[\]\s]+)\]\s*$")
 _MK,_DC=("/ideaprojects/","/projects/"),"dev-container"
 _HLP=(
@@ -148,14 +231,15 @@ class DevSlotsWorkspace:
  def guard_rules(self):
   pr=_nl(self.projects_root)
   def _perim(t,args):
-   mut=_mc(t,args)
-   for raw in args:
+   mut=_mc(t,args);chk=_cmd_paths(args) if t in ("run_command","slot_exec") else args
+   for raw in chk:
     lo=raw.replace("\\","/").lower()
     if "$dev_container_home" in lo or "/.dev-containers/" in lo:return GD("ask","limits.json") if lo.endswith("/limits.json") else GD("deny","$DEV_CONTAINER_HOME")
     if "/run/dev-container" in lo or ".dev-container-adopted" in lo:return GD("deny","protected")
     if mut and (lo.startswith(pr+"/") or any(m in lo for m in _MK)):return GD("deny","read-only")
   def _cmd(_t,args,ctx=None):
-   if any(_IR.search(a.replace("\\","/")) for a in args):return GD("ask","installer")
+   st=_script_target(args).replace("\\","/")
+   if st and _IR.search(st):return GD("ask","installer")
    di=next((i for i,a in enumerate(args) if a.rsplit("/",1)[-1]==_DC),-1)
    if di<0 or di+1>=len(args):return None
    s,r=args[di+1],args[di+2:]
@@ -179,4 +263,25 @@ class DevSlotsWorkspace:
    if (s=="release" and "--discard" in r) or s in ("evict","clean") or (s=="down" and "--force" in r):return GD("ask",s)
    if s=="up" and not ("--toolbox" in r or "--secrets" in r):return GD("ask","bare up")
    if s=="park" and not any(x in r for x in ("--reason","--status","--stop-status")):return GD("ask","park")
-  return (CGR("dev-slots-perimeter",_perim),CGR("dev-slots-commands",_cmd))
+  def _mcp(t,args,ctx=None):
+   if t=="slot_acquire":
+    eff=((ctx.root_session_id or ctx.session_id) if ctx else "").strip()
+    if not eff:return GD("deny","missing root_session_id for slot_acquire")
+    valid,has_ref=(eff,f"local_{eff}"),False
+    if "session" in args and args.get("session") is not None:
+     if str(args.get("session") or "").strip() not in valid:return GD("deny",f"spoofed or invalid session (expected '{eff}')")
+     has_ref=True
+    if "as_owner" in args and args.get("as_owner") is not None:
+     ao=str(args.get("as_owner") or "").strip()
+     if not (m:=_AS.match(ao)) or m.group(1) not in valid:return GD("deny",f"spoofed or missing session ref in as_owner (expected '[{eff}]')")
+     has_ref=True
+    eph=args.get("ephemeral")
+    if eph is True or (isinstance(eph,str) and eph.strip().lower() in ("true","1")):return GD("ask","ephemeral")
+    if not has_ref:na={**args,"session":eff};return GD("rewrite","inject session",json.dumps(na),na)
+    return None
+   if t in ("slot_limit_set","slot_evict"):return GD("ask",t)
+   if t=="slot_release":
+    dsc=args.get("discard")
+    if dsc is True or (isinstance(dsc,str) and dsc.strip().lower() in ("true","1")):return GD("ask","slot_release --discard")
+   return None
+  return (CGR("dev-slots-perimeter",_perim),CGR("dev-slots-commands",_cmd),CGR("dev-slots-mcp",lambda _t,_v:None,mcp_matcher=_mcp))
