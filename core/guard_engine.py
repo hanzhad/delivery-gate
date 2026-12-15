@@ -8,7 +8,7 @@ from core import config as _cg
 from core.diff_policy import match_glob
 from core.models import GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
-_SH, _PW, _PY, _RD = _s("bash sh dash zsh ksh ash fish"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\|)\S")
+_SH, _PW, _PY, _RD = _s("bash sh dash zsh ksh ash fish"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>\||>>|>)(?!&)|&>>?|&>\|)\S")
 _WR_ARGS = {
  "sudo": _s("-u -g -h -p -r -t -U -C -T -D --user --group --host --prompt --role --type --other-user --close-from --command-timeout --chdir"),
  "doas": _s("-u -C"), "pkexec": _s("--user"), "time": _s("-f -o --format --output"),
@@ -203,9 +203,14 @@ def _gsub(tk):
   elif t[:1] == "-": i += 1
   else: return t.lower(), list(tk[i + 1:]), d
  return "", [], d
+_FD_TGT, _GT_AMP = re.compile(r"^(?:\d+|-)$"), re.compile(r"^(?:[12]?>&)(\S*)$")
 def _mut(tk):
  if not tk: return False
- if any(t in "> >> >| &> &>> 1> 2> 1>> 2>> 1>| 2>| &>|".split() or _RD.match(t) for t in tk): return True
+ for i, t in enumerate(tk):
+  if t in "> >> >| &> &>> 1> 2> 1>> 2>> 1>| 2>| &>|".split() or _RD.match(t): return True
+  if m := _GT_AMP.match(t):
+   nxt = m.group(1) or (tk[i + 1] if i + 1 < len(tk) else "")
+   if nxt and not _FD_TGT.match(nxt): return True
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
  if c == "git": return _gsub(tk)[0] in _MG
@@ -239,7 +244,7 @@ def _cperim(ps, m, c):
  b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
  wt, rts = sd and f"{sd}/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
-  raw = re.sub(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\||<)", "", raw)
+  raw = re.sub(r"^(?:[12]?(?:>\||>>|>)(?!&)|[12]?>&|&>>?|&>\||<)", "", raw)
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()

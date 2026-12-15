@@ -10,8 +10,8 @@ _IR_INL=re.compile(r"""(?:^|[\s'"`(/\\])(?:scripts/engine|install-cli\.[^/\s'"`]
 _RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
 _GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
 _GREP_VAL=frozenset(("-m","--max-count","-A","-B","-C","--after-context","--before-context","--context","-g","--glob","-t","--type","--include","--exclude","--exclude-dir"))
-_RD_OPS=(">",">>","&>","&>>",">|","1>","2>","1>>","2>>","1>|","2>|","&>|")
-_RD_TOK=re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\||<)(\S*)$")
+_RD_OPS=(">",">>","&>","&>>",">|","1>","2>","1>>","2>>","1>|","2>|","&>|",">&","1>&","2>&")
+_RD_TOK=re.compile(r"^(?:[12]?(?:>\||>>|>&|>)|&>>?|&>\||<)(\S*)$")
 def _exe_base(tok):
  b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
  for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
