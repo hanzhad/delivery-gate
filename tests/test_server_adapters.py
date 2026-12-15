@@ -498,6 +498,40 @@ class GitHubForgeTests(unittest.TestCase):
         post_calls = [c for c in calls if "issues/42/comments" in c[0][-1] and "-X" in c[0]]
         self.assertEqual(json.loads(post_calls[0][1] or "{}"), {"body": "hello"})
 
+    def test_create_pr_posts_pull_request_and_validates_number(self) -> None:
+        from adapters.forges.github import ForgeError
+
+        seen: list[tuple[list[str], str | None]] = []
+
+        def runner_ok(cmd: list[str], *, input_text: str | None = None) -> M.ExecResult:
+            seen.append((cmd, input_text))
+            return M.ExecResult(0, json.dumps({"number": 123}), "")
+
+        pr_num = GitHubForge(runner=runner_ok).create_pr(
+            "acme/example",
+            title="fix: test",
+            head="fix/branch",
+            base="main",
+            body="Summary",
+        )
+        self.assertEqual(pr_num, 123)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("repos/acme/example/pulls", seen[0][0])
+        self.assertIn("POST", seen[0][0])
+        self.assertEqual(
+            json.loads(seen[0][1] or "{}"),
+            {"title": "fix: test", "head": "fix/branch", "base": "main", "body": "Summary"},
+        )
+
+        with self.assertRaises(ForgeError):
+            GitHubForge(runner=lambda _c, **_k: M.ExecResult(0, "{}", "")).create_pr(
+                "acme/example", title="t", head="h", base="main"
+            )
+        with self.assertRaises(ForgeError):
+            GitHubForge(runner=lambda _c, **_k: M.ExecResult(1, "", "HTTP 422")).create_pr(
+                "acme/example", title="t", head="h", base="main"
+            )
+
     def test_run_cmd_forwards_input_and_inv_propagates_inner_type_error(self) -> None:
         seen: list[tuple[list[str], object]] = []
 

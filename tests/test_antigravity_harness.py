@@ -1126,5 +1126,147 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 self.assertNotIn('no preset_loader', str(ctx.exception))
                 self.assertNotIn('CONFIG_ERROR', str(ctx.exception))
 
+    def test_user_explicit_child_lineage_checks_cache_and_ls(self) -> None:
+        """USER_EXPLICIT sessions check cache and LS GetConversation before concluding coordinator."""
+        import io
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            guard_mod = _load_module("ag_guard_ue_child", GUARD_PY)
+
+            def _write_ue(uid: str) -> Path:
+                lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "content": "run"}) + "\n", encoding="utf-8")
+                return lp
+
+            # 1. Child session with USER_EXPLICIT + LS rootConversationId != sid -> (root_id, False) + 0600 cache hit.
+            tp_child = _write_ue("wf-child-1")
+            seen: list[str] = []
+
+            def _child_opener(req: Any, timeout: float = 0.0):
+                seen.append(req.full_url)
+                return io.BytesIO(json.dumps({"metadata": {"rootConversationId": "wf-root-1"}}).encode("utf-8"))
+
+            r1 = guard_mod.resolve_session_lineage(tp_child, "wf-child-1", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=_child_opener)
+            self.assertEqual(r1, ("wf-root-1", False))
+            self.assertEqual(len(seen), 1)
+            cache_file = state_dir / "session-roots" / f"{hashlib.sha256(b'wf-child-1').hexdigest()}.json"
+            self.assertTrue(cache_file.is_file())
+            self.assertEqual(stat.S_IMODE(cache_file.stat().st_mode), 0o600)
+            r1_cached = guard_mod.resolve_session_lineage(tp_child, "wf-child-1", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=lambda *_a, **_kw: self.fail("must hit cache"))
+            self.assertEqual(r1_cached, ("wf-root-1", False))
+
+            # 2. Root session with USER_EXPLICIT + LS rootConversationId == sid -> (sid, True) + cache hit.
+            tp_root = _write_ue("wf-root-2")
+
+            def _root_opener(req: Any, timeout: float = 0.0):
+                return io.BytesIO(json.dumps({"metadata": {"rootConversationId": "wf-root-2"}}).encode("utf-8"))
+
+            r2 = guard_mod.resolve_session_lineage(tp_root, "wf-root-2", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=_root_opener)
+            self.assertEqual(r2, ("wf-root-2", True))
+            r2_cached = guard_mod.resolve_session_lineage(tp_root, "wf-root-2", state_dir=state_dir, ls_address="127.0.0.1:41234", opener=lambda *_a, **_kw: self.fail("must hit cache"))
+            self.assertEqual(r2_cached, ("wf-root-2", True))
+
+            # 3. USER_EXPLICIT with unreachable LS fails closed -> (sid, True).
+            tp_fail = _write_ue("wf-unreach-1")
+            r3 = guard_mod.resolve_session_lineage(tp_fail, "wf-unreach-1", state_dir=state_dir, ls_address="127.0.0.1:1", opener=lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("down")))
+            self.assertEqual(r3, ("wf-unreach-1", True))
+
+    def test_deliver_py_exec_without_dunder_file(self) -> None:
+        """deliver.py loads resolve_session_lineage and run_delivery when executed without __file__."""
+        src = DELIVER_PY.read_text(encoding="utf-8")
+        ns: dict[str, Any] = {}
+        with mock.patch.dict(os.environ, {"DELIVERY_GATE_HOME": str(REPO_ROOT)}, clear=False):
+            exec(compile(src, "<deliver>", "exec"), ns)
+        self.assertTrue(callable(ns.get("resolve_session_lineage")))
+        self.assertTrue(callable(ns.get("run_delivery")))
+
+    def test_deliver_py_wires_default_pr_opener(self) -> None:
+        """deliver.py wires default pr_opener to DeliveryEngine when forge provides create_pr."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp)
+            state_dir = tmp / "state"
+            deliver_mod = _load_module("ag_deliver_pr_opener", DELIVER_PY)
+            created: list[dict[str, Any]] = []
+            seen_prompts: list[str] = []
+
+            class _Ws:
+                def resolve_project_root(self, raw_path: str) -> Path: return Path(raw_path)
+                def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WorkspaceLease: return WorkspaceLease("slot-1", project_root, holder, state="active")
+                def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WorkspaceLease: return WorkspaceLease(workspace_id, project_root, holder, state="active")
+                def status(self, project_root: Path, workspace_id: str | None = None) -> Sequence[WorkspaceLease]: return ()
+                def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool: return True
+                def exec(self, project_root: Path, workspace_id: str, command: Sequence[str], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult:
+                    if list(command[:3]) == ["git", "rev-parse", "HEAD"]: return ExecResult(0, SHA_HEAD + "\n", "")
+                    return ExecResult(0, "", "")
+                def fs_read(self, project_root: Path, workspace_id: str, path: str, *, offset_line: int = 1, limit_lines: int = 400) -> dict[str, Any]: return {"ok": True, "path": path, "content": "", "sha256": "0" * 64, "total_lines": 0}
+                def fs_grep(self, project_root: Path, workspace_id: str, pattern: str, *, path: str | None = None) -> dict[str, Any]: return {"ok": True, "matches": [], "truncated": False}
+                def fs_glob(self, project_root: Path, workspace_id: str, pattern: str) -> dict[str, Any]: return {"ok": True, "paths": [], "truncated": False}
+                def fs_diff(self, project_root: Path, workspace_id: str, *, base_ref: str | None = None) -> dict[str, Any]: return {"ok": True, "diff": "", "truncated": False}
+                def fs_write(self, project_root: Path, workspace_id: str, path: str, content: str, *, expected_sha256: str | None = None) -> dict[str, Any]: return {"ok": True, "path": path, "sha256": "0" * 64, "bytes": len(content)}
+                def fs_edit(self, project_root: Path, workspace_id: str, path: str, edits: Sequence[Mapping[str, str]], *, expected_sha256: str | None = None) -> dict[str, Any]: return {"ok": True, "path": path, "sha256": "0" * 64, "replacements": 1}
+                def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return WorkspaceLease(workspace_id, project_root, holder, state="parked")
+                def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None: return None
+                def guard_rules(self) -> Sequence[Any]: return ()
+
+            class _ForgeWithCreate:
+                def __init__(self) -> None:
+                    self._opened: int | None = None
+                def create_pr(self, repo_slug: str, *, title: str, head: str, base: str, body: str = "") -> int:
+                    created.append({"repo": repo_slug, "title": title, "head": head, "base": base, "body": body})
+                    self._opened = 77
+                    return 77
+                def fetch_pr_snapshot(self, repo_slug: str, pr_number: int) -> PRSnapshot:
+                    return PRSnapshot(
+                        repo=repo_slug, number=pr_number, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                        head_ref="feat/auto-open", head_sha=SHA_HEAD, base_ref="main", base_sha=SHA_BASE,
+                        title="Auto PR", body=created[-1]["body"] if created else EXEC_BODY, author="dev-author",
+                        files_status="ok", changed_files=(ChangedFile("core/a.py", 3, 0, 30, "added"),),
+                        commits=(CommitInfo(SHA_HEAD, "feat: auto", (SHA_BASE,)),),
+                        checks=(CheckResult("Unit Tests", "completed", "success"), CheckResult("Lint", "completed", "success")),
+                    )
+                def find_open_prs_by_head(self, repo_slug: str, head_ref: str) -> Sequence[PRSnapshot]:
+                    return (self.fetch_pr_snapshot(repo_slug, self._opened),) if self._opened else ()
+                def compare_commits(self, repo_slug: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]: return ()
+                def fetch_codeowners(self, repo_slug: str, default_branch: str) -> CodeownersSnapshot: return CodeownersSnapshot("ok", ())
+                def ensure_remote_branch(self, repo_slug: str, branch: str, from_ref: str) -> str: return SHA_BASE
+                def post_comment(self, repo_slug: str, pr_number: int, body: str) -> None: return None
+                def squash_merge(self, repo_slug: str, pr_number: int, expected_head_sha: str) -> MergeOutcome: return MergeOutcome(True, SHA_MERGE)
+                def guard_rules(self) -> Sequence[Any]: return ()
+
+            def _agent(*, prompt: str, role: str, type_name: str, model: str, schema: dict[str, Any]) -> str:
+                seen_prompts.append(prompt)
+                return f"{role}: done"
+
+            fake_reg = cli_env.AdapterRegistry(workspace=_Ws(), forge=_ForgeWithCreate())
+            with mock.patch.dict(os.environ, _clean_env(state_dir, tmp), clear=True), mock.patch.object(deliver_mod, "build_adapters", return_value=fake_reg):
+                res = deliver_mod.run_delivery(
+                    {
+                        "project_root": str(repo),
+                        "task_id": "PR-OPEN-1",
+                        "title": "Auto open PR",
+                        "branch": "feat/auto-open",
+                        "problem": "Open PR automatically",
+                        "acceptance_criteria": ["PR opens cleanly"],
+                        "skip_test_writer": True,
+                    },
+                    agent_fn=_agent,
+                    session_id="coord-open-1",
+                )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["result"]["status"], "MERGED")
+            self.assertEqual(res["result"]["pr_number"], 77)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0]["head"], "feat/auto-open")
+            self.assertEqual(created[0]["base"], "main")
+            self.assertIn("<!-- EXECUTORS:START -->", created[0]["body"])
+            self.assertIn("<!-- EXECUTORS:END -->", created[0]["body"])
+            self.assertTrue(any("commit and push the branch" in p for p in seen_prompts))
+
 if __name__ == "__main__":
     unittest.main()
