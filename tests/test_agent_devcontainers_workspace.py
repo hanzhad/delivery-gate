@@ -572,7 +572,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
                 with (
                     mock.patch("adapters.workspaces.agent_devcontainers._rp", side_effect=fake_rp),
                     mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
-                    mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+                    mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value=r"C:\Windows\System32\wsl.exe"),
                 ):
                     self.assertEqual(ws_fb.status("acme/example"), ())
                 self.assertEqual(len(rp_calls), 2)
@@ -590,7 +590,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         with (
             mock.patch("adapters.workspaces.agent_devcontainers._rp", side_effect=fake_rp_unrelated),
             mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
-            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value=r"C:\Windows\System32\wsl.exe"),
         ):
             with self.assertRaises(RuntimeError):
                 ws_no_fb.status("acme/example")
@@ -604,7 +604,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         )
         with (
             mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
-            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value=r"C:\Windows\System32\wsl.exe"),
         ):
             with self.assertRaises(RuntimeError):
                 ws_custom.status("acme/example")
