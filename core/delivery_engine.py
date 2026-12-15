@@ -181,11 +181,13 @@ class DeliveryEngine:
     watch_poll_interval: float = 15.0, watch_max_polls: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep, max_fix_rounds: int = 3,
     action_resolver: Callable[[str, str], Any] | None = None,
+    post_merge_sync: Callable[[Path, str], str | None] | None = None,
   ) -> None:
     self.config, self.workspace, self.forge, self.state, self.runner = config, workspace, forge, state, runner
     self.trackers, self.reviewers, self.holder, self.session_id = tuple(trackers), tuple(reviewers), holder, session_id
     self.pr_opener, self.watch_poll_interval, self.watch_max_polls = pr_opener, watch_poll_interval, watch_max_polls
     self.sleep_fn, self.max_fix_rounds, self.action_resolver = sleep_fn, max_fix_rounds, action_resolver
+    self.post_merge_sync = post_merge_sync
 
   def _resolve_actions(self) -> Callable[[str, str], Any] | None:
     if self.action_resolver is not None: return self.action_resolver
@@ -344,7 +346,7 @@ class DeliveryEngine:
               recheck = True
             else:
               sn = self.forge.fetch_pr_snapshot(repo, pr_number)
-              mv = _ge.merge_pr(repo, pr_number, self.config, _run_eval_hooks=False, **gkw)
+              mv = _ge.merge_pr(repo, pr_number, self.config, _run_eval_hooks=False, post_merge_sync=self.post_merge_sync, **gkw)
         except DeliveryError as err: return self._park(task, br, wid, pr_number, "", "BLOCKED_INFRA", str(err))
         if recheck: continue
         if mv.exit_code == 0 and mv.status == "MERGED": return self._rel(task, br, wid, pr_number, sn.head_sha, mv)

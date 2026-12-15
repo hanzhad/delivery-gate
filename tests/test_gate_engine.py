@@ -999,6 +999,29 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
         self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
 
+    def test_owner_override_record_requires_exact_repo_pr_head_sha_and_session(self) -> None:
+        from core.config import hash_session_id
+        from core.models import OwnerOverrideRecord
+
+        cfg = _make_config(self.root)
+        pr_wf = _make_pr(head_sha=SHA_A, changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
+        fg = FakeForge({42: pr_wf}, protected_path_globs=(".github/workflows/**",))
+        self.state.save_owner_override(
+            OwnerOverrideRecord(1, "ovr-owner-1", "acme/example", 42, SHA_A, hash_session_id("sess-owner"), "confirm_owner", "2026-12-15T00:00:00Z")
+        )
+        # Mismatched session, missing session, drifted head_sha, different PR, or different repo stay NEEDS_OWNER.
+        self.assertEqual(ge.decide_pr_gate(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-other").status, "NEEDS_OWNER")
+        self.assertEqual(ge.decide_pr_gate(pr_wf, cfg, forge=fg, state=self.state, session_id=None).status, "NEEDS_OWNER")
+        self.assertEqual(ge.decide_pr_gate(replace(pr_wf, head_sha=SHA_B), cfg, forge=fg, state=self.state, session_id="sess-owner").status, "NEEDS_OWNER")
+        self.assertEqual(ge.decide_pr_gate(replace(pr_wf, number=43), cfg, forge=fg, state=self.state, session_id="sess-owner").status, "NEEDS_OWNER")
+        self.assertEqual(ge.decide_pr_gate(replace(pr_wf, repo="acme/other"), cfg, forge=fg, state=self.state, session_id="sess-owner").status, "NEEDS_OWNER")
+
+        # Exact match clears NEEDS_OWNER and carries override audit metadata.
+        v_ok = ge.decide_pr_gate(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-owner")
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        self.assertEqual(v_ok.details["override_id"], "ovr-owner-1")
+        self.assertEqual(v_ok.details["owner_override_cleared_causes"], ["workflows"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,7 +31,7 @@ class StateStore:
   def __init__(s, state_dir: Path) -> None:
     s.state_dir, s.receipts_dir, s.breakers_dir = state_dir, state_dir / "gate-receipts", state_dir / "circuit-breakers"
     s.locks_dir, s.local_leases_dir, s.worktrees_dir = state_dir / "merge-locks", state_dir / "local-leases", state_dir / "worktrees"
-    s.session_roots_dir = state_dir / "session-roots"
+    s.session_roots_dir, s.owner_overrides_dir = state_dir / "session-roots", state_dir / "owner-overrides"
   def _prep(s, p): d = p.parent; _ns(s.state_dir, d, p); d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); _ns(d, p); return d
   def _w(s, p, data):
     d = s._prep(p); t = d / f".t-{os.getpid()}-{secrets.token_hex(6)}"; fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -56,6 +56,16 @@ class StateStore:
   def worktree_path(s, r, w): return s.worktrees_dir / _slug(r) / _slug(w)
   def save_receipt(s, r): return s._w(s.receipt_path(r.repo, r.head_sha), asdict(r))
   def read_receipt(s, r, h): return _load(M.GateReceipt, s._r(s.receipt_path(r, h)))
+  def owner_override_path(s, r, n, h): return s.owner_overrides_dir / f"{_sha(f'{r}#{n}', h.lower())}.json"
+  def save_owner_override(s, r): return s._w(s.owner_override_path(r.repo, r.pr, r.head_sha), asdict(r))
+  def read_owner_override(s, r, n, h): return _load(M.OwnerOverrideRecord, s._r(s.owner_override_path(r, n, h)))
+  def delete_owner_override(s, r, n, h):
+    p = s.owner_override_path(r, n, h); _ns(s.state_dir, p.parent, p)
+    try: p.unlink(); return True
+    except FileNotFoundError: return False
+  def list_owner_overrides(s):
+    d = s.owner_overrides_dir; _ns(s.state_dir, d)
+    return [r for p in sorted(d.glob("*.json")) if (r := _load(M.OwnerOverrideRecord, s._r(p)))] if d.is_dir() else []
   def save_staging(s, r): return s._w(s.staging_path(r.repo, r.staging_branch), {**asdict(r), "verified_commits": list(r.verified_commits)})
   def read_staging(s, r, b): return _load(M.StagingRecord, s._r(s.staging_path(r, b)), ("verified_commits",))
   def save_circuit_breaker(s, r): return s._w(s.breaker_path(r.repo, r.pr), asdict(r))

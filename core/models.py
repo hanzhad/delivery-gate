@@ -271,6 +271,18 @@ class GateReceipt:
 
 
 @dataclass(frozen=True)
+class OwnerOverrideRecord:
+    schema: int
+    id: str
+    repo: str
+    pr: int
+    head_sha: str
+    session_sha256: str
+    reason: str = "confirm_owner"
+    recorded_at: str = ""
+
+
+@dataclass(frozen=True)
 class StagingRecord:
     schema: int
     repo: str

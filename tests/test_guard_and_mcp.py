@@ -720,11 +720,13 @@ class McpEngineTests(unittest.TestCase):
     def test_zero_lease_token_exposure_and_redaction(self) -> None:
         ro_names = [t["name"] for t in mcp.RO_TOOLS]
         rw_names = [t["name"] for t in mcp.RW_TOOLS]
-        self.assertEqual(set(ro_names), {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
-        self.assertEqual(len(ro_names), 4)
-        self.assertEqual(set(rw_names), {"pr_gate_merge", "gate_config_set", "gate_override_set"})
+        self.assertEqual(set(ro_names), {"pr_gate_status", "gate_config_get"})
+        self.assertEqual(len(ro_names), 2)
+        self.assertEqual(set(rw_names), {"gate_merge", "gate_config_set", "gate_override_set"})
         self.assertEqual(len(rw_names), 3)
         self.assertFalse(any(n.startswith("slot_") for n in ro_names + rw_names))
+        gm_props = next(t for t in mcp.RW_TOOLS if t["name"] == "gate_merge")["inputSchema"]["properties"]
+        self.assertEqual(gm_props["confirm_owner"], {"type": "boolean", "default": False})
 
         for mode in ("ro", "rw"):
             srv = mcp.McpServer(mode=mode)
@@ -760,9 +762,12 @@ class McpEngineTests(unittest.TestCase):
                 self.assertEqual(res_ro["code"], "FORBIDDEN_ARG")
             self.assertEqual(boom_forge.calls, [])
 
-            # Removed slot_* tools are unknown in pure gate MCP servers.
+            # Removed slot_*, diff_check, gate_app_list, and pr_gate_merge tools are unknown in pure gate MCP servers.
             self.assertEqual(ro_boom.call_tool("slot_read", {"path": "README.md"})["code"], "UNKNOWN_TOOL")
+            self.assertEqual(ro_boom.call_tool("diff_check", {"project_root": str(root)})["code"], "UNKNOWN_TOOL")
+            self.assertEqual(ro_boom.call_tool("gate_app_list", {"project_root": str(root)})["code"], "UNKNOWN_TOOL")
             self.assertEqual(rw_srv.call_tool("slot_write", {"slot": "s1", "path": "a.py", "content": "x"})["code"], "UNKNOWN_TOOL")
+            self.assertEqual(rw_srv.call_tool("pr_gate_merge", {"pr": 7})["code"], "UNKNOWN_TOOL")
 
             err_res = ro_boom.call_tool("pr_gate_status", {"pr": 7})
             self.assertFalse(err_res["ok"])
@@ -777,54 +782,29 @@ class McpEngineTests(unittest.TestCase):
             self.assertTrue(o_res["ok"])
             self.assertRegex(o_res["override"]["session_sha256"], r"^[0-9a-f]{64}$")
 
-    def test_pure_gate_tools_diff_check_app_list_and_pr_gate_merge(self) -> None:
+    def test_pure_gate_tools_confirm_owner_and_post_merge_sync(self) -> None:
+        from adapters.local_sync import sync_local_checkout
+
         with tempfile.TemporaryDirectory() as tmp:
-            root = self._init_git_repo(Path(tmp) / "repo", max_prod_lines=5)
-            state_dir = Path(tmp) / "state"
-            dg_home = Path(tmp) / "dg_home"
-            dg_home.mkdir()
+            tmp_path = Path(tmp)
+            bare = tmp_path / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            root = self._init_git_repo(tmp_path / "repo", max_prod_lines=5)
+            self._git(root, "remote", "add", "origin", str(bare))
+            self._git(root, "push", "-u", "origin", "main")
+            state_dir = tmp_path / "state"
             cfg = cfg_mod.load_config(root)
 
-            # Build small branch commit (3 lines <= 5) without [test-writer], then oversize commit (+4 = 7 > 5).
-            self._git(root, "checkout", "-b", "feat/d1")
-            (root / "src").mkdir()
-            (root / "src" / "app.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
-            self._git(root, "add", "src/app.py")
-            self._git(root, "commit", "-m", "feat: small change")
-            small_sha = self._git(root, "rev-parse", "HEAD")
-
-            (root / "src" / "app.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n", encoding="utf-8")
-            self._git(root, "add", "src/app.py")
-            self._git(root, "commit", "-m", "feat: exceed limit")
-
-            ro = mcp.McpServer(mode="ro", project_root=root, config=cfg, state=StateStore(state_dir), session_id="s1")
-
-            dc_ok = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": f"main..{small_sha}"})
-            self.assertTrue(dc_ok["ok"], dc_ok)
-            self.assertEqual(dc_ok["status"], "OK")
-            self.assertIsNone(dc_ok["exceeded_bucket"])
-            self.assertEqual(dc_ok["buckets"]["prod"]["lines"], 3)
-
-            dc_tw = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": f"main..{small_sha}", "check_test_writer": True})
-            self.assertFalse(dc_tw["ok"])
-            self.assertEqual(dc_tw["status"], "FIX_CONTRACT")
-
-            dc_big = ro.call_tool("diff_check", {"project_root": str(root), "cwd": str(root), "range": "main..HEAD"})
-            self.assertFalse(dc_big["ok"])
-            self.assertEqual(dc_big["status"], "PR_TOO_LARGE")
-            self.assertEqual(dc_big["exceeded_bucket"], "prod")
-            self.assertTrue(any(f["path"] == "src/app.py" for f in dc_big["top_files"]))
-
-            # gate_app_list via serve_stdio wires ExtensionRegistry apps/preset_providers/harnesses.
-            list_req = self._frame([{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(root)}}}])
-            list_out = io.BytesIO()
-            with mock.patch.dict(os.environ, {"DELIVERY_GATE_HOME": str(dg_home), "PR_GATE_STATE_DIR": str(state_dir)}, clear=False):
-                self.assertEqual(mcp.serve_stdio("ro", stdin=io.BytesIO(list_req), stdout=list_out), 0)
-            app_res = self._unframe(list_out.getvalue())[0]["result"]["structuredContent"]
-            self.assertTrue(app_res["ok"], app_res)
-            self.assertIsInstance(app_res["apps"], list)
-            self.assertIsInstance(app_res["preset_providers"], list)
-            self.assertIsInstance(app_res["harnesses"], list)
+            # Create a second clone to push an upstream commit onto origin/main (simulating GitHub squash-merge).
+            peer = tmp_path / "peer"
+            subprocess.run(["git", "clone", "-b", "main", str(bare), str(peer)], check=True, capture_output=True)
+            self._git(peer, "config", "user.name", "Test")
+            self._git(peer, "config", "user.email", "test@example.com")
+            (peer / "merged.txt").write_text("merged on remote\n", encoding="utf-8")
+            self._git(peer, "add", "merged.txt")
+            self._git(peer, "commit", "-m", "feat: merged commit")
+            self._git(peer, "push", "origin", "main")
+            remote_head = self._git(peer, "rev-parse", "HEAD")
 
             snap = PRSnapshot(
                 repo="acme/example",
@@ -847,34 +827,160 @@ class McpEngineTests(unittest.TestCase):
             self.assertTrue(ro_fg.call_tool("gate_config_get", {})["ok"])
             self.assertEqual(ro_fg.call_tool("pr_gate_status", {"pr": 7})["status"], "OK")
 
-            # pr_gate_merge: head drift -> exit_code 6, HEAD_DRIFTED without merging.
+            # gate_merge: head drift -> exit_code 6, HEAD_DRIFTED without merging or leaving override.
+            st = StateStore(state_dir)
             fg_drift = _FakeForge(snap)
-            rw_drift = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_drift, state=StateStore(state_dir), session_id="s1")
-            m_drift = rw_drift.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": "b" * 40})
+            rw_drift = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_drift, state=st, session_id="s1")
+            m_drift = rw_drift.call_tool("gate_merge", {"pr": 7, "expected_head_sha": "b" * 40, "confirm_owner": True})
             self.assertFalse(m_drift["ok"])
             self.assertEqual(m_drift["exit_code"], 6)
             self.assertEqual(m_drift["status"], "HEAD_DRIFTED")
             self.assertEqual(fg_drift.merge_calls, [])
+            self.assertEqual(st.list_owner_overrides(), [])
 
-            # pr_gate_merge: blocked verdict returns ok=False + exit_code without merging.
+            # gate_merge(confirm_owner=True) without session -> fails safely without override or merge.
+            fg_nosess = _FakeForge(snap, protected_path_globs=("src/**",))
+            rw_nosess = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_nosess, state=st)
+            m_nosess = rw_nosess.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertFalse(m_nosess["ok"])
+            self.assertEqual(m_nosess["code"], "MISSING_SESSION")
+            self.assertEqual(fg_nosess.merge_calls, [])
+            self.assertEqual(st.list_owner_overrides(), [])
+
+            # gate_merge(confirm_owner=False): blocked NEEDS_OWNER without merging.
             fg_blk = _FakeForge(snap, protected_path_globs=("src/**",))
-            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=StateStore(state_dir), session_id="s1")
-            m_blk = rw_blk.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
+            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=st, session_id="s1")
+            m_blk = rw_blk.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertFalse(m_blk["ok"])
             self.assertEqual(m_blk["exit_code"], 5)
             self.assertEqual(m_blk["status"], "NEEDS_OWNER")
             self.assertEqual(m_blk["merge_policy"], "auto")
             self.assertEqual(fg_blk.merge_calls, [])
 
-            # pr_gate_merge: OK -> MERGED with merge_policy.
+            # gate_merge(confirm_owner=True): records scoped (repo, pr, head_sha, session) override, clears NEEDS_OWNER, merges, consumes override, and fast-forwards clean main.
+            observed_overrides: list[list[str]] = []
+            orig_merge = fg_blk.squash_merge
+
+            def _spy_merge(repo_slug: str, pr_num: int, sha: str) -> MergeOutcome:
+                observed_overrides.append([o.id for o in st.list_owner_overrides()])
+                return orig_merge(repo_slug, pr_num, sha)
+
+            fg_blk.squash_merge = _spy_merge  # type: ignore[method-assign]
+            m_conf = rw_blk.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertTrue(m_conf["ok"], m_conf)
+            self.assertEqual(m_conf["exit_code"], 0)
+            self.assertEqual(m_conf["status"], "MERGED")
+            self.assertNotIn("sync_warning", m_conf)
+            self.assertEqual(len(observed_overrides), 1)
+            self.assertEqual(len(observed_overrides[0]), 1)
+            self.assertEqual(st.list_owner_overrides(), [])  # one-time override consumed
+            rcpt = st.read_receipt("acme/example", SHA_40)
+            self.assertIsNotNone(rcpt)
+            assert rcpt is not None
+            self.assertEqual(rcpt.override_session_sha256, _sha256("s1"))
+            self.assertEqual(self._git(root, "rev-parse", "HEAD"), remote_head)
+
+            # gate_merge(confirm_owner=True) when branch protection still rejects merge -> exact forge error, no stale override.
+            bp_err = "GraphQL: At least 1 approving review is required by reviewers with write access."
+            fg_bp = _FakeForge(snap, protected_path_globs=("src/**",), merge_outcome=MergeOutcome(False, "", error=bp_err))
+            rw_bp = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_bp, state=st, session_id="s1")
+            m_bp = rw_bp.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertFalse(m_bp["ok"])
+            self.assertEqual(m_bp["exit_code"], 1)
+            self.assertEqual(m_bp["status"], "ERROR")
+            self.assertEqual(m_bp["reason"], bp_err)
+            self.assertEqual(st.list_owner_overrides(), [])
+
+            # gate_merge(confirm_owner=True) with mid-merge drift -> HEAD_DRIFTED and zero stale overrides.
+            class _DriftingForge(_FakeForge):
+                def __init__(self, first: PRSnapshot, second: PRSnapshot) -> None:
+                    super().__init__(first, protected_path_globs=("src/**",))
+                    self._seq = [first, first, second]
+                    self._idx = 0
+
+                def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot:
+                    s = self._seq[min(self._idx, len(self._seq) - 1)]
+                    self._idx += 1
+                    return s
+
+            snap_drifted = PRSnapshot(
+                repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                head_ref="feat/d1", head_sha="c" * 40, base_ref="main", base_sha="0" * 40,
+                title="d1", body=snap.body, author="alice", changed_files=snap.changed_files, checks=snap.checks,
+            )
+            rw_mid = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=_DriftingForge(snap, snap_drifted), state=st, session_id="s1")
+            m_mid = rw_mid.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertFalse(m_mid["ok"])
+            self.assertEqual(m_mid["status"], "HEAD_DRIFTED")
+            self.assertEqual(st.list_owner_overrides(), [])
+
+            # Post-merge sync on dirty tree or non-default branch skips with sync_warning without failing merge.
+            (root / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
             fg_ok = _FakeForge(snap, merge_outcome=MergeOutcome(True, "f" * 40))
-            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=StateStore(state_dir), session_id="s1")
-            m_ok = rw_ok.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
-            self.assertTrue(m_ok["ok"], m_ok)
-            self.assertEqual(m_ok["exit_code"], 0)
-            self.assertEqual(m_ok["status"], "MERGED")
-            self.assertEqual(m_ok["merge_policy"], "auto")
-            self.assertEqual(fg_ok.merge_calls, [("acme/example", 7, SHA_40)])
+            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=st, session_id="s1")
+            m_dirty = rw_ok.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
+            self.assertTrue(m_dirty["ok"], m_dirty)
+            self.assertEqual(m_dirty["status"], "MERGED")
+            self.assertIn("dirty", m_dirty.get("sync_warning", ""))
+            (root / "dirty.txt").unlink()
+
+            self._git(root, "checkout", "-b", "feat/other")
+            m_branch = rw_ok.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
+            self.assertTrue(m_branch["ok"], m_branch)
+            self.assertEqual(m_branch["status"], "MERGED")
+            self.assertIn("feat/other", m_branch.get("sync_warning", ""))
+            self._git(root, "checkout", "main")
+
+            # gate_merge(confirm_owner=True) never bypasses non-owner failures (e.g. FIX_CI) and leaves no override.
+            cfg_ci = cfg_mod.load_config(root)
+            cfg_ci = ProjectConfig(
+                version=cfg_ci.version, kind=cfg_ci.kind, project_root=cfg_ci.project_root,
+                workspace=cfg_ci.workspace, forge=cfg_ci.forge,
+                gates=GatePolicy(pr_gate_required=True, ci_required=True, linter_required=False),
+            )
+            snap_ci_fail = PRSnapshot(
+                repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                head_ref="feat/d1", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
+                title="d1", body=snap.body, author="alice", changed_files=snap.changed_files,
+                checks=(CheckResult("unit", "completed", "failure"),),
+            )
+            fg_ci = _FakeForge(snap_ci_fail, protected_path_globs=("src/**",))
+            rw_ci = mcp.McpServer(mode="rw", project_root=root, config=cfg_ci, forge=fg_ci, state=st, session_id="s1")
+            m_ci = rw_ci.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertFalse(m_ci["ok"])
+            self.assertEqual(m_ci["status"], "FIX_CI")
+            self.assertEqual(fg_ci.merge_calls, [])
+            self.assertEqual(st.list_owner_overrides(), [])
+
+            # Verify sync_local_checkout passes GIT_TERMINAL_PROMPT=0, timeout=10, handles timeouts/non-git/redaction safely.
+            seen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def _fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                seen_calls.append((list(cmd), kw))
+                if cmd[-1] == "HEAD":
+                    return subprocess.CompletedProcess(cmd, 0, "main\n", "")
+                if "--porcelain" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+            warn_to = sync_local_checkout(root, "main", runner=_fake_run)
+            self.assertIsNotNone(warn_to)
+            assert warn_to is not None
+            self.assertIn("timed out", warn_to)
+            pull_cmd, pull_kw = seen_calls[-1]
+            self.assertEqual(pull_cmd, ["git", "-C", str(root), "pull", "--ff-only"])
+            self.assertEqual(pull_kw["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(pull_kw["timeout"], 10.0)
+            self.assertIn("not a git checkout", sync_local_checkout(tmp_path / "state", "main") or "")
+            self.assertIn("not found", sync_local_checkout(tmp_path / "missing", "main") or "")
+            def _fake_err(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[-1] == "HEAD": return subprocess.CompletedProcess(cmd, 0, "main\n", "")
+                if "--porcelain" in cmd: return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"fatal: auth failed lease_token=rawtok {SHA_64}")
+            warn_err = sync_local_checkout(root, "main", runner=_fake_err) or ""
+            self.assertIn("[REDACTED]", warn_err)
+            self.assertNotIn("rawtok", warn_err)
+            self.assertNotIn(SHA_64, warn_err)
 
             cfg_set = rw_ok.call_tool(
                 "gate_config_set",
@@ -903,7 +1009,7 @@ class McpEngineTests(unittest.TestCase):
             parsed_framed = self._unframe(framed_out.getvalue())
             self.assertEqual([m["id"] for m in parsed_framed], [1, 2, 3, 4, 5, 6])
             self.assertEqual(parsed_framed[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
-            self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 4)
+            self.assertEqual(len(parsed_framed[2]["result"]["tools"]), 2)
             self.assertFalse(parsed_framed[3]["result"]["isError"])
             self.assertTrue(parsed_framed[4]["result"]["isError"])
             self.assertEqual(parsed_framed[4]["result"]["structuredContent"]["code"], "FORBIDDEN_ARG")
@@ -922,7 +1028,6 @@ class McpEngineTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(root)}}},
             ]
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
@@ -938,29 +1043,31 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
             cli_resps = self._unframe(proc.stdout)
             self.assertEqual(cli_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
-            self.assertEqual({t["name"] for t in cli_resps[1]["result"]["tools"]}, {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
+            self.assertEqual({t["name"] for t in cli_resps[1]["result"]["tools"]}, {"pr_gate_status", "gate_config_get"})
             self.assertFalse(cli_resps[2]["result"]["isError"])
-            self.assertFalse(cli_resps[3]["result"]["isError"])
 
-
-    def test_diff_check_relative_cwd_without_project_root_does_not_double_path(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = self._init_git_repo(Path(tmp) / "repo")
-            outside = self._init_git_repo(Path(tmp) / "outside_repo")
-            sub = root / "sub"
-            sub.mkdir()
-            (sub / "app.py").write_text("x = 1\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(root), "commit", "-m", "feat: add sub"], check=True, capture_output=True)
-            srv = mcp.McpServer(mode="ro", project_root=root)
-            res = srv.call_tool("diff_check", {"cwd": "sub"})
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(res["status"], "OK", res)
-
-            for bad_cwd in ("../outside_repo", str(outside)):
-                with self.subTest(bad_cwd=bad_cwd):
-                    trav = srv.call_tool("diff_check", {"project_root": str(root), "cwd": bad_cwd})
-                    self.assertFalse(trav["ok"], trav)
+            # CLI `delivery-gate app list` and `delivery-gate diff-check` remain intact.
+            app_proc = subprocess.run(
+                [str(repo_root / "bin" / "delivery-gate"), "app", "list", "--format", "json"],
+                capture_output=True,
+                text=True,
+                cwd=str(root),
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(app_proc.returncode, 0, app_proc.stderr)
+            self.assertTrue(json.loads(app_proc.stdout)["ok"])
+            dc_proc = subprocess.run(
+                [str(repo_root / "bin" / "delivery-gate"), "diff-check", "--format", "json"],
+                input="",
+                capture_output=True,
+                text=True,
+                cwd=str(root),
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(dc_proc.returncode, 0, dc_proc.stderr)
+            self.assertEqual(json.loads(dc_proc.stdout)["status"], "OK")
 
     def test_serve_stdio_invalid_content_length_returns_parse_error(self) -> None:
         srv = mcp.McpServer(mode="ro")
@@ -977,30 +1084,6 @@ class McpEngineTests(unittest.TestCase):
         raw_nd = nd_out.getvalue()
         self.assertFalse(raw_nd.startswith(b"Content-Length:"), raw_nd)
         self.assertEqual(json.loads(raw_nd.decode("utf-8"))["error"]["code"], -32700)
-
-    def test_diff_check_rejects_range_flags_and_omitted_project_root_traversal(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = self._init_git_repo(Path(tmp) / "repo")
-            sibling = self._init_git_repo(Path(tmp) / "sibling_repo")
-            pwn_path = Path(tmp) / "pwn"
-
-            srv_ro = mcp.McpServer(mode="ro", project_root=repo)
-            res_out = srv_ro.call_tool("diff_check", {"project_root": str(repo), "range": f"--output={pwn_path}"})
-            self.assertFalse(res_out["ok"], res_out)
-            self.assertFalse(pwn_path.exists())
-
-            res_tw = srv_ro.call_tool("diff_check", {"project_root": str(repo), "range": "--x..HEAD", "check_test_writer": True})
-            self.assertFalse(res_tw["ok"], res_tw)
-
-            srv_no_root = mcp.McpServer(mode="ro")
-            prev_cwd = os.getcwd()
-            try:
-                os.chdir(repo)
-                res_sib = srv_no_root.call_tool("diff_check", {"cwd": str(sibling)})
-            finally:
-                os.chdir(prev_cwd)
-            self.assertFalse(res_sib["ok"], res_sib)
-            self.assertIn("outside project_root", res_sib["error"])
 
 
 if __name__ == "__main__":

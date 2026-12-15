@@ -722,22 +722,15 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(repo)}}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "diff_check", "arguments": {"project_root": str(repo), "cwd": str(repo)}}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(repo)}}},
             ],
             cwd=cwd,
             env=env,
         )
         self.assertEqual(ro_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
         ro_names = {t["name"] for t in ro_resps[1]["result"]["tools"]}
-        self.assertEqual(ro_names, {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
+        self.assertEqual(ro_names, {"pr_gate_status", "gate_config_get"})
         self.assertFalse(ro_resps[2]["result"]["isError"])
         self.assertEqual(ro_resps[2]["result"]["structuredContent"]["config"]["forge"]["repo"], "acme/example")
-        self.assertFalse(ro_resps[3]["result"]["isError"])
-        self.assertEqual(ro_resps[3]["result"]["structuredContent"]["status"], "OK")
-        self.assertFalse(ro_resps[4]["result"]["isError"])
-        self.assertTrue(ro_resps[4]["result"]["structuredContent"]["ok"])
-        self.assertIn("apps", ro_resps[4]["result"]["structuredContent"])
 
         valid_cfg = {
             "version": 1,
@@ -761,7 +754,7 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
         self.assertEqual(rw_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-rw")
         self.assertEqual(rw_resps[1]["error"]["code"], -32601)
         rw_tools = rw_resps[2]["result"]["tools"]
-        self.assertEqual({t["name"] for t in rw_tools}, {"pr_gate_merge", "gate_config_set", "gate_override_set"})
+        self.assertEqual({t["name"] for t in rw_tools}, {"gate_merge", "gate_config_set", "gate_override_set"})
         self.assertNotIn("lease_token", json.dumps(rw_tools))
         self.assertTrue(rw_resps[3]["result"]["isError"])
         self.assertEqual(rw_resps[3]["result"]["structuredContent"]["code"], "FORBIDDEN_ARG")
@@ -1270,6 +1263,86 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
             self.assertIn("<!-- EXECUTORS:START -->", created[0]["body"])
             self.assertIn("<!-- EXECUTORS:END -->", created[0]["body"])
             self.assertTrue(any("commit and push the branch" in p for p in seen_prompts))
+
+    def test_deliver_py_post_merge_sync_fast_forwards_and_warns_without_failing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp)
+            bare = tmp / "remote.git"
+            state_dir = tmp / "state"
+            deliver_mod = _load_module("ag_deliver_sync_test", DELIVER_PY)
+
+            # Push a commit to bare origin/main to verify post-merge pull --ff-only advances local repo.
+            peer = tmp / "peer"
+            subprocess.run(["git", "clone", "-b", "main", str(bare), str(peer)], capture_output=True, text=True, check=True)
+            _git(peer, "config", "user.name", "Test User")
+            _git(peer, "config", "user.email", "test@example.com")
+            (peer / "upstream.txt").write_text("synced\n", encoding="utf-8")
+            _git(peer, "add", "upstream.txt")
+            _git(peer, "commit", "-m", "feat: upstream merge")
+            _git(peer, "push", "origin", "main")
+            remote_head = _git(peer, "rev-parse", "HEAD")
+
+            class _Ws:
+                def resolve_project_root(self, raw_path: str) -> Path: return Path(raw_path)
+                def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WorkspaceLease: return WorkspaceLease("slot-1", project_root, holder, state="active")
+                def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WorkspaceLease: return WorkspaceLease(workspace_id, project_root, holder, state="active")
+                def status(self, project_root: Path, workspace_id: str | None = None) -> Sequence[WorkspaceLease]: return ()
+                def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool: return True
+                def exec(self, project_root: Path, workspace_id: str, command: Sequence[str], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult: return ExecResult(0, SHA_HEAD + "\n" if list(command[:3]) == ["git", "rev-parse", "HEAD"] else "", "")
+                def fs_read(self, project_root: Path, workspace_id: str, path: str, *, offset_line: int = 1, limit_lines: int = 400) -> dict[str, Any]: return {"ok": True, "path": path, "content": "", "sha256": "0" * 64, "total_lines": 0}
+                def fs_grep(self, project_root: Path, workspace_id: str, pattern: str, *, path: str | None = None) -> dict[str, Any]: return {"ok": True, "matches": [], "truncated": False}
+                def fs_glob(self, project_root: Path, workspace_id: str, pattern: str) -> dict[str, Any]: return {"ok": True, "paths": [], "truncated": False}
+                def fs_diff(self, project_root: Path, workspace_id: str, *, base_ref: str | None = None) -> dict[str, Any]: return {"ok": True, "diff": "", "truncated": False}
+                def fs_write(self, project_root: Path, workspace_id: str, path: str, content: str, *, expected_sha256: str | None = None) -> dict[str, Any]: return {"ok": True, "path": path, "sha256": "0" * 64, "bytes": len(content)}
+                def fs_edit(self, project_root: Path, workspace_id: str, path: str, edits: Sequence[Mapping[str, str]], *, expected_sha256: str | None = None) -> dict[str, Any]: return {"ok": True, "path": path, "sha256": "0" * 64, "replacements": 1}
+                def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return WorkspaceLease(workspace_id, project_root, holder, state="parked")
+                def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None: return None
+                def guard_rules(self) -> Sequence[Any]: return ()
+
+            class _Fg:
+                def fetch_pr_snapshot(self, repo_slug: str, pr_number: int) -> PRSnapshot:
+                    return PRSnapshot(
+                        repo=repo_slug, number=pr_number, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                        head_ref="feat/sync-demo", head_sha=SHA_HEAD, base_ref="main", base_sha=SHA_BASE,
+                        title="Sync demo", body=EXEC_BODY, author="dev-author", files_status="ok",
+                        changed_files=(ChangedFile("core/demo.py", 2, 0, 20, "added"),),
+                        commits=(CommitInfo(SHA_HEAD, "feat: sync", (SHA_BASE,)),),
+                        checks=(CheckResult("Unit Tests", "completed", "success"), CheckResult("Lint", "completed", "success")),
+                    )
+                def find_open_prs_by_head(self, repo_slug: str, head_ref: str) -> Sequence[PRSnapshot]: return (self.fetch_pr_snapshot(repo_slug, 22),)
+                def compare_commits(self, repo_slug: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]: return ()
+                def ensure_remote_branch(self, repo_slug: str, branch: str, from_ref: str) -> str: return SHA_BASE
+                def post_comment(self, repo_slug: str, pr_number: int, body: str) -> None: return None
+                def squash_merge(self, repo_slug: str, pr_number: int, expected_head_sha: str) -> MergeOutcome: return MergeOutcome(True, SHA_MERGE)
+                def guard_rules(self) -> Sequence[Any]: return ()
+
+            def _agent(*, prompt: str, role: str, type_name: str, model: str, schema: dict[str, Any]) -> str:
+                return f"{role}: done"
+
+            fake_reg = cli_env.AdapterRegistry(workspace=_Ws(), forge=_Fg())
+            base_args = {
+                "project_root": str(repo),
+                "task_id": "SYNC-1",
+                "title": "Sync test",
+                "branch": "feat/sync-demo",
+                "problem": "Verify local sync",
+                "skip_test_writer": True,
+            }
+            with mock.patch.dict(os.environ, _clean_env(state_dir, tmp), clear=True), mock.patch.object(deliver_mod, "build_adapters", return_value=fake_reg):
+                res_ok = deliver_mod.run_delivery(base_args, agent_fn=_agent, session_id="coord-sync-1")
+            self.assertTrue(res_ok["ok"], res_ok)
+            self.assertEqual(res_ok["result"]["status"], "MERGED")
+            self.assertNotIn("sync_warning", res_ok)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), remote_head)
+
+            # Dirty checkout skips pull and returns sync_warning without failing merge.
+            (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, _clean_env(state_dir, tmp), clear=True), mock.patch.object(deliver_mod, "build_adapters", return_value=fake_reg):
+                res_warn = deliver_mod.run_delivery(base_args, agent_fn=_agent, session_id="coord-sync-2")
+            self.assertTrue(res_warn["ok"], res_warn)
+            self.assertEqual(res_warn["result"]["status"], "MERGED")
+            self.assertIn("dirty", res_warn.get("sync_warning", ""))
 
 if __name__ == "__main__":
     unittest.main()

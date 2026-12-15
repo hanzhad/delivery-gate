@@ -150,7 +150,20 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
         elif not pa or actor.lower() == pa.lower(): causes.append(("review_required", "cannot self-approve"))
         elif not callable(ap): causes.append(("review_required", "approve_pr unsupported"))
         else: aom = True
-    if causes: return ret(5, "NEEDS_OWNER", ";".join(x for _, x in causes), owner_causes=[k for k, _ in causes], receipt_eligible=all(k != "no_review_label" for k, _ in causes))
+    if causes:
+      ro = getattr(state, "read_owner_override", None)
+      ovr = ro(r, n, sha) if callable(ro) else None
+      sid_s = str(session_id or "").strip()
+      if ovr and ovr.repo == r and ovr.pr == n and ovr.head_sha.lower() == sha.lower() and sid_s and ovr.session_sha256 == _hsid(sid_s):
+        cleared = [k for k, _ in causes]
+        causes.clear()
+        cm = {**cm, "owner_override": asdict(ovr), "owner_override_cleared_causes": cleared, "override_id": cm.get("override_id") or ovr.id, "override_session_sha256": cm.get("override_session_sha256") or ovr.session_sha256}
+        if rd == "REVIEW_REQUIRED" and config.forge.options.get("approve_on_merge", False) and not aom:
+          ca, ap = getattr(forge, "current_actor", None), getattr(forge, "approve_pr", None)
+          actor, pa = str(ca() if callable(ca) else "").strip(), (pr.author or "").strip()
+          if actor and pa and actor.lower() != pa.lower() and callable(ap): aom = True
+      else:
+        return ret(5, "NEEDS_OWNER", ";".join(x for _, x in causes), owner_causes=[k for k, _ in causes], receipt_eligible=all(k != "no_review_label" for k, _ in causes))
     mp = eff.merge_policy
     if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels).get("merge_policy") == "manual":
       return ret(0, "READY_NO_MERGE", mp, receipt_eligible=True)
@@ -185,38 +198,56 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       _SETTLED_EVALS[(id(state), repo, pr_number, pr.head_sha)] = state
     if pr and (v.status == "READY_NO_MERGE" or (v.status == "NEEDS_OWNER" and v.details.get("receipt_eligible"))): _audit_rcpt(forge, state, pr, v.status, v, ts)
     return v
-def merge_pr(repo, pr_number, config, *, forge, state, now=None, **opts):
+def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_sha=None, confirm_owner=False, post_merge_sync=None, **opts):
   ts, sb = now or datetime.now(timezone.utc), opts.get("staging_base")
+  sid = str(opts.get("session_id") or "").strip()
+  if confirm_owner and not sid: return _er("confirm_owner requires session")
   pr0 = forge.fetch_pr_snapshot(repo, pr_number)
+  if expected_head_sha is not None and pr0.head_sha.lower() != str(expected_head_sha).strip().lower():
+    return _v(6, "HEAD_DRIFTED", f"{expected_head_sha}->{pr0.head_sha}")
   ek = (id(state), repo, pr_number, pr0.head_sha)
   already = _SETTLED_EVALS.pop(ek, None) is state
   run_eval = bool(opts.get("_run_eval_hooks", True)) and not already
   eopts = {k: val for k, val in opts.items() if k != "_run_eval_hooks"}
-  v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
-  if v0.exit_code or v0.status != "OK": return v0
-  ar = (opts.get("action_resolver") or _def_ar(config)) if config.hooks else None
-  ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+  created_ovr = False
+  if confirm_owner:
+    if not pr0.head_sha.strip(): return _er("missing head_sha")
+    state.save_owner_override(M.OwnerOverrideRecord(1, f"owner-confirm-pr-{pr_number}-{pr0.head_sha[:12]}", repo, pr_number, pr0.head_sha, _hsid(sid), "confirm_owner", _iso(ts)))
+    created_ovr = True
+  try:
+    v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
+    if v0.exit_code or v0.status != "OK": return v0
+    ar = (opts.get("action_resolver") or _def_ar(config)) if config.hooks else None
+    ws = opts.get("workspace"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+    if config.hooks:
+      dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
+      if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v0, dr0)
+    with state.merge_lock(repo, sb or config.forge.default_branch):
+      pr = forge.fetch_pr_snapshot(repo, pr_number)
+      if pr.head_sha != pr0.head_sha: return _v(6, "HEAD_DRIFTED", f"{pr0.head_sha}->{pr.head_sha}")
+      v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False})
+      if v.exit_code or v.status != "OK": return v
+      if v.details.get("approve_on_merge"):
+        try: forge.approve_pr(repo, pr_number, pr.head_sha)
+        except Exception as exc: return _er(f"approve failed: {exc}")
+      out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
+      if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
+      if not out.merged: return _er(out.error or "merge failed")
+      if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
+      _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
+      if v.details.get("owner_override") and not created_ovr and callable(dl := getattr(state, "delete_owner_override", None)):
+        dl(repo, pr_number, pr.head_sha)
+      if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
+      mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
+  finally:
+    if created_ovr: state.delete_owner_override(repo, pr_number, pr0.head_sha)
   if config.hooks:
-    dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
-    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v0, dr0)
-  with state.merge_lock(repo, sb or config.forge.default_branch):
-    pr = forge.fetch_pr_snapshot(repo, pr_number)
-    if pr.head_sha != pr0.head_sha: return _v(6, "HEAD_DRIFTED", f"{pr0.head_sha}->{pr.head_sha}")
-    v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False})
-    if v.exit_code or v.status != "OK": return v
-    if v.details.get("approve_on_merge"):
-      try: forge.approve_pr(repo, pr_number, pr.head_sha)
-      except Exception as exc: return _er(f"approve failed: {exc}")
-    out = forge.squash_merge(repo, pr_number, pr.head_sha); oid = out.merge_commit_oid
-    if out.drifted: return _v(6, "HEAD_DRIFTED", out.error or "drifted")
-    if not out.merged: return _er(out.error or "merge failed")
-    if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
-    _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
-    if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
-    mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
-  if config.hooks:
-    dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
+    dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
     mv = _apply_hook_res(mv, dr1, preserve_status=True)
+  if post_merge_sync is not None and pr.base_ref == config.forge.default_branch:
+    try: warn = post_merge_sync(config.project_root, config.forge.default_branch)
+    except Exception as exc: warn = f"local sync failed: {exc}"  # noqa: BLE001
+    if warn: mv = replace(mv, details={**mv.details, "sync_warning": str(warn)})
   return mv
 def init_staging(repo, branch, config, *, forge, state, now=None):
   df = config.forge.default_branch
