@@ -1340,14 +1340,17 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
 
     def test_guard_keeps_separators_split_from_adjacent_redirects(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
         from core.guard_engine import iter_exec_targets
-        rules, ctx = _load_module("ag_guard_sep_rd", GUARD_PY)._rules(), GuardContext(session_id="w-1", root_session_id="r-1")
-        IA, IP = "install-" + "antigravity.py", "scripts/" + "install.py"
-        for cmd, tgt in ((f"true&&>/dev/null python3 {IP}", IP), (f"ls;>log {IA}", IA), (f"true||>/dev/null python3 {IP}", IP)):
+        rules = (*_load_module("ag_guard_sep_rd", GUARD_PY)._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules())
+        ctx, IA, IP = GuardContext(session_id="w-1", root_session_id="r-1"), "install-" + "antigravity.py", "scripts/" + "install.py"
+        for cmd, tgt in ((f"true&&>/dev/null python3 {IP}", IP), (f"ls;>log {IA}", IA), (f"true||>/dev/null python3 {IP}", IP), (f"echo hi|&>/dev/null python3 {IP}", IP)):
             with self.subTest(cmd=cmd):
                 self.assertIn(("target", tgt), list(iter_exec_targets(cmd)))
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, "ask")
-        self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": 'git commit -m "a&&>b;>c"'}, ctx, adapter_rules=rules).action, "allow")
+        for cmd, want in (("true |& rm .delivery-gate/config.json", "deny"), ("echo hi |& rm /home/user/Projects/repo/a.py", "deny"), ('git commit -m "a&&>b;>c"', "allow")):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
 
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
