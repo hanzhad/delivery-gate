@@ -873,6 +873,36 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
                 self.assertIn(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, ("ask", "deny"), cmd)
 
 
+    def test_guard_rules_installer_engine_prefix_and_cli_forms(self) -> None:
+        rules = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()
+        ctx = GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=False)
+        ENG = "scripts/" + "engine"
+        ICLI = "install-" + "cli."
+
+        for cmd in (
+            f"python {ENG}.py",
+            f"{ENG}/x.sh",
+            f"bash {ENG}/run.sh",
+            ENG,
+            f"{ICLI}sh",
+            f"bash ./{ICLI}ps1",
+        ):
+            with self.subTest(ask_cmd=cmd):
+                rule_dec = _eval_rules(rules, "run_command", cmd.split(), ctx=ctx)
+                self.assertIsNotNone(rule_dec, cmd)
+                self.assertEqual(rule_dec.action, "ask", (cmd, rule_dec))
+                self.assertEqual(rule_dec.reason, "installer", (cmd, rule_dec))
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "ask", (cmd, dec))
+                self.assertEqual(dec.reason, "installer", (cmd, dec))
+
+        for cmd in (f"cat {ENG}.py", f"echo {ICLI}sh"):
+            with self.subTest(allow_cmd=cmd):
+                self.assertIsNone(_eval_rules(rules, "run_command", cmd.split(), ctx=ctx), cmd)
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "allow", (cmd, dec))
+
+
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
     def test_acquire_creates_worktree_and_0600_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
