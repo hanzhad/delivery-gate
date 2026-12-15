@@ -47,20 +47,7 @@ _tl = lambda s, rg=None: (p := s.split("/")) and ["/".join(p[i:]) for i in (rg o
 def _sp(t, posix=True, sh=False):
  try:
   if not sh: return shlex.split(t, posix=posix)
-  lx = shlex.shlex(t, posix=posix, punctuation_chars=";&|"); lx.whitespace_split, lx.commenters = True, ""
-  raw, tmp, i = list(lx), [], 0
-  while i < len(raw):
-   tk = raw[i]
-   if tk == "&" and i + 1 < len(raw) and raw[i + 1].startswith(">"): tmp.append("&" + raw[i + 1]); i += 2
-   else: tmp.append(tk); i += 1
-  out, i = [], 0
-  while i < len(tmp):
-   tk = tmp[i]
-   if tk.endswith(">") and i + 1 < len(tmp) and tmp[i + 1] == "|":
-    out.append(tk + "|") if tk in (">", "1>", "2>", "&>") else out.extend((tk[:-1], ">|"))
-    i += 2
-   else: out.append(tk); i += 1
-  return out
+  lx = shlex.shlex(t, posix=posix, punctuation_chars=";&|>"); lx.whitespace_split, lx.commenters = True, ""; return list(lx)
  except ValueError: return t.split()
 def _st(tk):
  s, c = [], []
