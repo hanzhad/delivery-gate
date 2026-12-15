@@ -1305,6 +1305,17 @@ class AntigravityGuardTests(unittest.TestCase):
                 dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
                 self.assertEqual(dec.action, want, (cmd, dec))
 
+    def test_guard_quoted_redirect_does_not_swallow_pipe(self) -> None:
+        from core.guard_engine import iter_exec_targets
+
+        rules = _load_module("ag_guard_pipe_quote", GUARD_PY)._rules()
+        ctx = GuardContext(session_id="w-1", root_session_id="r-1")
+        IA = "install-" + "antigravity.py"
+        for cmd in (f"echo '>' | {IA}", f'echo "2>" | {IA}'):
+            with self.subTest(cmd=cmd):
+                self.assertIn(("target", IA), list(iter_exec_targets(cmd)))
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, "ask")
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
