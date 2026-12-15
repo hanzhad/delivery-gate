@@ -17,7 +17,7 @@ from adapters.reviewers.check_run import CheckRunReviewer
 from adapters.reviewers.human_approval import HumanApprovalReviewer
 from adapters.trackers.github_issues import GitHubIssuesTracker
 from adapters.trackers.linear import LinearTracker
-from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
+from adapters.workspaces import AgentDevcontainersWorkspace, DevSlotsWorkspace, LocalWorktreeWorkspace
 from core import models as M
 from core.ports import ForgePort, ReviewerPort, TrackerPort
 
@@ -1036,8 +1036,21 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         self.assertEqual(reg.protected_path_globs, (".github/workflows/**",))
         self.assertEqual([type(t) for t in reg.trackers], [LinearTracker, GitHubIssuesTracker])
         self.assertEqual([type(r) for r in reg.reviewers], [AutoReviewReviewer, CheckRunReviewer, HumanApprovalReviewer])
-        self.assertGreaterEqual(set(cli_env.WORKSPACE_FACTORIES), {"dev-slots", "local-worktree"})
+        self.assertGreaterEqual(set(cli_env.WORKSPACE_FACTORIES), {"agent-devcontainers", "dev-slots", "local-worktree"})
         self.assertIsInstance(reg.workspace, DevSlotsWorkspace)
+        cfg_ad = M.ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig(kind="agent-devcontainers", options={"transport": "docker", "engine_container": "dev-engine-test"}),
+            forge=cfg.forge,
+            trackers=cfg.trackers,
+            gates=cfg.gates,
+        )
+        reg_ad = cli_env.build_adapters(cfg_ad, cli_env.CliEnv(Path("/tmp/st"), Path("/tmp/pr")))
+        self.assertIsInstance(reg_ad.workspace, AgentDevcontainersWorkspace)
+        self.assertEqual(reg_ad.workspace.transport, "docker")
+        self.assertEqual(reg_ad.workspace.engine_container, "dev-engine-test")
         cfg_lw = M.ProjectConfig(
             version=1,
             kind="repo",
