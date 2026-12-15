@@ -19,7 +19,7 @@ from unittest import mock
 from adapters import cli_env
 from core import cli, config as cfg_mod, gate_engine as ge, hook_engine as he
 from core.models import (
-    ChangedFile, CheckResult, GateVerdict, HookSpec, CircuitBreakerRecord, CodeownersSnapshot, CommentRecord,
+    ChangedFile, CheckResult, GateVerdict, HookSpec, CircuitBreakerRecord, CommentRecord,
     CommitInfo, ForgeConfig, GateOverride, GatePolicy, GateReceipt, MergeOutcome,
     PRSnapshot, PathRule, ProjectConfig, ReviewEvalContext, ReviewRecord,
     ReviewerConfig, ReviewerVerdict, SizePolicy, StagingRecord, TaskRef,
@@ -41,7 +41,6 @@ class FakeForge:
         self,
         snapshots: dict[int, PRSnapshot] | list[PRSnapshot] | None = None,
         *,
-        codeowners: CodeownersSnapshot | None = None,
         open_by_head: dict[str, list[PRSnapshot]] | None = None,
         compares: dict[tuple[str, str], Sequence[ChangedFile]] | None = None,
         merge_outcome: MergeOutcome | None = None,
@@ -50,7 +49,6 @@ class FakeForge:
     ) -> None:
         self._snaps = snapshots if isinstance(snapshots, dict) else {}
         self._seq = list(snapshots) if isinstance(snapshots, list) else []
-        self._codeowners = codeowners or CodeownersSnapshot("ok", ())
         self._open_by_head = open_by_head or {}
         self._compares = compares or {}
         self._merge_outcome = merge_outcome or MergeOutcome(True, SHA_MERGE)
@@ -74,9 +72,6 @@ class FakeForge:
 
     def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]:
         return self._compares.get((base_oid, head_oid), ())
-
-    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
-        return self._codeowners
 
     def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
         self.created_branches.append((repo, branch, from_ref))
@@ -456,25 +451,19 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         self.assertEqual(len(cleared), 1)
         self.assertEqual(ge.decide_pr_gate(pr4, cfg, forge=forge, state=self.state, reviewers=(bot_clean,)).status, "OK")
 
-    def test_codeowners_error_and_no_self_approve_and_protected_workflows(self) -> None:
-        """Security scar #3: fail-closed on CODEOWNERS error, auto-approve never clears NEEDS_OWNER."""
+    def test_protected_workflows_and_no_self_approve(self) -> None:
+        """Security scar #3: protected workflow paths enforce NEEDS_OWNER even with APPROVED review."""
         cfg = _make_config(self.root, forge_options={"protected_path_globs": [".github/workflows/**"]})
 
-        # CODEOWNERS fetch error -> 1|ERROR.
-        v_err = ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(codeowners=CodeownersSnapshot("error", (), "HTTP 503")), state=self.state)
-        self.assertEqual((v_err.exit_code, v_err.status), (1, "ERROR"))
-
-        # CODEOWNERS match with owner APPROVED review still returns 5|NEEDS_OWNER (receipt_eligible=True).
-        co_forge = FakeForge(codeowners=CodeownersSnapshot("ok", ("/core/ @owner",)))
-        pr_approved = _make_pr(reviews=(ReviewRecord("owner", "APPROVED", SHA_A),))
-        v_co = ge.decide_pr_gate(pr_approved, cfg, forge=co_forge, state=self.state)
-        self.assertEqual((v_co.exit_code, v_co.status), (5, "NEEDS_OWNER"))
-        self.assertTrue(v_co.details["receipt_eligible"])
-
-        # Protected workflow path via forge options -> 5|NEEDS_OWNER (receipt_eligible=True).
-        wf_pr = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 3, 0),))
+        # Protected workflow path via forge options (even with owner APPROVED review) -> 5|NEEDS_OWNER (receipt_eligible=True).
+        wf_pr = _make_pr(
+            changed_files=(ChangedFile(".github/workflows/ci.yml", 3, 0),),
+            reviews=(ReviewRecord("owner", "APPROVED", SHA_A),),
+        )
         v_wf = ge.decide_pr_gate(wf_pr, cfg, forge=FakeForge(), state=self.state)
         self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
+        self.assertIn("protected:.github/workflows/ci.yml", v_wf.reason)
+        self.assertEqual(v_wf.details["owner_causes"], ["workflows"])
         self.assertTrue(v_wf.details["receipt_eligible"])
 
         # no-review label -> 5|NEEDS_OWNER with receipt_eligible=False.
@@ -493,7 +482,7 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         v_st = ge.decide_pr_gate(_make_pr(base_ref="feat/wave"), _make_config(self.root, gates=GatePolicy(merge_policy="staging_only")), forge=forge, state=self.state, staging_base="feat/wave")
         self.assertEqual((v_st.exit_code, v_st.status), (0, "OK"))
 
-    def test_rollup_provenance_skips_size_test_writer_and_bot_but_enforces_ci_and_codeowners(self) -> None:
+    def test_rollup_provenance_skips_size_test_writer_and_bot_but_enforces_ci_and_protected_paths(self) -> None:
         cfg = _make_config(self.root, gates=GatePolicy(test_agent_required=True, size=SizePolicy(max_prod_lines=5)))
         self.state.save_staging(StagingRecord(1, "acme/example", "feat/wave", "main", SHA_BASE, SHA_B, (SHA_A, SHA_B), "2026-12-13T00:00:00Z"))
         bot_log: list[str] = []
@@ -518,11 +507,11 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         self.assertEqual(len(forge.comments), 1)
         self.assertIn("slices=2", forge.comments[0][2])
 
-        # CI/linter and CODEOWNERS still enforced on proven Rollup PR.
+        # CI/linter and protected_path_globs still enforced on proven Rollup PR.
         v_no_ci = ge.decide_pr_gate(replace(rollup_pr, checks=()), cfg, forge=forge, state=self.state, reviewers=(bot,))
         self.assertEqual((v_no_ci.exit_code, v_no_ci.status), (4, "NEEDS_META"))
-        v_co = ge.decide_pr_gate(rollup_pr, cfg, forge=FakeForge(codeowners=CodeownersSnapshot("ok", ("core/ @owner",))), state=self.state, reviewers=(bot,))
-        self.assertEqual((v_co.exit_code, v_co.status), (5, "NEEDS_OWNER"))
+        v_prot = ge.decide_pr_gate(rollup_pr, cfg, forge=FakeForge(protected_path_globs=("core/**",)), state=self.state, reviewers=(bot,))
+        self.assertEqual((v_prot.exit_code, v_prot.status), (5, "NEEDS_OWNER"))
 
         # Unverified commit breaks Rollup provenance and trips size limit.
         tampered = replace(rollup_pr, commits=(*rollup_pr.commits, CommitInfo(SHA_D, "unverified", (SHA_C,))))
@@ -628,9 +617,10 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         self.assertEqual((v_man.exit_code, v_man.status), (0, "READY_NO_MERGE"))
         self.assertEqual(self.state.read_receipt("acme/example", SHA_B).status, "READY_NO_MERGE")  # type: ignore[union-attr]
 
-        # --watch on step-10 CODEOWNERS writes NEEDS_OWNER receipt, while no-review does NOT.
-        v_co = ge.watch_pr("acme/example", 42, cfg_ok, forge=FakeForge({42: _make_pr(head_sha=SHA_C)}, codeowners=CodeownersSnapshot("ok", ("core/ @owner",))), state=self.state, sleep_fn=lambda _: None)
-        self.assertEqual((v_co.exit_code, v_co.status), (5, "NEEDS_OWNER"))
+        # --watch on protected workflow path writes NEEDS_OWNER receipt, while no-review does NOT.
+        wf_pr = _make_pr(head_sha=SHA_C, changed_files=(ChangedFile(".github/workflows/ci.yml", 1, 0),))
+        v_wf = ge.watch_pr("acme/example", 42, cfg_ok, forge=FakeForge({42: wf_pr}, protected_path_globs=(".github/workflows/**",)), state=self.state, sleep_fn=lambda _: None)
+        self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
         self.assertEqual(self.state.read_receipt("acme/example", SHA_C).status, "NEEDS_OWNER")  # type: ignore[union-attr]
 
         v_nr = ge.watch_pr("acme/example", 42, cfg_ok, forge=FakeForge({42: _make_pr(head_sha=SHA_D, labels=("no-review",))}), state=self.state, sleep_fn=lambda _: None)
@@ -723,24 +713,27 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_gate_hooks_enforce_monotonic_verdict_lattice(self) -> None:
-        # Security scar #17: hooks cannot clear CODEOWNERS/CIRCUIT_BREAKER/PR_TOO_LARGE/HEAD_DRIFTED or lower non-zero/READY_NO_MERGE to 0|OK.
+        # Security scar #17: hooks cannot clear protected-path NEEDS_OWNER/CIRCUIT_BREAKER/PR_TOO_LARGE/HEAD_DRIFTED or lower non-zero/READY_NO_MERGE to 0|OK.
         ok_pr = _make_pr()
+        wf_pr = _make_pr(changed_files=(ChangedFile('.github/workflows/ci.yml', 1, 0),))
         h_downgrade = HookSpec('evil-ok', 'gate_evaluate', 'after', 'sync', 'ext', 'to_ok')
         h_fix = HookSpec('evil-fix', 'gate_evaluate', 'after', 'sync', 'ext', 'to_fix')
+        h_err = HookSpec('evil-err', 'gate_evaluate', 'after', 'sync', 'ext', 'to_err')
         actions = {
             'to_ok': lambda _e: he.HookOutcome('tighten', GateVerdict(0, 'OK', False, 'bypass')),
             'to_fix': lambda _e: he.HookOutcome('tighten', GateVerdict(3, 'FIX_FINDINGS', False, 'override')),
+            'to_err': lambda _e: he.HookOutcome('tighten', GateVerdict(1, 'ERROR', False, 'override')),
             'to_admin': lambda _e: he.HookOutcome('tighten', GateVerdict(0, 'OK', True, 'admin')),
             'tighten_fix': lambda _e: he.HookOutcome('tighten', GateVerdict(3, 'FIX_FINDINGS', False, 'strict')),
         }
         resolver = lambda _a, act: actions[act]
 
-        for hook in (h_downgrade, h_fix):
-            cfg_co = replace(_make_config(self.root), hooks=(hook,))
-            fg_co = FakeForge({42: ok_pr}, codeowners=CodeownersSnapshot('ok', ('/core/ @owner',)))
-            v = ge.decide_pr_gate(ok_pr, cfg_co, forge=fg_co, state=self.state, read_only=False, action_resolver=resolver)
+        for hook in (h_downgrade, h_fix, h_err):
+            cfg_wf = replace(_make_config(self.root), hooks=(hook,))
+            fg_wf = FakeForge({42: wf_pr}, protected_path_globs=('.github/workflows/**',))
+            v = ge.decide_pr_gate(wf_pr, cfg_wf, forge=fg_wf, state=self.state, read_only=False, action_resolver=resolver)
             self.assertEqual((v.exit_code, v.status), (5, 'NEEDS_OWNER'))
-            self.assertIn('CODEOWNERS', v.reason)
+            self.assertIn('protected:', v.reason)
             self.assertEqual(v.details.get('hook_lattice_rejections'), [hook.id])
 
         self.state.save_circuit_breaker(CircuitBreakerRecord(1, 'acme/example', 42, 'feat/demo', 'slot-1', '', '', 3, '2026-12-13T00:00:00Z'))
@@ -1005,66 +998,6 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         fg_nowf = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_nowf.forge.protected_path_globs)
         v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
         self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
-
-    def test_protect_codeowners_default_approved_and_opt_out(self) -> None:
-        class CountingCodeownersForge(FakeForge):
-            def __init__(self, *a: Any, **kw: Any) -> None:
-                super().__init__(*a, **kw)
-                self.codeowners_calls = 0
-
-            def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
-                self.codeowners_calls += 1
-                return super().fetch_codeowners(repo, default_branch)
-
-        co_snap = CodeownersSnapshot("ok", ("/core/ @owner",))
-        pr_unapproved = _make_pr(review_decision="")
-        pr_approved = _make_pr(review_decision="APPROVED")
-
-        # 1. Omitted or True (fail-closed default): blocks non-approved PR with 5|NEEDS_OWNER (CODEOWNERS:...).
-        for opts in ({}, {"protect_codeowners": True}):
-            with self.subTest(forge_options=opts):
-                cfg_on = _make_config(self.root, forge_options=opts)
-                fg_on = CountingCodeownersForge({42: pr_unapproved}, codeowners=co_snap)
-                v_blk = ge.decide_pr_gate(pr_unapproved, cfg_on, forge=fg_on, state=self.state)
-                self.assertEqual((v_blk.exit_code, v_blk.status), (5, "NEEDS_OWNER"))
-                self.assertIn("CODEOWNERS:core/demo.py", v_blk.reason)
-                self.assertEqual(v_blk.details.get("owner_causes"), ["codeowners"])
-                self.assertEqual(fg_on.codeowners_calls, 1)
-
-        # 2. protect_codeowners=True AND pr.review_decision == "APPROVED": does NOT emit blocking codeowners cause.
-        cfg_true = _make_config(self.root, forge_options={"protect_codeowners": True})
-        fg_app = CountingCodeownersForge({42: pr_approved}, codeowners=co_snap)
-        v_app = ge.decide_pr_gate(pr_approved, cfg_true, forge=fg_app, state=self.state)
-        self.assertEqual((v_app.exit_code, v_app.status), (0, "OK"))
-
-        # 3. protect_codeowners=False (v1 config on disk and v2 preset): skips fetch_codeowners and _co_hit.
-        cfg_v1_off = cfg_mod.write_config(
-            self.root,
-            {
-                "version": 1,
-                "kind": "repo",
-                "workspace": {"kind": "local-worktree"},
-                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main", "protect_codeowners": False},
-            },
-        )
-        presets = {("p", "base"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "default_branch": "main", "protect_codeowners": False}}}
-        cfg_v2_off = cfg_mod.parse_config(
-            {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/example"}},
-            self.root,
-            preset_loader=lambda a, n: presets[(a, n)],
-        )
-        for label, cfg_off in (("v1", cfg_v1_off), ("v2", cfg_v2_off)):
-            with self.subTest(cfg=label):
-                fg_err_co = CountingCodeownersForge({42: pr_unapproved}, codeowners=CodeownersSnapshot("error", (), "HTTP 503"))
-                v_off = ge.decide_pr_gate(pr_unapproved, cfg_off, forge=fg_err_co, state=self.state)
-                self.assertEqual((v_off.exit_code, v_off.status), (0, "OK"))
-                self.assertEqual(fg_err_co.codeowners_calls, 0)
-
-                # Other owner causes still block even when protect_codeowners=False.
-                v_nr = ge.decide_pr_gate(_make_pr(labels=("no-review",)), cfg_off, forge=fg_err_co, state=self.state)
-                self.assertEqual((v_nr.exit_code, v_nr.status), (5, "NEEDS_OWNER"))
-                self.assertEqual(v_nr.details.get("owner_causes"), ["no_review_label"])
-                self.assertEqual(fg_err_co.codeowners_calls, 0)
 
 
 if __name__ == "__main__":

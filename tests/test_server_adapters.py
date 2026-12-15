@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import subprocess
@@ -170,8 +169,8 @@ class GitHubForgeTests(unittest.TestCase):
             with self.subTest(allow=tokens):
                 self.assertIsNone(_guard_eval(forge, tokens))
 
-    def test_codeowners_http_status_and_no_self_approve(self) -> None:
-        """Security scar #3: >100 file pagination, CODEOWNERS HTTP status, no $PWD fallback, no self-approve."""
+    def test_file_pagination_and_no_self_approve(self) -> None:
+        """Security scar #3: >100 file pagination and no self-approve in HumanApprovalReviewer."""
         page1 = [
             {
                 "filename": f"src/f{i:03d}.py",
@@ -252,71 +251,6 @@ class GitHubForgeTests(unittest.TestCase):
         self.assertEqual(snap_err.files_status, "error")
         self.assertEqual(snap_err.changed_files, ())
         self.assertEqual(snap_err.mergeable, "UNKNOWN")
-
-        # CODEOWNERS: 404x3 -> ok/0 rules, even with local $PWD/CODEOWNERS present
-        with tempfile.TemporaryDirectory() as tmp:
-            cwd = os.getcwd()
-            try:
-                os.chdir(tmp)
-                Path(tmp, "CODEOWNERS").write_text("* @local-override\n", encoding="utf-8")
-                seen_refs: list[str] = []
-
-                def co_404(cmd: list[str], **_kw: object) -> M.ExecResult:
-                    seen_refs.append(cmd[-1])
-                    return M.ExecResult(1, "", "gh: Not Found (HTTP 404)")
-
-                res_404 = GitHubForge(runner=co_404).fetch_codeowners("acme/example", "main")
-                self.assertEqual(res_404.status, "ok")
-                self.assertEqual(res_404.rules, ())
-                self.assertTrue(all("?ref=main" in ep for ep in seen_refs))
-                self.assertEqual(len(seen_refs), 3)
-            finally:
-                os.chdir(cwd)
-
-        # CODEOWNERS: 200 follows GitHub first-file precedence without probing further
-        seen_co: list[str] = []
-
-        def co_200(cmd: list[str], **_kw: object) -> M.ExecResult:
-            ep = cmd[-1]
-            seen_co.append(ep)
-            if "/.github/CODEOWNERS" in ep:
-                raw = base64.b64encode(b"/core/ @alice\n\n").decode()
-                return M.ExecResult(0, json.dumps({"encoding": "base64", "content": raw}), "")
-            if "/docs/CODEOWNERS" in ep:
-                return M.ExecResult(0, json.dumps({"encoding": "utf-8", "content": "/docs/ @bob\n"}), "")
-            return M.ExecResult(1, "", "404 Not Found")
-
-        res_200 = GitHubForge(runner=co_200).fetch_codeowners("acme/example", "main")
-        self.assertEqual(res_200.status, "ok")
-        self.assertEqual(res_200.rules, ("/core/ @alice",))
-        self.assertEqual(seen_co, ["repos/acme/example/contents/.github/CODEOWNERS?ref=main"])
-
-        # CODEOWNERS: falls back to root CODEOWNERS when .github/CODEOWNERS is 404
-        seen_fb: list[str] = []
-
-        def co_fb(cmd: list[str], **_kw: object) -> M.ExecResult:
-            ep = cmd[-1]
-            seen_fb.append(ep)
-            if "/contents/CODEOWNERS" in ep:
-                return M.ExecResult(0, json.dumps({"encoding": "utf-8", "content": "/root/ @bob\n"}), "")
-            return M.ExecResult(1, "", "404 Not Found")
-
-        res_fb = GitHubForge(runner=co_fb).fetch_codeowners("acme/example", "main")
-        self.assertEqual(res_fb.status, "ok")
-        self.assertEqual(res_fb.rules, ("/root/ @bob",))
-        self.assertEqual(
-            seen_fb,
-            [
-                "repos/acme/example/contents/.github/CODEOWNERS?ref=main",
-                "repos/acme/example/contents/CODEOWNERS?ref=main",
-            ],
-        )
-
-        # CODEOWNERS: 401/403/500 fail closed
-        for err_msg in ("HTTP 401 Unauthorized", "HTTP 403 Forbidden", "HTTP 500 Internal Server Error"):
-            with self.subTest(err_msg=err_msg):
-                res_err = GitHubForge(runner=lambda _c, **_k: M.ExecResult(1, "", err_msg)).fetch_codeowners("acme/example", "main")
-                self.assertEqual(res_err.status, "error")
 
         # HumanApprovalReviewer: excludes author, bots, exclude_logins, auto-review bodies, stale SHAs; tracks latest per author ignoring COMMENTED
         reviewer = HumanApprovalReviewer(M.ReviewerConfig("human-approval", {"min_approvals": 2, "exclude_logins": ["svc-acct"]}))

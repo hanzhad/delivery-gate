@@ -19,7 +19,6 @@ from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
     ChangedFile,
     CheckResult,
-    CodeownersSnapshot,
     CommandGuardRule,
     ForgeConfig,
     GateOverride,
@@ -156,12 +155,12 @@ class _FakeForge:
         self,
         snapshot: PRSnapshot,
         *,
-        codeowners: CodeownersSnapshot | None = None,
+        protected_path_globs: tuple[str, ...] = (),
         merge_outcome: MergeOutcome | None = None,
         fetch_error: Exception | None = None,
     ) -> None:
         self._snapshot = snapshot
-        self._codeowners = codeowners or CodeownersSnapshot("ok", ())
+        self.protected_path_globs = protected_path_globs
         self._merge_outcome = merge_outcome or MergeOutcome(True, SHA_40)
         self._fetch_error = fetch_error
         self.calls: list[tuple[str, tuple[object, ...]]] = []
@@ -179,16 +178,12 @@ class _FakeForge:
     def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> tuple[ChangedFile, ...]:
         return ()
 
-    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
-        return self._codeowners
-
     def post_comment(self, repo: str, pr_number: int, body: str) -> None:
         self.calls.append(("post_comment", (repo, pr_number, body)))
 
     def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str) -> MergeOutcome:
         self.merge_calls.append((repo, pr_number, expected_head_sha))
         return self._merge_outcome
-
 
 class GuardEngineTests(unittest.TestCase):
     def test_guard_unwraps_positional_interpreters(self) -> None:
@@ -862,7 +857,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(fg_drift.merge_calls, [])
 
             # pr_gate_merge: blocked verdict returns ok=False + exit_code without merging.
-            fg_blk = _FakeForge(snap, codeowners=CodeownersSnapshot("ok", ("src/ @owner",)))
+            fg_blk = _FakeForge(snap, protected_path_globs=("src/**",))
             rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=StateStore(state_dir), session_id="s1")
             m_blk = rw_blk.call_tool("pr_gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertFalse(m_blk["ok"])

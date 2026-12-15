@@ -22,7 +22,6 @@ from core import delivery_engine as de, hook_engine as he
 from core.models import (
     ChangedFile,
     CheckResult,
-    CodeownersSnapshot,
     CommitInfo,
     ExecResult,
     ForgeConfig,
@@ -279,9 +278,6 @@ class FakeForge:
 
     def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]:
         return self.compares.get((base_oid, head_oid), ())
-
-    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot:
-        return CodeownersSnapshot("ok", ())
 
     def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
         return SHA_BASE

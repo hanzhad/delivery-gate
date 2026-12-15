@@ -8,7 +8,6 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 MergePolicy = Literal["auto", "manual", "staging_only"]
 FilesStatus = Literal["ok", "error"]
-CodeownersStatus = Literal["ok", "error"]
 ReviewerStatus = Literal[
     "CLEAN", "WAIT", "FINDINGS", "REFUSED_SIZE", "NEEDS_OWNER", "BLOCKED_INFRA", "ERROR"
 ]
@@ -186,13 +185,6 @@ class PRSnapshot:
     reviews: tuple[ReviewRecord, ...] = ()
     comments: tuple[CommentRecord, ...] = ()
     review_decision: str = ""
-
-
-@dataclass(frozen=True)
-class CodeownersSnapshot:
-    status: CodeownersStatus
-    rules: tuple[str, ...] = ()
-    error: str | None = None
 
 
 @dataclass(frozen=True)
