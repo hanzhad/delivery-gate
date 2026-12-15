@@ -5,7 +5,7 @@ from core.guard_engine import _MT as _GE_MT,_mut as _ge_mut
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
-_IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.[^/\s]+)$")
+_IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.[^/\s]+$)")
 _INT_SH,_INT_PW,_INT_PY=frozenset(("sh","bash","dash","zsh")),frozenset(("pwsh","powershell")),re.compile(r"^python(?:3(?:\.\d+)?)?$")
 _RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
 _GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
