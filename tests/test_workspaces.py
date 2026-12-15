@@ -798,7 +798,14 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             {"holder": "dev", "ephemeral": True},
         ):
             for kind, name, args in _mcp_calls("slot_acquire", eph):
-                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "ask", (eph, kind))
+                dec = evaluate_pre_tool(name, args, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "ask", (eph, kind))
+                if "session" not in eph:
+                    self.assertIsInstance(dec.rewritten_args, dict, (eph, kind, dec))
+                    self.assertEqual(dec.rewritten_args["session"], "root-1", (eph, kind, dec))
+                    self.assertEqual(json.loads(dec.rewritten_command or "{}")["session"], "root-1", (eph, kind, dec))
+                else:
+                    self.assertIsNone(dec.rewritten_args, (eph, kind, dec))
 
         # Ask tools.
         for tool, targs in (

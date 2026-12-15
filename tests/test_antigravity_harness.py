@@ -960,14 +960,25 @@ class AntigravityGuardTests(unittest.TestCase):
                         self.assertEqual(res["decision"], "allow", res)
                         self.assertNotIn("overwrite", res)
 
-            # ephemeral=True returns force_ask (with valid or omitted session).
+            # ephemeral=True returns force_ask, and injects canonical session=eff via overwrite when omitted.
             for eph in (
                 {"holder": "dev", "ephemeral": True, "session": root_id},
                 {"holder": "dev", "ephemeral": True},
             ):
                 for kind, name, args in _variants("slot_acquire", eph):
                     with self.subTest(eph=eph, kind=kind):
-                        self.assertEqual(_eval(name, args)["decision"], "force_ask")
+                        res = _eval(name, args)
+                        self.assertEqual(res["decision"], "force_ask", res)
+                        if "session" not in eph:
+                            ow = res.get("overwrite") or {}
+                            injected = ow.get("Arguments") if kind.startswith("call-") else ow
+                            if kind == "call-str":
+                                self.assertIsInstance(injected, str, res)
+                                injected = json.loads(injected)
+                            self.assertIsInstance(injected, dict, res)
+                            self.assertEqual(injected.get("session"), root_id, res)
+                        else:
+                            self.assertNotIn("overwrite", res)
 
             # Ask tools: slot_limit_set, slot_evict, slot_release(discard=True).
             for tool, targs in (
