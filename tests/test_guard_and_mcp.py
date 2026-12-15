@@ -948,5 +948,40 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(cli_resps[3]["result"]["isError"])
 
 
+    def test_diff_check_relative_cwd_without_project_root_does_not_double_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._init_git_repo(Path(tmp) / "repo")
+            outside = self._init_git_repo(Path(tmp) / "outside_repo")
+            sub = root / "sub"
+            sub.mkdir()
+            (sub / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "feat: add sub"], check=True, capture_output=True)
+            srv = mcp.McpServer(mode="ro", project_root=root)
+            res = srv.call_tool("diff_check", {"cwd": "sub"})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["status"], "OK", res)
+
+            for bad_cwd in ("../outside_repo", str(outside)):
+                with self.subTest(bad_cwd=bad_cwd):
+                    trav = srv.call_tool("diff_check", {"project_root": str(root), "cwd": bad_cwd})
+                    self.assertFalse(trav["ok"], trav)
+
+    def test_serve_stdio_invalid_content_length_returns_parse_error(self) -> None:
+        srv = mcp.McpServer(mode="ro")
+        out = io.BytesIO()
+        rc = mcp.serve_stdio("ro", server=srv, stdin=io.BytesIO(b"Content-Length: abc\r\n\r\n{}"), stdout=out)
+        self.assertEqual(rc, 0)
+        msgs = self._unframe(out.getvalue())
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["error"]["code"], -32700)
+
+        nd_out = io.BytesIO()
+        rc_nd = mcp.serve_stdio("ro", server=srv, stdin=io.BytesIO(b"not-json\n"), stdout=nd_out)
+        self.assertEqual(rc_nd, 0)
+        raw_nd = nd_out.getvalue()
+        self.assertFalse(raw_nd.startswith(b"Content-Length:"), raw_nd)
+        self.assertEqual(json.loads(raw_nd.decode("utf-8"))["error"]["code"], -32700)
+
 if __name__ == "__main__":
     unittest.main()
