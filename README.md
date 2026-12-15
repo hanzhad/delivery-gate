@@ -28,6 +28,21 @@ Use `agent-mcp` for container slot lifecycle (`acquire`, `resume`, `park`, `rele
 - **Layer B (opt-in via `.delivery-gate/config.json`):** Activates coordinator edit barriers, `gh pr merge` bans on `run_command` and `slot_exec`, and repository perimeter rules. Enforces `gate_merge` receipt and `merge_policy` checks.
 - **`Stop` hook (`continue`):** Checks `devcontainer-orchestrator operator status --json` for active session slots. Returns `decision: "continue"` up to three times per head SHA until you park or release the slot.
 
+### GitHub `forge.gh_guard` Options
+
+Configure `forge.gh_guard` in `.delivery-gate/config.json` (or presets) to customize `GitHubForge` CLI guard verdicts. Valid verdicts are `"allow"`, `"ask"`, and `"deny"`:
+
+| Key | Default | Scope |
+| --- | --- | --- |
+| `pr_create_slot` | `"allow"` | `gh pr create` inside `slot_exec` |
+| `pr_create` | `"ask"` | `gh pr create` on host commands |
+| `pr_close` | `"ask"` | `gh pr close` |
+| `pr_reopen` | `"ask"` | `gh pr reopen` |
+| `pr_review` | `"ask"` | `gh pr review` |
+| `pr_merge_admin` | `"deny"` | `gh pr merge --admin` |
+
+The guard always denies `gh repo delete`, `--add-label ... no-review`, `gh pr merge --auto`, and non-admin merges without `--match-head-commit`. It also denies GraphQL and REST merge, review, and status mutations.
+
 ## CLI Commands
 
 - Evaluate a pull request: `delivery-gate <PR> --repo <owner>/<repo>`

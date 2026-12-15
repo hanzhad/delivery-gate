@@ -751,6 +751,43 @@ class AntigravityGuardTests(unittest.TestCase):
             cfg_p.write_text(json.dumps(cfg_d), encoding="utf-8")
             self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "expected_head_sha": sha})["decision"], "force_ask")
 
+    def test_gh_guard_slot_exec_vs_run_command_end_to_end(self) -> None:
+        """End-to-end guard.py resolves pr_create_slot for call_mcp_tool slot_exec and pr_create for run_command."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp / "projects" / "acme" / "repo")
+            state_dir = tmp / "state"
+            sub_tp = tmp / "sub.jsonl"
+            sub_tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            guard_mod = _load_module("ag_guard_gh_policy", GUARD_PY)
+            env = _clean_env(state_dir, tmp / "projects")
+
+            def _eval(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook({"conversationId": "sub-1", "cwd": str(repo), "transcriptPath": str(sub_tp), "toolCall": {"name": name, "args": args}})
+
+            slot_call = {
+                "ToolName": "slot_exec",
+                "Arguments": {"slot": "slot-1", "argv": ["gh", "pr", "create", "--title", "slice", "--body", "ok"]},
+            }
+            mcp_slot_args = {"slot": "slot-1", "command": ["gh", "pr", "create", "--title", "slice", "--body", "ok"]}
+            host_cmd = {"CommandLine": "gh pr create --title slice --body ok"}
+
+            # Default policy: pr_create_slot="allow", pr_create="ask" -> force_ask.
+            self.assertEqual(_eval("call_mcp_tool", slot_call)["decision"], "allow")
+            self.assertEqual(_eval("mcp_agent-mcp_slot_exec", mcp_slot_args)["decision"], "allow")
+            self.assertEqual(_eval("run_command", host_cmd)["decision"], "force_ask")
+
+            # Custom forge.gh_guard overrides slot vs host independently.
+            cfg_p = repo / ".delivery-gate" / "config.json"
+            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+            cfg_d["forge"]["gh_guard"] = {"pr_create_slot": "deny", "pr_create": "allow"}
+            cfg_p.write_text(json.dumps(cfg_d), encoding="utf-8")
+
+            self.assertEqual(_eval("call_mcp_tool", slot_call)["decision"], "deny")
+            self.assertEqual(_eval("mcp_agent-mcp_slot_exec", mcp_slot_args)["decision"], "deny")
+            self.assertEqual(_eval("run_command", host_cmd)["decision"], "allow")
+
     def test_root_session_lineage_multi_hop_and_ls_fallback(self) -> None:
         """Security scar #14: multi-hop sender= lineage, cycle guard, session-roots cache, LS fallback, and deliver.py sharing."""
         import io
