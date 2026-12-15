@@ -10,9 +10,10 @@ Keep the repository separated into three layers:
   - Do not add `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, harness logic, or repo-specific policy to `core/`.
   - Keep `core/` limited to frozen domain models, runtime-checkable protocols, and stdlib-only engines.
   - Verify vendor, harness, and stdlib boundaries with `tests/test_core_purity.py`.
-- `adapters/`: Thin transport implementations of `core/ports.py` (`forges/`, `workspaces/`, `reviewers/`, `trackers/`, `harnesses/`, `apps/`).
-  - Configure adapter behavior under adapter `options` with safe defaults.
-  - Use option keys such as `forge.options.approve_on_merge`, `forge.options.protect_workflows`, and `forge.options.guard_protected_paths`.
+- `adapters/`: Thin transport implementations of `core/ports.py` (`forges/`, `workspaces/`, `reviewers/`, `trackers/`, `harnesses/`, `apps/`, `local_sync.py`).
+  - Support `agent-devcontainers` (`devcontainer-orchestrator` Operator JSON API) and `local-worktree` workspaces under `adapters/workspaces/`.
+  - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`) and two-layer `guard.py` under `adapters/harnesses/antigravity/`.
+  - Configure adapter behavior under adapter `options` with safe defaults (`forge.options.approve_on_merge`, `forge.options.protect_workflows`, `forge.options.guard_protected_paths`).
   - Keep gate verdicts and domain policies out of `adapters/`.
 - Extensions (`apps`, `hooks[]`, external presets): Repo-specific policies, security audits (such as workflow checks), and preset bundles.
   - Implement repo-specific checks with typed `hooks[]` (`before`/`after`, `sync`/`async`, monotonic verdict lattice).
@@ -21,10 +22,11 @@ Keep the repository separated into three layers:
 
 ## Delivery & Safety Rules
 
-- **Warning:** Never use `gh pr merge --admin`.
-- Merge pull requests only via `delivery-gate` with `--match-head-commit`.
+- **Warning:** Never run `gh pr merge` (with or without `--admin`).
+- Merge pull requests only via `gate_merge` (`delivery-gate-rw`, with `confirm_owner: true` after owner confirmation on `NEEDS_OWNER`) or `delivery-gate <PR> --merge` with `--match-head-commit`.
 - **Warning:** Never log, print, or pass `lease_token` values.
-- Edit files, run tests, commit, and push only inside a leased workspace.
+- Edit files, run tests, commit, and push only inside a leased `agent-devcontainers` slot (`agent-mcp`) or `local-worktree` worktree.
+- Park or release active slots before stopping so the `Stop` hook exits without `decision: "continue"`.
 
 ## Verification
 

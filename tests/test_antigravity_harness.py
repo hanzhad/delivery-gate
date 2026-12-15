@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -160,8 +161,51 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
             self.assertEqual(handler.get("type"), "command")
             self.assertIn("guard.py", handler.get("command", ""))
         matcher = guard_hooks["PreToolUse"][0]["matcher"]
-        for expected in ("run_command", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "call_mcp_tool", "mcp_.*", "swarm"):
+        for expected in (
+            "run_command",
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "delete_file",
+            "move_file",
+            "create_file",
+            "notebook_edit",
+            "call_mcp_tool",
+            "mcp_.*",
+            "swarm",
+            "acquire",
+            "resume",
+            "park",
+            "release",
+            "slot_.*",
+            "gate_.*",
+            "pr_gate_.*",
+        ):
             self.assertIn(expected, matcher)
+        rx = re.compile(rf"^(?:{matcher})$")
+        for sample in (
+            "run_command",
+            "delete_file",
+            "move_file",
+            "create_file",
+            "notebook_edit",
+            "call_mcp_tool",
+            "mcp_agent-mcp_slot_exec",
+            "mcp_delivery-gate-rw_gate_merge",
+            "swarm",
+            "acquire",
+            "resume",
+            "park",
+            "release",
+            "slot_write",
+            "slot_exec",
+            "gate_merge",
+            "gate_config_get",
+            "pr_gate_status",
+        ):
+            self.assertIsNotNone(rx.fullmatch(sample), f"matcher did not match {sample!r}")
 
         mcp_cfg = json.loads((PLUGIN_SRC / "mcp_config.json").read_text(encoding="utf-8"))
         servers = mcp_cfg["mcpServers"]
@@ -174,6 +218,49 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
             skill_md = PLUGIN_SRC / "skills" / skill / "SKILL.md"
             self.assertTrue(skill_md.is_file())
             self.assertLess(skill_md.stat().st_size, 24000)
+
+    def test_docs_and_plugin_have_no_legacy_references(self) -> None:
+        targets = (
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "AGENTS.md",
+            PLUGIN_SRC / "README.md",
+            PLUGIN_SRC / "rules" / "AGENTS.md",
+            PLUGIN_SRC / "skills" / "slot-delivery" / "SKILL.md",
+            PLUGIN_SRC / "skills" / "project-onboarding" / "SKILL.md",
+            INSTALLER_PY,
+        )
+        legacy = (
+            "dev-slots",
+            "agent-dev-slots",
+            "dev-container",
+            "dev-engine",
+            "pr_gate_merge",
+            "diff_check",
+            "gate_app_list",
+        )
+        joined_docs: list[str] = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            if path.suffix == ".md":
+                joined_docs.append(text)
+            for token in legacy:
+                self.assertNotIn(token, text, f"legacy token {token!r} found in {path.relative_to(REPO_ROOT)}")
+
+        all_docs = "\n".join(joined_docs)
+        for required in (
+            "agent-devcontainers",
+            "devcontainer-orchestrator",
+            "agent-mcp",
+            "pr_gate_status",
+            "gate_config_get",
+            "gate_config_set",
+            "gate_override_set",
+            "gate_merge",
+            "confirm_owner",
+            "delivery-gate diff-check",
+            "delivery-gate app list",
+        ):
+            self.assertIn(required, all_docs, f"missing current term {required!r} across docs")
 
 
 class AntigravityGuardTests(unittest.TestCase):
