@@ -983,5 +983,30 @@ class McpEngineTests(unittest.TestCase):
         self.assertFalse(raw_nd.startswith(b"Content-Length:"), raw_nd)
         self.assertEqual(json.loads(raw_nd.decode("utf-8"))["error"]["code"], -32700)
 
+    def test_diff_check_rejects_range_flags_and_omitted_project_root_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_git_repo(Path(tmp) / "repo")
+            sibling = self._init_git_repo(Path(tmp) / "sibling_repo")
+            pwn_path = Path(tmp) / "pwn"
+
+            srv_ro = mcp.McpServer(mode="ro", project_root=repo)
+            res_out = srv_ro.call_tool("diff_check", {"project_root": str(repo), "range": f"--output={pwn_path}"})
+            self.assertFalse(res_out["ok"], res_out)
+            self.assertFalse(pwn_path.exists())
+
+            res_tw = srv_ro.call_tool("diff_check", {"project_root": str(repo), "range": "--x..HEAD", "check_test_writer": True})
+            self.assertFalse(res_tw["ok"], res_tw)
+
+            srv_no_root = mcp.McpServer(mode="ro")
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                res_sib = srv_no_root.call_tool("diff_check", {"cwd": str(sibling)})
+            finally:
+                os.chdir(prev_cwd)
+            self.assertFalse(res_sib["ok"], res_sib)
+            self.assertIn("outside project_root", res_sib["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
