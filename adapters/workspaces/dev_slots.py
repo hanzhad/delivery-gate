@@ -1,12 +1,12 @@
 import json,os,re,shlex
 from pathlib import Path,PurePath,PurePosixPath
 from adapters.workspaces import CGR,ER,GD,WL,_BP,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
-from core.guard_engine import _MT as _GE_MT,_mut as _ge_mut
+from core.guard_engine import _MT as _GE_MT,_mut as _ge_mut,iter_exec_targets as _ge_targets
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
 _IR=re.compile(r"(?:^|/)(?:scripts/engine|install-cli\.[^/\s]+$)")
-_INT_SH,_INT_PW,_INT_PY=frozenset(("sh","bash","dash","zsh")),frozenset(("pwsh","powershell")),re.compile(r"^python(?:3(?:\.\d+)?)?$")
+_IR_INL=re.compile(r"""(?:^|[\s'"`(/\\])(?:scripts/engine|install-cli\.[^/\s'"`]+(?:$|[\s'"`),;]))""")
 _RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
 _GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
 _GREP_VAL=frozenset(("-m","--max-count","-A","-B","-C","--after-context","--before-context","--context","-g","--glob","-t","--type","--include","--exclude","--exclude-dir"))
@@ -17,40 +17,11 @@ def _exe_base(tok):
  for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
   if b.endswith(e):return b[:-len(e)]
  return b
-def _script_target(args):
- if not args:return ""
- ex=_exe_base(args[0])
- if ex in _INT_SH:
-  i=1
-  while i<len(args):
-   t=args[i]
-   if t=="--":return args[i+1] if i+1<len(args) else ""
-   if t in ("-o","+o"):i+=2;continue
-   if t.startswith("-") and not t.startswith("--") and "c" in t[1:]:return ""
-   if len(t)>1 and t[0] in "-+":i+=1;continue
-   return t
-  return ""
- if ex in _INT_PW:
-  i=1
-  while i<len(args):
-   lo=args[i].lower()
-   if lo in ("-file","-f"):return args[i+1] if i+1<len(args) else ""
-   if lo in ("-command","-c"):return ""
-   if lo in ("-executionpolicy","-ep"):i+=2;continue
-   if lo.startswith("-"):i+=1;continue
-   return args[i]
-  return ""
- if _INT_PY.match(ex):
-  i=1
-  while i<len(args):
-   t=args[i]
-   if t=="--":return args[i+1] if i+1<len(args) else ""
-   if t in ("-W","-X"):i+=2;continue
-   if t in ("-c","-m"):return ""
-   if t.startswith("-"):i+=1;continue
-   return t
-  return ""
- return args[0]
+def _exe_base(tok):
+ b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
+ for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
+  if b.endswith(e):return b[:-len(e)]
+ return b
 def _cmd_paths(args):
  if not args:return ()
  out,non_rd,j,n=[],[],1,len(args);c=_exe_base(args[0])
@@ -240,8 +211,9 @@ class DevSlotsWorkspace:
     if "/run/dev-container" in lo or ".dev-container-adopted" in lo:return GD("deny","protected")
     if mut and ((len(pr)>1 and (lo.startswith(pr+"/") or pr+"/" in lo)) or any(m in lo for m in _MK)):return GD("deny","read-only")
   def _cmd(_t,args,ctx=None):
-   st=_script_target(args).replace("\\","/")
-   if st and _IR.search(st):return GD("ask","installer")
+   for kind,val in _ge_targets(args):
+    nv=val.replace("\\","/")
+    if (kind=="target" and _IR.search(nv)) or (kind=="inline" and _IR_INL.search(nv)):return GD("ask","installer")
    di=next((i for i,a in enumerate(args) if a.rsplit("/",1)[-1]==_DC),-1)
    if di<0 or di+1>=len(args):return None
    s,r=args[di+1],args[di+2:]

@@ -8,7 +8,16 @@ from core import config as _cg
 from core.diff_policy import match_glob
 from core.models import GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
-_SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\|)\S")
+_SH, _PW, _PY, _RD = _s("bash sh dash zsh ksh ash fish"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\|)\S")
+_WR_ARGS = {
+ "sudo": _s("-u -g -h -p -r -t -U -C -T -D --user --group --host --prompt --role --type --other-user --close-from --command-timeout --chdir"),
+ "doas": _s("-u -C"), "pkexec": _s("--user"), "time": _s("-f -o --format --output"),
+ "nice": _s("-n --adjustment"), "timeout": _s("-k -s --kill-after --signal"),
+ "exec": _s("-a"), "stdbuf": _s("-i -o -e --input --output --error"),
+ "strace": _s("-e -o -p -u -s -S -E -P -I -a -O"), "ltrace": _s("-e -o -p -u -s -S -E -P -I -a -O"),
+}
+_WR_NOARG = _s("nohup setsid")
+_SCR_INT = _s("node ruby perl php")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
@@ -58,18 +67,53 @@ def _st(tk):
    if c: s.append(c); c = []
   else: c.append(t)
  return [*s, c] if c else s
+def _peel_wrap(tk):
+ ex, i, n = _cmd(tk[0]), 1, len(tk)
+ if ex == "env":
+  rem = []
+  while i < n and (t := tk[i]) != "--" and (t[:1] == "-" or ("=" in t and t[:1] != "=")):
+   if t in ("-u", "--unset", "-C", "--chdir"): i += 2
+   elif t in ("-S", "--split-string") and i + 1 < n: rem = _sp(tk[i + 1], sh=True); i += 2; break
+   else: i += 1
+  if not rem and i < n and tk[i] == "--": i += 1
+  return rem + tk[i:], True
+ if ex == "command":
+  while i < n and (t := tk[i]) != "--" and t[:1] == "-":
+   if any(c in t[1:] for c in ("v", "V")) and not t.startswith("--"): return tk, False
+   i += 1
+  if i < n and tk[i] == "--": i += 1
+  return tk[i:], True
+ if ex in _WR_ARGS or ex in _WR_NOARG:
+  va = _WR_ARGS.get(ex, set())
+  while i < n and (t := tk[i]) != "--" and (t[:1] == "-" or (ex == "sudo" and "=" in t and t[:1] != "=")):
+   if t in va and "=" not in t: i += 2
+   else: i += 1
+  if i < n and tk[i] == "--": i += 1
+  if ex == "timeout" and i < n: i += 1
+  return tk[i:], True
+ return tk, False
+def _scr_skip(ex, tk):
+ i, n = 1, len(tk)
+ while i < n and (t := tk[i]) != "--":
+  if ex == "node":
+   if t in ("-r", "--require", "--loader", "--import"): i += 2; continue
+   if t in ("-e", "--eval", "-p", "--print") and i + 1 < n: return None, tk[i + 1]
+  elif ex in ("ruby", "perl"):
+   if t in ("-I", "-C", "-F") and i + 1 < n: i += 2; continue
+   if (t in ("-e", "-E") or (t[:1] == "-" and not t.startswith("--") and any(c in t[1:] for c in ("e", "E")))) and i + 1 < n: return None, tk[i + 1]
+  elif ex == "php":
+   if t == "-r" and i + 1 < n: return None, tk[i + 1]
+   if t == "-f" and i + 1 < n: return i + 1, None
+  if t[:1] == "-": i += 1
+  else: return i, None
+ return (i + 1 if i < n and tk[i] == "--" else i), None
 def _uk(argv):
  tk = _sp(argv) if _is(argv, str) else [str(a) for a in argv]
  for _ in range(16):
   if not tk: break
+  nxt, peeled = _peel_wrap(tk)
+  if peeled: tk = nxt; continue
   ex, i, inl, n = _cmd(tk[0]), 1, None, len(tk)
-  if ex == "env":
-   rem = []
-   while i < n and ((t := tk[i])[:1] == "-" or "=" in t and t[:1] != "="):
-    if t in ("-u", "--unset", "-C", "--chdir"): i += 2
-    elif t in ("-S", "--split-string") and i + 1 < n: rem = _sp(tk[i + 1]); i += 2; break
-    else: i += 1
-   tk = rem + tk[i:]; continue
   if ex in _SH:
    while i < n and (t := tk[i]) != "--":
     if t in ("-o", "+o"): i += 2
@@ -92,10 +136,68 @@ def _uk(argv):
     elif t in ("-c", "-m"): return tk
     elif t[:1] == "-": i += 1
     else: break
+  elif ex in _SCR_INT:
+   idx, code = _scr_skip(ex, tk)
+   if code is not None or idx is None or idx >= n: return tk
+   tk = tk[idx:]; continue
   else: break
   if inl is None and (i := i + (i < n and tk[i] == "--" and ex not in _PW and ex != "cmd")) >= n: break
   tk = inl or tk[i:]
  return tk
+def iter_exec_targets(argv, _d=0):
+ if _d > 8: return
+ tk = _sp(argv, sh=True) if _is(argv, str) else [str(a) for a in argv]
+ if not tk: return
+ if not _OPS.isdisjoint(tk):
+  for seg in _st(tk): yield from iter_exec_targets(seg, _d + 1)
+  return
+ for _ in range(16):
+  if not tk: return
+  nxt, peeled = _peel_wrap(tk)
+  if peeled: tk = nxt; continue
+  ex, i, n = _cmd(tk[0]), 1, len(tk)
+  if ex in _SH:
+   while i < n and (t := tk[i]) != "--":
+    if t in ("-o", "+o"): i += 2
+    elif t[:1] == "-" and t[:2] != "--" and "c" in t[1:] and i + 1 < n:
+     yield from iter_exec_targets(_sp(tk[i + 1], sh=True), _d + 1); return
+    elif len(t) > 1 and t[0] in "-+": i += 1
+    else: break
+   if i < n and tk[i] == "--": i += 1
+   if i >= n: return
+   tk = tk[i:]; continue
+  if ex in _PW:
+   while i < n and (lo := tk[i].lower())[:1] == "-":
+    if lo in ("-command", "-c") and i + 1 < n:
+     code = tk[i + 1] if i + 2 == n else " ".join(tk[i + 1:])
+     yield ("inline", code); yield from iter_exec_targets(_sp(code, sh=True), _d + 1); return
+    if lo in ("-file", "-f"): i += 1; break
+    i += 2 if lo in ("-executionpolicy", "-ep") else 1
+   if i >= n: return
+   tk = tk[i:]; continue
+  if ex == "cmd":
+   while i < n and (lo := tk[i].lower())[:1] == "/":
+    if lo in ("/c", "/k") and i + 1 < n:
+     sub = _sp(tk[i + 1], posix=False, sh=True) if i + 2 == n else tk[i + 1:]
+     yield from iter_exec_targets(sub, _d + 1); return
+    i += 1
+   if i >= n: return
+   tk = tk[i:]; continue
+  if _PY.match(ex):
+   while i < n and (t := tk[i]) != "--":
+    if t in ("-W", "-X"): i += 2
+    elif t in ("-c", "-m") and i + 1 < n: yield ("inline", tk[i + 1]); return
+    elif t[:1] == "-": i += 1
+    else: break
+   if i < n and tk[i] == "--": i += 1
+   if i >= n: return
+   tk = tk[i:]; continue
+  if ex in _SCR_INT:
+   idx, code = _scr_skip(ex, tk)
+   if code is not None: yield ("inline", code); return
+   if idx is None or idx >= n: return
+   tk = tk[idx:]; continue
+  yield ("target", tk[0]); return
 def unwrap_command_tokens(argv: Any) -> tuple[str, ...]: return (_sx(tk[0]), *tk[1:]) if (tk := _uk(argv)) else ()
 def _gsub(tk):
  i, d = 1, None

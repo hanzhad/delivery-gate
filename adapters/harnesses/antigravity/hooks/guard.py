@@ -122,28 +122,16 @@ def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
             else: return d
     return None
 
-def _ag_script(v: Any) -> str:
-    if not v: return ""
-    b = str(v[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for e in (".exe", ".cmd", ".bat"):
-        if b.endswith(e): b = b[:-len(e)]
-    if re.match(r"^python(?:3(?:\.\d+)?)?$", b):
-        i = 1
-        while i < len(v):
-            t = str(v[i])
-            if t == "--": return str(v[i + 1]) if i + 1 < len(v) else ""
-            if t in ("-W", "-X"): i += 2; continue
-            if t in ("-c", "-m"): return ""
-            if t.startswith("-"): i += 1; continue
-            return t
-        return ""
-    return str(v[0])
+_AG_INL = re.compile(r"""(?:^|[\s'"`(/\\])(?:install-antigravity\.py|scripts/install\.py)(?:$|[\s'"`),;])""")
 
 def _ag_inst(t: str, v: Any) -> GuardDecision | None:
     if t != "run_command": return None
-    c = _ag_script(v).replace("\\", "/").lower()
-    if c in ("install-antigravity.py", "scripts/install.py") or c.endswith(("/install-antigravity.py", "/scripts/install.py")):
-        return GuardDecision("ask", f"{c.rsplit('/', 1)[-1]} requires confirmation")
+    for kind, val in ge.iter_exec_targets(v):
+        c = val.replace("\\", "/").lower()
+        if kind == "target" and (c in ("install-antigravity.py", "scripts/install.py") or c.endswith(("/install-antigravity.py", "/scripts/install.py"))):
+            return GuardDecision("ask", f"{c.rsplit('/', 1)[-1]} requires confirmation")
+        if kind == "inline" and _AG_INL.search(c):
+            return GuardDecision("ask", "installer requires confirmation")
     return None
 
 def _rules() -> tuple[CommandGuardRule, ...]:
