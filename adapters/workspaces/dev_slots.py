@@ -1,6 +1,7 @@
 import json,os,re,shlex
 from pathlib import Path,PurePath,PurePosixPath
 from adapters.workspaces import CGR,ER,GD,WL,_BP,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
+from core.guard_engine import _MT as _GE_MT,_mut as _ge_mut
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
@@ -9,7 +10,7 @@ _INT_SH,_INT_PW,_INT_PY=frozenset(("sh","bash","dash","zsh")),frozenset(("pwsh",
 _RO_NO_PATH=frozenset(("echo","printf","true","false",":"))
 _GREP_CMD=frozenset(("grep","egrep","fgrep","rg","ag","ack"))
 _GREP_VAL=frozenset(("-m","--max-count","-A","-B","-C","--after-context","--before-context","--context","-g","--glob","-t","--type","--include","--exclude","--exclude-dir"))
-_RD_TOK=re.compile(r"^(?:[12]?>>?|&>)(\S*)$")
+_RD_TOK=re.compile(r"^(?:[12]?(?:>>?|>\|)|&>|<)(\S*)$")
 def _exe_base(tok):
  b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
  for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
@@ -231,12 +232,12 @@ class DevSlotsWorkspace:
  def guard_rules(self):
   pr=_nl(self.projects_root)
   def _perim(t,args):
-   mut=_mc(t,args);chk=_cmd_paths(args) if t in ("run_command","slot_exec") else args
+   mut=(t in _GE_MT) or _ge_mut(list(args));chk=_cmd_paths(args) if t in ("run_command","slot_exec") else args
    for raw in chk:
-    lo=raw.replace("\\","/").lower()
+    lo=_RD_TOK.sub(r"\1",raw.replace("\\","/").lower(),count=1)
     if "$dev_container_home" in lo or "/.dev-containers/" in lo:return GD("ask","limits.json") if lo.endswith("/limits.json") else GD("deny","$DEV_CONTAINER_HOME")
     if "/run/dev-container" in lo or ".dev-container-adopted" in lo:return GD("deny","protected")
-    if mut and (lo.startswith(pr+"/") or any(m in lo for m in _MK)):return GD("deny","read-only")
+    if mut and ((len(pr)>1 and (lo.startswith(pr+"/") or pr+"/" in lo)) or any(m in lo for m in _MK)):return GD("deny","read-only")
   def _cmd(_t,args,ctx=None):
    st=_script_target(args).replace("\\","/")
    if st and _IR.search(st):return GD("ask","installer")

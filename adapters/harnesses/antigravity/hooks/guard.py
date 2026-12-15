@@ -104,9 +104,10 @@ def _mcp_tool(tn: str, args: dict[str, Any] | None = None) -> str:
     raw = str((args or {}).get("ToolName") or (args or {}).get("tool_name") or (args or {}).get("name") or "") if tn == "call_mcp_tool" else tn
     s = raw.strip()
     if not s: return tn
-    if s.startswith("mcp_"):
-        if hit := next((k for k in (*_MS, *_RO) if s.endswith("_" + k)), ""): return hit
-    return ge._norm_tool(s)
+    n = ge._norm_tool(s)
+    if s.startswith("mcp_") and n == s:
+        if hit := next((k for k in (*_MS, *_RO) if s.endswith("_" + k) or s.endswith("__" + k)), ""): return hit
+    return n
 
 def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
     m = args.get("Arguments") if isinstance(args, dict) and isinstance(args.get("Arguments"), dict) else (args.get("arguments") if isinstance(args, dict) and isinstance(args.get("arguments"), dict) else None)
@@ -232,9 +233,14 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
     arg_key = "Arguments" if "Arguments" in args else ("arguments" if "arguments" in args else "Arguments")
     was_arg_str = was_call_mcp and isinstance(args.get(arg_key), str)
     if was_arg_str:
-        try: args[arg_key] = p if isinstance(p := json.loads(args[arg_key]), dict) else args[arg_key]
-        except ValueError: pass
+        try: parsed_arg = json.loads(args[arg_key])
+        except ValueError: return {"decision": "deny", "reason": "invalid call_mcp_tool Arguments JSON"}
+        if not isinstance(parsed_arg, dict): return {"decision": "deny", "reason": "invalid call_mcp_tool Arguments JSON"}
+        args[arg_key] = parsed_arg
+    elif was_call_mcp and args.get(arg_key) is not None and not isinstance(args.get(arg_key), dict):
+        return {"decision": "deny", "reason": "invalid call_mcp_tool Arguments JSON"}
     eff_tn = _mcp_tool(orig_tn, args)
+    eval_tn = orig_tn if was_call_mcp else eff_tn
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
     rt, env, rls, prot, loaded_cfg = _root(cwd, args), resolve_cli_env(), list(_rules()), (), None
     ro = eff_tn in _RO
@@ -269,7 +275,7 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
     root_sid, is_coord = resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
     ctx = ge.GuardContext(sid, is_coord, rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot, home_dir=env.home_dir, root_session_id=root_sid)
     cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset))
-    dec = ge.evaluate_pre_tool(orig_tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
+    dec = ge.evaluate_pre_tool(eval_tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
     if orig_tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
         try: tk = shlex.split(rc, posix=True)
         except ValueError: tk = []

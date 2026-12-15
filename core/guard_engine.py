@@ -8,7 +8,7 @@ from core import config as _cg
 from core.diff_policy import match_glob
 from core.models import GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
-_SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?>>?|&>)\S")
+_SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>>?|>\|)|&>)\S")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
@@ -183,20 +183,26 @@ def _cpg(tk, c):
  if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
  if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr
+_MCP_TOOLS = tuple(sorted(("pr_gate_status", "pr_gate_merge", "diff_check", "gate_config_get", "gate_config_set", "gate_override_set", "gate_app_list", "slot_acquire", "slot_release", "slot_park", "slot_resume", "slot_evict", "slot_limit_get", "slot_limit_set", "slot_exec", "slot_read", "slot_write", "slot_edit", "slot_grep", "slot_glob", "slot_diff", "slot_status", "slot_doctor"), key=len, reverse=True))
 def _norm_tool(name: str) -> str:
  s = name.rsplit(":", 1)[-1]
- if "__" in s: return s.rsplit("__", 1)[-1]
- if s.startswith("mcp_") and "_" in s[4:]: return s[4:].split("_", 1)[1]
- return s
+ if s.startswith("mcp_"):
+  if hit := next((t for t in _MCP_TOOLS if s.endswith("_" + t) or s.endswith("__" + t)), ""): return hit
+  if "__" in s: return s.rsplit("__", 1)[-1]
+  if "_" in s[4:]: return s[4:].split("_", 1)[1]
+ return s.rsplit("__", 1)[-1] if "__" in s else s
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None) -> GuardDecision:
  if tool_name == "call_mcp_tool" and _is(args, Mapping):
   g = args.get; tool_name = str(g("ToolName") or g("tool_name") or g("name") or tool_name)
   ra = g("Arguments") if g("Arguments") is not None else g("arguments")
   if _is(ra, str):
-   try: pa = json.loads(ra); args = pa if _is(pa, Mapping) else {}
-   except ValueError: args = {}
+   try: pa = json.loads(ra)
+   except ValueError: return _gd("deny", "invalid call_mcp_tool Arguments JSON")
+   if not _is(pa, Mapping): return _gd("deny", "invalid call_mcp_tool Arguments JSON")
+   args = pa
   elif _is(ra, Mapping): args = ra
-  else: args = {}
+  elif ra is None: args = {}
+  else: return _gd("deny", "invalid call_mcp_tool Arguments JSON")
  ts, mcp_args = _norm_tool(tool_name), (args if _is(args, Mapping) else None)
  dec, rc, rt, ps = (_gd("ask", ts) if ts in ("gate_config_set", "gate_override_set") else _gd("allow", "")), "", [], []
  if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
