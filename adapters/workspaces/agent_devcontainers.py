@@ -162,17 +162,18 @@ class AgentDevcontainersWorkspace:
     self._lease_tokens.pop(wid, None)
     if (tf := self._token_file(wid)) is not None and not is_path_link(tf) and tf.is_file(): tf.unlink()
 
-  def _ex(self, dev_args: Sequence[str], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> Any:
-    if self.transport == "local": cmd = [self.engine_bin, *[str(a) for a in dev_args]]
-    elif self.transport == "docker": cmd = ["docker", "exec", "-i", self.engine_container, self.engine_bin, *[str(a) for a in dev_args]]
+  def _ex(self, dev_args: Sequence[Any], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> Any:
+    arg_s = lambda a: a.as_posix() if isinstance(a, PurePosixPath) or (isinstance(a, Path) and not a.is_absolute()) else str(a)
+    if self.transport == "local": cmd = [self.engine_bin, *(arg_s(a) for a in dev_args)]
+    elif self.transport == "docker": cmd = ["docker", "exec", "-i", self.engine_container, self.engine_bin, *(arg_s(a) for a in dev_args)]
     else:
-      quoted = " ".join(_remote_quote(str(a)) if isinstance(a, PurePath) else shlex.quote(str(a)) for a in (self.engine_bin, *dev_args))
+      quoted = " ".join(_remote_quote(arg_s(a)) if isinstance(a, PurePath) else shlex.quote(str(a)) for a in (self.engine_bin, *dev_args))
       cmd = ["ssh", "-T", "-o", "BatchMode=yes", self.ssh_target, f"docker exec -i {shlex.quote(self.engine_container)} {quoted}"]
     try:
       return self._runner(cmd, cwd=None, input=stdin, capture_output=True, text=True, timeout=timeout, check=False) if self._runner else _rp(cmd, None, stdin, timeout)
     except Exception as err: raise RuntimeError(_red(str(err), secret)) from err
 
-  def _op(self, args: Sequence[str], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> dict[str, Any]:
+  def _op(self, args: Sequence[Any], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> dict[str, Any]:
     p = self._ex(["operator", *args], stdin=stdin, timeout=timeout, secret=secret)
     raw, data = (p.stdout or "").strip(), {}
     if raw.startswith("{"):
@@ -187,8 +188,8 @@ class AgentDevcontainersWorkspace:
     return data
 
   def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WL:
-    root, parg = self._r(project_root), self._parg(project_root)
-    args = ["acquire", "--project", parg, "--holder", holder, *(["--session", session_id] if session_id else ())]
+    root = self._r(project_root)
+    args: list[Any] = ["acquire", "--project", root, "--holder", holder, *(["--session", session_id] if session_id else ())]
     if slot := (options.get("slot_id") or options.get("slot")): args += ["--slot", str(slot)]
     for opt, fl in (("ephemeral", "--ephemeral"), ("wait", "--wait"), ("fresh_db", "--fresh-db"), ("refresh", "--refresh")):
       if options.get(opt): args.append(fl)
@@ -201,21 +202,21 @@ class AgentDevcontainersWorkspace:
     return WL(sid, root, str(d.get("holder") or holder), _ss(session_id or ""), _slot_branch(d), _ST.get(str(d.get("state") or "active").lower(), "active"))  # type: ignore[arg-type]
 
   def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WL:
-    root, parg = self._r(project_root), self._parg(project_root)
-    d = self._op(["resume", workspace_id, "--project", parg, "--holder", holder, *(["--session", session_id] if session_id else ()), "--json"])
+    root = self._r(project_root)
+    d = self._op(["resume", workspace_id, "--project", root, "--holder", holder, *(["--session", session_id] if session_id else ()), "--json"])
     sid = str(d.get("slot_id") or workspace_id).strip()
     if tok := str(d.pop("lease_token", "") or "").strip(): self._save_token(sid, tok)
     return WL(sid, root, str(d.get("holder") or holder), _ss(session_id or "") or str(d.get("session_sha256") or ""), _slot_branch(d), _ST.get(str(d.get("state") or "active").lower(), "active"))  # type: ignore[arg-type]
 
   def status(self, project_root: Path, workspace_id: str | None = None) -> Sequence[WL]:
-    root, parg = self._r(project_root), self._parg(project_root)
-    d, mkp = self._op(["status", "--project", parg, "--json"]), (Path if self.transport == "local" else PurePosixPath)
+    root = self._r(project_root)
+    d, mkp = self._op(["status", "--project", root, "--json"]), (Path if self.transport == "local" else PurePosixPath)
     return tuple(WL(sid, mkp(rr) if (rr := str(s.get("repo_root") or "").strip()) else root, str(s.get("holder") or ""), str(s.get("session_sha256") or ""), _slot_branch(s), _ST.get(str(s.get("state") or "active").lower(), "active")) for s in (d.get("slots") or ()) if isinstance(s, Mapping) and (sid := str(s.get("slot_id") or s.get("slot") or s.get("id") or "").strip()) and _sm(sid, workspace_id))  # type: ignore[arg-type]
 
   def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
     if not session_id or not session_id.strip(): return False
-    parg = self._parg(project_root)
-    p = self._ex(["operator", "status", "--project", parg, "--json"])
+    root = self._r(project_root)
+    p = self._ex(["operator", "status", "--project", root, "--json"])
     if p.returncode: return False
     try: slots = json.loads(p.stdout or "{}").get("slots") or ()
     except ValueError: return False
@@ -231,7 +232,7 @@ class AgentDevcontainersWorkspace:
         continue
       if any(t in f"{s.get('holder', '')} {s.get('owner', '')}" for t in tags): return True
       if sid := str(s.get("slot_id") or s.get("slot") or "").strip():
-        chk = self._ex(["operator", "lease-check", sid, "--project", parg, "--session", session_id, "--json"])
+        chk = self._ex(["operator", "lease-check", sid, "--project", root, "--session", session_id, "--json"])
         if chk.returncode == 0:
           raw = (chk.stdout or "").strip()
           if not raw.startswith("{"): return True
@@ -255,10 +256,10 @@ class AgentDevcontainersWorkspace:
     return ER(0, (p.stdout or "").replace(tok, "[REDACTED]"), _red(p.stderr or "", tok))
 
   def _fs(self, pr: Path | str, op: str, wid: str, pl: Mapping[str, Any], mut: bool = False) -> dict[str, Any]:
-    parg, sl = self._parg(pr), ("@main" if _mw(wid) else wid)
+    root, parg, sl = self._r(pr), self._parg(pr), ("@main" if _mw(wid) else wid)
     if mut: _nm(sl, op)
     body = {**{k: v for k, v in pl.items() if k != "lease_token"}, "op": op, "target": sl, "project": parg}
-    d = self._op(["fs", op, sl, "--project", parg, "--stdin-json"], stdin=json.dumps(body))
+    d = self._op(["fs", op, sl, "--project", root, "--stdin-json"], stdin=json.dumps(body))
     d.pop("lease_token", None)
     return d
 

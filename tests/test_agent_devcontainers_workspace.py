@@ -130,6 +130,29 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         ws_remote = AgentDevcontainersWorkspace(transport="ssh", ssh_target="vps", remote_project_root="/srv/custom/repo")
         self.assertEqual(ws_remote.resolve_project_root("acme/example"), PurePosixPath("/srv/custom/repo"))
 
+        ssh_calls: list[list[str]] = []
+
+        def ssh_runner(cmd: list[str], **_kw):
+            ssh_calls.append(list(cmd))
+            if "exec" in cmd[-1]:
+                return _cp(cmd, 0, json.dumps({"slot_id": "slot-1", "exit_code": 0, "stdout": "", "stderr": ""}))
+            return _cp(cmd, 0, json.dumps({"version": "v1", "slots": []}))
+
+        ws_tilde = AgentDevcontainersWorkspace(transport="ssh", ssh_target="h", remote_project_root="~/proj", runner=ssh_runner)
+        ws_tilde.status("acme/example")
+        self.assertIn('"$HOME"/proj', ssh_calls[-1][-1])
+        self.assertNotIn("'~/proj'", ssh_calls[-1][-1])
+
+        ws_tilde_root = AgentDevcontainersWorkspace(transport="ssh", ssh_target="h", remote_project_root="~", runner=ssh_runner)
+        ws_tilde_root.status("acme/example")
+        self.assertIn('"$HOME"', ssh_calls[-1][-1])
+        self.assertNotIn("'~'", ssh_calls[-1][-1])
+
+        ws_tilde._lease_tokens["slot-1"] = SECRET_HEX
+        ws_tilde.exec("acme/example", "slot-1", ["grep", "~/literal", "a.py"])
+        self.assertIn("'~/literal'", ssh_calls[-1][-1])
+        self.assertNotIn('"$HOME"/literal', ssh_calls[-1][-1])
+
         for bad in ("", "   ", "../escape", "acme/../escape", "//wsl.localhost/Ubuntu/projects/r", "/mnt/c/Users/user/r", "C:\\", "a\x00b"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
