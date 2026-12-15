@@ -1332,10 +1332,10 @@ class AntigravityGuardTests(unittest.TestCase):
         from core.guard_engine import iter_exec_targets
         rules = (*_load_module("ag_guard_redir_strip", GUARD_PY)._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules())
         ctx, ENG, IA, IP = GuardContext(session_id="w-1", root_session_id="r-1"), "scripts/" + "engine", "install-" + "antigravity.py", "scripts/" + "install.py"
-        for cmd, want_t in ((f">/dev/null python3 {IP}", IP), (f"0</dev/null python3 {IP}", IP), (f"python3 2>/dev/null {IA}", IA), (f"python3 2>&1 {IP}", IP)):
+        for cmd, want_t in ((f">/dev/null python3 {IP}", IP), (f"0</dev/null python3 {IP}", IP), (f"0< /dev/null python3 {IP}", IP), (f"python3 2>/dev/null {IA}", IA), (f"python3 2>&1 {IP}", IP)):
             with self.subTest(target_cmd=cmd):
                 self.assertIn(("target", want_t), list(iter_exec_targets(cmd)))
-        for cmd, want in ((f">/dev/null python3 {IP}", "ask"), (f"0</dev/null python3 {IP}", "ask"), (f"python3 2>/dev/null {IA}", "ask"), (f"python3 2>&1 {IP}", "ask"), (f">/dev/null {ENG}/run.sh", "ask"), (f"sudo 2>/dev/null {IP}", "ask"), (f'bash -c "2>/dev/null {ENG}/run.sh"', "ask"), (f"cat 2>/dev/null {IP}", "allow")):
+        for cmd, want in ((f">/dev/null python3 {IP}", "ask"), (f"0</dev/null python3 {IP}", "ask"), (f"0< /dev/null python3 {IP}", "ask"), (f"python3 2>/dev/null {IA}", "ask"), (f"python3 2>&1 {IP}", "ask"), (f">/dev/null {ENG}/run.sh", "ask"), (f"sudo 2>/dev/null {IP}", "ask"), (f'bash -c "2>/dev/null {ENG}/run.sh"', "ask"), (f"cat 2>/dev/null {IP}", "allow")):
             with self.subTest(cmd=cmd):
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
 
