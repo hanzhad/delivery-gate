@@ -8,7 +8,7 @@ from core import config as _cg
 from core.diff_policy import match_glob
 from core.models import GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
-_SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>>?|>\|)|&>)\S")
+_SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\|)\S")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
@@ -37,10 +37,15 @@ def _sp(t, posix=True, sh=False):
  try:
   if not sh: return shlex.split(t, posix=posix)
   lx = shlex.shlex(t, posix=posix, punctuation_chars=";&|"); lx.whitespace_split, lx.commenters = True, ""
-  raw, out, i = list(lx), [], 0
+  raw, tmp, i = list(lx), [], 0
   while i < len(raw):
    tk = raw[i]
-   if tk.endswith(">") and i + 1 < len(raw) and raw[i + 1] == "|":
+   if tk == "&" and i + 1 < len(raw) and raw[i + 1].startswith(">"): tmp.append("&" + raw[i + 1]); i += 2
+   else: tmp.append(tk); i += 1
+  out, i = [], 0
+  while i < len(tmp):
+   tk = tmp[i]
+   if tk.endswith(">") and i + 1 < len(tmp) and tmp[i + 1] == "|":
     out.append(tk + "|") if tk in (">", "1>", "2>", "&>") else out.extend((tk[:-1], ">|"))
     i += 2
    else: out.append(tk); i += 1
@@ -103,7 +108,7 @@ def _gsub(tk):
  return "", [], d
 def _mut(tk):
  if not tk: return False
- if any(t in "> >> >| &> 1> 2>".split() or _RD.match(t) for t in tk): return True
+ if any(t in "> >> >| &> &>> 1> 2> 1>> 2>> 1>| 2>| &>|".split() or _RD.match(t) for t in tk): return True
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
  if c == "git": return _gsub(tk)[0] in _MG
@@ -137,6 +142,7 @@ def _cperim(ps, m, c):
  b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
  wt, rts = sd and f"{sd}/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
+  raw = re.sub(r"^(?:[12]?(?:>\||>>|>)|&>>?|&>\||<)", "", raw)
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
