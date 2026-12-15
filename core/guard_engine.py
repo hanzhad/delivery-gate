@@ -141,7 +141,7 @@ def _uk(argv):
  return tk
 _FD_OP = _s("> >> >| >& < << <<<")
 _AMP_OP = _s("&> &>> &>|")
-_ATT_RD = re.compile(r"^(?:[12]?(?:>\||>>&?|>&\|?|<+)|&>>?|&>\|)\S")
+_ATT_RD = re.compile(r"^(?:[012]?(?:>\||>>&?|>&\|?|<+)|&>>?|&>\|)\S")
 def _strip_rds(tk):
  out, i, n, prot = [], 0, len(tk), False
  while i < n:
