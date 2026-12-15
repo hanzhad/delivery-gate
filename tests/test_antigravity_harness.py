@@ -1376,6 +1376,18 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertEqual(evaluate_pre_tool("run_command", arg, ctx, adapter_rules=rules).action, "ask")
         self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": 'cmd /c "echo ok && dir"'}, ctx, adapter_rules=rules).action, "allow")
 
+    def test_guard_blocks_pwsh_script_blocks_eval_and_unquoted_cmd_c(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+        rules = (*_load_module("ag_guard_pwsh_eval", GUARD_PY)._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules())
+        ctx, IP, ENG, IP_WIN = GuardContext(session_id="w-1", root_session_id="r-1"), "scripts/" + "install.py", "scripts/" + "engine", "scripts\\" + "install.py"
+        for cmd, want in (
+            (f'pwsh -c "& {{ {IP} }}"', "ask"), (f'pwsh -c "& {{ {ENG}/x }}"', "ask"),
+            ('eval "rm .delivery-gate/config.json"', "deny"), ('eval "rm /home/user/Projects/repo/a.py"', "deny"),
+            (f'eval "{IP}"', "ask"), (f"cmd /c echo x&&{IP_WIN}", "ask"), (f"cmd /c echo x&&python3 {IP_WIN}", "ask"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
