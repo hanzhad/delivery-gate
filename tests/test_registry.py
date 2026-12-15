@@ -6,7 +6,7 @@ from unittest import mock
 from adapters import cli_env
 from adapters import registry
 from adapters.registry import AppPlugin, ExtensionRegistry, RegistryError
-from core import cli
+from runtime import cli
 
 class _EP:
     def __init__(self, name: str, obj: object) -> None:

@@ -10,4 +10,4 @@ while [ -L "$SCRIPT" ]; do
 done
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$SCRIPT")/.." && pwd)
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -B -m core.cli "$@"
+exec python3 -B -m runtime.cli "$@"

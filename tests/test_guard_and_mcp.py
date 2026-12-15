@@ -196,6 +196,7 @@ class GuardEngineTests(unittest.TestCase):
             ("python3.11 /opt/tools/install-antigravity.py --dry-run", ("/opt/tools/install-antigravity", "--dry-run")),
             ("env FOO=1 -u BAR -C /tmp bash -c 'gh.exe pr merge 1'", ("gh", "pr", "merge", "1")),
             ("env -S 'python3 -m core.cli diff-check'", ("pr-gate", "diff-check")),
+            ("env -S 'python3 -m runtime.cli diff-check'", ("pr-gate", "diff-check")),
             ("pwsh -NoProfile -Command 'gh pr merge 1'", ("gh", "pr", "merge", "1")),
             ("powershell -ExecutionPolicy Bypass -File tool.bat --flag", ("tool", "--flag")),
             ("cmd /c gh.exe pr close 5", ("gh", "pr", "close", "5")),
@@ -768,6 +769,61 @@ class GuardEngineTests(unittest.TestCase):
             )
 
 
+
+    def test_layer_a_home_dir_and_trust_cli_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home_dir = Path(tmp) / "dg-home"
+            ctx = ge.GuardContext(session_id="sess-a", home_dir=home_dir)
+
+            # Layer A denies writes to $DELIVERY_GATE_HOME/** even when enforce_layer_b=False.
+            for tool, args in (
+                ("write_file", {"TargetFile": str(home_dir / "apps" / "evil.py")}),
+                ("edit_file", {"Path": str(home_dir / "apps.lock.json")}),
+                ("slot_write", {"path": str(home_dir / "sources.json")}),
+                ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/evil.py"}),
+                ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/worktrees/evil.py"}),
+                ("write_file", {"Path": str(home_dir / "state" / "worktrees" / ".." / ".." / "apps.lock.json")}),
+            ):
+                with self.subTest(deny=(tool, args)):
+                    self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=False).action, "deny")
+
+            # Reads and state/worktrees/** writes remain allowed in Layer A.
+            for tool, args in (
+                ("read_file", {"Path": str(home_dir / "apps.lock.json")}),
+                ("write_file", {"Path": str(home_dir / "state" / "worktrees" / "acme" / "wt-1" / "app.py")}),
+                ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/state/worktrees/acme/wt-1/app.py"}),
+            ):
+                with self.subTest(allow=(tool, args)):
+                    self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=False).action, "allow")
+
+            # Layer A forces ask on trust-mutating delivery-gate CLI commands.
+            for cmd in (
+                "delivery-gate setup --source https://github.com/org/apps",
+                "delivery-gate setup --source=org/apps",
+                "delivery-gate app source add https://github.com/org/apps --name priv",
+                "delivery-gate app source remove priv",
+                "delivery-gate app install dev-slots",
+                "delivery-gate app update",
+                "delivery-gate app remove dev-slots",
+                "delivery-gate preset import custom.json --name custom",
+                "delivery-gate upgrade",
+                "python3 -m runtime.cli app install dev-slots",
+            ):
+                with self.subTest(trust_ask=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=False).action, "ask")
+
+            # Read-only or non-source subcommands stay allowed without --session rewrite.
+            for cmd in (
+                "delivery-gate setup --json",
+                "delivery-gate doctor --json",
+                "delivery-gate app list --json",
+                "delivery-gate app source list --json",
+                "delivery-gate preset list --json",
+            ):
+                with self.subTest(trust_allow=cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=False).action, "allow")
+
+
 class McpEngineTests(unittest.TestCase):
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
@@ -953,7 +1009,7 @@ class McpEngineTests(unittest.TestCase):
 
             # gate_merge(confirm_owner=False): blocked NEEDS_OWNER without merging.
             fg_blk = _FakeForge(snap, protected_path_globs=("src/**",))
-            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=st, session_id="s1")
+            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=st, session_id="s1", post_merge_sync=sync_local_checkout)
             m_blk = rw_blk.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertFalse(m_blk["ok"])
             self.assertEqual(m_blk["exit_code"], 5)
@@ -1024,7 +1080,7 @@ class McpEngineTests(unittest.TestCase):
             # Post-merge sync on dirty tree or non-default branch skips with sync_warning without failing merge.
             (root / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
             fg_ok = _FakeForge(snap, merge_outcome=MergeOutcome(True, "f" * 40))
-            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=st, session_id="s1")
+            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=st, session_id="s1", post_merge_sync=sync_local_checkout)
             m_dirty = rw_ok.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertTrue(m_dirty["ok"], m_dirty)
             self.assertEqual(m_dirty["status"], "MERGED")
@@ -1191,6 +1247,12 @@ class McpEngineTests(unittest.TestCase):
         raw_nd = nd_out.getvalue()
         self.assertFalse(raw_nd.startswith(b"Content-Length:"), raw_nd)
         self.assertEqual(json.loads(raw_nd.decode("utf-8"))["error"]["code"], -32700)
+
+
+
+    def test_serve_stdio_requires_injected_server(self) -> None:
+        with self.assertRaises(ValueError):
+            mcp.serve_stdio("ro")
 
 
 if __name__ == "__main__":

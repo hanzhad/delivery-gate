@@ -248,8 +248,20 @@ def _run_workspace(args):
 
 
 def _handle_mcp(args: argparse.Namespace) -> int:
-    from core.mcp_engine import serve_stdio
-    return serve_stdio(args.mode)
+    from adapters.local_sync import sync_local_checkout
+    from core.mcp_engine import McpServer, serve_stdio
+
+    env = resolve_cli_env()
+    reg = ExtensionRegistry.from_env(env)
+    server = McpServer(
+        mode=args.mode,
+        projects_root=env.projects_root,
+        state=StateStore(env.state_dir),
+        preset_loader=reg.load_preset,
+        adapter_factory=lambda c: build_adapters(c, env, registry=reg),
+        post_merge_sync=sync_local_checkout,
+    )
+    return serve_stdio(args.mode, server=server)
 
 
 def build_parser() -> argparse.ArgumentParser:

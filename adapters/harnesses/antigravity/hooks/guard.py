@@ -232,7 +232,7 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
             reg = build_adapters(loaded_cfg, env, registry=ext_reg); raw_gp = loaded_cfg.forge.options.get("guard_protected_paths"); prot = tuple(g for g in raw_gp if isinstance(g, str) and g) if isinstance(raw_gp, (list, tuple)) else (); stg = (loaded_cfg.forge.default_branch,) if loaded_cfg.forge.default_branch else (); rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ()), *_layer_b(loaded_cfg, env.state_dir)]); lb = True
         except Exception as exc:
             if ts not in _RO: return {"decision": "deny", "reason": f"config error: {exc}"}
-    ctx = ge.GuardContext(sid, is_coord, rt if lb else None, env.state_dir if lb else None, Path(cwd) if cwd else None, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir if lb else None, root_session_id=root_sid)
+    ctx = ge.GuardContext(sid, is_coord, rt if lb else None, env.state_dir, Path(cwd) if cwd else None, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir, root_session_id=root_sid)
     cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset)) if lb else None
     dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr, enforce_layer_b=lb, delivery_gate_action="ask" if lb else "allow")
     if dec.action == "deny": return {"decision": "deny", "reason": dec.reason}

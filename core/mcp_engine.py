@@ -108,12 +108,8 @@ class McpServer:
                     raise
         return rt, c, (self._fac(c) if (c and self._fac) else None)
 
-    def _resolve_sync(self) -> Callable[[Path, str], str | None]:
-        if self._sync is not None:
-            return self._sync
-        from adapters.local_sync import sync_local_checkout
-
-        return sync_local_checkout
+    def _resolve_sync(self) -> Callable[[Path, str], str | None] | None:
+        return self._sync
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
         a = dict(arguments or {})
@@ -270,20 +266,7 @@ def serve_stdio(
     stdout: BinaryIO | TextIO | None = None,
 ) -> int:
     if server is None:
-        from adapters.cli_env import build_adapters, resolve_cli_env
-        from adapters.local_sync import sync_local_checkout
-        from adapters.registry import ExtensionRegistry
-
-        env = resolve_cli_env()
-        reg = ExtensionRegistry.from_env(env)
-        server = McpServer(
-            mode=mode,
-            projects_root=env.projects_root,
-            state=StateStore(env.state_dir),
-            preset_loader=reg.load_preset,
-            adapter_factory=lambda c: build_adapters(c, env, registry=reg),
-            post_merge_sync=sync_local_checkout,
-        )
+        raise ValueError("serve_stdio requires an injected McpServer instance")
     inp, out = stdin or sys.stdin.buffer, stdout or sys.stdout.buffer
     je = lambda i, fr, c, m: _wmsg(out, i, fr, err={"code": c, "message": m})
     while (rf := _rmsg(inp))[0] is not None:

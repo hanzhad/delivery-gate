@@ -17,7 +17,8 @@ from typing import Any, Sequence
 from unittest import mock
 
 from adapters import cli_env
-from core import cli, config as cfg_mod, gate_engine as ge, hook_engine as he
+from core import config as cfg_mod, gate_engine as ge, hook_engine as he
+from runtime import cli
 from core.models import (
     ChangedFile, CheckResult, GateVerdict, HookSpec, CircuitBreakerRecord, CommentRecord,
     CommitInfo, ForgeConfig, GateOverride, GatePolicy, GateReceipt, MergeOutcome,
