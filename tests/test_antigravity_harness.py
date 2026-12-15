@@ -1363,6 +1363,19 @@ class AntigravityGuardTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
 
+    def test_guard_splits_glued_operators_in_cmd_c_strings(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+        from core.guard_engine import iter_exec_targets
+        guard_mod = _load_module("ag_guard_cmd_c", GUARD_PY)
+        rules, ctx = (*guard_mod._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()), GuardContext(session_id="w-1", root_session_id="r-1")
+        IP_WIN, ENG_WIN = "scripts\\" + "install.py", "scripts\\" + "engine\\run.bat"
+        self.assertIn(("target", IP_WIN), list(iter_exec_targets(f'cmd /c "echo x&&{IP_WIN}"')))
+        self.assertEqual(getattr(guard_mod._ag_inst("run_command", ["cmd", "/c", f"echo x&&{IP_WIN}"]), "action", None), "ask")
+        for arg in ({"CommandLine": f'cmd /c "echo x&&{IP_WIN}"'}, {"CommandLine": f'cmd /c "echo x||{IP_WIN}"'}, {"CommandLine": f'cmd /c "echo hi>log&&{ENG_WIN}"'}, ["cmd", "/c", "echo", f"x&&{IP_WIN}"]):
+            with self.subTest(arg=arg):
+                self.assertEqual(evaluate_pre_tool("run_command", arg, ctx, adapter_rules=rules).action, "ask")
+        self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": 'cmd /c "echo ok && dir"'}, ctx, adapter_rules=rules).action, "allow")
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
