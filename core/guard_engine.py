@@ -89,11 +89,13 @@ def _st(tk):
   else: c.append(t)
  return [*s, c] if c else s
 def _peel_wrap(tk):
+ if tk[0] in ("{", "("): return (tk[1:-1] if len(tk) > 1 and tk[-1] in ("}", ")") else tk[1:]), True
  if _ENV_ASSN.match(tk[0]):
   i = 1
   while i < len(tk) and _ENV_ASSN.match(tk[i]): i += 1
   return tk[i:], True
  ex, i, n = _cmd(tk[0]), 1, len(tk)
+ if ex == "eval" and n > 1: return _sp(" ".join(tk[1:]), sh=True), True
  if ex == "env":
   rem = []
   while i < n and (t := tk[i]) != "--" and (t[:1] == "-" or _ENV_ASSN.match(t)):
@@ -189,9 +191,10 @@ def _strip_rds(tk):
    prot = True
   i += 1
  return out
+_sp_cmd = lambda s: _sp(s, posix=_cmd((s.lstrip().split(None, 1) or [""])[0]) != "cmd", sh=True)
 def iter_exec_targets(argv, _d=0):
  if _d > 8: return
- tk = _sp(argv, sh=True) if _is(argv, str) else [str(a) for a in argv]
+ tk = _sp_cmd(argv) if _is(argv, str) else [str(a) for a in argv]
  if not tk: return
  if not _OPS.isdisjoint(tk):
   for seg in _st(tk): yield from iter_exec_targets(seg, _d + 1)
@@ -379,10 +382,10 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   rc = "" if rt else next(iter(fv("CommandLine commandLine command cmd")), "")
   ps = fv("TargetFile target_file AbsolutePath Path path file_path DirectoryPath SearchPath target_path destination dest")
   if _seq(pa := g("paths")): ps.extend(str(p) for p in pa if p)
- segs, views, wrs = (_st(_sp(rc, sh=True)) if rc else (_st(rt) if rt else [])), ([rt] if rt else ([ps] if ps else [])), []
+ segs, views, wrs = (_st(_sp_cmd(rc)) if rc else (_st(rt) if rt else [])), ([rt] if rt else ([ps] if ps else [])), []
  def _ev(seg):
   nonlocal dec
-  if not _OPS.isdisjoint(ke := _uk(seg)): return [_ev(s) for s in _st(ke)]
+  if not _OPS.isdisjoint(ke := _uk(seg)): views.append(seg); return [_ev(s) for s in _st(ke)]
   if not ke: views.append(seg); return
   un = (_sx(ke[0]), *ke[1:]); views.extend((seg, ke, un))
   pg, wc = _cpg(un, ctx); dec = _pk(_pk(_pk(dec, pg), _cpush(un, ctx)), _cperim(un[1:], _mut(un), ctx))
