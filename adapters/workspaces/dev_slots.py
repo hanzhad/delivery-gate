@@ -249,9 +249,9 @@ class DevSlotsWorkspace:
      ao=str(args.get("as_owner") or "").strip()
      if not (m:=_AS.match(ao)) or m.group(1) not in valid:return GD("deny",f"spoofed or missing session ref in as_owner (expected '[{eff}]')")
      has_ref=True
-    eph=args.get("ephemeral")
-    if eph is True or (isinstance(eph,str) and eph.strip().lower() in ("true","1")):return GD("ask","ephemeral")
-    if not has_ref:na={**args,"session":eff};return GD("rewrite","inject session",json.dumps(na),na)
+    eph=args.get("ephemeral");na=None if has_ref else {**args,"session":eff}
+    if eph is True or (isinstance(eph,str) and eph.strip().lower() in ("true","1")):return GD("ask","ephemeral") if has_ref else GD("ask","ephemeral",json.dumps(na),na)
+    if na is not None:return GD("rewrite","inject session",json.dumps(na),na)
     return None
    if t in ("slot_limit_set","slot_evict"):return GD("ask",t)
    if t=="slot_release":

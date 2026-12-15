@@ -274,14 +274,15 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
             rd = ge.evaluate_pre_tool("run_command", {"CommandLine": rem}, ctx, adapter_rules=rls)
             if rd.action in ("deny", "ask"): dec = rd
             elif rd.action == "rewrite" and rd.rewritten_command: dec = _fwd_ssh_rewrite(rc, ssh_tk, i, rem, rd, wrapped=(ssh_tk is not tk))
-    if dec.action in ("deny", "ask"): return {"decision": "deny" if dec.action == "deny" else "force_ask", "reason": dec.reason}
+    if dec.action == "deny": return {"decision": "deny", "reason": dec.reason}
     ow: dict[str, Any] = {}
-    if dec.action == "rewrite":
+    if dec.action in ("ask", "rewrite"):
         if dec.rewritten_args is not None:
             if was_call_mcp:
                 ow = dict(args); ow[arg_key] = json.dumps(dict(dec.rewritten_args)) if was_arg_str else dict(dec.rewritten_args)
             else: ow = dict(dec.rewritten_args)
         elif dec.rewritten_command: ow = {"CommandLine": dec.rewritten_command}
+    if dec.action == "ask": return {"decision": "force_ask", "reason": dec.reason, **({"overwrite": ow} if ow else {})}
     if orig_tn == "run_command" and _win_ssh(ow.get("CommandLine") or str(args.get("CommandLine") or ""), host_os) and args.get("BypassSandbox") is not True: ow["BypassSandbox"] = True
     return {"decision": "allow", **({"overwrite": ow} if ow else {})}
 
