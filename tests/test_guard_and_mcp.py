@@ -724,6 +724,41 @@ class GuardEngineTests(unittest.TestCase):
                 )
 
 
+    def test_mcp_underscore_server_and_malformed_json_regression(self) -> None:
+        """Underscore MCP server names and malformed JSON Arguments must not bypass guard rules."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cfg = _make_config(root, pr_gate_required=True)
+            rules = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()
+            worker_ctx = ge.GuardContext(session_id="w-1", root_session_id="r-1", is_coordinator=False, project_root=root)
+            coord_ctx = ge.GuardContext(session_id="r-1", root_session_id="r-1", is_coordinator=True, project_root=root)
+
+            # Single-underscore mcp_<server_with_underscores>_<tool> must still normalize tool name.
+            self.assertEqual(
+                ge.evaluate_pre_tool("mcp_agent_dev_slots_slot_write", {"slot": "slot-1", "path": "core/a.py", "content": "x"}, coord_ctx, adapter_rules=rules, config_loader=lambda _: cfg).action,
+                "deny",
+            )
+            self.assertEqual(
+                ge.evaluate_pre_tool("mcp_agent_dev_slots_slot_acquire", {"holder": "dev", "session": "spoof"}, worker_ctx, adapter_rules=rules).action,
+                "deny",
+            )
+            self.assertEqual(
+                ge.evaluate_pre_tool("mcp_delivery_gate_gate_config_set", {"config": {}}, worker_ctx, adapter_rules=rules).action,
+                "ask",
+            )
+
+            # Malformed JSON Arguments string in call_mcp_tool must fail closed instead of defaulting to {}.
+            self.assertEqual(
+                ge.evaluate_pre_tool("call_mcp_tool", {"ToolName": "slot_release", "Arguments": '{"slot":"s1","discard":true'}, worker_ctx, adapter_rules=rules).action,
+                "deny",
+            )
+            self.assertEqual(
+                ge.evaluate_pre_tool("call_mcp_tool", {"ToolName": "slot_acquire", "Arguments": "{bad json"}, worker_ctx, adapter_rules=rules).action,
+                "deny",
+            )
+
+
 class McpEngineTests(unittest.TestCase):
     @staticmethod
     def _git(repo: Path, *args: str) -> str:

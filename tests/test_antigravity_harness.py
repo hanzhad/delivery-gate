@@ -1151,6 +1151,84 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(_eval("run_command", {"CommandLine": "cat $DEV_CONTAINER_HOME/lease-tokens/s1.token"})["decision"], "deny")
             self.assertIn(_eval("write_file", {"Path": "/home/user/.dev-containers/limits.json"})["decision"], ("force_ask", "deny"))
 
+    def test_plugin_prefixed_mcp_tool_names(self) -> None:
+        """Antigravity plugin-prefixed MCP tool names enforce all guard rules."""
+        from core.models import GateReceipt
+        from core.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp, with_config=False)
+            (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+            (repo / ".delivery-gate" / "config.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "kind": "repo",
+                    "workspace": {"kind": "dev-slots", "projects_root": str(tmp)},
+                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                    "gates": {"pr_gate_required": True, "merge_policy": "auto", "ci_required": False, "linter_required": False, "reviewers": []},
+                }),
+                encoding="utf-8",
+            )
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            root_id, worker_id = "root-pf-1", "worker-pf-1"
+            for uid, line0 in (
+                (root_id, {"step_index": 0, "source": "USER_EXPLICIT"}),
+                (worker_id, {"step_index": 0, "source": "SYSTEM", "content": f"The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T12:00:00Z sender={root_id} content=work"}),
+            ):
+                lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(json.dumps(line0) + "\n", encoding="utf-8")
+            root_tp = brain / root_id / ".system_generated" / "logs" / "transcript.jsonl"
+            worker_tp = brain / worker_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+            guard_mod = _load_module("ag_guard_prefixed_mcp", GUARD_PY)
+            env = _clean_env(state_dir, tmp)
+
+            def _eval(name: str, args: dict[str, Any], *, sid: str = worker_id, tp: Path = worker_tp) -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook({
+                        "conversationId": sid,
+                        "cwd": str(repo),
+                        "transcriptPath": str(tp),
+                        "toolCall": {"name": name, "args": args},
+                    })
+
+            self.assertEqual(
+                _eval("mcp_delivery-gate_delivery-gate-rw_gate_config_set", {"config": {"version": 1}})["decision"],
+                "force_ask",
+            )
+            self.assertEqual(
+                _eval("mcp_delivery-gate_delivery-gate-rw_pr_gate_merge", {"pr": 42})["decision"],
+                "force_ask",
+            )
+            StateStore(state_dir).save_receipt(GateReceipt(1, True, "OK", "acme/example", 42, SHA_HEAD, "main"))
+            self.assertEqual(
+                _eval("mcp_delivery-gate_delivery-gate-rw_pr_gate_merge", {"pr": 42, "expected_head_sha": SHA_HEAD})["decision"],
+                "allow",
+            )
+
+            acq_rw = _eval("mcp_agent-dev-slots_agent-dev-slots_slot_acquire", {"holder": "dev"})
+            self.assertEqual(acq_rw["decision"], "allow", acq_rw)
+            self.assertEqual((acq_rw.get("overwrite") or {}).get("session"), root_id, acq_rw)
+            self.assertEqual(
+                _eval("mcp_agent-dev-slots_agent-dev-slots_slot_acquire", {"holder": "dev", "session": "spoof"})["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                _eval("mcp_agent-dev-slots_agent-dev-slots_slot_limit_set", {"session": root_id, "limit": 2})["decision"],
+                "force_ask",
+            )
+            self.assertEqual(
+                _eval("mcp_agent-dev-slots_agent-dev-slots_slot_write", {"slot": "slot-1", "path": "core/app.py", "content": "x = 1\n"}, sid=root_id, tp=root_tp)["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                _eval("mcp_agent-dev-slots_agent-dev-slots_slot_write", {"slot": "slot-1", "path": "core/app.py", "content": "x = 1\n"})["decision"],
+                "allow",
+            )
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)

@@ -836,6 +836,23 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
                 self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "allow", (tool, kind))
 
 
+    def test_guard_perim_blocks_shell_mutators_on_readonly_checkout(self) -> None:
+        """Read-only project checkouts must reject in-place editors, inline python writes, and compact redirections."""
+        rules = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()
+        ctx = GuardContext(session_id="w-1", root_session_id="r-1", is_coordinator=False)
+        for tokens in (
+            ["sed", "-i", "s/a/b/", "/home/user/Projects/repo/a.py"],
+            ["perl", "-i", "-pe", "s/a/b/", "/home/user/Projects/repo/a.py"],
+            ["install", "/tmp/x", "/home/user/Projects/repo/a.py"],
+            ["echo", "hi", ">>/home/user/Projects/repo/a.py"],
+            ["echo", "hi", "1>/home/user/Projects/repo/a.py"],
+            ["echo", "hi", ">|/home/user/Projects/repo/a.py"],
+            ["python3", "-c", "open('/home/user/Projects/repo/a.py','w').write('x')"],
+        ):
+            with self.subTest(tokens=tokens):
+                self.assertEqual(evaluate_pre_tool("run_command", tokens, ctx, adapter_rules=rules).action, "deny", tokens)
+
+
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
     def test_acquire_creates_worktree_and_0600_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
