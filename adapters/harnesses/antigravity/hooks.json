@@ -1,4 +1,4 @@
 {"pr-gate-guard":{
-  "PreToolUse":[{"matcher":"run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool|mcp_.*|swarm","hooks":[{"type":"command","command":"python -B ./hooks/guard.py || python3 -B ./hooks/guard.py","timeout":15}]}],
+  "PreToolUse":[{"matcher":"run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file|move_file|create_file|notebook_edit|call_mcp_tool|mcp_.*|swarm|acquire|resume|park|release|slot_.*|gate_.*|pr_gate_.*","hooks":[{"type":"command","command":"python -B ./hooks/guard.py || python3 -B ./hooks/guard.py","timeout":15}]}],
   "Stop":[{"type":"command","command":"python -B ./hooks/guard.py || python3 -B ./hooks/guard.py","timeout":15}]
 }}

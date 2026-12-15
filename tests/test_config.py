@@ -926,7 +926,7 @@ class V2PresetsAndLayerTests(unittest.TestCase):
                     ],
                 },
                 ("p", "overlay"): {
-                    "workspace": {"kind": "dev-slots", "slot_pool": "default"},
+                    "workspace": {"kind": "agent-devcontainers", "transport": "docker"},
                     "forge": {"default_branch": "trunk"},
                     "trackers": [{"kind": "tracker-b"}],
                     "gates": {"task_required": True, "reviewers": [{"kind": "rev-b"}], "size": {"max_prod_bytes": 20000}},
@@ -948,7 +948,7 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             }
             # Workspace presets resolve before validating workspace/repos
             parsed_ws = cfg_mod.write_config(ws, ws_cfg, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
-            self.assertEqual(parsed_ws.workspace.kind, "dev-slots")
+            self.assertEqual(parsed_ws.workspace.kind, "agent-devcontainers")
             self.assertNotIn("base_opt", parsed_ws.workspace.options)  # workspace kind change replaced dict
 
             child_raw = {
@@ -961,8 +961,8 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             }
             cfg_mod.write_config(child, child_raw, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
             loaded = cfg_mod.load_config(child, now=NOW, preset_loader=lambda a, n: presets[(a, n)])
-            self.assertEqual(loaded.workspace.kind, "dev-slots")
-            self.assertEqual(loaded.workspace.options, {"slot_pool": "default"})
+            self.assertEqual(loaded.workspace.kind, "agent-devcontainers")
+            self.assertEqual(loaded.workspace.options, {"transport": "docker"})
             self.assertEqual(loaded.forge.kind, "git-forge")
             self.assertEqual(loaded.forge.default_branch, "trunk")
             self.assertEqual(loaded.forge.options.get("api_url"), "https://example.com")

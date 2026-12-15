@@ -113,9 +113,9 @@ def _eval_ctx(
     )
 
 
-def _guard_eval(forge: GitHubForge, tokens: list[str]) -> str | None:
+def _guard_eval(forge: GitHubForge, tokens: list[str], tool_name: str = "run_command") -> str | None:
     for rule in forge.guard_rules():
-        dec = rule.matcher("run_command", tokens)
+        dec = rule.matcher(tool_name, tokens)
         if dec is not None:
             return dec.action
     return None
@@ -124,6 +124,8 @@ def _guard_eval(forge: GitHubForge, tokens: list[str]) -> str | None:
 class GitHubForgeTests(unittest.TestCase):
     def test_github_guard_blocks_all_forge_bypasses(self) -> None:
         """Security scar #2: block all direct GitHub forge merge/review/bypass commands."""
+        from adapters.forges.github import _guard_gh
+
         forge = GitHubForge()
         deny_cases = [
             ["gh", "repo", "delete", "acme/example", "--yes"],
@@ -131,21 +133,18 @@ class GitHubForgeTests(unittest.TestCase):
             ["gh", "pr", "merge", "42", "--squash", "--match-head-commit", "abc1234"],
             ["gh", "pr", "merge", "42", "--squash", "--match-head-commit", HEAD, "--admin"],
             ["gh", "pr", "merge", "42", "--squash", "--match-head-commit", HEAD, "--auto"],
+            ["gh", "pr", "merge", "42", "--squash", "--admin", "--auto"],
             ["gh", "api", "repos/acme/example/pulls/42/merge", "-X", "PUT"],
             ["gh", "api", "graphql", "-f", "query=mutation { mergePullRequest(input:{}) { clientMutationId } }"],
             ["gh", "api", "graphql", "-f", "query=mutation { enablePullRequestAutoMerge(input:{}) { clientMutationId } }"],
             ["gh", "api", "graphql", "-f", "query=mutation { closePullRequest(input:{}) { clientMutationId } }"],
-            ["gh", "pr", "review", "42", "--approve"],
             ["gh", "api", "repos/acme/example/pulls/42/reviews", "-f", "event=APPROVE"],
-            ["gh", "pr", "close", "42"],
-            ["gh", "pr", "reopen", "42"],
             ["gh", "pr", "edit", "42", "--add-label", "no-review"],
             ["gh", "pr", "edit", "42", "--add-label=foo,no-review"],
             ["gh", "api", "repos/acme/example/statuses/" + HEAD, "-f", "state=success"],
             ["gh", "api", "repos/acme/example/check-runs", "-X", "POST", "-f", "name=Lint"],
             ["gh", "api", "repos/acme/example/check-runs/1", "--method", "PATCH", "-f", "conclusion=success"],
             ["gh", "api", "repos/acme/example/statuses/" + HEAD, "-X", "PUT", "-f", "state=success"],
-            ["gh", "pr", "create", "--title", "bypass", "--body", "host"],
         ]
         for tokens in deny_cases:
             with self.subTest(tokens=tokens):
@@ -154,6 +153,10 @@ class GitHubForgeTests(unittest.TestCase):
         ask_cases = [
             ["gh", "pr", "merge", "42", "--repo", "acme/example", "--squash", "--match-head-commit", HEAD],
             ["gh", "pr", "merge", "42", f"--match-head-commit={HEAD}", "--squash"],
+            ["gh", "pr", "create", "--title", "t", "--body", "host"],
+            ["gh", "pr", "close", "42"],
+            ["gh", "pr", "reopen", "42"],
+            ["gh", "pr", "review", "42", "--approve"],
         ]
         for tokens in ask_cases:
             with self.subTest(ask=tokens):
@@ -168,6 +171,97 @@ class GitHubForgeTests(unittest.TestCase):
         for tokens in allow_cases:
             with self.subTest(allow=tokens):
                 self.assertIsNone(_guard_eval(forge, tokens))
+
+        # Default pr_create_slot allows gh pr create inside slot_exec while host run_command asks.
+        create_cmd = ["gh", "pr", "create", "--title", "slice", "--body", "ok"]
+        self.assertIsNone(_guard_eval(forge, create_cmd, tool_name="slot_exec"))
+        self.assertIsNone(_guard_eval(forge, create_cmd, tool_name="mcp_agent-mcp_slot_exec"))
+        self.assertIsNone(_guard_gh("slot_exec", create_cmd))
+        self.assertEqual(_guard_gh("run_command", create_cmd).action, "ask")
+
+    def test_github_guard_custom_policy_from_config_and_validation(self) -> None:
+        cfg_custom = M.ProjectConfig(
+            version=2,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=M.WorkspaceConfig("local-worktree"),
+            forge=M.ForgeConfig(
+                "github",
+                "acme/example",
+                "main",
+                options={
+                    "gh_guard": {
+                        "pr_merge_admin": "ask",
+                        "pr_create_slot": "deny",
+                        "pr_create": "allow",
+                        "pr_close": "deny",
+                        "pr_reopen": "allow",
+                        "pr_review": "deny",
+                    }
+                },
+            ),
+        )
+        forge = GitHubForge.from_config(cfg_custom)
+        create_cmd = ["gh", "pr", "create", "--title", "slice", "--body", "ok"]
+        self.assertEqual(_guard_eval(forge, create_cmd, tool_name="slot_exec"), "deny")
+        self.assertIsNone(_guard_eval(forge, create_cmd, tool_name="run_command"))
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "close", "42"]), "deny")
+        self.assertIsNone(_guard_eval(forge, ["gh", "pr", "reopen", "42"]))
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "review", "42", "--approve"]), "deny")
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "merge", "42", "--admin"]), "ask")
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "merge", "42", "--match-head-commit", HEAD, "--admin"]), "ask")
+        # --auto is always denied even alongside --admin.
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "merge", "42", "--admin", "--auto"]), "deny")
+        self.assertEqual(_guard_eval(forge, ["gh", "pr", "merge", "42", "--match-head-commit", HEAD, "--admin", "--auto"]), "deny")
+
+        # Never-overridable commands remain denied even when every configurable key is allow.
+        permissive = GitHubForge(gh_guard={
+            "pr_create_slot": "allow",
+            "pr_create": "allow",
+            "pr_close": "allow",
+            "pr_reopen": "allow",
+            "pr_review": "allow",
+            "pr_merge_admin": "allow",
+        })
+        for immutable in (
+            ["gh", "repo", "delete", "acme/example", "--yes"],
+            ["gh", "pr", "edit", "42", "--add-label", "no-review"],
+            ["gh", "pr", "merge", "42", "--auto"],
+            ["gh", "pr", "merge", "42", "--admin", "--auto"],
+            ["gh", "pr", "merge", "42", "--squash"],
+            ["gh", "api", "repos/acme/example/pulls/42/merge", "-X", "PUT"],
+            ["gh", "api", "repos/acme/example/pulls/42/reviews", "-f", "event=APPROVE"],
+            ["gh", "api", "repos/acme/example/statuses/" + HEAD, "-f", "state=success"],
+        ):
+            with self.subTest(immutable=immutable):
+                self.assertEqual(_guard_eval(permissive, immutable), "deny")
+
+        # Validation rejects non-mappings, unknown keys, and invalid verdict values.
+        for bad_guard in (
+            "allow",
+            ["allow"],
+            123,
+            True,
+            {"repo_delete": "allow"},
+            {"pr_merge_auto": "ask"},
+            {"pr_create": "ALLOW"},
+            {"pr_create": "force_ask"},
+            {"pr_create": None},
+            {"pr_create": True},
+        ):
+            with self.subTest(bad_guard=bad_guard):
+                with self.assertRaises(ValueError):
+                    GitHubForge(gh_guard=bad_guard)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    GitHubForge.from_config(
+                        M.ProjectConfig(
+                            version=2,
+                            kind="repo",
+                            project_root=Path("/tmp/repo"),
+                            workspace=M.WorkspaceConfig("local-worktree"),
+                            forge=M.ForgeConfig("github", "acme/example", "main", options={"gh_guard": bad_guard}),
+                        )
+                    )
 
     def test_file_pagination_and_no_self_approve(self) -> None:
         """Security scar #3: >100 file pagination and no self-approve in HumanApprovalReviewer."""

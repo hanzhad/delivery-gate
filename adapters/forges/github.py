@@ -1,11 +1,20 @@
 """GitHub ForgePort."""
 import inspect, json, re, subprocess, time
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 from urllib.parse import quote as _q
 from core import models as M
 
 Runner = Callable[..., M.ExecResult]
 API_MUT_RE, _j = re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
+GH_GUARD_DEFAULTS: dict[str, str] = {
+  "pr_create_slot": "allow",
+  "pr_create": "ask",
+  "pr_close": "ask",
+  "pr_reopen": "ask",
+  "pr_review": "ask",
+  "pr_merge_admin": "deny",
+}
+_GH_GUARD_VERDICTS = frozenset(("allow", "ask", "deny"))
 class ForgeError(RuntimeError): pass
 CR, MO = M.CheckResult, M.MergeOutcome
 def run_cmd(cmd, input_text=None):
@@ -36,30 +45,55 @@ def _snap(repo, p, **kw):
   hd, bs = p.get("head") or {}, p.get("base") or {}
   lbs = tuple(str(x["name"]) for x in p.get("labels") or () if isinstance(x, dict) and x.get("name"))
   return M.PRSnapshot(repo, int(p["number"]), _s(p, "state", "open").upper(), bool(p.get("draft")), _mg(p), _s(hd, "ref"), _s(hd, "sha"), _s(bs, "ref"), _s(bs, "sha"), _s(p, "title"), _s(p, "body"), _s(p.get("user"), "login"), lbs, **kw)
-def _guard_gh(_t: str, tokens: Sequence[str]) -> M.GuardDecision | None:
-  if not tokens or tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") != "gh": return None
-  args, sr, D = tokens[1:], re.search, (lambda r="blocked": M.GuardDecision("deny", r))
-  r1, sub, act = args[1:], (args[0].lower() if args else ""), (args[1].lower() if len(args) > 1 else "")
-  rs, _M = " ".join(r1), "POST PUT PATCH DELETE".split()
-  if (sub, act) == ("repo", "delete") or (sub == "pr" and act in ("review", "close", "reopen", "create")): return D()
-  if sub == "pr" and sr(r"--add-label(?:=|\s+)\S*no-review", rs, re.I): return D()
-  if (sub, act) == ("pr", "merge"):
-    if sr(r"(?:^|\s)--(?:admin|auto)(?:\s|$)", rs, re.I): return D()
-    return M.GuardDecision("ask", "merge") if sr(r"(?:^|\s)--match-head-commit(?:=|\s+)[0-9a-fA-F]{40}(?:\s|$)", rs) else D("missing --match-head-commit")
-  if sub != "api": return None
-  if sr(r"(?:^|\s)graphql(?:\s|$)|(?:merge|close)PullRequest|enablePullRequestAutoMerge", rs, re.I) or any(sr(r"/merge(?:$|\?)", a) for a in r1): return D()
-  imp = bool(sr(r"(?:^|\s)(?:-[fF]|--(?:raw-)?field|--input)(?:=|\s|$)", rs))
-  mr = sr(r"(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)", rs)
-  m = mr.group(1).upper() if mr else next((a.upper() for a in r1 if a.upper() in _M), "POST" if imp else "GET")
-  return D() if m in _M and any(API_MUT_RE.search(a) for a in r1) else None
+def _resolve_gh_guard(raw: Mapping[str, str] | None) -> dict[str, str]:
+  out = dict(GH_GUARD_DEFAULTS)
+  if raw is None: return out
+  if not isinstance(raw, Mapping): raise ValueError("forge.gh_guard must be a mapping")
+  for k, v in raw.items():
+    if not isinstance(k, str) or k not in GH_GUARD_DEFAULTS: raise ValueError(f"unknown forge.gh_guard key: {k!r}")
+    if not isinstance(v, str) or v not in _GH_GUARD_VERDICTS: raise ValueError(f"invalid forge.gh_guard verdict for {k!r}: {v!r}")
+    out[k] = v
+  return out
+def _gh_verdict(action: str, reason: str) -> M.GuardDecision | None:
+  if action == "allow": return None
+  return M.GuardDecision("ask" if action == "ask" else "deny", reason)
+def _make_gh_guard(policy: Mapping[str, str]):
+  pol = _resolve_gh_guard(policy)
+  def _guard(tool_name: str, tokens: Sequence[str]) -> M.GuardDecision | None:
+    if not tokens or tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") != "gh": return None
+    args, sr, D = tokens[1:], re.search, (lambda r="blocked": M.GuardDecision("deny", r))
+    r1, sub, act = args[1:], (args[0].lower() if args else ""), (args[1].lower() if len(args) > 1 else "")
+    rs, _M = " ".join(r1), "POST PUT PATCH DELETE".split()
+    if (sub, act) == ("repo", "delete"): return D()
+    if sub == "pr" and sr(r"--add-label(?:=|\s+)\S*no-review", rs, re.I): return D()
+    if sub == "pr" and act == "create":
+      tn = str(tool_name or "").strip()
+      key = "pr_create_slot" if (tn == "slot_exec" or (tn.startswith("mcp_") and tn.endswith("_slot_exec"))) else "pr_create"
+      return _gh_verdict(pol[key], f"gh pr create ({key})")
+    if sub == "pr" and act in ("close", "reopen", "review"):
+      return _gh_verdict(pol[f"pr_{act}"], f"gh pr {act}")
+    if (sub, act) == ("pr", "merge"):
+      if sr(r"(?:^|\s)--auto(?:=|\s|$)", rs, re.I): return D()
+      if sr(r"(?:^|\s)--admin(?:=|\s|$)", rs, re.I): return _gh_verdict(pol["pr_merge_admin"], "gh pr merge --admin")
+      return M.GuardDecision("ask", "merge") if sr(r"(?:^|\s)--match-head-commit(?:=|\s+)[0-9a-fA-F]{40}(?:\s|$)", rs) else D("missing --match-head-commit")
+    if sub != "api": return None
+    if sr(r"(?:^|\s)graphql(?:\s|$)|(?:merge|close)PullRequest|enablePullRequestAutoMerge", rs, re.I) or any(sr(r"/merge(?:$|\?)", a) for a in r1): return D()
+    imp = bool(sr(r"(?:^|\s)(?:-[fF]|--(?:raw-)?field|--input)(?:=|\s|$)", rs))
+    mr = sr(r"(?:^|\s)(?:-X\s*|--method(?:=|\s+))([A-Za-z]+)", rs)
+    m = mr.group(1).upper() if mr else next((a.upper() for a in r1 if a.upper() in _M), "POST" if imp else "GET")
+    return D() if m in _M and any(API_MUT_RE.search(a) for a in r1) else None
+  return _guard
+_guard_gh = _make_gh_guard(GH_GUARD_DEFAULTS)
 class GitHubForge:
   kind, protected_path_globs = "github", (".github/workflows/**",)
-  def __init__(self, runner: Runner | None = None, default_repo: str = "", sleep_fn: Callable[[float], None] = time.sleep, *, protect_workflows: bool = True) -> None:
+  def __init__(self, runner: Runner | None = None, default_repo: str = "", sleep_fn: Callable[[float], None] = time.sleep, *, protect_workflows: bool = True, gh_guard: Mapping[str, str] | None = None) -> None:
     self._r, self.default_repo, self._sleep, self._actor = runner or run_cmd, default_repo, sleep_fn, None
     self.protected_path_globs = (".github/workflows/**",) if protect_workflows else ()
+    self.gh_guard = _resolve_gh_guard(gh_guard)
   @classmethod
   def from_config(cls, config: M.ProjectConfig, _env: object = None) -> "GitHubForge":
-    return cls(default_repo=config.forge.repo, protect_workflows=bool(config.forge.options.get("protect_workflows", True)))
+    opts = config.forge.options
+    return cls(default_repo=config.forge.repo, protect_workflows=bool(opts.get("protect_workflows", True)), gh_guard=opts.get("gh_guard"))
   def _review_decision(self, repo: str, pr_number: int, pr: dict) -> str:
     for k in ("reviewDecision", "review_decision"):
       if k in pr: return _s(pr, k).strip().upper()
@@ -143,4 +177,4 @@ class GitHubForge:
     msg = body or f"delivery-gate: approved verified head {head_sha[:12]}"
     r = _inv(self._r, ["gh", "api", f"repos/{repo}/pulls/{pr_number}/reviews", "-X", "POST", "-f", "event=APPROVE", "-f", f"commit_id={head_sha}", "-f", f"body={msg}"])
     if r.exit_code: raise ForgeError((r.stderr or r.stdout).strip() or str(r.exit_code))
-  def guard_rules(self) -> Sequence[M.CommandGuardRule]: return (M.CommandGuardRule("github-forge", _guard_gh),)
+  def guard_rules(self) -> Sequence[M.CommandGuardRule]: return (M.CommandGuardRule("github-forge", _make_gh_guard(self.gh_guard)),)

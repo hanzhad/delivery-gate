@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -160,8 +161,51 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
             self.assertEqual(handler.get("type"), "command")
             self.assertIn("guard.py", handler.get("command", ""))
         matcher = guard_hooks["PreToolUse"][0]["matcher"]
-        for expected in ("run_command", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "call_mcp_tool", "mcp_.*", "swarm"):
+        for expected in (
+            "run_command",
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "delete_file",
+            "move_file",
+            "create_file",
+            "notebook_edit",
+            "call_mcp_tool",
+            "mcp_.*",
+            "swarm",
+            "acquire",
+            "resume",
+            "park",
+            "release",
+            "slot_.*",
+            "gate_.*",
+            "pr_gate_.*",
+        ):
             self.assertIn(expected, matcher)
+        rx = re.compile(rf"^(?:{matcher})$")
+        for sample in (
+            "run_command",
+            "delete_file",
+            "move_file",
+            "create_file",
+            "notebook_edit",
+            "call_mcp_tool",
+            "mcp_agent-mcp_slot_exec",
+            "mcp_delivery-gate-rw_gate_merge",
+            "swarm",
+            "acquire",
+            "resume",
+            "park",
+            "release",
+            "slot_write",
+            "slot_exec",
+            "gate_merge",
+            "gate_config_get",
+            "pr_gate_status",
+        ):
+            self.assertIsNotNone(rx.fullmatch(sample), f"matcher did not match {sample!r}")
 
         mcp_cfg = json.loads((PLUGIN_SRC / "mcp_config.json").read_text(encoding="utf-8"))
         servers = mcp_cfg["mcpServers"]
@@ -174,6 +218,49 @@ class ManifestAndDocConstraintsTests(unittest.TestCase):
             skill_md = PLUGIN_SRC / "skills" / skill / "SKILL.md"
             self.assertTrue(skill_md.is_file())
             self.assertLess(skill_md.stat().st_size, 24000)
+
+    def test_docs_and_plugin_have_no_legacy_references(self) -> None:
+        targets = (
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "AGENTS.md",
+            PLUGIN_SRC / "README.md",
+            PLUGIN_SRC / "rules" / "AGENTS.md",
+            PLUGIN_SRC / "skills" / "slot-delivery" / "SKILL.md",
+            PLUGIN_SRC / "skills" / "project-onboarding" / "SKILL.md",
+            INSTALLER_PY,
+        )
+        legacy = (
+            "dev-slots",
+            "agent-dev-slots",
+            "dev-container",
+            "dev-engine",
+            "pr_gate_merge",
+            "diff_check",
+            "gate_app_list",
+        )
+        joined_docs: list[str] = []
+        for path in targets:
+            text = path.read_text(encoding="utf-8")
+            if path.suffix == ".md":
+                joined_docs.append(text)
+            for token in legacy:
+                self.assertNotIn(token, text, f"legacy token {token!r} found in {path.relative_to(REPO_ROOT)}")
+
+        all_docs = "\n".join(joined_docs)
+        for required in (
+            "agent-devcontainers",
+            "devcontainer-orchestrator",
+            "agent-mcp",
+            "pr_gate_status",
+            "gate_config_get",
+            "gate_config_set",
+            "gate_override_set",
+            "gate_merge",
+            "confirm_owner",
+            "delivery-gate diff-check",
+            "delivery-gate app list",
+        ):
+            self.assertIn(required, all_docs, f"missing current term {required!r} across docs")
 
 
 class AntigravityGuardTests(unittest.TestCase):
@@ -663,6 +750,43 @@ class AntigravityGuardTests(unittest.TestCase):
             cfg_d["gates"]["merge_policy"] = "manual"
             cfg_p.write_text(json.dumps(cfg_d), encoding="utf-8")
             self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "expected_head_sha": sha})["decision"], "force_ask")
+
+    def test_gh_guard_slot_exec_vs_run_command_end_to_end(self) -> None:
+        """End-to-end guard.py resolves pr_create_slot for call_mcp_tool slot_exec and pr_create for run_command."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp / "projects" / "acme" / "repo")
+            state_dir = tmp / "state"
+            sub_tp = tmp / "sub.jsonl"
+            sub_tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            guard_mod = _load_module("ag_guard_gh_policy", GUARD_PY)
+            env = _clean_env(state_dir, tmp / "projects")
+
+            def _eval(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook({"conversationId": "sub-1", "cwd": str(repo), "transcriptPath": str(sub_tp), "toolCall": {"name": name, "args": args}})
+
+            slot_call = {
+                "ToolName": "slot_exec",
+                "Arguments": {"slot": "slot-1", "argv": ["gh", "pr", "create", "--title", "slice", "--body", "ok"]},
+            }
+            mcp_slot_args = {"slot": "slot-1", "command": ["gh", "pr", "create", "--title", "slice", "--body", "ok"]}
+            host_cmd = {"CommandLine": "gh pr create --title slice --body ok"}
+
+            # Default policy: pr_create_slot="allow", pr_create="ask" -> force_ask.
+            self.assertEqual(_eval("call_mcp_tool", slot_call)["decision"], "allow")
+            self.assertEqual(_eval("mcp_agent-mcp_slot_exec", mcp_slot_args)["decision"], "allow")
+            self.assertEqual(_eval("run_command", host_cmd)["decision"], "force_ask")
+
+            # Custom forge.gh_guard overrides slot vs host independently.
+            cfg_p = repo / ".delivery-gate" / "config.json"
+            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+            cfg_d["forge"]["gh_guard"] = {"pr_create_slot": "deny", "pr_create": "allow"}
+            cfg_p.write_text(json.dumps(cfg_d), encoding="utf-8")
+
+            self.assertEqual(_eval("call_mcp_tool", slot_call)["decision"], "deny")
+            self.assertEqual(_eval("mcp_agent-mcp_slot_exec", mcp_slot_args)["decision"], "deny")
+            self.assertEqual(_eval("run_command", host_cmd)["decision"], "allow")
 
     def test_root_session_lineage_multi_hop_and_ls_fallback(self) -> None:
         """Security scar #14: multi-hop sender= lineage, cycle guard, session-roots cache, LS fallback, and deliver.py sharing."""

@@ -1,19 +1,28 @@
 # PR Gate & Workspace Delivery Plugin (`delivery-gate`)
 
-This Antigravity plugin enforces isolated workspace delivery, perimeter guards, and merge gates through `core/` and `adapters/`.
+This Antigravity plugin enforces isolated workspace delivery, two-layer guards, and merge gates through `core/` and `adapters/`.
 
 ## Components
 
-- `hooks/guard.py`: Enforces `PreToolUse` and `Stop` checks using `core/guard_engine.py`.
-- `mcp/ro_mcp.py`: Exposes read-only tools (`slot_read`, `slot_grep`, `slot_glob`, `slot_diff`, `slot_status`, `pr_gate_status`, `gate_config_get`).
-- `mcp/rw_mcp.py`: Exposes read-write tools (`slot_write`, `slot_edit`, `gate_config_set`, `gate_override_set`) without `lease_token` parameters.
-- `skills/slot-delivery/SKILL.md`: Guides single-task, DAG, and `/teamwork` delivery via `scripts/deliver.py`.
-- `skills/project-onboarding/SKILL.md`: Guides workspace onboarding, RAM credentials, `.delivery-gate/config.json`, and linter setup.
-- `rules/AGENTS.md`: Defines workspace, `@main`, coordinator, and diff-budget boundaries.
+- `hooks/guard.py`: Enforces `PreToolUse` and `Stop` checks through `core/guard_engine.py`.
+  - **Layer A (always active):** Protects host secrets, `~/.gemini/config/**`, and tracked files in `.devcontainer/agent-devcontainer/` repositories. Denies direct `ssh` or `docker exec` targeting `devcontainer-orchestrator`. Binds MCP session identity and restricts `swarm` to `workspace: "inherit"`.
+  - **Layer B (opt-in via `.delivery-gate/config.json`):** Enforces coordinator barriers, `gh pr merge` bans, `gate_merge` receipt checks, and repository perimeter rules.
+  - **`Stop` hook:** Queries `devcontainer-orchestrator` for open session slots and returns `decision: "continue"` up to three times per head SHA.
+- `mcp/ro_mcp.py` (`delivery-gate-ro`): Exposes two read-only gate tools: `pr_gate_status` and `gate_config_get`.
+- `mcp/rw_mcp.py` (`delivery-gate-rw`): Exposes three write gate tools: `gate_merge` (with `confirm_owner` and post-merge local checkout sync), `gate_config_set`, and `gate_override_set`.
+- `skills/slot-delivery/SKILL.md`: Guides single-task, DAG, and `/teamwork` delivery through `scripts/deliver.py` and `agent-mcp`.
+- `skills/project-onboarding/SKILL.md`: Guides `agent-devcontainers` or `local-worktree` onboarding, RAM credentials, `.delivery-gate/config.json`, and linter setup.
+- `rules/AGENTS.md`: Defines workspace, MCP surface, two-layer guard, coordinator, and diff-budget boundaries.
+
+## Workspace Tools
+
+**Warning:** Never pass or log `lease_token` values.
+
+Use `agent-mcp` for slot lifecycle (`acquire`, `resume`, `park`, `release`) and slot operations (`slot_*`). Use `delivery-gate-ro` and `delivery-gate-rw` only for merge gate and configuration operations.
 
 ## Installation
 
-1. Upgrade `handbook` to `0` hooks and `0` MCP servers and remove legacy `pr-gate` plugin files first.
+1. Upgrade `handbook` to zero hooks and zero MCP servers, and remove legacy `pr-gate` plugin files first.
 2. Run the installer to copy the plugin bundle, `core/`, and `adapters/` into `~/.gemini/config/plugins/delivery-gate/`:
    ```sh
    python3 scripts/install-antigravity.py
