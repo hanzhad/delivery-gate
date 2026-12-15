@@ -15,7 +15,9 @@ _WR_ARGS = {
  "nice": _s("-n --adjustment"), "timeout": _s("-k -s --kill-after --signal"),
  "exec": _s("-a"), "stdbuf": _s("-i -o -e --input --output --error"),
  "strace": _s("-e -o -p -u -s -S -E -P -I -a -O"), "ltrace": _s("-e -o -p -u -s -S -E -P -I -a -O"),
+ "xargs": _s("-a --arg-file -d --delimiter -E --eof -I --replace -L -l --max-lines -n --max-args -P --max-procs -s --max-chars --process-slot-var"),
 }
+_ENV_ASSN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _WR_NOARG = _s("nohup setsid")
 _SCR_INT = _s("node ruby perl php")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
@@ -68,12 +70,18 @@ def _st(tk):
   else: c.append(t)
  return [*s, c] if c else s
 def _peel_wrap(tk):
+ if _ENV_ASSN.match(tk[0]):
+  i = 1
+  while i < len(tk) and _ENV_ASSN.match(tk[i]): i += 1
+  return tk[i:], True
  ex, i, n = _cmd(tk[0]), 1, len(tk)
  if ex == "env":
   rem = []
-  while i < n and (t := tk[i]) != "--" and (t[:1] == "-" or ("=" in t and t[:1] != "=")):
+  while i < n and (t := tk[i]) != "--" and (t[:1] == "-" or _ENV_ASSN.match(t)):
    if t in ("-u", "--unset", "-C", "--chdir"): i += 2
    elif t in ("-S", "--split-string") and i + 1 < n: rem = _sp(tk[i + 1], sh=True); i += 2; break
+   elif t.startswith("--split-string="): rem = _sp(t[15:], sh=True); i += 1; break
+   elif t.startswith("-S") and len(t) > 2: rem = _sp(t[2:], sh=True); i += 1; break
    else: i += 1
   if not rem and i < n and tk[i] == "--": i += 1
   return rem + tk[i:], True
