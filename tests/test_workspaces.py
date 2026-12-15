@@ -857,6 +857,12 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
             "echo x>|~/.dev-containers/limits.json",
             "sh -c 'echo x>|~/.dev-containers/limits.json'",
             "echo x >|.delivery-gate/config.json",
+            "echo hi 1>|/home/user/Projects/repo/a.py",
+            "echo hi 1>| /home/user/Projects/repo/a.py",
+            "echo hi 2>|/home/user/Projects/repo/a.py",
+            "echo hi 1>> /home/user/Projects/repo/a.py",
+            "echo hi 2>> /home/user/Projects/repo/a.py",
+            "echo x 1>| ~/.dev-containers/limits.json",
         ):
             with self.subTest(cmd=cmd):
                 self.assertIn(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, ("ask", "deny"), cmd)
