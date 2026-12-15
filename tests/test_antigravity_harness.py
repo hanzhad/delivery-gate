@@ -1403,6 +1403,17 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertFalse(_mut(_sp(f"grep {q} f", sh=True)))
         self.assertIn(IP, _strip_rds(_sp(f"echo '>' {IP}", sh=True)))
 
+    def test_guard_scans_shell_expansions_in_skipped_operands(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+        rules, ctx = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules(), GuardContext(session_id="w-1", root_session_id="r-1")
+        DCH, DCDIR = "$DEV_CONTAINER_" + "HOME", ".dev-" + "containers"
+        for cmd, want in (
+            (f'echo "$(cat {DCH}/lease-tokens/s1.token)"', "deny"), (f'echo "`cat {DCH}/lease-tokens/s1.token`"', "deny"), (f'git commit -m "$(cat {DCH}/lease-tokens/s1.token)"', "deny"),
+            (f'grep "$(cat {DCH}/lease-tokens/s1.token)" README.md', "deny"), (f'grep -e "$(cat {DCH}/lease-tokens/s1.token)" README.md', "deny"), (f'git commit -m "update {DCDIR}/limits.json"', "allow"), ('grep -n "limits.json" README.md', "allow"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
