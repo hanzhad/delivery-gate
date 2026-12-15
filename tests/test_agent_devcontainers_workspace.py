@@ -514,5 +514,103 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             self.assertTrue(json.loads(out)["discard"])
 
 
+    def test_wsl_transport_config_and_windows_docker_fallback(self) -> None:
+        win_env = cli_env.CliEnv(Path("/tmp/st"), PureWindowsPath("C:/Users/user/Projects"))
+
+        # Explicit transport="wsl", ssh_target="wsl", and AGENT_DEVCONTAINERS_TRANSPORT=wsl resolve to wsl with POSIX /projects root.
+        for opts, env_vars in (
+            ({"transport": "wsl", "engine_container": "orch-wsl"}, {}),
+            ({"ssh_target": "wsl", "engine_container": "orch-wsl"}, {}),
+            ({"engine_container": "orch-wsl"}, {"AGENT_DEVCONTAINERS_TRANSPORT": "wsl"}),
+        ):
+            with self.subTest(opts=opts, env_vars=env_vars):
+                cfg_wsl = ProjectConfig(
+                    version=1,
+                    kind="repo",
+                    project_root=Path("/tmp/repo"),
+                    workspace=WorkspaceConfig("agent-devcontainers", opts),
+                    forge=ForgeConfig("github", "acme/example", "main"),
+                )
+                with mock.patch.dict(os.environ, env_vars, clear=True):
+                    ws_wsl = AgentDevcontainersWorkspace.from_config(cfg_wsl, win_env)
+                self.assertEqual(ws_wsl.transport, "wsl")
+                self.assertEqual(ws_wsl.ssh_target, "")
+                self.assertEqual(ws_wsl.projects_root, PurePosixPath("/projects"))
+
+        # transport="wsl" runs wsl.exe -e docker exec -i ...
+        seen: list[list[str]] = []
+        ws_exec = AgentDevcontainersWorkspace(
+            transport="wsl",
+            engine_container="orch-wsl",
+            runner=lambda cmd, **_kw: (seen.append(list(cmd)), _cp(cmd, 0, json.dumps({"slots": []})))[1],
+        )
+        self.assertEqual(ws_exec.status("acme/example"), ())
+        self.assertEqual(
+            seen,
+            [["wsl.exe", "-e", "docker", "exec", "-i", "orch-wsl", "devcontainer-orchestrator", "operator", "status", "--project", "acme/example", "--json"]],
+        )
+
+        # Windows docker-to-WSL fallback on FileNotFoundError and missing Docker Desktop daemon stderr.
+        for fail_mode in (
+            "fnf",
+            "error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
+            "The system cannot find the file specified.",
+        ):
+            with self.subTest(fail_mode=fail_mode):
+                rp_calls: list[list[str]] = []
+
+                def fake_rp(cmd: list[str], cwd=None, inp=None, to=None):
+                    rp_calls.append(list(cmd))
+                    if cmd[0] == "docker":
+                        if fail_mode == "fnf":
+                            raise FileNotFoundError("docker")
+                        return _cp(cmd, 1, "", fail_mode)
+                    return _cp(cmd, 0, json.dumps({"slots": []}))
+
+                ws_fb = AgentDevcontainersWorkspace(transport="docker", engine_container="orch-win")
+                with (
+                    mock.patch("adapters.workspaces.agent_devcontainers._rp", side_effect=fake_rp),
+                    mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
+                    mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+                ):
+                    self.assertEqual(ws_fb.status("acme/example"), ())
+                self.assertEqual(len(rp_calls), 2)
+                self.assertEqual(rp_calls[0][:5], ["docker", "exec", "-i", "orch-win", "devcontainer-orchestrator"])
+                self.assertEqual(rp_calls[1], ["wsl.exe", "-e", *rp_calls[0]])
+
+        # Unrelated docker error, non-Windows host, missing wsl.exe, or injected runner do not fall back to WSL.
+        unrelated_calls: list[list[str]] = []
+
+        def fake_rp_unrelated(cmd: list[str], cwd=None, inp=None, to=None):
+            unrelated_calls.append(list(cmd))
+            return _cp(cmd, 1, "", "Error response from daemon: No such container: orch-win")
+
+        ws_no_fb = AgentDevcontainersWorkspace(transport="docker", engine_container="orch-win")
+        with (
+            mock.patch("adapters.workspaces.agent_devcontainers._rp", side_effect=fake_rp_unrelated),
+            mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
+            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+        ):
+            with self.assertRaises(RuntimeError):
+                ws_no_fb.status("acme/example")
+        self.assertEqual(len(unrelated_calls), 1)
+
+        custom_calls: list[list[str]] = []
+        ws_custom = AgentDevcontainersWorkspace(
+            transport="docker",
+            engine_container="orch-win",
+            runner=lambda cmd, **_kw: (custom_calls.append(list(cmd)), _cp(cmd, 1, "", "dockerDesktopLinuxEngine"))[1],
+        )
+        with (
+            mock.patch("adapters.workspaces.agent_devcontainers.os.name", "nt"),
+            mock.patch("adapters.workspaces.agent_devcontainers.shutil.which", return_value="C:\Windows\System32\wsl.exe"),
+        ):
+            with self.assertRaises(RuntimeError):
+                ws_custom.status("acme/example")
+        self.assertEqual(len(custom_calls), 1)
+        self.assertEqual(custom_calls[0][0], "docker")
+
+
 if __name__ == "__main__":
     unittest.main()

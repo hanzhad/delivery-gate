@@ -1,7 +1,7 @@
 """WorkspacePort adapter for agent-devcontainers-orchestrator Operator JSON API."""
 from __future__ import annotations
 
-import json, os, re, secrets, shlex
+import json, os, re, secrets, shlex, shutil
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Mapping, Sequence
 
@@ -12,7 +12,8 @@ _DE = "devcontainer-orchestrator"
 _MK = ("/ideaprojects/", "/projects/", "/repos/", "/workspace/", "/workspaces/")
 _WD, _OR, _CN = re.compile(r"^[a-zA-Z]:"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _H64, _LT = re.compile(r"\b[0-9a-fA-F]{64}\b"), re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)', re.I)
-_SAFE_TOK, _TR = re.compile(r"[^A-Za-z0-9._-]+"), frozenset({"local", "docker", "ssh"})
+_SAFE_TOK, _TR = re.compile(r"[^A-Za-z0-9._-]+"), frozenset({"local", "docker", "wsl", "ssh"})
+_WSL_ERR = ("dockerdesktoplinuxengine", "cannot connect to the docker daemon", "the system cannot find the file specified")
 _ST = {"active": "active", "creating": "active", "parked": "parked", "releasing": "released", "evicting": "released", "removed": "released", "failed": "released"}
 
 
@@ -67,6 +68,7 @@ def _resolve_tr(tr_in: str | None, ssh_in: str | None) -> tuple[str, str]:
     return tr, ("local" if tr == "local" else "")
   low = ssh.lower()
   if low == "local": return "local", "local"
+  if low == "wsl": return "wsl", ""
   if low == "docker" or not ssh: return "docker", ""
   return "ssh", ssh
 
@@ -76,7 +78,7 @@ def _fchmod(fd: int, mode: int) -> None:
 
 
 class AgentDevcontainersWorkspace:
-  """WorkspacePort adapter over devcontainer-orchestrator operator JSON API (local | docker | ssh)."""
+  """WorkspacePort adapter over devcontainer-orchestrator operator JSON API (local | docker | wsl | ssh)."""
 
   def __init__(self, *, transport: str | None = None, ssh_target: str | None = None, engine_container: str | None = None, engine_bin: str = _DE, projects_root: str | Path | None = None, remote_project_root: str | PurePosixPath | None = None, state_dir: str | Path | None = None, config: Any = None, runner: Any = None) -> None:
     self.transport, self.ssh_target = _resolve_tr(transport, ssh_target)
@@ -164,13 +166,23 @@ class AgentDevcontainersWorkspace:
 
   def _ex(self, dev_args: Sequence[Any], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> Any:
     arg_s = lambda a: a.as_posix() if isinstance(a, PurePosixPath) or (isinstance(a, Path) and not a.is_absolute()) else str(a)
-    if self.transport == "local": cmd = [self.engine_bin, *(arg_s(a) for a in dev_args)]
-    elif self.transport == "docker": cmd = ["docker", "exec", "-i", self.engine_container, self.engine_bin, *(arg_s(a) for a in dev_args)]
+    dargs = [arg_s(a) for a in dev_args]
+    if self.transport == "local": cmd = [self.engine_bin, *dargs]
+    elif self.transport == "docker": cmd = ["docker", "exec", "-i", self.engine_container, self.engine_bin, *dargs]
+    elif self.transport == "wsl": cmd = ["wsl.exe", "-e", "docker", "exec", "-i", self.engine_container, self.engine_bin, *dargs]
     else:
       quoted = " ".join(_remote_quote(arg_s(a)) if isinstance(a, PurePath) else shlex.quote(str(a)) for a in (self.engine_bin, *dev_args))
       cmd = ["ssh", "-T", "-o", "BatchMode=yes", self.ssh_target, f"docker exec -i {shlex.quote(self.engine_container)} {quoted}"]
+    _wsl_fb = lambda: self.transport == "docker" and self._runner is None and os.name == "nt" and bool(shutil.which("wsl.exe"))
     try:
-      return self._runner(cmd, cwd=None, input=stdin, capture_output=True, text=True, timeout=timeout, check=False) if self._runner else _rp(cmd, None, stdin, timeout)
+      if self._runner: return self._runner(cmd, cwd=None, input=stdin, capture_output=True, text=True, timeout=timeout, check=False)
+      try: res = _rp(cmd, None, stdin, timeout)
+      except FileNotFoundError:
+        if not _wsl_fb(): raise
+        return _rp(["wsl.exe", "-e", *cmd], None, stdin, timeout)
+      if getattr(res, "returncode", 0) != 0 and any(k in (getattr(res, "stderr", "") or "").lower() for k in _WSL_ERR) and _wsl_fb():
+        return _rp(["wsl.exe", "-e", *cmd], None, stdin, timeout)
+      return res
     except Exception as err: raise RuntimeError(_red(str(err), secret)) from err
 
   def _op(self, args: Sequence[Any], *, stdin: str | None = None, timeout: int | None = None, secret: str | None = None) -> dict[str, Any]:

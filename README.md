@@ -43,6 +43,13 @@ Configure `forge.gh_guard` in `.delivery-gate/config.json` (or presets) to custo
 
 The guard always denies `gh repo delete`, `--add-label ... no-review`, `gh pr merge --auto`, and non-admin merges without `--match-head-commit`. It also denies GraphQL and REST merge, review, and status mutations.
 
+### `agent-devcontainers` Transports
+
+`AgentDevcontainersWorkspace` supports `local`, `docker`, `wsl`, and `ssh` transports via `workspace.transport` or `AGENT_DEVCONTAINERS_TRANSPORT`.
+
+- `wsl`: Runs `wsl.exe -e docker exec -i <engine_container> devcontainer-orchestrator ...` and maps `projects_root` to `/projects`. You can also select this mode with `ssh_target: "wsl"`.
+- Windows fallback: When `transport` is `docker` on Windows without Docker Desktop, `AgentDevcontainersWorkspace` retries via `wsl.exe` when `wsl.exe` is available. `AutoReviewReviewer` also falls back to `wsl.exe` on Windows when `auto-review` is absent on `PATH`.
+
 ## CLI Commands
 
 - Evaluate a pull request: `delivery-gate <PR> --repo <owner>/<repo>`

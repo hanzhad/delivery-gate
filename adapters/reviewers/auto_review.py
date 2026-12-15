@@ -24,13 +24,18 @@ class AutoReviewReviewer:
     raw = o.get("trusted_logins") or o.get("trusted_authors") or o.get("author")
     raw_ssh = ssh_target if ssh_target is not None else o.get("ssh_target")
     self._h, self._r, self._pf = o.get("harness"), runner or run_cmd, projects_file
+    self._default_r = runner is None or runner is run_cmd
     self._ssh = str(raw_ssh).strip() if raw_ssh is not None else ""
     self._tr = {s for x in ([raw] if isinstance(raw, str) else raw or ()) if (s := _lw(x).strip())}
   def _cmd(self, sub: str, config: M.ProjectConfig | None = None) -> list[str]:
     tg = self._ssh
     if not tg and config is not None and config.workspace.kind == "agent-devcontainers" and shutil.which("auto-review") is None:
       tg = str(config.workspace.options.get("ssh_target") or "").strip()
-    return ["ssh", "-T", tg, f"auto-review {sub} --json"] if tg and tg != "local" else ["auto-review", sub, "--json"]
+      if not tg and str(config.workspace.options.get("transport") or "").strip().lower() == "wsl": tg = "wsl"
+    if not tg and self._default_r and os.name == "nt" and shutil.which("auto-review") is None and shutil.which("wsl.exe"):
+      tg = "wsl"
+    if tg.lower() == "wsl": return ["wsl.exe", "--", "bash", "-lc", f"auto-review {sub} --json"]
+    return ["ssh", "-T", tg, f"auto-review {sub} --json"] if tg and tg.lower() != "local" else ["auto-review", sub, "--json"]
   def _reg(self, config: M.ProjectConfig | None = None):
     pf = self._pf or (Path(p) if (p := os.environ.get("AUTO_REVIEW_PROJECTS_FILE", "").strip()) else None)
     if pf and pf.is_file(): return _j(pf.read_text(encoding="utf-8"))
