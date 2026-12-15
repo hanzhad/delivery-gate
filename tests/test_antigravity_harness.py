@@ -17,6 +17,7 @@ from unittest import mock
 
 from adapters import cli_env
 from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
+from core.guard_engine import GuardContext, evaluate_pre_tool
 from core.models import (
     ChangedFile,
     CheckResult,
@@ -1228,6 +1229,57 @@ class AntigravityGuardTests(unittest.TestCase):
                 _eval("mcp_agent-dev-slots_agent-dev-slots_slot_write", {"slot": "slot-1", "path": "core/app.py", "content": "x = 1\n"})["decision"],
                 "allow",
             )
+
+
+    def test_guard_installer_rules_cover_wrappers_interpreters_and_inline_scripts(self) -> None:
+        import inspect
+
+        guard_mod = _load_module("ag_guard_inst_wrappers", GUARD_PY)
+        rules = guard_mod._rules()
+        ctx = GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=False)
+        IA = "install-" + "antigravity.py"
+        IP = "scripts/" + "install.py"
+
+        def _eval_raw(tokens: list[str]):
+            decisions = []
+            for r in rules:
+                ps = inspect.signature(r.matcher).parameters
+                res = r.matcher("run_command", tokens, ctx) if len(ps) >= 3 else r.matcher("run_command", tokens)
+                if res is not None:
+                    decisions.append(res)
+            for action in ("deny", "ask", "rewrite", "allow"):
+                for dec in decisions:
+                    if dec.action == action:
+                        return dec
+            return None
+
+        ask_cases = (
+            (f"bash {IA}", ["bash", IA]),
+            (f"sh {IP}", ["sh", IP]),
+            (f"node {IA}", ["node", IA]),
+            (f"sudo {IP}", ["sudo", IP]),
+            (f"env A=1 {IP}", ["env", "A=1", IP]),
+            (f'bash -c "{IP}"', ["bash", "-c", IP]),
+            (f'python3 -c "exec(open(\'{IP}\').read())"', ["python3", "-c", f"exec(open('{IP}').read())"]),
+        )
+        for cmd, tokens in ask_cases:
+            with self.subTest(ask_cmd=cmd):
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "ask", (cmd, dec))
+                raw_dec = _eval_raw(tokens)
+                self.assertIsNotNone(raw_dec, (tokens, raw_dec))
+                self.assertEqual(raw_dec.action, "ask", (tokens, raw_dec))
+
+        allow_cases = (
+            (f'echo "{IA}"', ["echo", IA]),
+            (f"cat {IP}", ["cat", IP]),
+            (f'git commit -m "update {IP}"', ["git", "commit", "-m", f"update {IP}"]),
+        )
+        for cmd, tokens in allow_cases:
+            with self.subTest(allow_cmd=cmd):
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "allow", (cmd, dec))
+                self.assertIsNone(_eval_raw(tokens), tokens)
 
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:

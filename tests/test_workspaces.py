@@ -903,6 +903,43 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
                 self.assertEqual(dec.action, "allow", (cmd, dec))
 
 
+    def test_guard_rules_installer_wrappers_and_inline_scripts(self) -> None:
+        rules = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()
+        ctx = GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=False)
+        ENG = "scripts/" + "engine"
+        IC = "install-" + "cli.sh"
+
+        ask_cases = (
+            (f"env A=1 {ENG}/x", ["env", "A=1", f"{ENG}/x"]),
+            (f"sudo ./{ENG}/x", ["sudo", f"./{ENG}/x"]),
+            (f"nohup {ENG}/x", ["nohup", f"{ENG}/x"]),
+            (f"command {ENG}/x", ["command", f"{ENG}/x"]),
+            (f'bash -c "{ENG}/x"', ["bash", "-c", f"{ENG}/x"]),
+            (f'sh -c "{IC}"', ["sh", "-c", IC]),
+            (f'bash -c "sudo {ENG}/x"', ["bash", "-c", f"sudo {ENG}/x"]),
+        )
+        for cmd, tokens in ask_cases:
+            with self.subTest(ask_cmd=cmd):
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "ask", (cmd, dec))
+                self.assertEqual(dec.reason, "installer", (cmd, dec))
+                rule_dec = _eval_rules(rules, "run_command", tokens, ctx=ctx)
+                self.assertIsNotNone(rule_dec, (tokens, rule_dec))
+                self.assertEqual(rule_dec.action, "ask", (tokens, rule_dec))
+                self.assertEqual(rule_dec.reason, "installer", (tokens, rule_dec))
+
+        allow_cases = (
+            (f"cat {ENG}.py", ["cat", f"{ENG}.py"]),
+            (f"echo {IC}", ["echo", IC]),
+            (f'git commit -m "mention {ENG}"', ["git", "commit", "-m", f"mention {ENG}"]),
+        )
+        for cmd, tokens in allow_cases:
+            with self.subTest(allow_cmd=cmd):
+                dec = evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules)
+                self.assertEqual(dec.action, "allow", (cmd, dec))
+                self.assertIsNone(_eval_rules(rules, "run_command", tokens, ctx=ctx), tokens)
+
+
 class LocalWorktreeWorkspaceTests(unittest.TestCase):
     def test_acquire_creates_worktree_and_0600_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
