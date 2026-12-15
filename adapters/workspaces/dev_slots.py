@@ -1,7 +1,7 @@
 import json,os,re,shlex
 from pathlib import Path,PurePath,PurePosixPath
 from adapters.workspaces import CGR,ER,GD,WL,_BP,_cr,_es,_mc,_mw,_ne,_nl,_nm,_rp,_ss
-from core.guard_engine import _MT as _GE_MT,_mut as _ge_mut,iter_exec_targets as _ge_targets
+from core.guard_engine import _Lit as _GE_Lit,_MT as _GE_MT,_mut as _ge_mut,iter_exec_targets as _ge_targets
 
 _H64,_SR=re.compile(r"\b[0-9a-fA-F]{64}\b"),re.compile(r"slot\s+'([^']+)'\s+leased")
 _LT=re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)',re.I)
@@ -17,20 +17,16 @@ def _exe_base(tok):
  for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
   if b.endswith(e):return b[:-len(e)]
  return b
-def _exe_base(tok):
- b=tok.replace("\\","/").rsplit("/",1)[-1].lower()
- for e in (".exe",".cmd",".bat",".ps1",".sh",".py"):
-  if b.endswith(e):return b[:-len(e)]
- return b
 def _cmd_paths(args):
  if not args:return ()
  out,non_rd,j,n=[],[],1,len(args);c=_exe_base(args[0])
  while j<n:
   tk=args[j]
-  if tk in _RD_OPS:
-   if j+1<n:out.append(args[j+1]);j+=2;continue
-  elif m:=_RD_TOK.match(tk):
-   if m.group(1):out.append(m.group(1));j+=1;continue
+  if not isinstance(tk,_GE_Lit):
+   if tk in _RD_OPS:
+    if j+1<n:out.append(args[j+1]);j+=2;continue
+   elif m:=_RD_TOK.match(tk):
+    if m.group(1):out.append(m.group(1));j+=1;continue
   non_rd.append(tk);j+=1
  if c in _RO_NO_PATH:return out
  if c=="git":
@@ -206,7 +202,7 @@ class DevSlotsWorkspace:
   def _perim(t,args):
    mut=(t in _GE_MT) or _ge_mut(list(args));chk=_cmd_paths(args) if t in ("run_command","slot_exec") else args
    for raw in chk:
-    lo=_RD_TOK.sub(r"\1",raw.replace("\\","/").lower(),count=1)
+    lo=raw.replace("\\","/").lower() if isinstance(raw,_GE_Lit) else _RD_TOK.sub(r"\1",raw.replace("\\","/").lower(),count=1)
     if "$dev_container_home" in lo or "/.dev-containers/" in lo:return GD("ask","limits.json") if lo.endswith("/limits.json") else GD("deny","$DEV_CONTAINER_HOME")
     if "/run/dev-container" in lo or ".dev-container-adopted" in lo:return GD("deny","protected")
     if mut and ((len(pr)>1 and (lo.startswith(pr+"/") or pr+"/" in lo)) or any(m in lo for m in _MK)):return GD("deny","read-only")

@@ -44,9 +44,10 @@ _np, _in = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstr
 _ap = lambda w, b=None: os.path.normpath(str(b / p if not (p := Path(w).expanduser()).is_absolute() and b else p)).replace("\\", "/").rstrip("/")
 _rp, _base = lambda w, b=None: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
 _tl = lambda s, rg=None: (p := s.split("/")) and ["/".join(p[i:]) for i in (rg or range(len(p))) if i < len(p)]
+class _Lit(str): pass
 _SH_OPS = ("&&", "||", "|&", "&>>", "&>|", "&>", ">>", ">|", ">&", "<<<", "<<", ";", "&", "|", "\n", ">", "<", "(", ")")
 def _split_sh(t: str, posix: bool = True) -> list[str]:
- out, buf, i, n, q = [], None, 0, len(t), ""
+ out, buf, lit, i, n, q = [], None, False, 0, len(t), ""
  while i < n:
   c = t[i]
   if q == "'":
@@ -61,22 +62,24 @@ def _split_sh(t: str, posix: bool = True) -> list[str]:
    else: buf.append(c); i += 1
   elif c == '"' or (posix and c == "'"):
    if buf is None: buf = []
-   q, i = c, i + 1
+   lit = True; q, i = c, i + 1
   elif posix and c == "\\":
    if i + 1 >= n: raise ValueError("unterminated escape")
-   if t[i + 1] != "\n": (buf := [] if buf is None else buf).append(t[i + 1])
+   if t[i + 1] != "\n":
+    if buf is None: buf = []
+    buf.append(t[i + 1]); lit = True
    i += 2
   elif op := next((o for o in _SH_OPS if t.startswith(o, i)), None):
-   if buf is not None: out.append("".join(buf)); buf = None
+   if buf is not None: s = "".join(buf); out.append(_Lit(s) if lit else s); buf, lit = None, False
    out.append(op); i += len(op)
   elif c.isspace():
-   if buf is not None: out.append("".join(buf)); buf = None
+   if buf is not None: s = "".join(buf); out.append(_Lit(s) if lit else s); buf, lit = None, False
    i += 1
   else:
    if buf is None: buf = []
    buf.append(c); i += 1
  if q: raise ValueError("unclosed quote")
- if buf is not None: out.append("".join(buf))
+ if buf is not None: s = "".join(buf); out.append(_Lit(s) if lit else s)
  return out
 def _sp(t, posix=True, sh=False):
  try: return _split_sh(t, posix=posix) if sh else shlex.split(t, posix=posix)
@@ -84,7 +87,7 @@ def _sp(t, posix=True, sh=False):
 def _st(tk):
  s, c = [], []
  for t in tk:
-  if t in _OPS:
+  if t in _OPS and not _is(t, _Lit):
    if c: s.append(c); c = []
   else: c.append(t)
  return [*s, c] if c else s
@@ -137,7 +140,7 @@ def _scr_skip(ex, tk):
   else: return i, None
  return (i + 1 if i < n and tk[i] == "--" else i), None
 def _uk(argv):
- tk = _sp(argv) if _is(argv, str) else [str(a) for a in argv]
+ tk = _sp(argv) if _is(argv, str) else [a if _is(a, str) else str(a) for a in argv]
  for _ in range(16):
   if not tk: break
   nxt, peeled = _peel_wrap(tk)
@@ -183,9 +186,10 @@ def _strip_rds(tk):
  while i < n:
   t = tk[i]
   if prot: out.append(t); prot = False; i += 1; continue
-  if t in ("0", "1", "2") and i + 2 < n and tk[i + 1] in _FD_OP: i += 3; continue
-  if _RD_OP_RE.match(t): i += 2; continue
-  if _ATT_RD.match(t): i += 1; continue
+  if not _is(t, _Lit):
+   if t in ("0", "1", "2") and i + 2 < n and tk[i + 1] in _FD_OP and not _is(tk[i + 1], _Lit): i += 3; continue
+   if _RD_OP_RE.match(t): i += 2; continue
+   if _ATT_RD.match(t): i += 1; continue
   out.append(t)
   if t.lower() in ("-c", "-e", "-m", "-r", "-p", "/c", "/k", "-command", "--eval", "--print") or (t[:1] == "-" and t[:2] != "--" and any(ch in t[1:] for ch in ("c", "e", "E"))):
    prot = True
@@ -194,9 +198,9 @@ def _strip_rds(tk):
 _sp_cmd = lambda s: _sp(s, posix=_cmd((s.lstrip().split(None, 1) or [""])[0]) != "cmd", sh=True)
 def iter_exec_targets(argv, _d=0):
  if _d > 8: return
- tk = _sp_cmd(argv) if _is(argv, str) else [str(a) for a in argv]
+ tk = _sp_cmd(argv) if _is(argv, str) else [a if _is(a, str) else str(a) for a in argv]
  if not tk: return
- if not _OPS.isdisjoint(tk):
+ if any(t in _OPS and not _is(t, _Lit) for t in tk):
   for seg in _st(tk): yield from iter_exec_targets(seg, _d + 1)
   return
  tk = _strip_rds(tk)
@@ -261,10 +265,11 @@ _FD_TGT, _GT_AMP = re.compile(r"^(?:\d+|-)$"), re.compile(r"^(?:[12]?>&)(\S*)$")
 def _mut(tk):
  if not tk: return False
  for i, t in enumerate(tk):
-  if t in "> >> >| &> &>> 1> 2> 1>> 2>> 1>| 2>| &>|".split() or _RD.match(t): return True
-  if m := _GT_AMP.match(t):
-   nxt = m.group(1) or (tk[i + 1] if i + 1 < len(tk) else "")
-   if nxt and not _FD_TGT.match(nxt): return True
+  if not _is(t, _Lit):
+   if t in "> >> >| &> &>> 1> 2> 1>> 2>> 1>| 2>| &>|".split() or _RD.match(t): return True
+   if m := _GT_AMP.match(t):
+    nxt = m.group(1) or (tk[i + 1] if i + 1 < len(tk) else "")
+    if nxt and not _FD_TGT.match(nxt): return True
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
  if c == "git": return _gsub(tk)[0] in _MG
@@ -298,7 +303,7 @@ def _cperim(ps, m, c):
  b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
  wt, rts = sd and f"{sd}/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
-  raw = re.sub(r"^(?:[12]?(?:>\||>>|>)(?!&)|[12]?>&|&>>?|&>\||<)", "", raw)
+  if not _is(raw, _Lit): raw = re.sub(r"^(?:[12]?(?:>\||>>|>)(?!&)|[12]?>&|&>>?|&>\||<)", "", raw)
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
@@ -385,7 +390,8 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  segs, views, wrs = (_st(_sp_cmd(rc)) if rc else (_st(rt) if rt else [])), ([rt] if rt else ([ps] if ps else [])), []
  def _ev(seg):
   nonlocal dec
-  if not _OPS.isdisjoint(ke := _uk(seg)): views.append(seg); return [_ev(s) for s in _st(ke)]
+  ke = _uk(seg)
+  if any(t in _OPS and not _is(t, _Lit) for t in ke): views.append(seg); return [_ev(s) for s in _st(ke)]
   if not ke: views.append(seg); return
   un = (_sx(ke[0]), *ke[1:]); views.extend((seg, ke, un))
   pg, wc = _cpg(un, ctx); dec = _pk(_pk(_pk(dec, pg), _cpush(un, ctx)), _cperim(un[1:], _mut(un), ctx))
