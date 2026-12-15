@@ -145,9 +145,9 @@ def _target_root(ts, a, cwd, env):
     elif t == "-C" and i > 0 and ge._cmd(toks[i - 1]) == "git" and i + 1 < len(toks): gd = toks[i + 1].strip()
   return _disc(env, rp) if rp else (_walk(_abs(gd, cwd)) if gd and ts != "slot_exec" else (_walk(Path(cwd)) if cwd else None))
 
-def _layer_a(cwd, hr):
+def _layer_a(cwd):
   sh, gh = _n(Path.home() / ".ssh").rstrip("/"), _n(Path.home() / ".gemini" / "config").rstrip("/")
-  _is_mut = lambda t, vs: t in ge._MT or (t in ("run_command", "slot_exec") and ge._mut(list(vs), has_redirect=hr))
+  _is_mut = lambda t, vs: t in ge._MT or (t in ("run_command", "slot_exec") and ge._mut(vs))
   def _eng(t, vs):
     if t != "run_command" or not vs: return None
     ex = ge._cmd(str(vs[0]))
@@ -215,9 +215,7 @@ def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> d
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
     env = resolve_cli_env()
     rt, (root_sid, is_coord) = _target_root(ts, ea, cwd, env), resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
-    rc = next((v for k in ("CommandLine", "commandLine", "command", "cmd") if ts == "run_command" and isinstance(v := ea.get(k), str) and v.strip()), "")
-    hr = any(ge._has_redir(ge._uk_pairs(s)) for s in ge._split_segs(ge._tokenize_shell(rc))) if rc else (False if ts == "slot_exec" else None)
-    rls, prot, stg, loaded_cfg, lb = list(_layer_a(cwd, hr)), (), (), None, False
+    rls, prot, stg, loaded_cfg, lb = list(_layer_a(cwd)), (), (), None, False
     if rt and (is_path_link(rt / ".delivery-gate") or (cp := rt / ".delivery-gate" / "config.json").exists() or is_path_link(cp)):
         try:
             ext_reg = ExtensionRegistry.from_env(env, project_root=rt)

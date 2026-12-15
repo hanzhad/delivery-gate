@@ -156,10 +156,13 @@ def _gsub(tk):
   elif t[:1] == "-": i += 1
   else: return t.lower(), list(tk[i + 1:]), d
  return "", [], d
+class _Seg(tuple):
+ def __new__(cls, items, has_redirect=False): s = super().__new__(cls, items); s.has_redirect = has_redirect; return s
 def _mut(tk, *, has_redirect=None):
  if not tk: return False
- if has_redirect is True: return True
- if has_redirect is None and any(not _FD_DUP.match(t) and (t in _REDIR_OPS or _RD.match(t)) for t in tk): return True
+ hr = getattr(tk, "has_redirect", None) if has_redirect is None else has_redirect
+ if hr is True: return True
+ if hr is None and any(not _FD_DUP.match(t) and (t in _REDIR_OPS or _RD.match(t)) for t in tk): return True
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
  if c == "git": return _gsub(tk)[0] in _MG
@@ -262,13 +265,13 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   rc = "" if rt else next((v for k in ("CommandLine", "commandLine", "command", "cmd") if _is(v := g(k), str) and v.strip()), "")
   ps = [v for k in "TargetFile target_file AbsolutePath Path path file_path DirectoryPath SearchPath target_path destination dest source src".split() if _is(v := g(k), str) and v.strip()]
   if _seq(pa := g("paths")): ps.extend(str(p) for p in pa if p)
- segs, views, wrs = (_split_segs(_tokenize_shell(rc)) if rc else ([[(a, True) for a in rt]] if rt else [])), ([rt] if rt else ([ps] if ps else [])), []
+ segs, views, wrs = (_split_segs(_tokenize_shell(rc)) if rc else ([[(a, True) for a in rt]] if rt else [])), ([_Seg(rt, False)] if rt else ([ps] if ps else [])), []
  def _ev(sp):
   nonlocal dec
   kp = _uk_pairs(sp)
   if any((not q) and t in _OPS for t, q in kp): return [_ev(s) for s in _split_segs(kp)]
-  if not kp: views.append([t for t, _ in sp]); return
-  ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend(([t for t, _ in sp], ke, un))
+  if not kp: views.append(_Seg([t for t, _ in sp], False)); return
+  ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
   pg, wc = _cpg(un, ctx); dec = _pk(dec, pg)
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts != "slot_exec"))), _cperim(un[1:], _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))

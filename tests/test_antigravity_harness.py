@@ -512,16 +512,31 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(_eval("write_file", {"Path": str(tmp / "IdeaProjects" / "brand-new-folder" / "README.md")})["decision"], "allow")
             self.assertEqual(_eval("write_file", {"Path": str(plain_repo / "README.md")}, cwd=plain_repo)["decision"], "allow")
 
-            # 3. force_ask on installers, host repair tools, and .devcontainer/agent-devcontainer/.gitignore.
+            # 3. force_ask on installers, host repair tools, and .devcontainer/agent-devcontainer/.gitignore (including slot_exec redirects).
             for ask_tool, ask_args in (
                 ("run_command", {"CommandLine": "python3 scripts/install.py --target /tmp/x"}),
                 ("run_command", {"CommandLine": "sudo apt update"}),
                 ("run_command", {"CommandLine": "winget install git"}),
                 ("run_command", {"CommandLine": "choco install jq"}),
                 ("edit_file", {"Path": str(dc_repo / ".devcontainer" / "agent-devcontainer" / ".gitignore")}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["sh", "-c", "echo '{}' > .devcontainer/agent-devcontainer/.gitignore"]}),
             ):
                 with self.subTest(ask=(ask_tool, ask_args)):
                     self.assertEqual(_eval(ask_tool, ask_args)["decision"], "force_ask")
+
+            # slot_exec shell redirect into ~/.gemini/config/** is denied; quoted '>' and direct argv '>' stay allowed.
+            self.assertEqual(
+                _eval("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": "echo '{}' > ~/.gemini/config/settings.json"})["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                _eval("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["grep", ">", ".devcontainer/agent-devcontainer/.gitignore"]})["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                _eval("run_command", {"CommandLine": "echo hi > /tmp/ok && grep '>' ~/.gemini/config/settings.json"})["decision"],
+                "allow",
+            )
 
             # 4. Session binding via overwrite on agent-mcp lifecycle tools and delivery-gate tools.
             acq_direct = _eval("mcp_agent-mcp_acquire", {"project": "acme/example"})
