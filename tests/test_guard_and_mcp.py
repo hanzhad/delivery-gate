@@ -829,6 +829,8 @@ class McpEngineTests(unittest.TestCase):
 
             # gate_merge: head drift -> exit_code 6, HEAD_DRIFTED without merging or leaving override.
             st = StateStore(state_dir)
+            s1_sha = _sha256("s1")
+            ovr_path = st.owner_override_path("acme/example", 7, SHA_40, s1_sha)
             fg_drift = _FakeForge(snap)
             rw_drift = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_drift, state=st, session_id="s1")
             m_drift = rw_drift.call_tool("gate_merge", {"pr": 7, "expected_head_sha": "b" * 40, "confirm_owner": True})
@@ -836,7 +838,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(m_drift["exit_code"], 6)
             self.assertEqual(m_drift["status"], "HEAD_DRIFTED")
             self.assertEqual(fg_drift.merge_calls, [])
-            self.assertEqual(st.list_owner_overrides(), [])
+            self.assertFalse(ovr_path.exists())
 
             # gate_merge(confirm_owner=True) without session -> fails safely without override or merge.
             fg_nosess = _FakeForge(snap, protected_path_globs=("src/**",))
@@ -845,7 +847,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(m_nosess["ok"])
             self.assertEqual(m_nosess["code"], "MISSING_SESSION")
             self.assertEqual(fg_nosess.merge_calls, [])
-            self.assertEqual(st.list_owner_overrides(), [])
+            self.assertFalse(st.owner_overrides_dir.exists())
 
             # gate_merge(confirm_owner=False): blocked NEEDS_OWNER without merging.
             fg_blk = _FakeForge(snap, protected_path_globs=("src/**",))
@@ -858,11 +860,13 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(fg_blk.merge_calls, [])
 
             # gate_merge(confirm_owner=True): records scoped (repo, pr, head_sha, session) override, clears NEEDS_OWNER, merges, consumes override, and fast-forwards clean main.
-            observed_overrides: list[list[str]] = []
+            observed_overrides: list[str] = []
             orig_merge = fg_blk.squash_merge
 
             def _spy_merge(repo_slug: str, pr_num: int, sha: str) -> MergeOutcome:
-                observed_overrides.append([o.id for o in st.list_owner_overrides()])
+                rec = st.read_owner_override(repo_slug, pr_num, sha, s1_sha)
+                if rec is not None:
+                    observed_overrides.append(rec.id)
                 return orig_merge(repo_slug, pr_num, sha)
 
             fg_blk.squash_merge = _spy_merge  # type: ignore[method-assign]
@@ -872,12 +876,12 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(m_conf["status"], "MERGED")
             self.assertNotIn("sync_warning", m_conf)
             self.assertEqual(len(observed_overrides), 1)
-            self.assertEqual(len(observed_overrides[0]), 1)
-            self.assertEqual(st.list_owner_overrides(), [])  # one-time override consumed
+            self.assertIsNone(st.read_owner_override("acme/example", 7, SHA_40, s1_sha))
+            self.assertFalse(ovr_path.exists())  # one-time override consumed
             rcpt = st.read_receipt("acme/example", SHA_40)
             self.assertIsNotNone(rcpt)
             assert rcpt is not None
-            self.assertEqual(rcpt.override_session_sha256, _sha256("s1"))
+            self.assertEqual(rcpt.override_session_sha256, s1_sha)
             self.assertEqual(self._git(root, "rev-parse", "HEAD"), remote_head)
 
             # gate_merge(confirm_owner=True) when branch protection still rejects merge -> exact forge error, no stale override.
@@ -889,7 +893,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(m_bp["exit_code"], 1)
             self.assertEqual(m_bp["status"], "ERROR")
             self.assertEqual(m_bp["reason"], bp_err)
-            self.assertEqual(st.list_owner_overrides(), [])
+            self.assertFalse(ovr_path.exists())
 
             # gate_merge(confirm_owner=True) with mid-merge drift -> HEAD_DRIFTED and zero stale overrides.
             class _DriftingForge(_FakeForge):
@@ -912,7 +916,8 @@ class McpEngineTests(unittest.TestCase):
             m_mid = rw_mid.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
             self.assertFalse(m_mid["ok"])
             self.assertEqual(m_mid["status"], "HEAD_DRIFTED")
-            self.assertEqual(st.list_owner_overrides(), [])
+            self.assertFalse(ovr_path.exists())
+            self.assertFalse(st.owner_override_path("acme/example", 7, "c" * 40, s1_sha).exists())
 
             # Post-merge sync on dirty tree or non-default branch skips with sync_warning without failing merge.
             (root / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
@@ -950,7 +955,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(m_ci["ok"])
             self.assertEqual(m_ci["status"], "FIX_CI")
             self.assertEqual(fg_ci.merge_calls, [])
-            self.assertEqual(st.list_owner_overrides(), [])
+            self.assertFalse(ovr_path.exists())
 
             # Verify sync_local_checkout passes GIT_TERMINAL_PROMPT=0, timeout=10, handles timeouts/non-git/redaction safely.
             seen_calls: list[tuple[list[str], dict[str, Any]]] = []

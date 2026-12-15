@@ -56,16 +56,13 @@ class StateStore:
   def worktree_path(s, r, w): return s.worktrees_dir / _slug(r) / _slug(w)
   def save_receipt(s, r): return s._w(s.receipt_path(r.repo, r.head_sha), asdict(r))
   def read_receipt(s, r, h): return _load(M.GateReceipt, s._r(s.receipt_path(r, h)))
-  def owner_override_path(s, r, n, h): return s.owner_overrides_dir / f"{_sha(f'{r}#{n}', h.lower())}.json"
-  def save_owner_override(s, r): return s._w(s.owner_override_path(r.repo, r.pr, r.head_sha), asdict(r))
-  def read_owner_override(s, r, n, h): return _load(M.OwnerOverrideRecord, s._r(s.owner_override_path(r, n, h)))
-  def delete_owner_override(s, r, n, h):
-    p = s.owner_override_path(r, n, h); _ns(s.state_dir, p.parent, p)
+  def owner_override_path(s, r, n, h, ss): return s.owner_overrides_dir / f"{_sha(f'{r}#{n}#{ss}', h.lower())}.json"
+  def save_owner_override(s, r): return s._w(s.owner_override_path(r.repo, r.pr, r.head_sha, r.session_sha256), asdict(r))
+  def read_owner_override(s, r, n, h, ss): return _load(M.OwnerOverrideRecord, s._r(s.owner_override_path(r, n, h, ss)))
+  def delete_owner_override(s, r, n, h, ss):
+    p = s.owner_override_path(r, n, h, ss); _ns(s.state_dir, p.parent, p)
     try: p.unlink(); return True
     except FileNotFoundError: return False
-  def list_owner_overrides(s):
-    d = s.owner_overrides_dir; _ns(s.state_dir, d)
-    return [r for p in sorted(d.glob("*.json")) if (r := _load(M.OwnerOverrideRecord, s._r(p)))] if d.is_dir() else []
   def save_staging(s, r): return s._w(s.staging_path(r.repo, r.staging_branch), {**asdict(r), "verified_commits": list(r.verified_commits)})
   def read_staging(s, r, b): return _load(M.StagingRecord, s._r(s.staging_path(r, b)), ("verified_commits",))
   def save_circuit_breaker(s, r): return s._w(s.breaker_path(r.repo, r.pr), asdict(r))

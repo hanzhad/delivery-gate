@@ -77,17 +77,17 @@ def _apply_hook_res(res_v, dr, *, preserve_status=False):
   if dr.rejected and res_v is not None:
     res_v = replace(res_v, details={**res_v.details, "hook_lattice_rejections": list(dr.rejected)})
   return res_v
-def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None, action_resolver=None, _run_hooks=True):
+def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None, action_resolver=None, _run_hooks=True, _confirm_owner=False):
   ar = (action_resolver or _def_ar(config)) if (_run_hooks and config.hooks) else None
   if _run_hooks and config.hooks:
     dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only), action_resolver=ar)
     if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
-  v = _decide_core(pr, config, forge=forge, state=state, trackers=trackers, reviewers=reviewers, workspace=workspace, staging_base=staging_base, session_id=session_id, workspace_id=workspace_id, task_id=task_id, protected_path_globs=protected_path_globs, read_only=read_only, now=now)
+  v = _decide_core(pr, config, forge=forge, state=state, trackers=trackers, reviewers=reviewers, workspace=workspace, staging_base=staging_base, session_id=session_id, workspace_id=workspace_id, task_id=task_id, protected_path_globs=protected_path_globs, read_only=read_only, now=now, confirm_owner=_confirm_owner)
   if _run_hooks and config.hooks:
     dr1 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "after", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only, verdict=v), action_resolver=ar, base_verdict=v)
     v = _apply_hook_res(v, dr1)
   return v
-def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None):
+def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None, confirm_owner=False):
   ts, df, r, n, sha, hr, br = now or datetime.now(timezone.utc), config.forge.default_branch, pr.repo, pr.number, pr.head_sha, pr.head_ref, pr.base_ref
   try:
     mg = (pr.mergeable or "").upper()
@@ -151,10 +151,11 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
         elif not callable(ap): causes.append(("review_required", "approve_pr unsupported"))
         else: aom = True
     if causes:
-      ro = getattr(state, "read_owner_override", None)
-      ovr = ro(r, n, sha) if callable(ro) else None
-      sid_s = str(session_id or "").strip()
-      if ovr and ovr.repo == r and ovr.pr == n and ovr.head_sha.lower() == sha.lower() and sid_s and ovr.session_sha256 == _hsid(sid_s):
+      sid_s, ovr = str(session_id or "").strip(), None
+      if confirm_owner and sid_s:
+        ro = getattr(state, "read_owner_override", None)
+        ovr = ro(r, n, sha, _hsid(sid_s)) if callable(ro) else None
+      if ovr and ovr.repo == r and ovr.pr == n and ovr.head_sha.lower() == sha.lower() and ovr.session_sha256 == _hsid(sid_s):
         cleared = [k for k, _ in causes]
         causes.clear()
         cm = {**cm, "owner_override": asdict(ovr), "owner_override_cleared_causes": cleared, "override_id": cm.get("override_id") or ovr.id, "override_session_sha256": cm.get("override_session_sha256") or ovr.session_sha256}
@@ -209,23 +210,23 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
   already = _SETTLED_EVALS.pop(ek, None) is state
   run_eval = bool(opts.get("_run_eval_hooks", True)) and not already
   eopts = {k: val for k, val in opts.items() if k != "_run_eval_hooks"}
-  created_ovr = False
-  if confirm_owner:
-    if not pr0.head_sha.strip(): return _er("missing head_sha")
-    state.save_owner_override(M.OwnerOverrideRecord(1, f"owner-confirm-pr-{pr_number}-{pr0.head_sha[:12]}", repo, pr_number, pr0.head_sha, _hsid(sid), "confirm_owner", _iso(ts)))
-    created_ovr = True
-  try:
-    v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
-    if v0.exit_code or v0.status != "OK": return v0
-    ar = (opts.get("action_resolver") or _def_ar(config)) if config.hooks else None
-    ws = opts.get("workspace"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
-    if config.hooks:
-      dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
-      if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v0, dr0)
-    with state.merge_lock(repo, sb or config.forge.default_branch):
-      pr = forge.fetch_pr_snapshot(repo, pr_number)
-      if pr.head_sha != pr0.head_sha: return _v(6, "HEAD_DRIFTED", f"{pr0.head_sha}->{pr.head_sha}")
-      v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False})
+  v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
+  if (v0.exit_code or v0.status != "OK") and not (confirm_owner and v0.status == "NEEDS_OWNER" and v0.details.get("owner_causes")): return v0
+  ar = (opts.get("action_resolver") or _def_ar(config)) if config.hooks else None
+  ws = opts.get("workspace"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+  if config.hooks:
+    dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
+    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v0, dr0)
+  with state.merge_lock(repo, sb or config.forge.default_branch):
+    pr = forge.fetch_pr_snapshot(repo, pr_number)
+    if pr.head_sha != pr0.head_sha: return _v(6, "HEAD_DRIFTED", f"{pr0.head_sha}->{pr.head_sha}")
+    ovr_sha = ""
+    if confirm_owner:
+      if not pr.head_sha.strip(): return _er("missing head_sha")
+      ovr_sha = _hsid(sid)
+      state.save_owner_override(M.OwnerOverrideRecord(1, f"owner-confirm-pr-{pr_number}-{pr.head_sha[:12]}", repo, pr_number, pr.head_sha, ovr_sha, "confirm_owner", _iso(ts)))
+    try:
+      v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False, "_confirm_owner": bool(confirm_owner)})
       if v.exit_code or v.status != "OK": return v
       if v.details.get("approve_on_merge"):
         try: forge.approve_pr(repo, pr_number, pr.head_sha)
@@ -235,12 +236,10 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
       if not out.merged: return _er(out.error or "merge failed")
       if sb and not oid: return _er(out.error or "merge succeeded without merge_commit_oid; staging ledger not updated")
       _audit_rcpt(forge, state, pr, "MERGED", v, ts, oid or None)
-      if v.details.get("owner_override") and not created_ovr and callable(dl := getattr(state, "delete_owner_override", None)):
-        dl(repo, pr_number, pr.head_sha)
       if sb and oid and (st := state.read_staging(pr.repo, sb)): state.save_staging(replace(st, latest_verified_tip=oid, verified_commits=st.verified_commits if oid in st.verified_commits else (*st.verified_commits, oid)))
       mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
-  finally:
-    if created_ovr: state.delete_owner_override(repo, pr_number, pr0.head_sha)
+    finally:
+      if ovr_sha: state.delete_owner_override(repo, pr_number, pr.head_sha, ovr_sha)
   if config.hooks:
     dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
     mv = _apply_hook_res(mv, dr1, preserve_status=True)
