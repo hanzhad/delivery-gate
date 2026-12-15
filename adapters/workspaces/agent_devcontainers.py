@@ -5,7 +5,7 @@ import json, os, re, secrets, shlex
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Mapping, Sequence
 
-from adapters.workspaces import CGR, ER, GD, WL, _BP, _cr, _es, _mc, _mw, _ne, _nl, _nm, _rp, _ss
+from adapters.workspaces import CGR, ER, GD, WL, _BP, _cr, _es, _mw, _ne, _nl, _nm, _rp, _ss
 from core.state_store import is_path_link
 
 _DE = "devcontainer-orchestrator"
@@ -311,19 +311,14 @@ class AgentDevcontainersWorkspace:
     self._drop_token(workspace_id)
 
   def guard_rules(self) -> Sequence[CGR]:
-    pr = _nl(self.projects_root)
     td = _nl(self._tokens_dir) if self._tokens_dir is not None else ""
-    rd = _nl(self._cfg.project_root) if self._cfg is not None and getattr(self._cfg, "project_root", None) else ""
 
-    def _perim(t: str, args: Sequence[str]) -> GD | None:
-      mut = _mc(t, args)
+    def _perim(_t: str, args: Sequence[str]) -> GD | None:
       for raw in args:
         lo = raw.replace("\\", "/").lower()
         if any(k in lo for k in ("/run/devcontainer-orchestrator", "orchestrator.sock", "/agent-devcontainers-tokens", "/state/leases/", "/state/signing/", "/state/auth/", "/.devcontainer/agent-devcontainer/agent.env", "container_signing")):
           return GD("deny", "protected engine state")
         if td and td in lo: return GD("deny", "protected lease token")
-        if mut and ((self.transport == "local" and (lo == pr or lo.startswith(pr + "/"))) or (rd and (lo == rd or lo.startswith(rd + "/"))) or any(m in lo for m in _MK)):
-          return GD("deny", "read-only host checkout")
       return None
 
     def _cmd(_t: str, args: Sequence[str], ctx: Any = None) -> GD | None:

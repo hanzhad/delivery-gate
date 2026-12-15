@@ -20,6 +20,5 @@ def _cr(raw):
  return n
 def _ne(e):return {"old_string":e["old_string"] if "old_string" in e else e.get("old",e.get("target","")),"new_string":e["new_string"] if "new_string" in e else e.get("new",e.get("replacement","")),"replace_all":bool(e.get("replace_all",False))}
 from adapters.workspaces.agent_devcontainers import AgentDevcontainersWorkspace
-from adapters.workspaces.dev_slots import DevSlotsWorkspace
 from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
-__all__=["AgentDevcontainersWorkspace","DevSlotsWorkspace","LocalWorktreeWorkspace"]
+__all__=["AgentDevcontainersWorkspace","LocalWorktreeWorkspace"]

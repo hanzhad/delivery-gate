@@ -17,7 +17,7 @@ from adapters.reviewers.check_run import CheckRunReviewer
 from adapters.reviewers.human_approval import HumanApprovalReviewer
 from adapters.trackers.github_issues import GitHubIssuesTracker
 from adapters.trackers.linear import LinearTracker
-from adapters.workspaces import AgentDevcontainersWorkspace, DevSlotsWorkspace, LocalWorktreeWorkspace
+from adapters.workspaces import AgentDevcontainersWorkspace, LocalWorktreeWorkspace
 from core import models as M
 from core.ports import ForgePort, ReviewerPort, TrackerPort
 
@@ -38,7 +38,7 @@ def _config(
         version=1,
         kind="repo",
         project_root=Path("/tmp/repo"),
-        workspace=M.WorkspaceConfig(kind="dev-slots"),
+        workspace=M.WorkspaceConfig(kind="agent-devcontainers"),
         forge=M.ForgeConfig(kind="github", repo=repo, default_branch="main"),
         trackers=trackers,
         gates=M.GatePolicy(allow_commit_status=allow_commit_status, reviewers=reviewers),
@@ -1036,8 +1036,9 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
         self.assertEqual(reg.protected_path_globs, (".github/workflows/**",))
         self.assertEqual([type(t) for t in reg.trackers], [LinearTracker, GitHubIssuesTracker])
         self.assertEqual([type(r) for r in reg.reviewers], [AutoReviewReviewer, CheckRunReviewer, HumanApprovalReviewer])
-        self.assertGreaterEqual(set(cli_env.WORKSPACE_FACTORIES), {"agent-devcontainers", "dev-slots", "local-worktree"})
-        self.assertIsInstance(reg.workspace, DevSlotsWorkspace)
+        self.assertGreaterEqual(set(cli_env.WORKSPACE_FACTORIES), {"agent-devcontainers", "local-worktree"})
+        self.assertNotIn("dev-slots", cli_env.WORKSPACE_FACTORIES)
+        self.assertIsInstance(reg.workspace, AgentDevcontainersWorkspace)
         cfg_ad = M.ProjectConfig(
             version=1,
             kind="repo",
@@ -1142,7 +1143,7 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
             version=1,
             kind="repo",
             project_root=Path("/tmp/repo"),
-            workspace=M.WorkspaceConfig("dev-slots"),
+            workspace=M.WorkspaceConfig("agent-devcontainers"),
             forge=M.ForgeConfig("github", "acme/example", "main", {"protect_workflows": False}),
             gates=M.GatePolicy(),
         )
@@ -1179,12 +1180,12 @@ class ReviewerAdaptersAndWiringTests(unittest.TestCase):
             ar_loc.evaluate(_pr("Acme/Example"), _eval_ctx("Acme/Example"))
         self.assertEqual(seen_cmds, [["auto-review", "list", "--json"], ["auto-review", "status", "--json"]])
 
-        # build_adapters propagates dev-slots ssh_target when auto-review is missing locally, and keeps local when installed.
+        # build_adapters propagates agent-devcontainers ssh_target when auto-review is missing locally, and keeps local when installed.
         cfg_ws = M.ProjectConfig(
             version=1,
             kind="repo",
             project_root=Path("/tmp/repo"),
-            workspace=M.WorkspaceConfig("dev-slots", {"ssh_target": "dev-box"}),
+            workspace=M.WorkspaceConfig("agent-devcontainers", {"transport": "ssh", "ssh_target": "dev-box"}),
             forge=M.ForgeConfig("github", "acme/example", "main"),
             gates=M.GatePolicy(reviewers=(M.ReviewerConfig("auto-review"),)),
         )
