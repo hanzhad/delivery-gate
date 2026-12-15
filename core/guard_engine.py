@@ -18,7 +18,7 @@ _WR_ARGS = {
  "xargs": _s("-a --arg-file -d --delimiter -E --eof -I --replace -L -l --max-lines -n --max-args -P --max-procs -s --max-chars --process-slot-var"),
 }
 _ENV_ASSN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_WR_NOARG = _s("nohup setsid")
+_WR_NOARG = _s("nohup setsid . source")
 _SCR_INT = _s("node ruby perl php")
 _HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
 _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit")
@@ -45,7 +45,7 @@ _ap = lambda w, b=None: os.path.normpath(str(b / p if not (p := Path(w).expandus
 _rp, _base = lambda w, b=None: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
 _tl = lambda s, rg=None: (p := s.split("/")) and ["/".join(p[i:]) for i in (rg or range(len(p))) if i < len(p)]
 _SH_OPS = ("&&", "||", "|&", "&>>", "&>|", "&>", ">>", ">|", ">&", "<<<", "<<", ";", "&", "|", "\n", ">", "<")
-def _split_sh(t: str) -> list[str]:
+def _split_sh(t: str, posix: bool = True) -> list[str]:
  out, buf, i, n, q = [], None, 0, len(t), ""
  while i < n:
   c = t[i]
@@ -55,14 +55,14 @@ def _split_sh(t: str) -> list[str]:
    i += 1
   elif q == '"':
    if c == '"': q = ""; i += 1
-   elif c == "\\" and i + 1 < n and t[i + 1] in ('"', "\\", "$", "`", "\n"):
+   elif posix and c == "\\" and i + 1 < n and t[i + 1] in ('"', "\\", "$", "`", "\n"):
     if t[i + 1] != "\n": buf.append(t[i + 1])
     i += 2
    else: buf.append(c); i += 1
-  elif c in ("'", '"'):
+  elif c == '"' or (posix and c == "'"):
    if buf is None: buf = []
    q, i = c, i + 1
-  elif c == "\\":
+  elif posix and c == "\\":
    if i + 1 >= n: raise ValueError("unterminated escape")
    if t[i + 1] != "\n": (buf := [] if buf is None else buf).append(t[i + 1])
    i += 2
@@ -79,7 +79,7 @@ def _split_sh(t: str) -> list[str]:
  if buf is not None: out.append("".join(buf))
  return out
 def _sp(t, posix=True, sh=False):
- try: return _split_sh(t) if sh and posix else shlex.split(t, posix=posix)
+ try: return _split_sh(t, posix=posix) if sh else shlex.split(t, posix=posix)
  except ValueError: return t.split()
 def _st(tk):
  s, c = [], []
@@ -143,7 +143,7 @@ def _uk(argv):
   ex, i, inl, n = _cmd(tk[0]), 1, None, len(tk)
   if ex in _SH:
    while i < n and (t := tk[i]) != "--":
-    if t in ("-o", "+o"): i += 2
+    if t in ("-o", "+o", "-O", "+O"): i += 2
     elif t[:1] == "-" and t[:2] != "--" and "c" in t[1:] and i + 1 < n: inl = _sp(tk[i + 1], sh=True); break
     elif len(t) > 1 and t[0] in "-+": i += 1
     else: break
@@ -154,7 +154,9 @@ def _uk(argv):
     i += 2 if lo in ("-executionpolicy", "-ep") else 1
   elif ex == "cmd":
    while i < n and (lo := tk[i].lower())[:1] == "/":
-    if lo in ("/c", "/k") and i + 1 < n: inl = _sp(tk[i + 1], posix=False, sh=True) if i + 2 == n else tk[i + 1:]; break
+    if lo in ("/c", "/k") and i + 1 < n:
+     raw = tk[i + 1] if i + 2 == n else " ".join(f'"{x}"' if any(ch.isspace() for ch in x) else x for x in tk[i + 1:])
+     inl = _sp(raw, posix=False, sh=True); break
     i += 1
   elif _PY.match(ex):
    while i < n and (t := tk[i]) != "--":
@@ -202,7 +204,7 @@ def iter_exec_targets(argv, _d=0):
   ex, i, n = _cmd(tk[0]), 1, len(tk)
   if ex in _SH:
    while i < n and (t := tk[i]) != "--":
-    if t in ("-o", "+o"): i += 2
+    if t in ("-o", "+o", "-O", "+O"): i += 2
     elif t[:1] == "-" and t[:2] != "--" and "c" in t[1:] and i + 1 < n:
      yield from iter_exec_targets(_sp(tk[i + 1], sh=True), _d + 1); return
     elif len(t) > 1 and t[0] in "-+": i += 1
@@ -222,8 +224,8 @@ def iter_exec_targets(argv, _d=0):
   if ex == "cmd":
    while i < n and (lo := tk[i].lower())[:1] == "/":
     if lo in ("/c", "/k") and i + 1 < n:
-     sub = _sp(tk[i + 1], posix=False, sh=True) if i + 2 == n else tk[i + 1:]
-     yield from iter_exec_targets(sub, _d + 1); return
+     raw = tk[i + 1] if i + 2 == n else " ".join(f'"{x}"' if any(ch.isspace() for ch in x) else x for x in tk[i + 1:])
+     yield from iter_exec_targets(_sp(raw, posix=False, sh=True), _d + 1); return
     i += 1
    if i >= n: return
    tk = tk[i:]; continue
