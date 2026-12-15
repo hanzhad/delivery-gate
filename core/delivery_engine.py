@@ -298,7 +298,7 @@ class DeliveryEngine:
         if hk := self._hook("test_writer", "after", task, wid, br, base, pr_number): return self._park(task, br, wid, pr_number, "", hk[0], hk[1], hk[2])
     if pr_number is None:
       if hk := self._hook("implement", "before", task, wid, br, base): return self._park(task, br, wid, None, "", hk[0], hk[1], hk[2])
-      im_out = self._agent("Implementer", "implementer", task, wid, br, base, im_s, "Implement task without weakening [test-writer] assertions.")
+      im_out = self._agent("Implementer", "implementer", task, wid, br, base, im_s, "Implement task without weakening [test-writer] assertions, then commit and push the branch.")
       eff = self._eff(task, wid, br, base, None)
       if eff.test_agent_required and not task.skip_test_writer:
         try: ta = _val_ws_tw(self.workspace, rt, wid, base, eff.size)

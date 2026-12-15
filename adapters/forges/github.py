@@ -122,6 +122,10 @@ class GitHubForge:
     oid = str(_j(rr.stdout)["object"]["sha"] if rr.exit_code == 0 else gh_api(self._r, f"{rp}/commits/{_q(from_ref)}")["sha"])
     gh_api(self._r, f"{rp}/git/refs", method="POST", payload={"ref": f"refs/heads/{branch}", "sha": oid})
     return oid
+  def create_pr(self, repo: str, *, title: str, head: str, base: str, body: str = "") -> int:
+    d = gh_api(self._r, f"repos/{repo}/pulls", method="POST", payload={"title": title, "head": head, "base": base, "body": body})
+    if not isinstance(d, dict) or not d.get("number"): raise ForgeError("missing pull request number")
+    return int(d["number"])
   def post_comment(self, repo: str, pr_number: int, body: str) -> None: gh_api(self._r, f"repos/{repo}/issues/{pr_number}/comments", method="POST", payload={"body": body})
   def squash_merge(self, repo: str, pr_number: int, expected_head_sha: str, *, sleep_fn: Callable[[float], None] | None = None) -> MO:
     r = _inv(self._r, ["gh", "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--match-head-commit", expected_head_sha])

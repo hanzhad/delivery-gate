@@ -46,8 +46,8 @@ def _extract_root(obj: Any) -> str:
 def resolve_session_lineage(transcript_path: str | Path | None, session_id: str, *, state_dir: Path | None, ls_address: str | None = None, opener: Any = None) -> tuple[str, bool]:
     sid = str(session_id or "").strip()
     d0 = _line0(transcript_path)
-    if d0 and str(d0.get("source") or "").upper() == "USER_EXPLICIT": return sid, True
-    if d0 and isinstance(transcript_path, (str, Path)):
+    is_ue = bool(d0 and str(d0.get("source") or "").upper() == "USER_EXPLICIT")
+    if not is_ue and d0 and isinstance(transcript_path, (str, Path)):
         tp = Path(transcript_path)
         brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(is_path_link(x) for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
         seen, cur = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0
@@ -59,11 +59,11 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
             if any(is_path_link(x) for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break
             if str(nd.get("source") or "").upper() == "USER_EXPLICIT": return pid, False
             cur = nd
-    if not sid: return "", False
+    if not sid: return "", is_ue
     st = StateStore(Path(state_dir)) if state_dir is not None else None
     if st is not None:
         try:
-            if cached := st.read_session_root(sid): return cached, False
+            if cached := st.read_session_root(sid): return cached, (is_ue and cached == sid)
         except StateStoreError as exc:
             if "symlink:" in str(exc): raise
     if addr := (ls_address if ls_address is not None else os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")).strip():
@@ -80,10 +80,10 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
                     try: st.save_session_root(sid, root_id)
                     except StateStoreError as exc:
                         if "symlink:" in str(exc): raise
-                return root_id, False
+                return root_id, (is_ue and root_id == sid)
         except StateStoreError: raise
         except Exception: pass
-    return sid, False
+    return sid, is_ue
 
 def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
     cs = [args[k] for k in _PK if args and isinstance(args.get(k), str) and args[k].strip()] + ([cwd] if cwd else [])
