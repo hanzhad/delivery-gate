@@ -1316,6 +1316,17 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertIn(("target", IA), list(iter_exec_targets(cmd)))
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, "ask")
 
+    def test_guard_blocks_bash_gt_amp_file_redirection_bypasses(self) -> None:
+        from adapters.workspaces import DevSlotsWorkspace
+        rules = (*_load_module("ag_guard_gt_amp", GUARD_PY)._rules(), *DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules())
+        ctx, dc = GuardContext(session_id="w-1", root_session_id="r-1"), ".dev-" + "containers"
+        for cmd, want in (
+            ("echo hi >& /home/user/Projects/repo/a.py", "deny"), ("echo hi 1>&/home/user/Projects/repo/a.py", "deny"),
+            ("echo hi >& .delivery-gate/config.json", "deny"), (f"echo hi >&~/{dc}/limits.json", "ask"), ("git status 2>&1", "allow"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)
