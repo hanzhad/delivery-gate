@@ -61,7 +61,10 @@ def _resolve_tr(tr_in: str | None, ssh_in: str | None) -> tuple[str, str]:
   ssh = (ssh_in or os.getenv("AGENT_DEVCONTAINERS_SSH_TARGET") or "").strip()
   if tr:
     if tr not in _TR: raise ValueError(f"unsupported transport:{tr_in!r}")
-    return tr, (ssh or _DE if tr == "ssh" else ("local" if tr == "local" else ""))
+    if tr == "ssh":
+      if not ssh: raise ValueError("ssh_target is required for ssh transport")
+      return tr, ssh
+    return tr, ("local" if tr == "local" else "")
   low = ssh.lower()
   if low == "local": return "local", "local"
   if low == "docker" or not ssh: return "docker", ""

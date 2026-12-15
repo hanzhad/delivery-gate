@@ -95,14 +95,28 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
 
         for bad_kw in (
             {"transport": "grpc"},
+            {"transport": "ssh"},
+            {"transport": "ssh", "ssh_target": "   "},
             {"engine_container": "bad container;rm"},
             {"engine_bin": "dev engine"},
             {"transport": "ssh", "ssh_target": "-oProxyCommand=bad"},
             {"remote_project_root": "../escape"},
         ):
             with self.subTest(bad_kw=bad_kw):
-                with self.assertRaises(ValueError):
-                    AgentDevcontainersWorkspace(**bad_kw)
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    with self.assertRaises(ValueError):
+                        AgentDevcontainersWorkspace(**bad_kw)
+
+        cfg_ssh_missing = ProjectConfig(
+            version=1,
+            kind="repo",
+            project_root=Path("/tmp/repo"),
+            workspace=WorkspaceConfig("agent-devcontainers", {"transport": "ssh"}),
+            forge=ForgeConfig("github", "acme/example", "main"),
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                AgentDevcontainersWorkspace.from_config(cfg_ssh_missing, win_env)
 
     def test_resolve_project_root_preserves_owner_repo_markers_and_rejects_traversal(self) -> None:
         ws = AgentDevcontainersWorkspace(transport="docker", projects_root="/projects")
