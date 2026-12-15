@@ -28,7 +28,6 @@ def _cmd_paths(args):
    elif m:=_RD_TOK.match(tk):
     if m.group(1):out.append(m.group(1));j+=1;continue
   non_rd.append(tk);j+=1
- if c in _RO_NO_PATH:return out
  if c=="git":
   k=0
   while k<len(non_rd):
@@ -36,8 +35,7 @@ def _cmd_paths(args):
    if tk in ("-m","--message") or (tk.startswith("-") and not tk.startswith("--") and tk.endswith("m")):k+=2;continue
    if tk.startswith("--message="):k+=1;continue
    out.append(tk);k+=1
-  return out
- if c in _GREP_CMD:
+ elif c in _GREP_CMD:
   k,saw_pat=0,False
   while k<len(non_rd):
    tk=non_rd[k]
@@ -55,8 +53,8 @@ def _cmd_paths(args):
    if not saw_pat:saw_pat=True
    else:out.append(tk)
    k+=1
-  return out
- out.extend(non_rd);return out
+ elif c not in _RO_NO_PATH:out.extend(non_rd)
+ return [*out,*(a for a in non_rd if ("$" in a or "`" in a) and a not in out)]
 _AS=re.compile(r"^[^\[\]]*\[([^\[\]\s]+)\]\s*$")
 _MK,_DC=("/ideaprojects/","/projects/"),"dev-container"
 _HLP=(
