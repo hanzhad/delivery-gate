@@ -176,11 +176,22 @@ class HookEngineTests(unittest.TestCase):
             ), checks=(CheckResult('ci', 'completed', 'success'),))
             fake_fg = mock.MagicMock()
             fake_fg.fetch_pr_snapshot.return_value = pr
-            fake_fg.fetch_codeowners.return_value = mock.MagicMock(status='ok', rules=())
             fake_fg.protected_path_globs = ()
             srv = mcp.McpServer(mode='ro', project_root=root, config=cfg, forge=fake_fg, state=StateStore(Path(tmp) / 'st'))
             res = srv.call_tool('pr_gate_status', {'pr': 7})
             self.assertEqual((res['exit_code'], res['status']), (3, 'FIX_FINDINGS'))
+
+    def test_enforce_monotonic_verdict_protects_protected_path_needs_owner(self) -> None:
+        cand_err = GateVerdict(1, 'ERROR', False, 'hook error')
+        v_causes = GateVerdict(5, 'NEEDS_OWNER', False, 'workflows', {'owner_causes': ['workflows']})
+        v_reason = GateVerdict(5, 'NEEDS_OWNER', False, 'protected:.github/workflows/ci.yml')
+        for base in (v_causes, v_reason):
+            with self.assertRaises(he.HookLatticeError):
+                he.enforce_monotonic_verdict(base, cand_err)
+        v_human = GateVerdict(5, 'NEEDS_OWNER', False, 'human_approval', {'owner_causes': ['human_approval'], 'receipt_eligible': True})
+        tightened = he.enforce_monotonic_verdict(v_human, cand_err)
+        self.assertEqual((tightened.exit_code, tightened.status), (1, 'ERROR'))
+        self.assertEqual(tightened.details['owner_causes'], ['human_approval'])
 
 
 if __name__ == '__main__':

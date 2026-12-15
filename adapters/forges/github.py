@@ -1,5 +1,5 @@
 """GitHub ForgePort."""
-import base64, inspect, json, re, subprocess, time
+import inspect, json, re, subprocess, time
 from typing import Callable, Sequence
 from urllib.parse import quote as _q
 from core import models as M
@@ -7,7 +7,7 @@ from core import models as M
 Runner = Callable[..., M.ExecResult]
 API_MUT_RE, _j = re.compile(r"/(?:reviews|statuses|check-runs)(?:$|[/?])"), json.loads
 class ForgeError(RuntimeError): pass
-CR, MO, CS = M.CheckResult, M.MergeOutcome, M.CodeownersSnapshot
+CR, MO = M.CheckResult, M.MergeOutcome
 def run_cmd(cmd, input_text=None):
   p = subprocess.run(list(cmd), input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
   return M.ExecResult(p.returncode, p.stdout, p.stderr)
@@ -101,19 +101,6 @@ class GitHubForge:
     return tuple(_snap(repo, p) for p in gh_list(self._r, f"repos/{repo}/pulls?state=open&head={_q(qh)}"))
   def compare_commits(self, repo: str, base_oid: str, head_oid: str) -> Sequence[M.ChangedFile]:
     return tuple(_cf(f) for f in (gh_api(self._r, f"repos/{repo}/compare/{base_oid}...{head_oid}") or {}).get("files") or ())
-  def fetch_codeowners(self, repo: str, default_branch: str) -> CS:
-    rq = _q(default_branch)
-    for p in (".github/", "", "docs/"):
-      r = _inv(self._r, ["gh", "api", f"repos/{repo}/contents/{p}CODEOWNERS?ref={rq}"])
-      if r.exit_code:
-        if _404(m := (r.stderr or r.stdout).strip()): continue
-        return CS("error", (), error=m or str(r.exit_code))
-      try:
-        d = _j(r.stdout); rw = _s(d, "content")
-        tx = base64.b64decode(rw).decode(errors="replace") if d.get("encoding") == "base64" else rw
-      except (ValueError, KeyError) as e: return CS("error", (), error=str(e))
-      return CS("ok", tuple(ln for ln in tx.splitlines() if ln.strip()))
-    return CS("ok", ())
   def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
     rp = f"repos/{repo}"; hd = lambda x: _inv(self._r, ["gh", "api", f"{rp}/git/ref/heads/{_q(x)}"])
     if (r := hd(branch)).exit_code == 0: return str(_j(r.stdout)["object"]["sha"])

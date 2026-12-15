@@ -7,7 +7,6 @@ from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from core.models import (
     ChangedFile,
-    CodeownersSnapshot,
     CommandGuardRule,
     ExecResult,
     MergeOutcome,
@@ -139,8 +138,6 @@ class ForgePort(Protocol):
     def compare_commits(
         self, repo: str, base_oid: str, head_oid: str
     ) -> Sequence[ChangedFile]: ...
-
-    def fetch_codeowners(self, repo: str, default_branch: str) -> CodeownersSnapshot: ...
 
     def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str: ...
 

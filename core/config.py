@@ -89,8 +89,6 @@ def _mlayer(base: Mapping[str, Any], over: Mapping[str, Any], *, p: bool = False
     for k, v in over.items():
         if k in ("workspace", "forge"):
             om, bm = _map(v, k), out.get(k)
-            if k == "forge" and "protect_codeowners" in om:
-                _req(type(om["protect_codeowners"]) is bool, "bad forge.protect_codeowners")
             out[k] = _deep_merge(bm, om) if isinstance(bm, Mapping) and not ("kind" in om and "kind" in bm and om["kind"] != bm["kind"]) else dict(om)
         elif k == "trackers": _req(isinstance(v, list), "bad trackers"); out[k] = list(v)
         elif k == "gates": og, bg = _map(v, "gates"), out.get(k); out[k] = _deep_merge(bg, og) if isinstance(bg, Mapping) else dict(og)
@@ -181,13 +179,9 @@ def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tu
     ws = WorkspaceConfig(_str(ws_in.get("kind"), "workspace.kind"), {k: v for k, v in ws_in.items() if k != "kind"})
     if kind == "repo":
         fm = _map(fg_in, "forge"); slug = _str(fm.get("repo"), "forge.repo"); _req("/" in slug, "bad forge.repo")
-        if "protect_codeowners" in fm:
-            _req(type(fm["protect_codeowners"]) is bool, "bad forge.protect_codeowners")
         fg = ForgeConfig(_str(fm.get("kind"), "forge.kind"), slug, _str(fm.get("default_branch", "main"), "default_branch"), {k: v for k, v in fm.items() if k not in ("kind", "repo", "default_branch")})
     else:
         _map(raw.get("repos"), "repos")
-        if isinstance(fg_in, Mapping) and "protect_codeowners" in fg_in:
-            _req(type(fg_in["protect_codeowners"]) is bool, "bad forge.protect_codeowners")
         fg = ForgeConfig(str(fg_in.get("kind", "")) if isinstance(fg_in, Mapping) else "", str(fg_in.get("repo", "")) if isinstance(fg_in, Mapping) else "")
     trackers, gates = _kind_list(raw.get("trackers", []), TrackerConfig, "trackers"), _parse_gates(raw.get("gates", {}))
     rules_in, ovrs_in, hooks = raw.get("path_rules", []), raw.get("overrides", []), _parse_hooks(raw.get("hooks", []))

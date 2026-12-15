@@ -41,16 +41,6 @@ def _eval_ci(chks, ci, lint, lchk):
   if not lint: return None
   t = lchk.strip().lower() if lchk else None; hit = (lambda n: n.strip().lower() == t) if t else (lambda n: bool(LINT_RE.search(n)))
   return _ci_v([_cst(c.status, c.conclusion) for c in chks if hit(c.name)] + [_cst(str(s.get("status") or ("completed" if s.get("conclusion") else "in_progress")), None if s.get("conclusion") is None else str(s.get("conclusion"))) for c in chks for s in c.steps if hit(str(s.get("name", "")))], "lint")
-def _co_hit(paths, rules):
-  ps = [(a[0], a[1:]) for raw in rules if (ln := raw.strip()) and not ln.startswith("#") and (a := ln.split())]
-  oa = any(o for _, o in ps)
-  for path in paths:
-    owned = False
-    for pat, own in ps:
-      p = pat.strip().replace("\\", "/"); anch, d, p = p.startswith("/"), p.endswith("/"), p.strip("/")
-      if p and any(match_glob(path, g) for g in (((f"{p}/**", f"**/{p}/**") if d else (p, f"{p}/**", f"**/{p}/**")) if ("/" not in p and not anch) else ((f"{p}/**",) if d else (p, f"{p}/**")))): owned = bool(own) if oa else True
-    if owned: return path
-  return None
 def _pglobs(exp, fg, cfg):
   a, o = getattr(fg, "protected_path_globs", ()), cfg.forge.options
   return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), o.get("protected_path_globs", ()), o.get("protected_workflow_globs", ())) for g in s if isinstance(g, str) and g))
@@ -145,11 +135,8 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
       if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
     if h := next((p for g in _pglobs(protected_path_globs, forge, config) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
-    rd = (pr.review_decision or "").strip().upper()
-    if config.forge.options.get("protect_codeowners", True):
-      if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
-      if rd != "APPROVED" and (ch := _co_hit(paths, co.rules)): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
     if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
+    rd = (pr.review_decision or "").strip().upper()
     if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
     aom = False
     if rd == "REVIEW_REQUIRED":

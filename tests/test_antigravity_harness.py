@@ -20,7 +20,6 @@ from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
 from core.models import (
     ChangedFile,
     CheckResult,
-    CodeownersSnapshot,
     CommitInfo,
     ExecResult,
     MergeOutcome,
@@ -859,9 +858,6 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
                 def compare_commits(self, repo_slug: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]:
                     return ()
 
-                def fetch_codeowners(self, repo_slug: str, default_branch: str) -> CodeownersSnapshot:
-                    return CodeownersSnapshot("ok", ())
-
                 def ensure_remote_branch(self, repo_slug: str, branch: str, from_ref: str) -> str:
                     return SHA_BASE
 
@@ -1241,7 +1237,6 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 def find_open_prs_by_head(self, repo_slug: str, head_ref: str) -> Sequence[PRSnapshot]:
                     return (self.fetch_pr_snapshot(repo_slug, self._opened),) if self._opened else ()
                 def compare_commits(self, repo_slug: str, base_oid: str, head_oid: str) -> Sequence[ChangedFile]: return ()
-                def fetch_codeowners(self, repo_slug: str, default_branch: str) -> CodeownersSnapshot: return CodeownersSnapshot("ok", ())
                 def ensure_remote_branch(self, repo_slug: str, branch: str, from_ref: str) -> str: return SHA_BASE
                 def post_comment(self, repo_slug: str, pr_number: int, body: str) -> None: return None
                 def squash_merge(self, repo_slug: str, pr_number: int, expected_head_sha: str) -> MergeOutcome: return MergeOutcome(True, SHA_MERGE)

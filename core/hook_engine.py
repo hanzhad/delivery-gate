@@ -80,13 +80,13 @@ def _rank(v: GateVerdict) -> int:
     return {2: 2, 3: 3, 4: 4, 5: 5, 6: 8, 7: 9, 1: 10}.get(v.exit_code, 10)
 
 
-def _is_co(v: GateVerdict) -> bool:
+def _is_protected_owner(v: GateVerdict) -> bool:
     causes = v.details.get('owner_causes', ()) if isinstance(v.details, Mapping) else ()
-    return v.status == 'NEEDS_OWNER' and ('codeowners' in causes or 'CODEOWNERS' in (v.reason or ''))
+    return v.status == 'NEEDS_OWNER' and ('workflows' in causes or 'protected:' in (v.reason or ''))
 
 
 def enforce_monotonic_verdict(base: GateVerdict, candidate: GateVerdict) -> GateVerdict:
-    if base.status in _PROTECTED or _is_co(base): raise HookLatticeError(f'protected verdict {base.status} cannot be overridden')
+    if base.status in _PROTECTED or _is_protected_owner(base): raise HookLatticeError(f'protected verdict {base.status} cannot be overridden')
     if base.exit_code != 0 and candidate.exit_code == 0: raise HookLatticeError(f'cannot lower exit_code {base.exit_code} to 0')
     if base.status == 'READY_NO_MERGE' and candidate.exit_code == 0 and candidate.status == 'OK': raise HookLatticeError('cannot replace READY_NO_MERGE with OK')
     if not base.allow_admin and candidate.allow_admin: raise HookLatticeError('cannot escalate allow_admin')

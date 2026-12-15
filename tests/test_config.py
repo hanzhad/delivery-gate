@@ -117,9 +117,6 @@ class ConfigAndInheritanceTests(unittest.TestCase):
                 {**_sample_repo_config(), "gates": {"merge_policy": "fast"}},
                 {**_sample_repo_config(), "gates": {"size": {"max_prod_lines": True}}},
                 {**_sample_repo_config(), "gates": {"size": {"max_prod_lines": -1}}},
-                {**_sample_repo_config(), "forge": {"kind": "git-forge", "repo": "acme/example", "protect_codeowners": "false"}},
-                {**_sample_repo_config(), "forge": {"kind": "git-forge", "repo": "acme/example", "protect_codeowners": 1}},
-                {**_sample_repo_config(), "forge": {"kind": "git-forge", "repo": "acme/example", "protect_codeowners": None}},
                 {**_sample_repo_config(), "shell_cmd": "echo nope"},
             ]
             for payload in bad_cases:
@@ -1032,51 +1029,6 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             self.assertTrue(res["resolved"])
             self.assertEqual(res["config"]["forge"]["repo"], "acme/resolved")
             self.assertFalse(res["config"]["hooks"][0]["enabled"])
-
-    def test_forge_protect_codeowners_v1_and_v2_presets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            root.mkdir()
-            c_def = cfg_mod.parse_config(_sample_repo_config(), root, now=NOW)
-            self.assertNotIn("protect_codeowners", c_def.forge.options)
-
-            c_false = cfg_mod.write_config(
-                root,
-                _sample_repo_config(forge={"kind": "git-forge", "repo": "acme/example", "default_branch": "main", "protect_codeowners": False}),
-                now=NOW,
-            )
-            self.assertIs(c_false.forge.options.get("protect_codeowners"), False)
-            self.assertIs(cfg_mod.load_config(root, now=NOW).forge.options.get("protect_codeowners"), False)
-
-            presets = {
-                ("p", "base"): {
-                    "workspace": {"kind": "local-worktree"},
-                    "forge": {"kind": "git-forge", "default_branch": "main", "protect_codeowners": False},
-                }
-            }
-            c_v2_off = cfg_mod.parse_config(
-                {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/v2"}},
-                root,
-                now=NOW,
-                preset_loader=lambda a, n: presets[(a, n)],
-            )
-            self.assertIs(c_v2_off.forge.options.get("protect_codeowners"), False)
-
-            c_v2_on = cfg_mod.parse_config(
-                {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/v2", "protect_codeowners": True}},
-                root,
-                now=NOW,
-                preset_loader=lambda a, n: presets[(a, n)],
-            )
-            self.assertIs(c_v2_on.forge.options.get("protect_codeowners"), True)
-
-            with self.assertRaises(cfg_mod.ConfigError):
-                cfg_mod.parse_config(
-                    {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "base"}], "forge": {"repo": "acme/v2", "protect_codeowners": "no"}},
-                    root,
-                    now=NOW,
-                    preset_loader=lambda a, n: presets[(a, n)],
-                )
 
 
 if __name__ == "__main__":
