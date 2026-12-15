@@ -44,10 +44,42 @@ _np, _in = lambda p: re.sub(r"^(?:\./)+", "", p.replace("\\", "/").strip()).rstr
 _ap = lambda w, b=None: os.path.normpath(str(b / p if not (p := Path(w).expanduser()).is_absolute() and b else p)).replace("\\", "/").rstrip("/")
 _rp, _base = lambda w, b=None: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
 _tl = lambda s, rg=None: (p := s.split("/")) and ["/".join(p[i:]) for i in (rg or range(len(p))) if i < len(p)]
+_SH_OPS = ("&&", "||", "|&", "&>>", "&>|", "&>", ">>", ">|", ">&", "<<<", "<<", ";", "&", "|", "\n", ">", "<")
+def _split_sh(t: str) -> list[str]:
+ out, buf, i, n, q = [], None, 0, len(t), ""
+ while i < n:
+  c = t[i]
+  if q == "'":
+   if c == "'": q = ""
+   else: buf.append(c)
+   i += 1
+  elif q == '"':
+   if c == '"': q = ""; i += 1
+   elif c == "\\" and i + 1 < n and t[i + 1] in ('"', "\\", "$", "`", "\n"):
+    if t[i + 1] != "\n": buf.append(t[i + 1])
+    i += 2
+   else: buf.append(c); i += 1
+  elif c in ("'", '"'):
+   if buf is None: buf = []
+   q, i = c, i + 1
+  elif c == "\\":
+   if i + 1 >= n: raise ValueError("unterminated escape")
+   if t[i + 1] != "\n": (buf := [] if buf is None else buf).append(t[i + 1])
+   i += 2
+  elif op := next((o for o in _SH_OPS if t.startswith(o, i)), None):
+   if buf is not None: out.append("".join(buf)); buf = None
+   out.append(op); i += len(op)
+  elif c.isspace():
+   if buf is not None: out.append("".join(buf)); buf = None
+   i += 1
+  else:
+   if buf is None: buf = []
+   buf.append(c); i += 1
+ if q: raise ValueError("unclosed quote")
+ if buf is not None: out.append("".join(buf))
+ return out
 def _sp(t, posix=True, sh=False):
- try:
-  if not sh: return shlex.split(t, posix=posix)
-  lx = shlex.shlex(t, posix=posix, punctuation_chars=";&|>"); lx.whitespace_split, lx.commenters = True, ""; return list(lx)
+ try: return _split_sh(t) if sh and posix else shlex.split(t, posix=posix)
  except ValueError: return t.split()
 def _st(tk):
  s, c = [], []
