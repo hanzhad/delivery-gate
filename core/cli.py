@@ -24,6 +24,7 @@ SUBCOMMANDS = (
     "app",
     "config",
     "diff-check",
+    "mcp",
     "override",
     "breaker",
     "staging",
@@ -246,6 +247,11 @@ def _run_workspace(args):
  except (*_GERR,PermissionError,json.JSONDecodeError) as e:return _emit(fmt,{"ok":False,"code":getattr(e,"code","ERROR"),"error":str(e)},1)
 
 
+def _handle_mcp(args: argparse.Namespace) -> int:
+    from core.mcp_engine import serve_stdio
+    return serve_stdio(args.mode)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pr-gate",
@@ -280,6 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
             for flag, dest in (("test-glob", "test_globs"), ("generated-glob", "generated_globs"), ("fixture-glob", "fixture_globs")):
                 sub.add_argument(f"--{flag}", dest=dest, action="append", default=[])
             sub.set_defaults(handler=_handle_diff_check)
+        elif name == "mcp":
+            sub.add_argument("--mode", choices=("ro", "rw"), default="ro", help="MCP server mode (default: ro).")
+            sub.set_defaults(handler=_handle_mcp)
         else:
             sub.add_argument("rest", nargs=argparse.REMAINDER)
             sub.set_defaults(handler=handlers.get(name, _not_wired(name)))

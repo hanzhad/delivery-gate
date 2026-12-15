@@ -145,10 +145,11 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
       if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
     if h := next((p for g in _pglobs(protected_path_globs, forge, config) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
-    if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
-    if ch := _co_hit(paths, co.rules): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
-    if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
     rd = (pr.review_decision or "").strip().upper()
+    if config.forge.options.get("protect_codeowners", True):
+      if (co := forge.fetch_codeowners(r, df)).status != "ok": return ret(1, "ERROR", f"CODEOWNERS:{co.error or co.status}")
+      if rd != "APPROVED" and (ch := _co_hit(paths, co.rules)): causes.append(("codeowners", f"CODEOWNERS:{ch}"))
+    if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
     if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
     aom = False
     if rd == "REVIEW_REQUIRED":

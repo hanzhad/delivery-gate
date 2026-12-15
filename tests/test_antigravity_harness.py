@@ -722,30 +722,39 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
             [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "slot_read", "arguments": {"project_root": str(repo), "path": "README.md"}}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(repo)}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(repo)}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "diff_check", "arguments": {"project_root": str(repo), "cwd": str(repo)}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gate_app_list", "arguments": {"project_root": str(repo)}}},
             ],
             cwd=cwd,
             env=env,
         )
         self.assertEqual(ro_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
         ro_names = {t["name"] for t in ro_resps[1]["result"]["tools"]}
-        self.assertEqual(ro_names, {"slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get"})
+        self.assertEqual(ro_names, {"pr_gate_status", "diff_check", "gate_config_get", "gate_app_list"})
         self.assertFalse(ro_resps[2]["result"]["isError"])
-        self.assertEqual(ro_resps[2]["result"]["structuredContent"]["content"], "hello\n")
+        self.assertEqual(ro_resps[2]["result"]["structuredContent"]["config"]["forge"]["repo"], "acme/example")
         self.assertFalse(ro_resps[3]["result"]["isError"])
-        self.assertEqual(ro_resps[3]["result"]["structuredContent"]["config"]["forge"]["repo"], "acme/example")
+        self.assertEqual(ro_resps[3]["result"]["structuredContent"]["status"], "OK")
+        self.assertFalse(ro_resps[4]["result"]["isError"])
+        self.assertTrue(ro_resps[4]["result"]["structuredContent"]["ok"])
+        self.assertIn("apps", ro_resps[4]["result"]["structuredContent"])
 
-        ws = LocalWorktreeWorkspace(state_dir=state_dir)
-        lease = ws.acquire(repo, "mcp-tester", session_id="sess-mcp")
+        valid_cfg = {
+            "version": 1,
+            "kind": "repo",
+            "workspace": {"kind": "local-worktree"},
+            "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+            "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "reviewers": []},
+        }
         rw_resps = _mcp_exchange(
             rw_script,
             [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 {"jsonrpc": "2.0", "id": 2, "method": "method_missing", "params": {}},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "slot_write", "arguments": {"project_root": str(repo), "slot": lease.workspace_id, "path": "a.py", "content": "x = 1\n", "lease_token": SECRET_64}}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "slot_write", "arguments": {"project_root": str(repo), "slot": lease.workspace_id, "path": "a.py", "content": "x = 1\n"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "gate_config_set", "arguments": {"project_root": str(repo), "config": valid_cfg, "lease_token": SECRET_64}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gate_config_set", "arguments": {"project_root": str(repo), "config": valid_cfg}}},
             ],
             cwd=cwd,
             env=env,
@@ -753,13 +762,12 @@ class McpAndDeliverEntrypointTests(unittest.TestCase):
         self.assertEqual(rw_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-rw")
         self.assertEqual(rw_resps[1]["error"]["code"], -32601)
         rw_tools = rw_resps[2]["result"]["tools"]
-        self.assertEqual({t["name"] for t in rw_tools}, {"slot_write", "slot_edit", "gate_config_set", "gate_override_set"})
+        self.assertEqual({t["name"] for t in rw_tools}, {"pr_gate_merge", "gate_config_set", "gate_override_set"})
         self.assertNotIn("lease_token", json.dumps(rw_tools))
         self.assertTrue(rw_resps[3]["result"]["isError"])
         self.assertEqual(rw_resps[3]["result"]["structuredContent"]["code"], "FORBIDDEN_ARG")
         self.assertFalse(rw_resps[4]["result"]["isError"])
         self.assertTrue(rw_resps[4]["result"]["structuredContent"]["ok"])
-        ws.release(repo, lease.workspace_id, "mcp-tester", discard=True)
 
     def test_ro_and_rw_mcp_stdio_in_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
