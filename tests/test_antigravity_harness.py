@@ -1384,6 +1384,8 @@ class AntigravityGuardTests(unittest.TestCase):
             (f'pwsh -c "& {{ {IP} }}"', "ask"), (f'pwsh -c "& {{ {ENG}/x }}"', "ask"),
             ('eval "rm .delivery-gate/config.json"', "deny"), ('eval "rm /home/user/Projects/repo/a.py"', "deny"),
             (f'eval "{IP}"', "ask"), (f"cmd /c echo x&&{IP_WIN}", "ask"), (f"cmd /c echo x&&python3 {IP_WIN}", "ask"),
+            ("(rm .delivery-gate/config.json)", "deny"), ("(rm /home/user/Projects/repo/a.py)", "deny"),
+            (f"({IP})", "ask"), (f"(true && {IP})", "ask"), (r'cmd /c "del C:\Projects\repo\a.py"', "deny"),
         ):
             with self.subTest(cmd=cmd):
                 self.assertEqual(evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=rules).action, want)
