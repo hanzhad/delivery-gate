@@ -15,9 +15,9 @@ from core.models import ProjectConfig
 from adapters.registry import AppPlugin, ExtensionRegistry
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
 
-from adapters.workspaces import AgentDevcontainersWorkspace, DevSlotsWorkspace, LocalWorktreeWorkspace
+from adapters.workspaces import AgentDevcontainersWorkspace, LocalWorktreeWorkspace
 
-WORKSPACE_FACTORIES: dict[str, Any] = {"agent-devcontainers": AgentDevcontainersWorkspace.from_config, "dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
+WORKSPACE_FACTORIES: dict[str, Any] = {"agent-devcontainers": AgentDevcontainersWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
 FORGE_FACTORIES: dict[str, Any] = {"github": GitHubForge.from_config}
 TRACKER_FACTORIES: dict[str, Any] = {"linear": LinearTracker, "github-issues": GitHubIssuesTracker}
 REVIEWER_FACTORIES: dict[str, Any] = {"auto-review": AutoReviewReviewer, "check-run": CheckRunReviewer, "human-approval": HumanApprovalReviewer}
@@ -71,7 +71,7 @@ def build_adapters(config: ProjectConfig, env: CliEnv | None = None, *, registry
     ws = wa.workspace(config, ce) if wa and wa.workspace else None
     fg = fa.forge(config, ce) if fa and fa.forge else None
     trs = tuple(a.tracker(t, ce) for t in config.trackers if reg.has_app(t.kind) and (a := reg.get_app(t.kind)).tracker)
-    ar_ssh = (str(config.workspace.options.get("ssh_target") or getattr(ws, "ssh_target", "") or "").strip() if config.workspace.kind == "dev-slots" and shutil.which("auto-review") is None else "")
+    ar_ssh = (str(config.workspace.options.get("ssh_target") or getattr(ws, "ssh_target", "") or "").strip() if config.workspace.kind == "agent-devcontainers" and shutil.which("auto-review") is None else "")
     revs = []
     for r in config.gates.reviewers:
         if reg.has_app(r.kind) and (a := reg.get_app(r.kind)).reviewer:

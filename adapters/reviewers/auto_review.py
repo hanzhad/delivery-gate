@@ -28,7 +28,7 @@ class AutoReviewReviewer:
     self._tr = {s for x in ([raw] if isinstance(raw, str) else raw or ()) if (s := _lw(x).strip())}
   def _cmd(self, sub: str, config: M.ProjectConfig | None = None) -> list[str]:
     tg = self._ssh
-    if not tg and config is not None and config.workspace.kind == "dev-slots" and shutil.which("auto-review") is None:
+    if not tg and config is not None and config.workspace.kind == "agent-devcontainers" and shutil.which("auto-review") is None:
       tg = str(config.workspace.options.get("ssh_target") or "").strip()
     return ["ssh", "-T", tg, f"auto-review {sub} --json"] if tg and tg != "local" else ["auto-review", sub, "--json"]
   def _reg(self, config: M.ProjectConfig | None = None):

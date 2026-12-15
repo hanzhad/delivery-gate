@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from adapters.forges.github import GitHubForge
-from adapters.workspaces.dev_slots import DevSlotsWorkspace
+from adapters.workspaces.agent_devcontainers import AgentDevcontainersWorkspace
 from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
 from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
@@ -230,9 +230,9 @@ class GuardEngineTests(unittest.TestCase):
             root.mkdir(parents=True)
             cfg = _make_config(root, workspace_options={"worktrees_dir": str(wt_dir)})
             forge = GitHubForge()
-            dev_slots = DevSlotsWorkspace(projects_root=str(Path(tmp)/"projects"))
+            agent_dc = AgentDevcontainersWorkspace(transport="local", projects_root=str(Path(tmp) / "projects"), state_dir=state_dir)
             local_wt = LocalWorktreeWorkspace(config=cfg, state_dir=state_dir, worktrees_dir=wt_dir)
-            rules = (*forge.guard_rules(), *dev_slots.guard_rules(), *local_wt.guard_rules())
+            rules = (*forge.guard_rules(), *agent_dc.guard_rules(), *local_wt.guard_rules())
             ctx = ge.GuardContext(session_id="sess-xyz", project_root=root, state_dir=state_dir)
 
             for blocked_merge in (
@@ -263,17 +263,16 @@ class GuardEngineTests(unittest.TestCase):
                 ).action,
                 "deny",
             )
-            with mock.patch.dict(os.environ, {"PR_GATE_SESSION_ID": "sess-xyz"}, clear=False):
-                acq = ge.evaluate_pre_tool(
-                    "run_command",
-                    {"CommandLine": "env FOO=1 dev-container acquire --for s6-test"},
-                    ctx,
-                    adapter_rules=rules,
-                )
+            acq = ge.evaluate_pre_tool(
+                "run_command",
+                {"CommandLine": "env FOO=1 devcontainer-orchestrator operator acquire --holder s6-test"},
+                ctx,
+                adapter_rules=rules,
+            )
             self.assertEqual(acq.action, "rewrite")
-            self.assertIn("--as 's6-test [sess-xyz]'", acq.rewritten_command or "")
+            self.assertIn("--session sess-xyz", acq.rewritten_command or "")
             self.assertEqual(
-                ge.evaluate_pre_tool("run_command", {"CommandLine": "dev-container release slot-1 --for a --discard"}, ctx, adapter_rules=rules).action,
+                ge.evaluate_pre_tool("run_command", {"CommandLine": "devcontainer-orchestrator operator release slot-1 --holder a --discard"}, ctx, adapter_rules=rules).action,
                 "ask",
             )
             self.assertEqual(
@@ -664,6 +663,109 @@ class GuardEngineTests(unittest.TestCase):
             bad.symlink_to(outside)
             with self.assertRaises(StateStoreError):
                 store.read_session_root("worker-2")
+
+
+    def test_mcp_unwrapping_structured_matcher_slot_exec_and_quoted_ops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            ctx = ge.GuardContext(
+                session_id="w-1",
+                root_session_id="root-1",
+                project_root=root,
+                staging_branches=("feat/stage", "main"),
+            )
+
+            # Fail-closed call_mcp_tool validation on malformed JSON, non-dict Arguments/arguments, missing ToolName.
+            for bad_args in (
+                {"ToolName": "acquire", "Arguments": "{not-json"},
+                {"ToolName": "acquire", "Arguments": "[1, 2]"},
+                {"ToolName": "acquire", "Arguments": "123"},
+                {"ToolName": "acquire", "Arguments": ["bad"]},
+                {"ToolName": "acquire", "arguments": 42},
+                {"Arguments": {"project": "x"}},
+            ):
+                with self.subTest(bad_args=bad_args):
+                    dec = ge.evaluate_pre_tool("call_mcp_tool", bad_args, ctx)
+                    self.assertEqual(dec.action, "deny")
+
+            # Normalize mcp_* tool names and merge rewritten_args alongside ask decision.
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_acquire"), "acquire")
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_delivery-gate-rw_gate_merge"), "gate_merge")
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_delivery-gate-rw__gate_override_set"), "gate_override_set")
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_slot_exec"), "slot_exec")
+
+            bind_rule = CommandGuardRule(
+                "bind",
+                mcp_matcher=lambda t, a, c: GuardDecision("rewrite", "bind", rewritten_args={"session": c.root_session_id})
+                if t == "gate_merge" and not a.get("session")
+                else None,
+            )
+            ask_rule = CommandGuardRule(
+                "ask-merge",
+                mcp_matcher=lambda t, _a: GuardDecision("ask", "confirm merge") if t == "gate_merge" else None,
+            )
+            merged = ge.evaluate_pre_tool(
+                "call_mcp_tool",
+                {"ToolName": "mcp_delivery-gate-rw_gate_merge", "arguments": '{"pr": 7}'},
+                ctx,
+                adapter_rules=(bind_rule, ask_rule),
+            )
+            self.assertEqual(merged.action, "ask")
+            self.assertEqual(merged.rewritten_args, {"session": "root-1"})
+
+            # slot_exec supports both list-of-strings and string command schemas.
+            forge_rules = GitHubForge().guard_rules()
+            for cmd_val in (
+                ["git", "push", "origin", "feat/stage"],
+                "git push origin feat/stage",
+                ["sh", "-c", "gh pr merge 1"],
+                "gh pr merge 1",
+            ):
+                with self.subTest(slot_exec_deny=cmd_val):
+                    dec = ge.evaluate_pre_tool(
+                        "mcp_agent-mcp_slot_exec",
+                        {"slot": "slot-1", "command": cmd_val},
+                        ctx,
+                        adapter_rules=forge_rules,
+                    )
+                    self.assertEqual(dec.action, "deny")
+            self.assertEqual(
+                ge.evaluate_pre_tool(
+                    "mcp_agent-mcp_slot_exec",
+                    {"slot": "slot-1", "command": ["git", "push", "-u", "origin", "feat/ok"]},
+                    ctx,
+                    adapter_rules=forge_rules,
+                ).action,
+                "allow",
+            )
+
+            # Quoted operators and fd duplications do not falsely trigger _mut; real unquoted redirects do.
+            for safe_tool, safe_args in (
+                ("run_command", {"CommandLine": "grep '>' .delivery-gate/config.json"}),
+                ("run_command", {"CommandLine": 'grep ">" .delivery-gate/config.json'}),
+                ("run_command", {"CommandLine": "cat .delivery-gate/config.json 2>&1"}),
+                ("slot_exec", {"slot": "s1", "command": ["grep", ">", ".delivery-gate/config.json"]}),
+                ("slot_exec", {"slot": "s1", "command": ["sh", "-c", "grep '>' .delivery-gate/config.json"]}),
+            ):
+                with self.subTest(safe_op=safe_args):
+                    self.assertEqual(ge.evaluate_pre_tool(safe_tool, safe_args, ctx).action, "allow")
+
+            for mut_tool, mut_args in (
+                ("run_command", {"CommandLine": "echo '{}' > .delivery-gate/config.json"}),
+                ("run_command", {"CommandLine": "echo '{}' >>.delivery-gate/config.json"}),
+                ("slot_exec", {"slot": "s1", "command": ["sh", "-c", "echo '{}' > .delivery-gate/config.json"]}),
+            ):
+                with self.subTest(mut_op=mut_args):
+                    self.assertEqual(ge.evaluate_pre_tool(mut_tool, mut_args, ctx).action, "deny")
+
+            # Coordinator barrier also denies slot_put.
+            coord_ctx = ge.GuardContext(session_id="c1", is_coordinator=True, project_root=root)
+            cfg_locked = _make_config(root, pr_gate_required=True)
+            self.assertEqual(
+                ge.evaluate_pre_tool("slot_put", {"slot": "s1", "path": "a.py"}, coord_ctx, config_loader=lambda _: cfg_locked).action,
+                "deny",
+            )
 
 
 class McpEngineTests(unittest.TestCase):

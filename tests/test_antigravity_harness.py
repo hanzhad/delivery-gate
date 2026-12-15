@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,10 +23,13 @@ from core.models import (
     CheckResult,
     CommitInfo,
     ExecResult,
+    GateReceipt,
     MergeOutcome,
     PRSnapshot,
+    StagingRecord,
     WorkspaceLease,
 )
+from core.state_store import StateStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_SRC = REPO_ROOT / "adapters" / "harnesses" / "antigravity"
@@ -238,8 +242,8 @@ class AntigravityGuardTests(unittest.TestCase):
                 sw_res = guard_mod.evaluate_hook({"toolCall": {"name": "swarm", "args": args}})
                 self.assertEqual(sw_res["decision"], want)
 
-    def test_stop_hook_subagent_exemption_and_retry_cap(self) -> None:
-        """Security scar #9: fullyIdle=False skip, subagent exemption, 3-retry 0600 persistence, and release reset."""
+    def test_stop_hook_continue_operator_status_and_retry_cap(self) -> None:
+        """Stop hook queries operator status --json, returns 'continue' (never 'block'), honors continuationActive, and caps retries at 3 per (slot_id, head_sha)."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             repo = _init_git_repo(tmp)
@@ -248,80 +252,71 @@ class AntigravityGuardTests(unittest.TestCase):
             tdir = tmp / "session"
             tdir.mkdir()
             tp = tdir / "transcript.jsonl"
-            full_tp = tdir / "transcript_full.jsonl"
-
-            # 1. fullyIdle=False returns {} even if an unclosed acquire exists.
-            full_tp.write_text(
-                json.dumps({"toolCall": {"args": {"CommandLine": "dev-container acquire --for dev"}}, "exitCode": 0, "output": "slot 'slot-1' leased"}) + "\n",
-                encoding="utf-8",
-            )
             tp.write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
-            idle_false = _run_guard_subproc(
-                GUARD_PY,
-                {"conversationId": "stop-sess-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": False},
-                cwd=repo,
-                env=env,
-            )
-            self.assertEqual(idle_false, {})
+            guard_mod = _load_module("ag_guard_stop", GUARD_PY)
 
-            # 2. Subagent / deliver.py session with zero lease events returns {} immediately.
-            sub_dir = tmp / "sub_session"
-            sub_dir.mkdir()
-            sub_tp = sub_dir / "transcript.jsonl"
-            sub_full = sub_dir / "transcript_full.jsonl"
-            sub_tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
-            sub_full.write_text(
-                json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest"}}}) + "\n",
-                encoding="utf-8",
-            )
-            sub_stop = _run_guard_subproc(
-                GUARD_PY,
-                {"conversationId": "deliver-worker-1", "cwd": str(repo), "transcriptPath": str(sub_tp), "fullyIdle": True},
-                cwd=repo,
-                env=env,
-            )
-            self.assertEqual(sub_stop, {})
+            head_ref = ["a" * 40]
+            slot_state = ["active"]
+            seen_cmds: list[tuple[list[str], int | None]] = []
 
-            # 3. Acquired unclosed lease blocks 3 times with 0600 retry persistence, then allows on 4th attempt.
-            ws = LocalWorktreeWorkspace(state_dir=state_dir)
-            lease = ws.acquire(repo, "dev", session_id="stop-sess-1")
-            wid = lease.workspace_id
-            full_tp.write_text(
-                json.dumps({"toolCall": {"args": {"CommandLine": "pr-gate workspace acquire --holder dev"}}, "exitCode": 0, "output": json.dumps({"workspace_id": wid})}) + "\n",
-                encoding="utf-8",
-            )
-            stop_payload = {"conversationId": "stop-sess-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True}
-            for attempt in (1, 2, 3):
-                res = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
-                self.assertEqual(res.get("decision"), "block", f"attempt {attempt}: {res}")
-                self.assertIn(f"({attempt}/3)", res.get("reason", ""))
+            def fake_runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append((list(cmd), kw.get("timeout")))
+                slots = [
+                    {"slot_id": "slot-1", "holder": "stop-sess-1", "state": slot_state[0], "head_sha": head_ref[0]},
+                    {"slot_id": "slot-other", "holder": "foreign-sess", "state": "active", "head_sha": "f" * 40},
+                ]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"slots": slots}), "")
 
-            retry_files = list((state_dir / "stop-retries").glob(f"*--{wid}.json"))
-            self.assertEqual(len(retry_files), 1)
-            self.assertEqual(stat.S_IMODE(retry_files[0].stat().st_mode), 0o600)
+            payload = {"conversationId": "stop-sess-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True}
 
-            fourth = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
-            self.assertEqual(fourth, {})
+            with mock.patch.dict(os.environ, env, clear=True):
+                # 1. fullyIdle=False and continuationActive=True return {} immediately.
+                self.assertEqual(guard_mod.evaluate_hook({**payload, "fullyIdle": False}, runner=fake_runner), {})
+                self.assertEqual(guard_mod.evaluate_hook({**payload, "continuationActive": True}, runner=fake_runner), {})
+                self.assertEqual(seen_cmds, [])
 
-            # 4. New HEAD commit gives fresh 3-retry budget, and release/park/terminal status immediately clears block.
-            assert lease.worktree_path is not None
-            (lease.worktree_path / "README.md").write_text("updated\n", encoding="utf-8")
-            _git(lease.worktree_path, "add", "README.md")
-            _git(lease.worktree_path, "commit", "-m", "second")
-            new_head_res = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
-            self.assertEqual(new_head_res.get("decision"), "block")
-            self.assertIn("(1/3)", new_head_res.get("reason", ""))
+                # 2. Unreachable orchestrator fails open ({}).
+                def _fail_runner(cmd: list[str], **_kw: Any):
+                    raise subprocess.TimeoutExpired(cmd, 3)
 
-            for close_event in (
-                {"toolCall": {"args": {"CommandLine": f"dev-container release {wid} --for dev"}}, "exitCode": 0, "output": "released"},
-                {"workspace_id": wid, "action": "park"},
-                {"workspace_id": wid, "action": "status", "stop_status": "MERGED"},
-            ):
-                base_acquire = json.dumps({"toolCall": {"args": {"CommandLine": "pr-gate workspace acquire --holder dev"}}, "exitCode": 0, "output": json.dumps({"workspace_id": wid})})
-                full_tp.write_text(base_acquire + "\n" + json.dumps(close_event) + "\n", encoding="utf-8")
-                cleared = _run_guard_subproc(GUARD_PY, stop_payload, cwd=repo, env=env)
-                self.assertEqual(cleared, {})
-            ws.release(repo, wid, "dev", discard=True)
+                self.assertEqual(guard_mod.evaluate_hook(payload, runner=_fail_runner), {})
+                self.assertEqual(
+                    guard_mod.evaluate_hook(payload, runner=lambda c, **_kw: subprocess.CompletedProcess(c, 1, "", "down")),
+                    {},
+                )
+
+                # 3. Active slot returns decision="continue" (never "block") 3 times with 0600 retry persistence, then {}.
+                for attempt in (1, 2, 3):
+                    res = guard_mod.evaluate_hook(payload, runner=fake_runner)
+                    self.assertEqual(res.get("decision"), "continue", f"attempt {attempt}: {res}")
+                    self.assertIn(f"({attempt}/3)", res.get("reason", ""))
+                self.assertEqual(seen_cmds[0][1], 3)
+                self.assertIn("operator", seen_cmds[0][0])
+                self.assertIn("status", seen_cmds[0][0])
+
+                retry_files = list((state_dir / "stop-retries").glob("*--slot-1.json"))
+                self.assertEqual(len(retry_files), 1)
+                self.assertEqual(stat.S_IMODE(retry_files[0].stat().st_mode), 0o600)
+                self.assertEqual(guard_mod.evaluate_hook(payload, runner=fake_runner), {})
+
+                # 4. New head_sha grants a fresh 3-retry budget; matching by session_sha256 also works.
+                head_ref[0] = "b" * 40
+                res_new_head = guard_mod.evaluate_hook(payload, runner=fake_runner)
+                self.assertEqual(res_new_head.get("decision"), "continue")
+                self.assertIn("(1/3)", res_new_head.get("reason", ""))
+
+                # 5. Parked/released slot or foreign holder returns {}.
+                slot_state[0] = "parked"
+                self.assertEqual(guard_mod.evaluate_hook(payload, runner=fake_runner), {})
+                slot_state[0] = "released"
+                self.assertEqual(guard_mod.evaluate_hook(payload, runner=fake_runner), {})
+                slot_state[0] = "active"
+                sha_sess = hashlib.sha256(b"sha-sess-2").hexdigest()
+                sha_runner = lambda c, **_kw: subprocess.CompletedProcess(
+                    c, 0, json.dumps({"slots": [{"slot_id": "slot-2", "holder": "alias", "session_sha256": sha_sess, "state": "active"}]}), ""
+                )
+                sha_res = guard_mod.evaluate_hook({"conversationId": "sha-sess-2", "cwd": str(repo), "fullyIdle": True}, runner=sha_runner)
+                self.assertEqual(sha_res.get("decision"), "continue")
 
     def test_perimeter_and_wire_protocol_translation_scar7(self) -> None:
         """Security scar #7: ~/.gemini/config/** deny, install-antigravity force_ask, rewrite, and Windows ssh BypassSandbox."""
@@ -367,32 +362,25 @@ class AntigravityGuardTests(unittest.TestCase):
             self.assertEqual(rw_res["decision"], "allow")
             self.assertIn("--session s-1", rw_res["overwrite"]["CommandLine"])
 
-            # Windows ssh -T translation sets BypassSandbox=True only for direct single ssh -T <host> commands.
-            win_ok = guard_mod.evaluate_hook(
-                {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'ssh -T dev-engine "echo ok"'}}},
-                host_os="nt",
-            )
-            self.assertEqual(win_ok, {"decision": "allow", "overwrite": {"BypassSandbox": True}})
-
-            for bad_ssh in (
-                'FOO=1 ssh -T dev-engine "echo ok"',
-                '$SSH -T dev-engine "echo ok"',
-                '$env:FOO=1; ssh -T dev-engine "echo ok"',
-                'ssh -T dev-engine "echo ok" && echo done',
-                'ssh -T <host> "echo ok"',
+            # Direct ssh / docker exec targeting dev-engine or devcontainer-orchestrator is denied with agent-mcp hint.
+            for direct_eng in (
+                'ssh -T dev-engine "echo ok"',
+                'ssh user@devcontainer-orchestrator "ls"',
+                "docker exec -i devcontainer-orchestrator sh",
+                "docker exec -it dev-engine bash",
             ):
-                bad_res = guard_mod.evaluate_hook(
-                    {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": bad_ssh}}},
-                    host_os="nt",
+                res_eng = guard_mod.evaluate_hook(
+                    {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": direct_eng}}},
                 )
-                self.assertFalse((bad_res.get("overwrite") or {}).get("BypassSandbox", False), f"unexpected BypassSandbox for {bad_ssh}: {bad_res}")
+                self.assertEqual(res_eng["decision"], "deny", f"{direct_eng} -> {res_eng}")
+                self.assertIn("agent-mcp", res_eng.get("reason", ""))
 
-            # Remote command wrapped in ssh -T dev-engine "..." still enforces installer/guard rules.
-            ssh_inst = guard_mod.evaluate_hook(
-                {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'ssh -T dev-engine "python3 scripts/install-antigravity.py"'}}},
+            # Unrelated ssh / docker exec remains allowed without BypassSandbox rewrite.
+            ok_ssh = guard_mod.evaluate_hook(
+                {"conversationId": "s-1", "cwd": str(repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'ssh -T other-host "echo ok"'}}},
                 host_os="nt",
             )
-            self.assertEqual(ssh_inst["decision"], "force_ask")
+            self.assertEqual(ok_ssh, {"decision": "allow"})
 
             # Empty stdin fails closed.
             empty_res = _run_guard_subproc(GUARD_PY, "", cwd=repo, env=env)
@@ -452,121 +440,229 @@ class AntigravityGuardTests(unittest.TestCase):
                 })
                 self.assertEqual(ok_res["decision"], "allow", f"unconfigured {tool_name}: {ok_res}")
 
-    def test_dev_slots_denies_spoofed_as_and_rewrites_ssh_acquire(self) -> None:
-        """Security scar #13: SSH rewrite forwarding and --as anti-spoofing using root_session_id."""
+    def test_layer_a_secrets_host_tracked_files_repair_tools_and_session_binding(self) -> None:
+        """Layer A is always active independent of .delivery-gate/config.json."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            repo = _init_git_repo(tmp, with_config=False)
-            (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
-            (repo / ".delivery-gate" / "config.json").write_text(
-                json.dumps({
-                    "version": 1,
-                    "kind": "repo",
-                    "workspace": {"kind": "dev-slots", "projects_root": str(tmp)},
-                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-                    "gates": {"ci_required": False, "linter_required": False, "reviewers": []},
-                }),
-                encoding="utf-8",
-            )
+            # Repo WITHOUT .delivery-gate/config.json, WITH .devcontainer/agent-devcontainer/
+            dc_repo = _init_git_repo(tmp / "IdeaProjects" / "dc-repo", with_config=False)
+            (dc_repo / ".devcontainer" / "agent-devcontainer").mkdir(parents=True)
+            (dc_repo / ".devcontainer" / "agent-devcontainer" / ".gitignore").write_text("agent.env\n", encoding="utf-8")
+            _git(dc_repo, "add", ".devcontainer/agent-devcontainer/.gitignore")
+            _git(dc_repo, "commit", "-m", "chore: add devcontainer gitignore")
+            plain_repo = _init_git_repo(tmp / "IdeaProjects" / "plain-repo", with_config=False)
             state_dir = tmp / "state"
             brain = tmp / "brain"
             root_id, worker_id = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
             for uid, line0 in (
                 (root_id, {"step_index": 0, "source": "USER_EXPLICIT", "content": "go"}),
-                (worker_id, {"step_index": 0, "source": "SYSTEM", "content": f"[Message] sender={root_id} content=work"}),
+                (worker_id, {"step_index": 0, "source": "SYSTEM", "content": f"The following is a <SYSTEM_MESSAGE> preamble.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:00:00Z sender={root_id} content=work"}),
             ):
                 lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
                 lp.parent.mkdir(parents=True, exist_ok=True)
                 lp.write_text(json.dumps(line0) + "\n", encoding="utf-8")
             worker_tp = brain / worker_id / ".system_generated" / "logs" / "transcript.jsonl"
-            guard_mod = _load_module("ag_guard_scar13", GUARD_PY)
-            env = _clean_env(state_dir, tmp)
+            guard_mod = _load_module("ag_guard_layer_a", GUARD_PY)
+            env = _clean_env(state_dir, tmp / "IdeaProjects")
 
-            def _eval(cmd: str, *, host_os: str | None = "nt") -> dict[str, Any]:
+            def _eval(name: str, args: dict[str, Any], *, cwd: Path = dc_repo, sid: str = worker_id, tp: Path = worker_tp) -> dict[str, Any]:
                 with mock.patch.dict(os.environ, env, clear=True):
-                    return guard_mod.evaluate_hook(
-                        {"conversationId": worker_id, "cwd": str(repo), "transcriptPath": str(worker_tp), "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
-                        host_os=host_os,
-                    )
+                    return guard_mod.evaluate_hook({"conversationId": sid, "cwd": str(cwd), "transcriptPath": str(tp), "toolCall": {"name": name, "args": args}})
 
-            # Direct SSH acquire without --as forwards rewrite with root_session_id and preserves BypassSandbox on Windows.
-            rw = _eval('ssh -T dev-engine "dev-container acquire --for m3-v2"')
-            self.assertEqual(rw["decision"], "allow")
-            self.assertTrue(rw["overwrite"]["BypassSandbox"])
-            rw_cmd = rw["overwrite"]["CommandLine"]
-            self.assertIn(f"--as 'm3-v2 [{root_id}]'", rw_cmd)
-            self.assertTrue(rw_cmd.startswith("ssh -T dev-engine "))
-            # Rewritten command is idempotent on re-evaluation.
-            re_eval = _eval(rw_cmd)
-            self.assertEqual(re_eval, {"decision": "allow", "overwrite": {"BypassSandbox": True}})
-
-            # Missing --for and --for=<holder> inside SSH also rewrite cleanly.
-            rw_nofor = _eval('ssh -T dev-engine "dev-container acquire"')
-            self.assertIn(f"--as 'agent [{root_id}]'", rw_nofor["overwrite"]["CommandLine"])
-            rw_eq = _eval('ssh -T dev-engine "dev-container acquire --for=alice"')
-            self.assertIn(f"--as 'alice [{root_id}]'", rw_eq["overwrite"]["CommandLine"])
-
-            # pr-gate inside ssh -T forwards --session <root_id>.
-            rw_pg = _eval('ssh -T dev-engine "pr-gate 42 --repo acme/example"')
-            self.assertIn(f"--session {root_id}", rw_pg["overwrite"]["CommandLine"])
-
-            # Strictly `cd <single_path_arg> && dev-container acquire ...` rewrites cleanly and is idempotent on re-eval.
-            for cd_cmd, expect_cd, expect_as in (
-                ('ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2"', "cd /repo && ", f"--as 'm3-v2 [{root_id}]'"),
-                ('ssh -T dev-engine "cd ~/Projects/delivery-gate && dev-container acquire --for wave4"', "cd ~/Projects/delivery-gate && ", f"--as 'wave4 [{root_id}]'"),
-                ("ssh -T dev-engine \"cd '~/My Projects/repo' && dev-container acquire --for wave4\"", "cd ~/'My Projects/repo' && ", f"--as 'wave4 [{root_id}]'"),
-                ("ssh -T dev-engine 'cd \"$HOME/Projects/delivery-gate\" && dev-container acquire --for wave4'", 'cd "$HOME"/Projects/delivery-gate && ', f"wave4 [{root_id}]"),
+            # 1. Host secrets denied on BOTH read AND write AND run_command.
+            for tool, args in (
+                ("read_file", {"Path": "~/.ssh/id_rsa"}),
+                ("write_file", {"Path": "/home/user/.ssh/config"}),
+                ("read_file", {"Path": str(dc_repo / ".devcontainer" / "agent-devcontainer" / "agent.env")}),
+                ("read_file", {"Path": "/etc/certs/server.pem"}),
+                ("write_file", {"Path": "/tmp/tls.key"}),
+                ("read_file", {"Path": str(dc_repo / ".env")}),
+                ("write_file", {"Path": str(dc_repo / ".env.local")}),
+                ("read_file", {"Path": "/run/devcontainer-orchestrator/orchestrator.sock"}),
+                ("read_file", {"Path": "/tmp/state/agent-devcontainers-tokens/slot-1.token"}),
+                ("read_file", {"Path": "/state/signing/x/container_signing"}),
+                ("run_command", {"CommandLine": "cat ~/.ssh/id_ed25519"}),
+                ("run_command", {"CommandLine": "cat .env"}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["ls"], "lease_token": "abc"}),
             ):
-                with self.subTest(cd_cmd=cd_cmd):
-                    rw_cd = _eval(cd_cmd)
-                    self.assertEqual(rw_cd["decision"], "allow", rw_cd)
-                    rw_cd_cmd = rw_cd["overwrite"]["CommandLine"]
-                    self.assertIn(expect_cd, rw_cd_cmd)
-                    self.assertIn(expect_as, rw_cd_cmd)
-                    re_cd = _eval(rw_cd_cmd)
-                    self.assertEqual(re_cd["decision"], "allow", re_cd)
-                    self.assertNotIn("CommandLine", re_cd.get("overwrite") or {})
+                with self.subTest(secret=(tool, args)):
+                    self.assertEqual(_eval(tool, args)["decision"], "deny")
 
-            # Spoofed --as (foreign, worker's own id, duplicate, missing ref) and unsafe chained/injected SSH fail closed with deny.
-            for bad_cmd in (
-                'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [spoofed]\'"',
-                f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{worker_id}]\'"',
-                f'ssh -T dev-engine "dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\' --as \'m3-v2 [evil]\'"',
-                'ssh -T dev-engine "dev-container acquire --for m3-v2 --as m3-v2"',
-                'ssh -T dev-engine "cd /repo && pr-gate 42"',
-                'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2 && echo pwn"',
-                'ssh -T dev-engine "cd /repo || dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd /repo; dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd /repo | dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd $(id) && dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd `id` && dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd /repo && dev-container acquire --for $(id)"',
-                'ssh -T dev-engine "cd /repo && dev-container acquire --for x > /tmp/pwn"',
-                'ssh -T dev-engine "cd -P /repo && dev-container acquire --for m3-v2"',
-                'ssh -T dev-engine "cd /repo && bash -c \'dev-container acquire --for m3-v2\'"',
-                'ssh -T dev-engine "dev-container acquire --for m3-v2',
-            ):
-                with self.subTest(bad_cmd=bad_cmd):
-                    self.assertEqual(_eval(bad_cmd)["decision"], "deny")
+            # Safe .env.example and reading ~/.gemini/config allowed.
+            self.assertEqual(_eval("read_file", {"Path": str(dc_repo / ".env.example")})["decision"], "allow")
+            self.assertEqual(_eval("read_file", {"Path": "~/.gemini/config/settings.json"})["decision"], "allow")
 
-            # Chained SSH with explicit valid root --as is allowed.
-            ok_chain = _eval(f'ssh -T dev-engine "cd /repo && dev-container acquire --for m3-v2 --as \'m3-v2 [{root_id}]\'"')
-            self.assertEqual(ok_chain["decision"], "allow")
+            # 2. Tracked host files in devcontainer repo denied; untracked files, new folders, and plain repos allowed.
+            for mut_tool, arg_key in (
+                ("write_file", "Path"),
+                ("edit_file", "Path"),
+                ("write_to_file", "TargetFile"),
+                ("replace_file_content", "TargetFile"),
+                ("multi_replace_file_content", "TargetFile"),
+                ("delete_file", "Path"),
+                ("move_file", "source"),
+                ("create_file", "Path"),
+            ):
+                with self.subTest(host_mut=mut_tool):
+                    res = _eval(mut_tool, {arg_key: str(dc_repo / "README.md")})
+                    self.assertEqual(res["decision"], "deny", res)
+                    self.assertIn("slot_write", res.get("reason", ""))
 
-            # --ephemeral without --as is denied (both direct and via ssh -T); with valid --as it prompts (force_ask).
-            for eph_deny in (
-                "dev-container acquire --ephemeral",
-                'ssh -T dev-engine "dev-container acquire --for x --ephemeral"',
+            self.assertEqual(_eval("write_file", {"Path": str(dc_repo / "untracked-note.txt")})["decision"], "allow")
+            self.assertEqual(_eval("write_file", {"Path": str(tmp / "IdeaProjects" / "brand-new-folder" / "README.md")})["decision"], "allow")
+            self.assertEqual(_eval("write_file", {"Path": str(plain_repo / "README.md")}, cwd=plain_repo)["decision"], "allow")
+
+            # 3. force_ask on installers, host repair tools, and .devcontainer/agent-devcontainer/.gitignore (including slot_exec redirects).
+            for ask_tool, ask_args in (
+                ("run_command", {"CommandLine": "python3 scripts/install.py --target /tmp/x"}),
+                ("run_command", {"CommandLine": "sudo apt update"}),
+                ("run_command", {"CommandLine": "winget install git"}),
+                ("run_command", {"CommandLine": "choco install jq"}),
+                ("edit_file", {"Path": str(dc_repo / ".devcontainer" / "agent-devcontainer" / ".gitignore")}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["sh", "-c", "echo '{}' > .devcontainer/agent-devcontainer/.gitignore"]}),
             ):
-                res_d = _eval(eph_deny)
-                self.assertEqual(res_d["decision"], "deny", eph_deny)
-                self.assertIn("--as", res_d.get("reason", ""))
-            for eph_ask in (
-                f"dev-container acquire --ephemeral --as 'agent [{root_id}]'",
-                f'ssh -T dev-engine "dev-container acquire --ephemeral --as \'agent [{root_id}]\'"',
+                with self.subTest(ask=(ask_tool, ask_args)):
+                    self.assertEqual(_eval(ask_tool, ask_args)["decision"], "force_ask")
+
+            # slot_exec shell redirect into ~/.gemini/config/** is denied; quoted '>' and direct argv '>' stay allowed.
+            self.assertEqual(
+                _eval("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": "echo '{}' > ~/.gemini/config/settings.json"})["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                _eval("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["grep", ">", ".devcontainer/agent-devcontainer/.gitignore"]})["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                _eval("run_command", {"CommandLine": "echo hi > /tmp/ok && grep '>' ~/.gemini/config/settings.json"})["decision"],
+                "allow",
+            )
+
+            # 4. Session binding via overwrite on agent-mcp lifecycle tools and delivery-gate tools.
+            acq_direct = _eval("mcp_agent-mcp_acquire", {"project": "acme/example"})
+            self.assertEqual(acq_direct, {"decision": "allow", "overwrite": {"holder": root_id, "session_id": root_id}})
+
+            acq_nested = _eval("call_mcp_tool", {"ToolName": "acquire", "Arguments": {"project": "acme/example"}})
+            self.assertEqual(acq_nested, {"decision": "allow", "overwrite": {"Arguments": {"project": "acme/example", "holder": root_id, "session_id": root_id}}})
+
+            res_direct = _eval("mcp_agent-mcp_resume", {"slot": "slot-1"})
+            self.assertEqual(res_direct, {"decision": "allow", "overwrite": {"holder": root_id, "session_id": root_id}})
+
+            park_direct = _eval("mcp_agent-mcp_park", {"slot": "slot-1"})
+            self.assertEqual(park_direct, {"decision": "allow", "overwrite": {"holder": root_id}})
+
+            rel_direct = _eval("mcp_agent-mcp_release", {"slot": "slot-1"})
+            self.assertEqual(rel_direct, {"decision": "allow", "overwrite": {"holder": root_id}})
+
+            # Foreign holder or session_id denied (including worker's own id when root_id differs).
+            for bad_bind in (
+                ("mcp_agent-mcp_acquire", {"project": "x", "holder": "foreign"}),
+                ("mcp_agent-mcp_acquire", {"project": "x", "holder": worker_id}),
+                ("mcp_agent-mcp_acquire", {"project": "x", "holder": root_id, "session_id": "foreign"}),
+                ("mcp_agent-mcp_resume", {"slot": "s1", "session_id": worker_id}),
+                ("mcp_agent-mcp_park", {"slot": "s1", "holder": "foreign"}),
+                ("mcp_agent-mcp_release", {"slot": "s1", "holder": "foreign"}),
+                ("mcp_delivery-gate-rw_gate_override_set", {"override": {}, "session": "foreign"}),
+                ("mcp_delivery-gate-rw_gate_merge", {"pr": 1, "session": worker_id}),
             ):
-                res_a = _eval(eph_ask)
-                self.assertEqual(res_a["decision"], "force_ask", eph_ask)
+                with self.subTest(bad_bind=bad_bind):
+                    self.assertEqual(_eval(*bad_bind)["decision"], "deny")
+
+            # Valid matching holder + session_id allowed without redundant overwrite.
+            self.assertEqual(_eval("mcp_agent-mcp_acquire", {"project": "x", "holder": root_id, "session_id": root_id}), {"decision": "allow"})
+
+    def test_layer_b_strict_opt_in_unified_commands_coordinator_and_gate_merge(self) -> None:
+        """Layer B strictly opts in by target project config and enforces unified commands, coordinator barrier, and gate_merge."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            proj_root = tmp / "projects"
+            cfg_repo = _init_git_repo(proj_root / "acme" / "configured")
+            unconf_repo = _init_git_repo(proj_root / "acme" / "unconfigured", with_config=False)
+            state_dir = tmp / "state"
+            StateStore(state_dir).save_staging(StagingRecord(1, "acme/example", "feat/stage-1", "main", "a" * 40, "a" * 40))
+
+            coord_tp = tmp / "coord.jsonl"
+            sub_tp = tmp / "sub.jsonl"
+            coord_tp.write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
+            sub_tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            guard_mod = _load_module("ag_guard_layer_b", GUARD_PY)
+            env = _clean_env(state_dir, proj_root)
+
+            def _eval(name: str, args: dict[str, Any], *, cwd: Path = cfg_repo, tp: Path = sub_tp, sid: str = "sub-1") -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook({"conversationId": sid, "cwd": str(cwd), "transcriptPath": str(tp), "toolCall": {"name": name, "args": args}})
+
+            # 1. Strict target project resolution: editing unconfigured repo while cwd is configured repo disables Layer B.
+            self.assertEqual(_eval("write_file", {"Path": str(unconf_repo / "README.md")}, cwd=cfg_repo, tp=coord_tp, sid="coord-1")["decision"], "allow")
+            self.assertEqual(_eval("run_command", {"CommandLine": "git push origin main"}, cwd=unconf_repo)["decision"], "allow")
+
+            # Resolving via --repo or repo arg enables Layer B even when cwd is outside configured repo.
+            self.assertEqual(
+                _eval("run_command", {"CommandLine": "gh pr merge 5 --repo acme/example"}, cwd=unconf_repo)["decision"],
+                "deny",
+            )
+
+            # 2. Coordinator barrier denies slot_write, slot_edit, slot_put, and host code edits.
+            for tool, args in (
+                ("slot_write", {"slot": "s1", "path": "a.py", "content": "x"}),
+                ("slot_edit", {"slot": "s1", "path": "a.py", "edits": []}),
+                ("slot_put", {"slot": "s1", "path": "a.py", "content": "x"}),
+                ("write_file", {"Path": str(cfg_repo / "a.py")}),
+            ):
+                with self.subTest(coord_deny=tool):
+                    self.assertEqual(_eval(tool, args, tp=coord_tp, sid="coord-1")["decision"], "deny")
+
+            # 3. Unified Layer B command guard on BOTH run_command and slot_exec (list and string commands).
+            for tool, args in (
+                ("run_command", {"CommandLine": "gh pr merge 1 --admin"}),
+                ("run_command", {"CommandLine": f"gh pr merge 1 --match-head-commit {'a' * 40}"}),
+                ("run_command", {"CommandLine": "git push origin main"}),
+                ("run_command", {"CommandLine": "git push origin HEAD:feat/stage-1"}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["gh", "pr", "merge", "1", "--admin"]}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["gh", "pr", "merge", "1", "--match-head-commit", "a" * 40]}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["git", "push", "origin", "main"]}),
+                ("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": "git push origin feat/stage-1"}),
+            ):
+                with self.subTest(unified_deny=(tool, args)):
+                    self.assertEqual(_eval(tool, args)["decision"], "deny")
+
+            self.assertEqual(_eval("mcp_agent-mcp_slot_exec", {"slot": "s1", "command": ["git", "push", "-u", "origin", "feat/slice2"]})["decision"], "allow")
+
+            # 4. force_ask on .delivery-gate/** edits, gate_config_set, gate_override_set (with session overwrite preserved).
+            self.assertEqual(_eval("slot_write", {"slot": "s1", "path": ".delivery-gate/config.json", "content": "{}"})["decision"], "force_ask")
+            self.assertEqual(_eval("gate_config_set", {"config": {}})["decision"], "force_ask")
+            ovr_res = _eval("mcp_delivery-gate-rw_gate_override_set", {"override": {"id": "o1"}})
+            self.assertEqual(ovr_res["decision"], "force_ask")
+            self.assertEqual(ovr_res.get("overwrite"), {"session": "sub-1"})
+
+            # 5. gate_merge rules: confirm_owner=True -> deny for non-coordinator, force_ask with NEEDS_OWNER + overwrite for coordinator.
+            self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "confirm_owner": True}, tp=sub_tp, sid="sub-1")["decision"], "deny")
+            gm_co = _eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "confirm_owner": True}, tp=coord_tp, sid="coord-1")
+            self.assertEqual(gm_co["decision"], "force_ask")
+            self.assertIn("NEEDS_OWNER", gm_co.get("reason", ""))
+            self.assertEqual(gm_co.get("overwrite"), {"session": "coord-1"})
+
+            gm_co_nested = _eval("call_mcp_tool", {"ToolName": "gate_merge", "Arguments": {"pr": 42, "confirm_owner": True}}, tp=coord_tp, sid="coord-1")
+            self.assertEqual(gm_co_nested["decision"], "force_ask")
+            self.assertEqual(gm_co_nested.get("overwrite"), {"Arguments": {"pr": 42, "confirm_owner": True, "session": "coord-1"}})
+
+            # confirm_owner=False/omitted: force_ask without valid OK receipt, allow (with overwrite) when valid OK receipt exists and merge_policy=="auto".
+            sha = "e" * 40
+            self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "expected_head_sha": sha})["decision"], "force_ask")
+            StateStore(state_dir).save_receipt(GateReceipt(1, True, "OK", "acme/example", 42, sha, "main"))
+            gm_ok = _eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "expected_head_sha": sha}, cwd=unconf_repo, sid="sub-1")
+            # Without repo arg and cwd=unconf_repo, Layer B isn't active; with repo arg it resolves configured repo and validates OK receipt!
+            gm_ok_repo = _eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "repo": "acme/example", "expected_head_sha": sha}, cwd=unconf_repo, sid="sub-1")
+            self.assertEqual(gm_ok_repo, {"decision": "allow", "overwrite": {"session": "sub-1"}})
+            self.assertEqual(gm_ok["decision"], "allow")
+
+            # Wrong PR or manual merge_policy -> force_ask.
+            self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 99, "expected_head_sha": sha})["decision"], "force_ask")
+            cfg_p = cfg_repo / ".delivery-gate" / "config.json"
+            cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+            cfg_d["gates"]["merge_policy"] = "manual"
+            cfg_p.write_text(json.dumps(cfg_d), encoding="utf-8")
+            self.assertEqual(_eval("mcp_delivery-gate-rw_gate_merge", {"pr": 42, "expected_head_sha": sha})["decision"], "force_ask")
 
     def test_root_session_lineage_multi_hop_and_ls_fallback(self) -> None:
         """Security scar #14: multi-hop sender= lineage, cycle guard, session-roots cache, LS fallback, and deliver.py sharing."""
@@ -649,17 +745,34 @@ class AntigravityGuardTests(unittest.TestCase):
             # 5. deliver.py shares resolve_session_lineage and resolves worker session_id -> root_id.
             self.assertEqual(deliver_mod.resolve_session_lineage(tp_cur, chain[8], state_dir=state_dir), (chain[0], False))
 
-            # 6. handle_stop stays bound to worker's own session_id (not root_session_id).
+            # 6. Hardened lineage: transcript_full.jsonl step-0 fallback, multiline <SYSTEM_MESSAGE>, and preserving intermediate ancestor on missing deeper hop.
+            compact_tp = brain / "compact-w" / ".system_generated" / "logs" / "transcript.jsonl"
+            compact_tp.parent.mkdir(parents=True, exist_ok=True)
+            compact_tp.write_text(json.dumps({"step_index": 5, "source": "MODEL", "content": "later"}) + "\n", encoding="utf-8")
+            compact_tp.with_name("transcript_full.jsonl").write_text(
+                json.dumps({
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "content": f"The following is a <SYSTEM_MESSAGE> not sent by user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T00:00:00Z sender={chain[0]} priority=HIGH content=go",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard_mod.resolve_session_lineage(compact_tp, "compact-w", state_dir=state_dir, ls_address=""), (chain[0], False))
+
+            _write_tp("mid-ok", "SYSTEM", "missing-root")
+            leaf_tp = _write_tp("leaf-ok", "SYSTEM", "mid-ok")
+            self.assertEqual(guard_mod.resolve_session_lineage(leaf_tp, "leaf-ok", state_dir=state_dir, ls_address=""), ("mid-ok", False))
+
+            # 7. handle_stop matches active slots by root_session_id and returns "continue".
             repo = _init_git_repo(tmp / "stop_repo")
-            sub_full = tp_cur.with_name("transcript_full.jsonl")
-            sub_full.write_text(json.dumps({"toolCall": {"args": {"CommandLine": "dev-container acquire --for w"}}, "exitCode": 0, "output": "slot 'slot-9' leased"}) + "\n", encoding="utf-8")
+            fake_runner = lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"slots": [{"slot_id": "slot-9", "holder": chain[0], "state": "active"}]}), ""
+            )
             with mock.patch.dict(os.environ, _clean_env(state_dir, tmp), clear=True):
-                stop_res = guard_mod.evaluate_hook({"conversationId": chain[8], "cwd": str(repo), "transcriptPath": str(tp_cur), "fullyIdle": True})
-            self.assertEqual(stop_res.get("decision"), "block")
-            w_hash = hashlib.sha256(chain[8].encode()).hexdigest()
+                stop_res = guard_mod.evaluate_hook({"conversationId": chain[8], "cwd": str(repo), "transcriptPath": str(tp_cur), "fullyIdle": True}, runner=fake_runner)
+            self.assertEqual(stop_res.get("decision"), "continue")
             r_hash = hashlib.sha256(chain[0].encode()).hexdigest()
-            self.assertTrue((state_dir / "stop-retries" / f"{w_hash}--slot-9.json").is_file())
-            self.assertFalse((state_dir / "stop-retries" / f"{r_hash}--slot-9.json").exists())
+            self.assertTrue((state_dir / "stop-retries" / f"{r_hash}--slot-9.json").is_file())
 
 
     def test_guard_allows_workflows_by_default_and_honors_guard_protected_paths(self) -> None:
@@ -682,14 +795,14 @@ class AntigravityGuardTests(unittest.TestCase):
                 })
                 self.assertEqual(ok_wf["decision"], "allow", ok_wf)
 
-                # Local config perimeter (.delivery-gate/**, ~/.gemini/config/**) stays denied.
-                deny_cfg = guard_mod.evaluate_hook({
+                # Local .delivery-gate/** edit in Layer B prompts with force_ask.
+                ask_cfg = guard_mod.evaluate_hook({
                     "conversationId": "sub-wf-1",
                     "cwd": str(repo),
                     "transcriptPath": str(sub_tp),
                     "toolCall": {"name": "mcp_delivery-gate-rw_slot_write", "args": {"slot": "slot-1", "path": ".delivery-gate/config.json", "content": "{}"}},
                 })
-                self.assertEqual(deny_cfg["decision"], "deny", deny_cfg)
+                self.assertEqual(ask_cfg["decision"], "force_ask", ask_cfg)
 
                 # Explicit forge.options.guard_protected_paths is honored by guard.py.
                 cfg_path = repo / ".delivery-gate" / "config.json"

@@ -1,39 +1,50 @@
 #!/usr/bin/env python3
 """Antigravity PreToolUse and Stop hook adapter for delivery-gate."""
 from __future__ import annotations
-import contextlib, hashlib, json, os, re, shlex, subprocess, sys, urllib.request
+import contextlib, hashlib, json, os, re, subprocess, sys, urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 sys.dont_write_bytecode = True
 if (_r := next((p for p in Path(__file__).resolve().parents if (p / "core").is_dir()), None)) and str(_r) not in sys.path: sys.path.insert(0, str(_r))
 from adapters.cli_env import build_adapters, resolve_cli_env
 from adapters.registry import ExtensionRegistry
+from adapters.workspaces.agent_devcontainers import AgentDevcontainersWorkspace
 from core import config as cfg_mod, guard_engine as ge
-from core.models import CommandGuardRule, GuardDecision
+from core.models import CommandGuardRule as CGR, GuardDecision as GD
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 
-_GC, _SS = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)"), re.compile(r"\b(CIRCUIT_BREAKER|PR_TOO_LARGE|SLICE_TOO_LARGE|NEEDS_META|BLOCKED_INFRA|NEEDS_OWNER|READY_NO_MERGE|MERGED)\b")
-_LC, _WF = re.compile(r"\b(?:dev-container|(?:pr-gate|delivery-gate)\s+workspace)\s+(acquire|resume|park|release)\b(.*)"), re.compile(r"(?:--workspace-id|--slot)(?:=|\s+)([A-Za-z0-9._-]+)")
-_WO = re.compile(r'(?:"(?:workspace_id|slot|id)"\s*:\s*"([A-Za-z0-9._-]+)"|slot\s+\'([^\']+)\'\s+leased)')
-_MS, _RO = ("slot_write", "slot_edit", "gate_config_set", "gate_override_set"), ("slot_read", "slot_grep", "slot_glob", "slot_diff", "slot_status", "pr_gate_status", "gate_config_get")
-_PK = ("project_root", "TargetFile", "target_file", "Path", "path", "file_path", "AbsolutePath", "DirectoryPath")
-_VF = ("-i", "-l", "-o", "-p", "-L", "-F", "-J", "-B", "-b", "-c", "-D", "-E", "-e", "-I", "-m", "-O", "-Q", "-R", "-S", "-W", "-w")
-_SN = re.compile(r"^(?:[^\n]*<SYSTEM_MESSAGE>\s*)?\[Message\]\s+(?:[a-zA-Z_]+=\S+\s+)*sender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b")
+_GC = re.compile(r"(?:^|[/\\'\"(\s=])\.gemini/config(?:[/\\'\"\s)]|$)")
+_SN = re.compile(r"^\s*(?:(?:(?!\[Message\])[\s\S]){0,512}<SYSTEM_MESSAGE>\s*)?\[Message\]\s+(?:[a-zA-Z_]+=\S+\s+)*sender=([A-Za-z0-9][A-Za-z0-9_-]{0,127})\b")
 _SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_ENG = re.compile(r"(?:^|[@:/\s'\"=])(?:devcontainer-orchestrator|dev-engine)(?:$|[:/\s'\".,])", re.I)
+_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_HMUT = frozenset("write_file edit_file write_to_file replace_file_content multi_replace_file_content delete_file move_file create_file".split())
+_SLOTS = frozenset("slot_write slot_edit slot_put slot_read slot_grep slot_glob slot_diff slot_exec slot_status".split())
+_RO = frozenset("read_file view_file grep_search find_by_name list_dir slot_read slot_grep slot_glob slot_diff slot_status pr_gate_status gate_config_get diff_check gate_app_list".split())
+_PK = "TargetFile target_file Path path file_path AbsolutePath DirectoryPath SearchPath target_path destination dest source src".split()
+_REP, _EOK = frozenset(("sudo", "winget", "choco")), frozenset((".env.example", ".env.sample", ".env.template"))
+_SECS = ("orchestrator.sock", "/run/devcontainer-orchestrator", "agent-devcontainers-tokens", "container_signing", "lease_token")
+_LC, _LCS, _DGS = frozenset(("acquire", "resume", "park", "release")), frozenset(("acquire", "resume")), frozenset(("gate_override_set", "gate_merge"))
+_n, _s = (lambda s: str(s).replace("\\", "/").lower()), (lambda v: str(v or "").strip())
+
 def _msg_sender(d: dict[str, Any]) -> str:
     if str(d.get("source") or "").upper() != "SYSTEM": return ""
     if isinstance(sv := d.get("sender"), str) and _SID_RE.fullmatch(sv.strip()): return sv.strip()
     m = _SN.match(str(d.get("content") or d.get("text") or ""))
     return m.group(1) if m else ""
 
+def _step0(p: Path) -> dict[str, Any] | None:
+    if is_path_link(p): return None
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f: raw = f.readline().strip()
+        d = json.loads(raw) if raw else None
+        return d if isinstance(d, dict) and d and d.get("step_index", 0) == 0 else None
+    except (OSError, ValueError): return None
+
 def _line0(tp: Any) -> dict[str, Any] | None:
     if not isinstance(tp, (str, Path)) or not str(tp).strip(): return None
     p = Path(tp)
-    if is_path_link(p): return None
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f: d = json.loads(f.readline() or "{}")
-        return d if isinstance(d, dict) and d.get("step_index", 0) == 0 else None
-    except (OSError, ValueError): return None
+    return d if (d := _step0(p)) is not None else (_step0(p.with_name("transcript_full.jsonl")) if p.name == "transcript.jsonl" else None)
 
 _is_coord = lambda tp: bool((d := _line0(tp)) and str(d.get("source") or "").upper() == "USER_EXPLICIT")
 
@@ -47,19 +58,21 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
     sid = str(session_id or "").strip()
     d0 = _line0(transcript_path)
     is_ue = bool(d0 and str(d0.get("source") or "").upper() == "USER_EXPLICIT")
+    anc, miss = "", False
     if not is_ue and d0 and isinstance(transcript_path, (str, Path)):
         tp = Path(transcript_path)
         brain = tp.parents[3] if len(tp.parts) >= 4 and tp.parent.name == "logs" and tp.parents[1].name == ".system_generated" and not any(is_path_link(x) for x in (tp, tp.parent, tp.parents[1], tp.parents[2])) and (not sid or tp.parents[2].name == sid) else None
         seen, cur = {x for x in (sid, tp.parents[2].name if brain else "") if x}, d0
         for _ in range(8):
-            if brain is None or not (pid := _msg_sender(cur)): break
-            if pid in seen: break
+            if brain is None: break
+            if not (pid := _msg_sender(cur)): miss = bool(anc); break
+            if pid in seen: anc, miss = "", False; break
             seen.add(pid)
             sib = brain / pid / ".system_generated" / "logs" / "transcript.jsonl"
-            if any(is_path_link(x) for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): break
+            if any(is_path_link(x) for x in (sib, sib.parent, sib.parents[1], sib.parents[2])) or not (nd := _line0(sib)): miss = bool(anc); break
             if str(nd.get("source") or "").upper() == "USER_EXPLICIT": return pid, False
-            cur = nd
-    if not sid: return "", is_ue
+            anc, cur = pid, nd
+    if not sid: return (anc, False) if (miss and anc) else ("", is_ue)
     st = StateStore(Path(state_dir)) if state_dir is not None else None
     if st is not None:
         try:
@@ -83,180 +96,179 @@ def resolve_session_lineage(transcript_path: str | Path | None, session_id: str,
                 return root_id, (is_ue and root_id == sid)
         except StateStoreError: raise
         except Exception: pass
-    return sid, is_ue
+    return (anc, False) if (miss and anc) else (sid, is_ue)
 
-def _root(cwd: str | None, args: dict[str, Any] | None = None) -> Path | None:
-    cs = [args[k] for k in _PK if args and isinstance(args.get(k), str) and args[k].strip()] + ([cwd] if cwd else [])
-    for mk in (".delivery-gate/config.json", ".git"):
-        for r in cs:
-            p = Path(r).expanduser(); d = Path(cwd) / p if not p.is_absolute() and cwd else p; d = d if d.is_dir() else d.parent
-            while not ((d / mk).exists() or is_path_link(d / mk)):
-                if d.parent == d: break
-                d = d.parent
-            else: return d
+def _has_lt(o: Any) -> bool:
+  if isinstance(o, Mapping): return any(str(k).lower() == "lease_token" or _has_lt(v) for k, v in o.items())
+  return isinstance(o, Sequence) and not isinstance(o, (str, bytes)) and any(_has_lt(v) for v in o)
+
+def _sec_hit(raw, sh):
+  s = raw.strip().strip("\"'")
+  for it in ([s, s.split("=", 1)[1].strip().strip("\"'")] if "=" in s and not s.startswith("/") else [s]):
+    if not it: continue
+    lo = _n(it)
+    if p := next((x for x in _SECS if x in lo), ""): return p
+    if lo in ("~/.ssh", ".ssh") or lo.startswith(("~/.ssh/", ".ssh/")) or "/.ssh/" in lo or lo.endswith("/.ssh") or (sh and (lo == sh or lo.startswith(sh + "/"))): return "~/.ssh/**"
+    b = lo.rstrip("/").rsplit("/", 1)[-1]
+    if b in ("agent.env", ".env") or (b.startswith(".env.") and b not in _EOK): return "agent.env" if b == "agent.env" else ".env"
+    if len(b) > 4 and b.endswith((".pem", ".key")): return "*" + b[-4:]
+  return None
+
+_dc_gi = lambda raw: (lo := _n(raw).strip().strip("\"'").rstrip("/")) == ".devcontainer/agent-devcontainer/.gitignore" or lo.endswith("/.devcontainer/agent-devcontainer/.gitignore")
+_abs = lambda raw, cwd: Path(os.path.normpath(str(Path(cwd) / p if not (p := Path(raw).expanduser()).is_absolute() and cwd else p)))
+_paths = lambda a: [str(a[k]) for k in _PK if isinstance(a.get(k), str) and a[k].strip()] + ([str(p) for p in a["paths"] if isinstance(p, str) and p.strip()] if isinstance(a.get("paths"), Sequence) and not isinstance(a.get("paths"), (str, bytes)) else [])
+
+def _walk(start, *, git_only=False):
+  d = start if start.is_dir() else start.parent
+  while True:
+    if not git_only and (is_path_link(d / ".delivery-gate") or (d / ".delivery-gate" / "config.json").exists() or is_path_link(d / ".delivery-gate" / "config.json")): return d
+    if (d / ".git").exists() or is_path_link(d / ".git"): return d
+    if d.parent == d: return None
+    d = d.parent
+
+def _disc(env, repo):
+  try: return cfg_mod.discover_project_root_by_repo(env.projects_root, repo)
+  except Exception: return None
+
+def _target_root(ts, a, cwd, env):
+  for k in ("project_root", "project"):
+    if isinstance(v := a.get(k), str) and (s := v.strip()):
+      return _disc(env, s) if k == "project" and _REPO.fullmatch(s) and not Path(s).exists() else _walk(_abs(s, cwd))
+  if ps := [p for p in _paths(a) if ts not in _SLOTS or Path(p).expanduser().is_absolute()]:
+    return next((r for p in ps if (r := _walk(_abs(p, cwd)))), None)
+  toks = next(([str(x) for x in v] for k in ("argv", "command", "cmd") if isinstance(v := a.get(k), Sequence) and not isinstance(v, (str, bytes))), [])
+  if not toks and (raw := next((v for k in ("CommandLine", "commandLine", "command", "cmd") if isinstance(v := a.get(k), str) and v.strip()), "")): toks = [t for t, _ in ge._tokenize_shell(raw)]
+  rp, gd = _s(a.get("repo")), ""
+  for i, t in enumerate(toks):
+    if not rp and t == "--repo" and i + 1 < len(toks): rp = toks[i + 1].strip()
+    elif not rp and t.startswith("--repo="): rp = t[7:].strip()
+    elif t == "-C" and i > 0 and ge._cmd(toks[i - 1]) == "git" and i + 1 < len(toks): gd = toks[i + 1].strip()
+  return _disc(env, rp) if rp else (_walk(_abs(gd, cwd)) if gd and ts != "slot_exec" else (_walk(Path(cwd)) if cwd else None))
+
+def _layer_a(cwd):
+  sh, gh = _n(Path.home() / ".ssh").rstrip("/"), _n(Path.home() / ".gemini" / "config").rstrip("/")
+  _is_mut = lambda t, vs: t in ge._MT or (t in ("run_command", "slot_exec") and ge._mut(vs))
+  def _eng(t, vs):
+    if t != "run_command" or not vs: return None
+    ex = ge._cmd(str(vs[0]))
+    if ex == "ssh" and any(_ENG.search(str(a)) for a in vs[1:]): return GD("deny", "direct ssh denied; use agent-mcp")
+    if ex == "docker" and "exec" in (lo := [str(a).lower() for a in vs[1:]]) and any(_ENG.search(str(a)) for a in vs[lo.index("exec") + 2:]): return GD("deny", "direct docker exec denied; use agent-mcp")
     return None
+  def _trk(t, a):
+    if t not in _HMUT: return None
+    for raw in _paths(a):
+      if _dc_gi(raw): continue
+      ap = _abs(raw, cwd)
+      if (gr := _walk(ap, git_only=True)) is None or not (gr / ".devcontainer" / "agent-devcontainer").is_dir(): continue
+      try: rel = os.path.relpath(ap, gr).replace("\\", "/")
+      except ValueError: continue
+      if rel.startswith("..") or rel == ".devcontainer/agent-devcontainer/.gitignore": continue
+      try:
+        if subprocess.run(["git", "-C", str(gr), "ls-files", "--error-unmatch", "--", rel], capture_output=True, text=True, timeout=2, check=False).returncode == 0:
+          return GD("deny", f"tracked host file '{rel}'; use slot_write/slot_edit")
+      except (OSError, subprocess.TimeoutExpired): continue
+    return None
+  def _ask(t, vs):
+    if t == "run_command" and vs:
+      if (ex := ge._cmd(str(vs[0]))) in _REP: return GD("ask", f"confirm host tool '{ex}'")
+      if any("install-antigravity" in (lo := _n(a)) or lo == "scripts/install.py" or lo.endswith("/scripts/install.py") for a in vs): return GD("ask", "confirm installer")
+    return GD("ask", "confirm .devcontainer/agent-devcontainer/.gitignore edit") if _is_mut(t, vs) and any(_dc_gi(str(a)) for a in vs) else None
+  def _bind(t, a, ctx):
+    eff, ks = _s(ctx.root_session_id or ctx.session_id), (("holder", "session_id") if t in _LCS else ("holder",)) if t in _LC else (("session",) if t in _DGS else ())
+    if not ks: return None
+    if not eff: return GD("deny", f"missing session for {t}")
+    rw = {}
+    for k in ks:
+      if (v := a.get(k)) is not None and str(v).strip():
+        if not isinstance(v, str) or v.strip() != eff: return GD("deny", f"foreign {k} '{v}'")
+      else: rw[k] = eff
+    return GD("rewrite", "bind session", rewritten_args=rw) if rw else None
+  return (
+    CGR("a-sec", lambda _t, vs: next((GD("deny", f"secret ({h})") for v in vs if (h := _sec_hit(str(v), sh))), None), lambda _t, a: GD("deny", "secret (lease_token)") if _has_lt(a) else None),
+    CGR("a-gem", lambda t, vs: next((GD("deny", "~/.gemini/config/** protected") for v in vs if _GC.search(lo := _n(v)) or lo == gh or lo.startswith(gh + "/")), None) if _is_mut(t, vs) else None),
+    CGR("a-eng", _eng), CGR("a-trk", mcp_matcher=_trk), CGR("a-ask", _ask), CGR("a-bind", mcp_matcher=_bind),
+  )
 
-def _rules() -> tuple[CommandGuardRule, ...]:
-    return (
-        CommandGuardRule("ag-gemini-cfg", lambda t, v: GuardDecision("deny", "~/.gemini/config/** protected") if (t in ge._MT or ge._mut(list(v))) and any(_GC.search(str(a).replace("\\", "/").lower()) for a in v) else None),
-        CommandGuardRule("ag-installer", lambda t, v: GuardDecision("ask", "install-antigravity.py requires confirmation") if t == "run_command" and any("install-antigravity" in str(a).replace("\\", "/").lower() for a in v) else None),
-    )
-
-_is_ssh_exe = lambda t: t.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe")
-
-_CD_META = frozenset("`();|&<>\n\r\x00*?[]{}\"'!")
-
-def _parse_sh_strict(s: str) -> list[str] | None:
-    try:
-        lx = shlex.shlex(s, posix=True, punctuation_chars=";&|")
-        lx.whitespace_split, lx.commenters = True, ""
-        return list(lx)
-    except ValueError:
-        return None
-
-def _quote_cd_path(path_arg: str) -> str | None:
-    if not path_arg or path_arg.startswith("-") or any(c in _CD_META for c in path_arg):
-        return None
-    if "$" in path_arg:
-        if path_arg == "$HOME":
-            return '"$HOME"'
-        if path_arg.startswith("$HOME/") and "$" not in path_arg[6:]:
-            tail = path_arg[6:]
-            return '"$HOME"/' + shlex.quote(tail) if tail else '"$HOME"/'
-        return None
-    if "~" in path_arg:
-        if path_arg == "~":
-            return "~"
-        if path_arg.startswith("~/") and "~" not in path_arg[2:]:
-            tail = path_arg[2:]
-            return "~/" + shlex.quote(tail) if tail else "~/"
-        return None
-    return shlex.quote(path_arg)
-
-def _fwd_ssh_rewrite(rc: str, tk: list[str], i: int, rem: str, rd: GuardDecision, *, wrapped: bool = False) -> GuardDecision:
-    rw = rd.rewritten_command or ""
-    toks = None if wrapped or len(ge._st(ge._sp(rc, sh=True))) != 1 else _parse_sh_strict(rem)
-    if not toks:
-        return GuardDecision("deny", f"cannot rewrite chained ssh command; pass explicit flag: {rw}")
-    ops, rs = [t for t in toks if t in ge._OPS], ge._st(toks)
-    if not ops and len(rs) == 1 and len(ge._st(ge._uk(rs[0]))) == 1:
-        full_rw = rw
-    elif (
-        ops == ["&&"]
-        and len(rs) == 2
-        and len(rs[0]) == 2
-        and toks[2] == "&&"
-        and rs[0][0] == "cd"
-        and not any(c in rem for c in ("\n", "\r", "\x00", "`", "$(", "<(", ">(", "(", ")", "<", ">", ";", "|"))
-        and (q_path := _quote_cd_path(rs[0][1])) is not None
-        and len(rs[1]) >= 2
-        and rs[1][0].rsplit("/", 1)[-1] == "dev-container"
-        and rs[1][1] == "acquire"
-        and len(ge._st(ge._uk(rs[1]))) == 1
-        and not any(any(c in _CD_META or c == "$" for c in tok) for tok in rs[1])
-        and (rw_tk := _parse_sh_strict(rw)) is not None
-        and rw_tk[:len(rs[1])] == rs[1]
-    ):
-        full_rw = f"cd {q_path} && {rw}"
-    else:
-        return GuardDecision("deny", f"cannot rewrite chained ssh command; pass explicit flag: {rw}")
-    q_rw = f'"{full_rw}"' if not any(c in full_rw for c in ('"', "$", "`", "\\", "\n")) else shlex.quote(full_rw)
-    out = f"{shlex.join(tk[:i])} {q_rw}"
-    try: chk = shlex.split(out, posix=True)
-    except ValueError: chk = []
-    if chk[:i] != tk[:i] or " ".join(chk[i:]) != full_rw:
-        return GuardDecision("deny", f"unrewritable ssh command quoting; pass explicit flag: {rw}")
-    return GuardDecision("rewrite", rd.reason, out)
-
-def _win_ssh(cmd: str, host_os: str | None = None) -> bool:
-    if ((host_os or os.name) != "nt" and sys.platform != "win32") or not cmd.strip() or len(ge._st(ge._sp(cmd, sh=True))) != 1: return False
-    try: tk = shlex.split(cmd, posix=True)
-    except ValueError: return False
-    return len(tk) >= 3 and tk[0].replace("\\", "/").rsplit("/", 1)[-1].lower() in ("ssh", "ssh.exe") and "-T" in tk[1:-1] and not any(t.startswith("<") for t in tk)
+def _layer_b(cfg, sd):
+  def _gm(t, a, ctx):
+    if t != "gate_merge": return None
+    if (co := a.get("confirm_owner", False)) is not None and type(co) is not bool: return GD("deny", "confirm_owner must be bool")
+    if co is True:
+      return GD("ask", f"NEEDS_OWNER confirm PR #{a['pr']}" if a.get("pr") is not None else "NEEDS_OWNER confirm") if ctx.is_coordinator else GD("deny", "confirm_owner requires coordinator")
+    if cfg.gates.merge_policy != "auto": return GD("ask", f"merge_policy '{cfg.gates.merge_policy}'")
+    rp, pr_raw, sha = _s(a.get("repo") or cfg.forge.repo), a.get("pr"), _s(a.get("expected_head_sha"))
+    if not rp or not sha or pr_raw is None or isinstance(pr_raw, bool): return GD("ask", "missing repo/pr/expected_head_sha")
+    try: pr_n, st = int(pr_raw), StateStore(sd); r = st.read_receipt(rp, sha) or (st.read_receipt(rp, sha.lower()) if sha != sha.lower() else None)
+    except (TypeError, ValueError, StateStoreError): return GD("ask", "unverified receipt")
+    return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == pr_n and r.head_sha.lower() == sha.lower()) else GD("ask", f"no OK receipt for {rp}#{pr_n}")
+  return (CGR("b-cmd", lambda t, vs: GD("deny", "gh pr merge forbidden; use gate_merge") if t in ("run_command", "slot_exec") and len(vs) >= 3 and ge._cmd(str(vs[0])) == "gh" and str(vs[1]).lower() == "pr" and str(vs[2]).lower() == "merge" else None), CGR("b-gm", mcp_matcher=_gm))
 
 def handle_pre_tool(payload: dict[str, Any], *, host_os: str | None = None) -> dict[str, Any]:
+    del host_os
     tc = payload.get("toolCall")
     if not isinstance(tc, dict) or not str(tc.get("name") or "").strip() or (tc.get("args") is not None and not isinstance(tc.get("args"), dict)): return {"decision": "deny", "reason": "guard failed closed: invalid toolCall"}
     tn, args = str(tc["name"]).strip(), dict(tc.get("args") or {})
     if tn == "swarm": return {"decision": "deny", "reason": "swarm workspace must be 'inherit'"} if str(args.get("action") or args.get("Action") or "").strip().lower() == "add" and str(args.get("workspace") or args.get("Workspace") or "inherit").strip().lower() in ("share", "branch") else {"decision": "allow"}
-    if tn == "call_mcp_tool" and isinstance(args.get("Arguments"), str):
-        try: args["Arguments"] = p if isinstance(p := json.loads(args["Arguments"]), dict) else args["Arguments"]
-        except ValueError: pass
-    tn = next((s for s in _MS if tn.startswith("mcp_") and tn.endswith("_" + s)), tn)
+    ts, uw, ak, err = ge.unwrap_mcp_call(tn, args)
+    if err is not None: return {"decision": "deny", "reason": err.reason}
+    ea = dict(uw) if isinstance(uw, Mapping) else args
     sid, cwd = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
-    rt, env, rls, prot, loaded_cfg = _root(cwd, args), resolve_cli_env(), list(_rules()), (), None
-    ro = tn in _RO or (tn.startswith("mcp_") and any(tn.endswith("_" + s) for s in _RO)) or (tn == "call_mcp_tool" and str(args.get("ToolName") or args.get("tool_name") or args.get("name") or "").strip() in _RO)
+    env = resolve_cli_env()
+    rt, (root_sid, is_coord) = _target_root(ts, ea, cwd, env), resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
+    rls, prot, stg, loaded_cfg, lb = list(_layer_a(cwd)), (), (), None, False
     if rt and (is_path_link(rt / ".delivery-gate") or (cp := rt / ".delivery-gate" / "config.json").exists() or is_path_link(cp)):
         try:
             ext_reg = ExtensionRegistry.from_env(env, project_root=rt)
             loaded_cfg = cfg_mod.load_config(rt, preset_loader=ext_reg.load_preset)
-            reg = build_adapters(loaded_cfg, env, registry=ext_reg); raw_gp = loaded_cfg.forge.options.get("guard_protected_paths"); prot = tuple(g for g in raw_gp if isinstance(g, str) and g) if isinstance(raw_gp, (list, tuple)) else (); rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ())])
+            reg = build_adapters(loaded_cfg, env, registry=ext_reg); raw_gp = loaded_cfg.forge.options.get("guard_protected_paths"); prot = tuple(g for g in raw_gp if isinstance(g, str) and g) if isinstance(raw_gp, (list, tuple)) else (); stg = (loaded_cfg.forge.default_branch,) if loaded_cfg.forge.default_branch else (); rls.extend([*(reg.workspace.guard_rules() if reg.workspace else ()), *(reg.forge.guard_rules() if reg.forge else ()), *_layer_b(loaded_cfg, env.state_dir)]); lb = True
         except Exception as exc:
-            if not ro: return {"decision": "deny", "reason": f"config error: {exc}"}
-    root_sid, is_coord = resolve_session_lineage(payload.get("transcriptPath"), sid, state_dir=env.state_dir)
-    ctx = ge.GuardContext(sid, is_coord, rt, env.state_dir, Path(cwd) if cwd else None, protected_paths=prot, home_dir=env.home_dir, root_session_id=root_sid)
-    cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset))
-    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr)
-    if tn == "run_command" and dec.action in ("allow", "rewrite") and (rc := str(args.get("CommandLine") or "")):
-        try: tk = shlex.split(rc, posix=True)
-        except ValueError: tk = []
-        if not tk and rc.split() and _is_ssh_exe(rc.split()[0]): return {"decision": "deny", "reason": "unrewritable ssh command quoting"}
-        ssh_tk = tk if (tk and _is_ssh_exe(tk[0])) else (uk if (uk := ge._uk(rc)) and _is_ssh_exe(uk[0]) else [])
-        if ssh_tk and 0 < (i := next((j + 1 for j in range(1, len(ssh_tk) - 1) if not ssh_tk[j].startswith("-") and ssh_tk[j - 1] not in _VF), -1)) < len(ssh_tk):
-            rem = " ".join(ssh_tk[i:])
-            rd = ge.evaluate_pre_tool("run_command", {"CommandLine": rem}, ctx, adapter_rules=rls)
-            if rd.action in ("deny", "ask"): dec = rd
-            elif rd.action == "rewrite" and rd.rewritten_command: dec = _fwd_ssh_rewrite(rc, ssh_tk, i, rem, rd, wrapped=(ssh_tk is not tk))
-    if dec.action in ("deny", "ask"): return {"decision": "deny" if dec.action == "deny" else "force_ask", "reason": dec.reason}
-    ow: dict[str, Any] = {"CommandLine": dec.rewritten_command} if dec.action == "rewrite" and dec.rewritten_command else {}
-    if tn == "run_command" and _win_ssh(ow.get("CommandLine") or str(args.get("CommandLine") or ""), host_os) and args.get("BypassSandbox") is not True: ow["BypassSandbox"] = True
-    return {"decision": "allow", **({"overwrite": ow} if ow else {})}
+            if ts not in _RO: return {"decision": "deny", "reason": f"config error: {exc}"}
+    ctx = ge.GuardContext(sid, is_coord, rt if lb else None, env.state_dir if lb else None, Path(cwd) if cwd else None, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir if lb else None, root_session_id=root_sid)
+    cfg_ldr = (lambda p: loaded_cfg if (loaded_cfg is not None and p == rt) else cfg_mod.load_config(p, preset_loader=ExtensionRegistry.from_env(env, project_root=p).load_preset)) if lb else None
+    dec = ge.evaluate_pre_tool(tn, args, ctx, adapter_rules=rls, config_loader=cfg_ldr, enforce_layer_b=lb, delivery_gate_action="ask" if lb else "allow")
+    if dec.action == "deny": return {"decision": "deny", "reason": dec.reason}
+    ow: dict[str, Any] = {"CommandLine": dec.rewritten_command} if dec.rewritten_command else {}
+    if dec.rewritten_args:
+        if tn == "call_mcp_tool": ow[ak or "Arguments"] = {**ea, **dec.rewritten_args}
+        else: ow.update(dec.rewritten_args)
+    return {"decision": "force_ask", "reason": dec.reason, **({"overwrite": ow} if ow else {})} if dec.action == "ask" else {"decision": "allow", **({"overwrite": ow} if ow else {})}
 
-def parse_transcript_events(path: Path) -> list[ge.SessionLeaseEvent]:
-    evs, lw, pa = [], "", False
-    if not path.is_file(): return evs
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        try: obj = json.loads(raw) if raw.strip() else None
-        except ValueError: continue
-        if not isinstance(obj, dict): continue
-        if ev := (obj if "workspace_id" in obj and "action" in obj else next((obj[k] for k in ("event", "lease_event") if isinstance(obj.get(k), dict) and "workspace_id" in obj[k] and "action" in obj[k]), None)):
-            w = str(ev["workspace_id"]).strip(); evs.append(ge.SessionLeaseEvent(w, str(ev["action"]).strip(), str(ev.get("stop_status") or "").strip())); lw, pa = (w or lw), False; continue
-        cmd = str(((obj.get("toolCall") or {}).get("args") or {}).get("CommandLine") or obj.get("commandLine") or obj.get("CommandLine") or obj.get("cmd") or "")
-        out = str(obj.get("output") or obj.get("stdout") or obj.get("result") or "")
-        if m := _LC.search(cmd):
-            act, rst = m.group(1), m.group(2); wm = _WF.search(rst) or (re.search(r"^\s+([A-Za-z0-9][A-Za-z0-9._-]*)", rst) if act != "acquire" else None) or (_WO.search(out) if act == "acquire" and obj.get("exitCode") in (None, 0) else None)
-            if w := (next((g for g in wm.groups() if g), "") if wm else ""): evs.append(ge.SessionLeaseEvent(w, act)); lw, pa = w, False
-            elif act == "acquire": pa = True
-        elif pa and obj.get("exitCode") in (None, 0) and (wm := _WO.search(out)) and (w := next((g for g in wm.groups() if g), "")): evs.append(ge.SessionLeaseEvent(w, "acquire")); lw, pa = w, False
-        if lw and (sm := _SS.search(out)): evs.append(ge.SessionLeaseEvent(lw, "status", sm.group(1)))
-    return evs
-
-def _head_sha(cwd: str | None, rt: Path | None, env: Any, wid: str) -> str:
-    git_h = lambda d: p.stdout.strip() if (p := subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0 else ""
+def _query_slots(cwd: str | None, env: Any, *, runner: Any = None) -> list[dict[str, Any]]:
+  ws: AgentDevcontainersWorkspace | None = None
+  if cwd and (rt := _walk(Path(cwd))) and (rt / ".delivery-gate" / "config.json").is_file():
     try:
-        if rt and (rt / ".delivery-gate" / "config.json").is_file() and (ws := build_adapters(cfg_mod.load_config(rt, preset_loader=(ext_r := ExtensionRegistry.from_env(env, project_root=rt)).load_preset), env, registry=ext_r).workspace):
-            for st in ws.status(rt, wid):
-                if st.worktree_path and st.worktree_path.is_dir() and (s := git_h(st.worktree_path)): return s
-            if (r := ws.exec(rt, wid, ["git", "rev-parse", "HEAD"], timeout=5)).exit_code == 0 and r.stdout.strip(): return r.stdout.strip()
-        if cwd and Path(cwd).is_dir(): return git_h(cwd)
-    except Exception: pass
-    return ""
+      cfg = cfg_mod.load_config(rt, preset_loader=ExtensionRegistry.from_env(env, project_root=rt).load_preset)
+      if cfg.workspace.kind == "agent-devcontainers":
+        ws = AgentDevcontainersWorkspace.from_config(cfg, env)
+        if runner is not None: ws._runner = runner
+    except Exception: ws = None
+  ws = ws or AgentDevcontainersWorkspace(state_dir=env.state_dir, runner=runner)
+  try: p = ws._ex(["operator", "status", "--json"], timeout=3)
+  except Exception: return []
+  if getattr(p, "returncode", 1) != 0: return []
+  try: d = json.loads(_s(getattr(p, "stdout", "")) or "{}")
+  except ValueError: return []
+  return [s for s in (d.get("slots") if isinstance(d, dict) else None) or () if isinstance(s, dict)]
 
-def handle_stop(payload: dict[str, Any]) -> dict[str, Any]:
-    if payload.get("fullyIdle") is False or not isinstance(tp := payload.get("fullTranscriptPath") or payload.get("transcriptFullPath") or payload.get("transcriptPath"), str) or not tp.strip(): return {}
-    fp = Path(tp).with_name("transcript_full.jsonl"); evs = parse_transcript_events(fp if fp.is_file() else Path(tp))
-    if not evs or ge.evaluate_stop("", evs, retry_counts={}, head_sha="", max_retries=1).action == "allow": return {}
-    sid, env = str(payload.get("conversationId") or payload.get("sessionId") or "").strip(), resolve_cli_env()
-    st, ssha, wids, rc, ld = StateStore(env.state_dir), hashlib.sha256(sid.encode()).hexdigest(), list(dict.fromkeys(e.workspace_id.strip() for e in evs if e.workspace_id.strip())), {}, {}
-    for w in wids:
-        rp = st.state_dir / "stop-retries" / f"{ssha}--{_slug(w)}.json"; cnts = {str(k): int(v) for k, v in ((st._r(rp) or {}).get("counts") or {}).items()}; ld[w] = (rp, cnts); rc.update({(w, sk): c for sk, c in cnts.items()})
-    cwd = payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None
-    sha, bef = _head_sha(cwd, _root(cwd), env, wids[-1]), dict(rc); dec = ge.evaluate_stop(sid, evs, retry_counts=rc, head_sha=sha, max_retries=3)
-    for w, (rp, cnts) in ld.items():
-        if rc.get((w, sha), 0) != bef.get((w, sha), 0): cnts[sha] = rc[(w, sha)]; st._w(rp, {"schema": 1, "session_sha256": ssha, "workspace_id": w, "counts": cnts})
-    return {} if dec.action == "allow" else {"decision": "block", "reason": dec.reason}
+def handle_stop(payload: dict[str, Any], *, runner: Any = None) -> dict[str, Any]:
+  if payload.get("fullyIdle") is False or payload.get("continuationActive") or not (sid := _s(payload.get("conversationId") or payload.get("sessionId"))): return {}
+  env, tp = resolve_cli_env(), payload.get("transcriptPath") or payload.get("fullTranscriptPath") or payload.get("transcriptFullPath")
+  eff = resolve_session_lineage(tp, sid, state_dir=env.state_dir)[0] or sid
+  wsha, cwd = hashlib.sha256(eff.encode("utf-8")).hexdigest().lower(), (payload["cwd"] if isinstance(payload.get("cwd"), str) and payload["cwd"].strip() else None)
+  _sh = lambda s: next((v for src in (s, *(r for r in (s.get("repos") or ()) if isinstance(r, Mapping))) for k in ("head_sha", "head", "commit") if (v := _s(src.get(k)))), "")
+  hits = [(wid, _sh(s)) for s in _query_slots(cwd, env, runner=runner) if _s(s.get("state") or "active").lower() in ("active", "creating") and (wid := _s(s.get("slot_id") or s.get("slot") or s.get("id"))) and (_s(s.get("holder")) == eff or _s(s.get("session_sha256")).lower() == wsha)]
+  if not hits: return {}
+  st = StateStore(env.state_dir)
+  for wid, sha in hits:
+    rp = st.state_dir / "stop-retries" / f"{wsha}--{_slug(wid)}.json"
+    cnts = {str(k): int(v) for k, v in ((st._r(rp) or {}).get("counts") or {}).items()}
+    if (cnt := int(cnts.get(sha, 0))) < 3:
+      cnts[sha] = cnt + 1
+      st._w(rp, {"schema": 1, "session_sha256": wsha, "slot_id": wid, "counts": cnts})
+      return {"decision": "continue", "reason": f"active slot '{wid}' open ({cnt + 1}/3); park or release before stopping"}
+  return {}
 
-evaluate_hook = lambda p, *, host_os=None: (handle_pre_tool(p, host_os=host_os) if "toolCall" in p else handle_stop(p)) if isinstance(p, dict) else {"decision": "deny", "reason": "guard failed closed: invalid payload"}
+evaluate_hook = lambda p, *, host_os=None, runner=None: (handle_pre_tool(p, host_os=host_os) if "toolCall" in p else handle_stop(p, runner=runner)) if isinstance(p, dict) else {"decision": "deny", "reason": "guard failed closed: invalid payload"}
 
 def main() -> int:
     try: raw = sys.stdin.buffer.read().decode("utf-8", errors="replace").strip(); res = evaluate_hook(json.loads(raw)) if raw else {"decision": "deny", "reason": "empty stdin"}

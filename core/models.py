@@ -259,7 +259,7 @@ class GateVerdict:
 class GateReceipt:
     schema: int
     allow_release: bool
-    status: Literal["MERGED", "READY_NO_MERGE", "NEEDS_OWNER"]
+    status: Literal["OK", "MERGED", "READY_NO_MERGE", "NEEDS_OWNER"]
     repo: str
     pr: int
     head_sha: str
@@ -330,12 +330,14 @@ class GuardDecision:
     action: GuardAction
     reason: str = ""
     rewritten_command: str | None = None
+    rewritten_args: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class CommandGuardRule:
     name: str
-    matcher: Callable[[str, Sequence[str]], GuardDecision | None]
+    matcher: Callable[..., GuardDecision | None] | None = None
+    mcp_matcher: Callable[..., GuardDecision | None] | None = None
 
 
 @dataclass(frozen=True)
