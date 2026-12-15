@@ -18,7 +18,7 @@ from adapters import cli_env
 from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
 from adapters.workspaces.dev_slots import _remote_shell_quote
 from core import cli, gate_engine as ge
-from core.guard_engine import GuardContext
+from core.guard_engine import GuardContext, evaluate_pre_tool
 from core.models import (
     CircuitBreakerRecord,
     ExecResult,
@@ -742,6 +742,98 @@ class DevSlotsWorkspaceTests(unittest.TestCase):
                     )
                     with self.assertRaises(ValueError):
                         DevSlotsWorkspace.from_config(bad_cfg, win_env)
+
+
+    def test_guard_rules_structured_mcp_and_false_positives(self) -> None:
+        ws = DevSlotsWorkspace(projects_root="/home/user/Projects")
+        rules = ws.guard_rules()
+        ctx = GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=False)
+        coord_ctx = GuardContext(session_id="root-1", root_session_id="root-1", is_coordinator=True)
+        empty_ctx = GuardContext(session_id="", root_session_id="")
+
+        # False-positive CLI/grep/commit strings must return None (allow), while true targets enforce ask/deny.
+        for benign in (
+            ["echo", "scripts/engine"],
+            ["git", "commit", "-m", "update scripts/install.py and .dev-containers/limits.json"],
+            ["grep", "-n", "limits.json", "README.md"],
+            ["grep", "-n", ".dev-containers/limits.json", "README.md"],
+        ):
+            with self.subTest(benign=benign):
+                self.assertIsNone(_eval_rules(rules, "run_command", benign, ctx=ctx))
+
+        self.assertEqual(_eval_rules(rules, "run_command", ["bash", "scripts/engine"], ctx=ctx).action, "ask")
+        self.assertEqual(_eval_rules(rules, "run_command", ["cat", "$DEV_CONTAINER_HOME/lease-tokens/s1.token"], ctx=ctx).action, "deny")
+        self.assertIn(_eval_rules(rules, "write_file", ["/home/user/.dev-containers/limits.json"], ctx=ctx).action, ("ask", "deny"))
+
+        def _mcp_calls(tool: str, args: dict[str, object]):
+            return (
+                ("direct", f"mcp_agent-dev-slots_{tool}", dict(args)),
+                ("call-dict", "call_mcp_tool", {"ToolName": tool, "Arguments": dict(args)}),
+                ("call-str", "call_mcp_tool", {"ToolName": tool, "Arguments": json.dumps(args)}),
+            )
+
+        # slot_acquire: empty session -> deny; spoof -> deny; omitted session -> rewrite; valid -> allow; ephemeral -> ask.
+        for kind, name, args in _mcp_calls("slot_acquire", {"holder": "dev"}):
+            self.assertEqual(evaluate_pre_tool(name, args, empty_ctx, adapter_rules=rules).action, "deny", kind)
+            rw = evaluate_pre_tool(name, args, ctx, adapter_rules=rules)
+            self.assertEqual(rw.action, "rewrite", (kind, rw))
+            self.assertIn("root-1", rw.rewritten_command or "")
+
+        for bad in (
+            {"holder": "dev", "session": "other"},
+            {"holder": "dev", "session": "worker-1"},
+            {"holder": "dev", "as_owner": "dev [other]"},
+            {"holder": "dev", "as_owner": "dev [worker-1]"},
+            {"holder": "dev", "ephemeral": True, "session": "other"},
+        ):
+            for kind, name, args in _mcp_calls("slot_acquire", bad):
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "deny", (bad, kind))
+
+        for sess in ("root-1", "local_root-1"):
+            for kind, name, args in _mcp_calls("slot_acquire", {"holder": "dev", "session": sess}):
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "allow", (sess, kind))
+
+        for eph in (
+            {"holder": "dev", "ephemeral": True, "session": "root-1"},
+            {"holder": "dev", "ephemeral": True},
+        ):
+            for kind, name, args in _mcp_calls("slot_acquire", eph):
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "ask", (eph, kind))
+
+        # Ask tools.
+        for tool, targs in (
+            ("slot_limit_set", {"session": "root-1", "limit": 2}),
+            ("slot_evict", {"slot": "slot-1"}),
+            ("slot_release", {"slot": "slot-1", "holder": "dev", "discard": True}),
+        ):
+            for kind, name, args in _mcp_calls(tool, targs):
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "ask", (tool, kind))
+
+        # Allow tools.
+        for tool, targs in (
+            ("slot_release", {"slot": "slot-1", "holder": "dev", "discard": False}),
+            ("slot_exec", {"slot": "slot-1", "argv": ["python3", "-m", "unittest"]}),
+            ("slot_read", {"slot": "@main", "path": "README.md"}),
+            ("slot_grep", {"slot": "@main", "pattern": "hello"}),
+            ("slot_glob", {"slot": "@main", "pattern": "*.py"}),
+            ("slot_diff", {"slot": "@main"}),
+            ("slot_status", {}),
+            ("slot_doctor", {}),
+            ("slot_limit_get", {}),
+            ("slot_park", {"slot": "slot-1", "holder": "dev"}),
+            ("slot_resume", {"target": "slot-1"}),
+        ):
+            for kind, name, args in _mcp_calls(tool, targs):
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "allow", (tool, kind))
+
+        # slot_write / slot_edit coordinator barrier.
+        for tool, targs in (
+            ("slot_write", {"slot": "slot-1", "path": "src/a.py", "content": "x = 1\n"}),
+            ("slot_edit", {"slot": "slot-1", "path": "src/a.py", "edits": []}),
+        ):
+            for kind, name, args in _mcp_calls(tool, targs):
+                self.assertEqual(evaluate_pre_tool(name, args, coord_ctx, adapter_rules=rules).action, "deny", (tool, kind))
+                self.assertEqual(evaluate_pre_tool(name, args, ctx, adapter_rules=rules).action, "allow", (tool, kind))
 
 
 class LocalWorktreeWorkspaceTests(unittest.TestCase):

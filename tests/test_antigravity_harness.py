@@ -714,6 +714,443 @@ class AntigravityGuardTests(unittest.TestCase):
                 })
                 self.assertEqual(allow_code["decision"], "allow", allow_code)
 
+    def test_lineage_compaction_multiline_preamble_and_missing_deeper_hop(self) -> None:
+        """Compacted transcripts, multiline SYSTEM_MESSAGE preambles, and missing deeper hops."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            guard_mod = _load_module("ag_guard_lineage_d2", GUARD_PY)
+
+            def _logs(uid: str) -> Path:
+                d = brain / uid / ".system_generated" / "logs"
+                d.mkdir(parents=True, exist_ok=True)
+                return d
+
+            def _ml_content(sender: str) -> str:
+                return (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    f"[Message] timestamp=2026-12-15T12:00:00Z sender={sender} priority=MESSAGE_PRIORITY_HIGH content=execute task"
+                )
+
+            # 1. Compacted transcript.jsonl (step_index > 0 or invalid JSON) falls back to transcript_full.jsonl.
+            d_comp = _logs("comp-root")
+            (d_comp / "transcript.jsonl").write_text(json.dumps({"step_index": 5, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            (d_comp / "transcript_full.jsonl").write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
+            self.assertEqual(guard_mod.resolve_session_lineage(d_comp / "transcript.jsonl", "comp-root", state_dir=state_dir), ("comp-root", True))
+
+            d_bad = _logs("bad-root")
+            (d_bad / "transcript.jsonl").write_text("{corrupt-json\n", encoding="utf-8")
+            (d_bad / "transcript_full.jsonl").write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
+            self.assertEqual(guard_mod.resolve_session_lineage(d_bad / "transcript.jsonl", "bad-root", state_dir=state_dir), ("bad-root", True))
+
+            # 2. Parent sib fallback to transcript_full.jsonl + multiline <SYSTEM_MESSAGE> preamble.
+            d_mid = _logs("comp-mid")
+            (d_mid / "transcript.jsonl").write_text(json.dumps({"step_index": 3, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+            (d_mid / "transcript_full.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "SYSTEM", "content": _ml_content("comp-root")}) + "\n",
+                encoding="utf-8",
+            )
+            d_w = _logs("comp-worker")
+            (d_w / "transcript.jsonl").write_text("{broken\n", encoding="utf-8")
+            (d_w / "transcript_full.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "SYSTEM", "content": _ml_content("comp-mid")}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                guard_mod.resolve_session_lineage(d_w / "transcript.jsonl", "comp-worker", state_dir=state_dir, ls_address=""),
+                ("comp-root", False),
+            )
+
+            # Free-text sender= inside ordinary or multiline plain text does not spoof.
+            for idx, body in enumerate((
+                "fix this issue: sender=comp-root please",
+                "please check\n[Message] sender=comp-root content=spoof",
+            )):
+                d_sp = _logs(f"spoof-ml-{idx}")
+                (d_sp / "transcript.jsonl").write_text(
+                    json.dumps({"step_index": 0, "source": "SYSTEM", "content": body}) + "\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    guard_mod.resolve_session_lineage(d_sp / "transcript.jsonl", f"spoof-ml-{idx}", state_dir=state_dir, ls_address=""),
+                    (f"spoof-ml-{idx}", False),
+                )
+
+            # 3. Missing deeper parent sib keeps already-resolved intermediate ancestor pid.
+            d_anc = _logs("anc-mid")
+            (d_anc / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "SYSTEM", "content": _ml_content("missing-root")}) + "\n",
+                encoding="utf-8",
+            )
+            d_leaf = _logs("anc-leaf")
+            (d_leaf / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "SYSTEM", "content": _ml_content("anc-mid")}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                guard_mod.resolve_session_lineage(d_leaf / "transcript.jsonl", "anc-leaf", state_dir=state_dir, ls_address=""),
+                ("anc-mid", False),
+            )
+
+    def test_parse_transcript_events_and_stop_mcp_leases(self) -> None:
+        """parse_transcript_events and handle_stop track structured MCP slot lease calls."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp / "repo")
+            state_dir = tmp / "state"
+            env = _clean_env(state_dir, tmp)
+            guard_mod = _load_module("ag_guard_mcp_stop", GUARD_PY)
+
+            tp = tmp / "transcript.jsonl"
+            full_tp = tmp / "transcript_full.jsonl"
+            tp.write_text(json.dumps({"step_index": 0, "source": "USER_EXPLICIT"}) + "\n", encoding="utf-8")
+
+            entries = [
+                {
+                    "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "slot_acquire", "Arguments": {"holder": "dev"}}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "id": "slot-11", "name": "0-slot-11-repo"}),
+                },
+                {
+                    "toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "slot_release", "Arguments": json.dumps({"slot": "slot-11", "holder": "dev"})}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "slot": "slot-11"}),
+                },
+                {
+                    "toolCall": {"name": "mcp_agent-dev-slots_slot_acquire", "args": {"holder": "dev"}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "id": "slot-12"}),
+                },
+                {
+                    "toolCall": {"name": "mcp_agent-dev-slots_slot_park", "args": {"slot": "slot-12", "holder": "dev"}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "slot": "slot-12", "state": "parked"}),
+                },
+                {
+                    "toolCall": {"name": "mcp_agent-dev-slots_slot_resume", "args": {"target": "slot-12"}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "id": "slot-12"}),
+                },
+                {
+                    "toolCall": {"name": "mcp_agent-dev-slots_slot_release", "args": {"slot": "slot-12", "holder": "dev"}},
+                    "exitCode": 0,
+                    "output": json.dumps({"ok": True, "slot": "slot-12"}),
+                },
+            ]
+            full_tp.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            events = guard_mod.parse_transcript_events(full_tp)
+            self.assertEqual(
+                [(e.workspace_id, e.action) for e in events],
+                [
+                    ("slot-11", "acquire"),
+                    ("slot-11", "release"),
+                    ("slot-12", "acquire"),
+                    ("slot-12", "park"),
+                    ("slot-12", "resume"),
+                    ("slot-12", "release"),
+                ],
+            )
+
+            # Open MCP-acquired lease blocks stop; release and park clear it; resume blocks again.
+            open_acq = {"toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "slot_acquire", "Arguments": {"holder": "dev"}}}, "exitCode": 0, "output": json.dumps({"ok": True, "id": "slot-15"})}
+            full_tp.write_text(json.dumps(open_acq) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, env, clear=True):
+                blk = guard_mod.evaluate_hook({"conversationId": "stop-mcp-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True})
+                self.assertEqual(blk.get("decision"), "block", blk)
+
+                for closer in (
+                    {"toolCall": {"name": "mcp_agent-dev-slots_slot_release", "args": {"slot": "slot-15", "holder": "dev"}}, "exitCode": 0, "output": json.dumps({"ok": True, "slot": "slot-15"})},
+                    {"toolCall": {"name": "call_mcp_tool", "args": {"ToolName": "slot_park", "Arguments": {"slot": "slot-15", "holder": "dev"}}}, "exitCode": 0, "output": json.dumps({"ok": True, "slot": "slot-15"})},
+                ):
+                    full_tp.write_text(json.dumps(open_acq) + "\n" + json.dumps(closer) + "\n", encoding="utf-8")
+                    self.assertEqual(guard_mod.evaluate_hook({"conversationId": "stop-mcp-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True}), {})
+
+                resumed = {"toolCall": {"name": "mcp_agent-dev-slots_slot_resume", "args": {"target": "slot-15"}}, "exitCode": 0, "output": json.dumps({"ok": True, "id": "slot-15"})}
+                full_tp.write_text(json.dumps(open_acq) + "\n" + json.dumps(entries[3]) + "\n" + json.dumps(resumed) + "\n", encoding="utf-8")
+                blk2 = guard_mod.evaluate_hook({"conversationId": "stop-mcp-1", "cwd": str(repo), "transcriptPath": str(tp), "fullyIdle": True})
+                self.assertEqual(blk2.get("decision"), "block", blk2)
+
+    def test_structured_agent_dev_slots_mcp_rules(self) -> None:
+        """Structured MCP guard rules for agent-dev-slots via call_mcp_tool and direct mcp_* names."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp, with_config=False)
+            (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+            (repo / ".delivery-gate" / "config.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "kind": "repo",
+                    "workspace": {"kind": "dev-slots", "projects_root": str(tmp)},
+                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                    "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "reviewers": []},
+                }),
+                encoding="utf-8",
+            )
+            state_dir = tmp / "state"
+            brain = tmp / "brain"
+            root_id, worker_id = "root-mcp-1", "worker-mcp-1"
+            for uid, line0 in (
+                (root_id, {"step_index": 0, "source": "USER_EXPLICIT"}),
+                (worker_id, {"step_index": 0, "source": "SYSTEM", "content": f"The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T12:00:00Z sender={root_id} content=work"}),
+            ):
+                lp = brain / uid / ".system_generated" / "logs" / "transcript.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(json.dumps(line0) + "\n", encoding="utf-8")
+            root_tp = brain / root_id / ".system_generated" / "logs" / "transcript.jsonl"
+            worker_tp = brain / worker_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+            guard_mod = _load_module("ag_guard_slots_mcp", GUARD_PY)
+            env = _clean_env(state_dir, tmp)
+
+            def _eval(name: str, args: dict[str, Any], *, sid: str = worker_id, tp: Path | None = worker_tp) -> dict[str, Any]:
+                payload: dict[str, Any] = {"cwd": str(repo), "toolCall": {"name": name, "args": args}}
+                if sid:
+                    payload["conversationId"] = sid
+                if tp is not None:
+                    payload["transcriptPath"] = str(tp)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook(payload)
+
+            def _variants(tool: str, args: dict[str, Any]):
+                return (
+                    ("direct", f"mcp_agent-dev-slots_{tool}", dict(args)),
+                    ("call-dict", "call_mcp_tool", {"ToolName": tool, "Arguments": dict(args)}),
+                    ("call-str", "call_mcp_tool", {"ToolName": tool, "Arguments": json.dumps(args)}),
+                )
+
+            # Empty root_session_id/session_id denies slot_acquire.
+            for kind, name, args in _variants("slot_acquire", {"holder": "dev"}):
+                with self.subTest(empty_session=kind):
+                    self.assertEqual(_eval(name, args, sid="", tp=None)["decision"], "deny")
+
+            # Spoofed session or as_owner [ref] denies slot_acquire.
+            for bad in (
+                {"holder": "dev", "session": "other"},
+                {"holder": "dev", "session": worker_id},
+                {"holder": "dev", "as_owner": "dev [other]"},
+                {"holder": "dev", "as_owner": f"dev [{worker_id}]"},
+                {"holder": "dev", "as_owner": "dev []"},
+                {"holder": "dev", "ephemeral": True, "session": "other"},
+            ):
+                for kind, name, args in _variants("slot_acquire", bad):
+                    with self.subTest(bad=bad, kind=kind):
+                        self.assertEqual(_eval(name, args)["decision"], "deny")
+
+            # Omitted session (non-ephemeral) injects canonical session=eff via overwrite.
+            for kind, name, args in _variants("slot_acquire", {"holder": "dev"}):
+                with self.subTest(inject=kind):
+                    res = _eval(name, args)
+                    self.assertEqual(res["decision"], "allow", res)
+                    ow = res.get("overwrite") or {}
+                    injected = ow.get("Arguments") if kind.startswith("call-") else ow
+                    if isinstance(injected, str):
+                        injected = json.loads(injected)
+                    self.assertIsInstance(injected, dict, res)
+                    self.assertEqual(injected.get("session"), root_id, res)
+                    self.assertEqual(injected.get("holder"), "dev", res)
+
+            # Explicit valid session (eff or local_eff) allows without overwrite.
+            for sess in (root_id, f"local_{root_id}"):
+                for kind, name, args in _variants("slot_acquire", {"holder": "dev", "session": sess}):
+                    with self.subTest(valid_sess=sess, kind=kind):
+                        res = _eval(name, args)
+                        self.assertEqual(res["decision"], "allow", res)
+                        self.assertNotIn("overwrite", res)
+
+            # ephemeral=True returns force_ask (with valid or omitted session).
+            for eph in (
+                {"holder": "dev", "ephemeral": True, "session": root_id},
+                {"holder": "dev", "ephemeral": True},
+            ):
+                for kind, name, args in _variants("slot_acquire", eph):
+                    with self.subTest(eph=eph, kind=kind):
+                        self.assertEqual(_eval(name, args)["decision"], "force_ask")
+
+            # Ask tools: slot_limit_set, slot_evict, slot_release(discard=True).
+            for tool, targs in (
+                ("slot_limit_set", {"session": root_id, "limit": 2}),
+                ("slot_evict", {"slot": "slot-1"}),
+                ("slot_release", {"slot": "slot-1", "holder": "dev", "discard": True}),
+            ):
+                for kind, name, args in _variants(tool, targs):
+                    with self.subTest(ask_tool=tool, kind=kind):
+                        self.assertEqual(_eval(name, args)["decision"], "force_ask")
+
+            # Allow tools: clean release, exec, RO slot tools, park, resume.
+            for tool, targs in (
+                ("slot_release", {"slot": "slot-1", "holder": "dev", "discard": False}),
+                ("slot_release", {"slot": "slot-1", "holder": "dev"}),
+                ("slot_exec", {"slot": "slot-1", "argv": ["python3", "-m", "unittest"]}),
+                ("slot_read", {"slot": "@main", "path": "README.md"}),
+                ("slot_grep", {"slot": "@main", "pattern": "hello"}),
+                ("slot_glob", {"slot": "@main", "pattern": "*.py"}),
+                ("slot_diff", {"slot": "@main"}),
+                ("slot_status", {}),
+                ("slot_doctor", {}),
+                ("slot_limit_get", {}),
+                ("slot_park", {"slot": "slot-1", "holder": "dev"}),
+                ("slot_resume", {"target": "slot-1"}),
+            ):
+                for kind, name, args in _variants(tool, targs):
+                    with self.subTest(allow_tool=tool, kind=kind):
+                        self.assertEqual(_eval(name, args)["decision"], "allow")
+
+            # Coordinator barrier on slot_write / slot_edit; workers allowed.
+            for tool, targs in (
+                ("slot_write", {"slot": "slot-1", "path": "core/app.py", "content": "x = 1\n"}),
+                ("slot_edit", {"slot": "slot-1", "path": "core/app.py", "edits": [{"old_string": "1", "new_string": "2"}]}),
+            ):
+                for kind, name, args in _variants(tool, targs):
+                    with self.subTest(barrier=tool, kind=kind):
+                        self.assertEqual(_eval(name, args, sid=root_id, tp=root_tp)["decision"], "deny")
+                        self.assertEqual(_eval(name, args, sid=worker_id, tp=worker_tp)["decision"], "allow")
+
+            # RO tools skip malformed-config fail-closed check.
+            (repo / ".delivery-gate" / "config.json").write_text("{", encoding="utf-8")
+            for tool, targs in (
+                ("slot_doctor", {}),
+                ("slot_limit_get", {}),
+                ("diff_check", {}),
+                ("gate_app_list", {}),
+            ):
+                for kind, name, args in _variants(tool, targs):
+                    with self.subTest(malformed_ro=tool, kind=kind):
+                        self.assertEqual(_eval(name, args)["decision"], "allow")
+
+    def test_offline_pr_gate_merge_and_gate_rw_rules(self) -> None:
+        """Offline pr_gate_merge check uses resolved merge_policy and cached StateStore receipts only."""
+        from core.models import GateReceipt
+        from core.state_store import StateStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp, with_config=False)
+            state_dir = tmp / "state"
+            env = _clean_env(state_dir, tmp)
+            guard_mod = _load_module("ag_guard_merge_d2", GUARD_PY)
+            tp = tmp / "sub.jsonl"
+            tp.write_text(json.dumps({"step_index": 0, "source": "SYSTEM"}) + "\n", encoding="utf-8")
+
+            def _write_cfg(merge_policy: str) -> None:
+                (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+                (repo / ".delivery-gate" / "config.json").write_text(
+                    json.dumps({
+                        "version": 1,
+                        "kind": "repo",
+                        "workspace": {"kind": "local-worktree"},
+                        "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                        "gates": {"pr_gate_required": True, "merge_policy": merge_policy, "ci_required": False, "linter_required": False, "reviewers": []},
+                    }),
+                    encoding="utf-8",
+                )
+
+            def _eval(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network in guard")),
+                    mock.patch("subprocess.run", side_effect=AssertionError("no subprocess in guard")),
+                ):
+                    return guard_mod.evaluate_hook({
+                        "conversationId": "sub-m1",
+                        "cwd": str(repo),
+                        "transcriptPath": str(tp),
+                        "toolCall": {"name": name, "args": args},
+                    })
+
+            _write_cfg("auto")
+            for tool, targs in (
+                ("gate_config_set", {"config": {"version": 1}}),
+                ("gate_override_set", {"override": {"id": "o1"}}),
+            ):
+                for name, args in (
+                    (f"mcp_delivery-gate-rw_{tool}", targs),
+                    ("call_mcp_tool", {"ToolName": tool, "Arguments": targs}),
+                    ("call_mcp_tool", {"ToolName": tool, "Arguments": json.dumps(targs)}),
+                ):
+                    self.assertEqual(_eval(name, args)["decision"], "force_ask", (name, args))
+
+            store = StateStore(state_dir)
+            store.save_receipt(GateReceipt(1, True, "OK", "acme/example", 42, SHA_HEAD, "main"))
+            for name, args in (
+                ("mcp_delivery-gate-rw_pr_gate_merge", {"pr": 42, "expected_head_sha": SHA_HEAD}),
+                ("mcp_delivery-gate-rw_pr_gate_merge", {"pr": 42, "repo": "acme/example", "expected_head_sha": SHA_HEAD}),
+                ("call_mcp_tool", {"ToolName": "pr_gate_merge", "Arguments": {"pr": 42, "expected_head_sha": SHA_HEAD}}),
+                ("call_mcp_tool", {"ToolName": "pr_gate_merge", "Arguments": json.dumps({"pr": 42, "expected_head_sha": SHA_HEAD})}),
+            ):
+                self.assertEqual(_eval(name, args)["decision"], "allow", (name, args))
+
+            # Missing expected_head_sha, unknown SHA, or mismatched PR -> force_ask.
+            for bad_args in (
+                {"pr": 42},
+                {"pr": 42, "expected_head_sha": "9" * 40},
+                {"pr": 43, "expected_head_sha": SHA_HEAD},
+            ):
+                self.assertEqual(_eval("mcp_delivery-gate-rw_pr_gate_merge", bad_args)["decision"], "force_ask", bad_args)
+
+            # NEEDS_OWNER or READY_NO_MERGE receipt -> force_ask even with merge_policy=auto.
+            for status in ("NEEDS_OWNER", "READY_NO_MERGE"):
+                store.save_receipt(GateReceipt(1, True, status, "acme/example", 42, SHA_HEAD, "main"))  # type: ignore[arg-type]
+                self.assertEqual(
+                    _eval("mcp_delivery-gate-rw_pr_gate_merge", {"pr": 42, "expected_head_sha": SHA_HEAD})["decision"],
+                    "force_ask",
+                    status,
+                )
+
+            # merge_policy=manual -> force_ask even when receipt says OK.
+            store.save_receipt(GateReceipt(1, True, "OK", "acme/example", 42, SHA_HEAD, "main"))
+            _write_cfg("manual")
+            self.assertEqual(
+                _eval("mcp_delivery-gate-rw_pr_gate_merge", {"pr": 42, "expected_head_sha": SHA_HEAD})["decision"],
+                "force_ask",
+            )
+
+    def test_substring_false_positives_and_true_positives(self) -> None:
+        """Positional script/path checks avoid literal substring false positives while keeping protections."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            repo = _init_git_repo(tmp, with_config=False)
+            (repo / ".delivery-gate").mkdir(parents=True, exist_ok=True)
+            (repo / ".delivery-gate" / "config.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "kind": "repo",
+                    "workspace": {"kind": "dev-slots", "projects_root": str(tmp)},
+                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                    "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "reviewers": []},
+                }),
+                encoding="utf-8",
+            )
+            state_dir = tmp / "state"
+            env = _clean_env(state_dir, tmp)
+            guard_mod = _load_module("ag_guard_fp_d2", GUARD_PY)
+
+            def _eval(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    return guard_mod.evaluate_hook({"conversationId": "fp-1", "cwd": str(repo), "toolCall": {"name": name, "args": args}})
+
+            for benign_cmd in (
+                'echo "install-antigravity.py"',
+                'git commit -m "update scripts/install.py and .dev-containers/limits.json"',
+                'grep -n "limits.json" README.md',
+                'grep -n ".dev-containers/limits.json" README.md',
+                'echo "scripts/engine install-cli.sh"',
+            ):
+                with self.subTest(benign_cmd=benign_cmd):
+                    self.assertEqual(_eval("run_command", {"CommandLine": benign_cmd})["decision"], "allow")
+
+            for ask_cmd in (
+                "python3 scripts/install-antigravity.py --target /tmp/ag",
+                "python3 scripts/install.py local --target /tmp/ag",
+                "bash scripts/engine install",
+            ):
+                with self.subTest(ask_cmd=ask_cmd):
+                    self.assertEqual(_eval("run_command", {"CommandLine": ask_cmd})["decision"], "force_ask")
+
+            self.assertEqual(_eval("run_command", {"CommandLine": "cat $DEV_CONTAINER_HOME/lease-tokens/s1.token"})["decision"], "deny")
+            self.assertIn(_eval("write_file", {"Path": "/home/user/.dev-containers/limits.json"})["decision"], ("force_ask", "deny"))
+
 class McpAndDeliverEntrypointTests(unittest.TestCase):
     def _assert_mcp_stdio(self, ro_script: Path, rw_script: Path, *, repo: Path, state_dir: Path, cwd: Path) -> None:
         env = _clean_env(state_dir, repo.parent)

@@ -671,6 +671,59 @@ class GuardEngineTests(unittest.TestCase):
                 store.read_session_root("worker-2")
 
 
+    def test_structured_mcp_unwrapping_and_json_arguments(self) -> None:
+        """GuardEngine unwraps call_mcp_tool (dict/JSON string) and mcp_* names without losing args."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cfg = _make_config(root, pr_gate_required=True)
+            rules = DevSlotsWorkspace(projects_root="/home/user/Projects").guard_rules()
+            worker_ctx = ge.GuardContext(session_id="w-1", root_session_id="r-1", is_coordinator=False, project_root=root)
+            coord_ctx = ge.GuardContext(session_id="r-1", root_session_id="r-1", is_coordinator=True, project_root=root)
+
+            # call_mcp_tool with JSON string Arguments and direct mcp_* names preserve structured args for adapter rules.
+            for tool_name, tool_args in (
+                ("call_mcp_tool", {"ToolName": "slot_acquire", "Arguments": json.dumps({"holder": "dev"})}),
+                ("mcp_agent-dev-slots_slot_acquire", {"holder": "dev"}),
+                ("mcp_agent-dev-slots__slot_acquire", {"holder": "dev"}),
+            ):
+                rw = ge.evaluate_pre_tool(tool_name, tool_args, worker_ctx, adapter_rules=rules)
+                self.assertEqual(rw.action, "rewrite", (tool_name, rw))
+                self.assertIn("r-1", rw.rewritten_command or "")
+
+            for tool_name, tool_args in (
+                ("call_mcp_tool", {"ToolName": "slot_acquire", "Arguments": json.dumps({"holder": "dev", "session": "spoof"})}),
+                ("mcp_agent-dev-slots_slot_acquire", {"holder": "dev", "session": "spoof"}),
+                ("mcp_agent-dev-slots__slot_acquire", {"holder": "dev", "as_owner": "dev [spoof]"}),
+            ):
+                self.assertEqual(ge.evaluate_pre_tool(tool_name, tool_args, worker_ctx, adapter_rules=rules).action, "deny", tool_name)
+
+            for tool_name, tool_args in (
+                ("call_mcp_tool", {"ToolName": "slot_limit_set", "Arguments": json.dumps({"session": "r-1", "limit": 2})}),
+                ("mcp_agent-dev-slots_slot_evict", {"slot": "slot-1"}),
+                ("mcp_agent-dev-slots__slot_release", {"slot": "slot-1", "holder": "dev", "discard": True}),
+                ("call_mcp_tool", {"ToolName": "gate_config_set", "Arguments": json.dumps({"config": {}})}),
+                ("mcp_delivery-gate-rw_gate_override_set", {"override": {}}),
+            ):
+                self.assertEqual(ge.evaluate_pre_tool(tool_name, tool_args, worker_ctx, adapter_rules=rules).action, "ask", tool_name)
+
+            for tool_name, tool_args in (
+                ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": json.dumps({"slot": "slot-1", "path": "core/a.py", "content": "x"})}),
+                ("mcp_agent-dev-slots_slot_write", {"slot": "slot-1", "path": "core/a.py", "content": "x"}),
+                ("mcp_agent-dev-slots__slot_edit", {"slot": "slot-1", "path": "core/a.py", "edits": []}),
+            ):
+                self.assertEqual(
+                    ge.evaluate_pre_tool(tool_name, tool_args, coord_ctx, adapter_rules=rules, config_loader=lambda _: cfg).action,
+                    "deny",
+                    tool_name,
+                )
+                self.assertEqual(
+                    ge.evaluate_pre_tool(tool_name, tool_args, worker_ctx, adapter_rules=rules, config_loader=lambda _: cfg).action,
+                    "allow",
+                    tool_name,
+                )
+
+
 class McpEngineTests(unittest.TestCase):
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
