@@ -15,9 +15,9 @@ from core.models import ProjectConfig
 from adapters.registry import AppPlugin, ExtensionRegistry
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
 
-from adapters.workspaces import DevSlotsWorkspace, LocalWorktreeWorkspace
+from adapters.workspaces import AgentDevcontainersWorkspace, DevSlotsWorkspace, LocalWorktreeWorkspace
 
-WORKSPACE_FACTORIES: dict[str, Any] = {"dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
+WORKSPACE_FACTORIES: dict[str, Any] = {"agent-devcontainers": AgentDevcontainersWorkspace.from_config, "dev-slots": DevSlotsWorkspace.from_config, "local-worktree": LocalWorktreeWorkspace.from_config}
 FORGE_FACTORIES: dict[str, Any] = {"github": GitHubForge.from_config}
 TRACKER_FACTORIES: dict[str, Any] = {"linear": LinearTracker, "github-issues": GitHubIssuesTracker}
 REVIEWER_FACTORIES: dict[str, Any] = {"auto-review": AutoReviewReviewer, "check-run": CheckRunReviewer, "human-approval": HumanApprovalReviewer}
