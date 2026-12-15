@@ -25,7 +25,7 @@ _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 _PG, _SS = _s("config diff-check override breaker staging receipt workspace"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
-_OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
+_OPS, _RK, _CC = {"&&", "||", "|&", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
 @_dc
 class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
