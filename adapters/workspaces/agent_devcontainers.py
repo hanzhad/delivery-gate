@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 from adapters.workspaces import CGR, ER, GD, WL, _BP, _cr, _es, _mc, _mw, _ne, _nl, _nm, _rp, _ss
 from core.state_store import is_path_link
 
-_DE = "dev-engine"
+_DE = "devcontainer-orchestrator"
 _MK = ("/ideaprojects/", "/projects/", "/repos/", "/workspace/", "/workspaces/")
 _WD, _OR, _CN = re.compile(r"^[a-zA-Z]:"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _H64, _LT = re.compile(r"\b[0-9a-fA-F]{64}\b"), re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([0-9a-fA-F]{64}|[^\s"\',}]+)(["\']?)', re.I)
@@ -76,11 +76,11 @@ def _fchmod(fd: int, mode: int) -> None:
 
 
 class AgentDevcontainersWorkspace:
-  """WorkspacePort adapter over dev-engine operator JSON API (local | docker | ssh)."""
+  """WorkspacePort adapter over devcontainer-orchestrator operator JSON API (local | docker | ssh)."""
 
   def __init__(self, *, transport: str | None = None, ssh_target: str | None = None, engine_container: str | None = None, engine_bin: str = _DE, projects_root: str | Path | None = None, remote_project_root: str | PurePosixPath | None = None, state_dir: str | Path | None = None, config: Any = None, runner: Any = None) -> None:
     self.transport, self.ssh_target = _resolve_tr(transport, ssh_target)
-    ec = (engine_container or os.getenv("DEV_ENGINE_CONTAINER") or _DE).strip()
+    ec = (engine_container or os.getenv("DEVCONTAINER_ORCHESTRATOR_CONTAINER") or _DE).strip()
     if not _CN.fullmatch(ec): raise ValueError(f"bad engine_container:{engine_container!r}")
     eb = str(engine_bin or _DE).strip()
     if not eb or any(c.isspace() or c == "\x00" for c in eb): raise ValueError(f"bad engine_bin:{engine_bin!r}")
@@ -319,7 +319,7 @@ class AgentDevcontainersWorkspace:
       mut = _mc(t, args)
       for raw in args:
         lo = raw.replace("\\", "/").lower()
-        if any(k in lo for k in ("/run/dev-engine", "engine.sock", "/agent-devcontainers-tokens", "/state/leases/", "/state/signing/", "/state/auth/", "/.devcontainer/agent-devcontainer/agent.env", "container_signing")):
+        if any(k in lo for k in ("/run/devcontainer-orchestrator", "orchestrator.sock", "/agent-devcontainers-tokens", "/state/leases/", "/state/signing/", "/state/auth/", "/.devcontainer/agent-devcontainer/agent.env", "container_signing")):
           return GD("deny", "protected engine state")
         if td and td in lo: return GD("deny", "protected lease token")
         if mut and ((self.transport == "local" and (lo == pr or lo.startswith(pr + "/"))) or (rd and (lo == rd or lo.startswith(rd + "/"))) or any(m in lo for m in _MK)):
@@ -339,15 +339,15 @@ class AgentDevcontainersWorkspace:
           if tk == "--session": sv.append(rest[j + 1] if j + 1 < len(rest) else ""); j += 2; continue
           if tk.startswith("--session="): sv.append(tk[10:])
           j += 1
-        if not eff: return GD("deny", "missing root_session_id for dev-engine acquire")
-        if len(sv) > 1: return GD("deny", "duplicate --session in dev-engine acquire")
+        if not eff: return GD("deny", "missing root_session_id for devcontainer-orchestrator acquire")
+        if len(sv) > 1: return GD("deny", "duplicate --session in devcontainer-orchestrator acquire")
         if len(sv) == 1 and sv[0].strip() != eff: return GD("deny", f"spoofed --session (expected {eff!r})")
-        if "--ephemeral" in rest and not sv: return GD("deny", f"dev-engine acquire --ephemeral requires --session {eff!r}")
+        if "--ephemeral" in rest and not sv: return GD("deny", f"devcontainer-orchestrator acquire --ephemeral requires --session {eff!r}")
         if "--ephemeral" in rest: return GD("ask", "ephemeral")
         if not sv: return GD("rewrite", "inject --session", shlex.join([*args, "--session", eff]))
       if (sub == "release" and "--discard" in rest) or (sub == "rescue" and "purge" in rest) or sub in ("auth-unlock", "pause", "quota"): return GD("ask", sub)
       if sub == "park" and not any(x == "--reason" or x.startswith("--reason=") for x in rest): return GD("ask", "park")
-      if sub == "exec" and any(x == "--lease-token" or x.startswith("--lease-token=") for x in rest): return GD("ask", "direct dev-engine exec")
+      if sub == "exec" and any(x == "--lease-token" or x.startswith("--lease-token=") for x in rest): return GD("ask", "direct devcontainer-orchestrator exec")
       return None
 
     return (CGR("agent-devcontainers-perimeter", _perim), CGR("agent-devcontainers-commands", _cmd))

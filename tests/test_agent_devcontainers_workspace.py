@@ -51,10 +51,10 @@ def _eval_rules(rules, tool: str, args: list[str], ctx: GuardContext | None = No
 
 class AgentDevcontainersWorkspaceTests(unittest.TestCase):
     def test_port_conformance_transports_and_from_config(self) -> None:
-        ws = AgentDevcontainersWorkspace(transport="docker", engine_container="dev-engine-1", projects_root="/projects")
+        ws = AgentDevcontainersWorkspace(transport="docker", engine_container="devcontainer-orchestrator-1", projects_root="/projects")
         self.assertIsInstance(ws, WorkspacePort)
         self.assertEqual(ws.transport, "docker")
-        self.assertEqual(ws.engine_container, "dev-engine-1")
+        self.assertEqual(ws.engine_container, "devcontainer-orchestrator-1")
 
         win_env = cli_env.CliEnv(Path("/tmp/st"), PureWindowsPath("C:/Users/user/Projects"))
         cfg_docker = ProjectConfig(
@@ -117,6 +117,19 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 AgentDevcontainersWorkspace.from_config(cfg_ssh_missing, win_env)
+
+    def test_devcontainer_orchestrator_container_env_override(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            ws_default = AgentDevcontainersWorkspace(transport="docker")
+            self.assertEqual(ws_default.engine_container, "devcontainer-orchestrator")
+            self.assertEqual(ws_default.engine_bin, "devcontainer-orchestrator")
+
+        with mock.patch.dict(os.environ, {"DEVCONTAINER_ORCHESTRATOR_CONTAINER": "orch-custom"}, clear=True):
+            ws_env = AgentDevcontainersWorkspace(transport="docker")
+            self.assertEqual(ws_env.engine_container, "orch-custom")
+
+            ws_explicit = AgentDevcontainersWorkspace(transport="docker", engine_container="orch-explicit")
+            self.assertEqual(ws_explicit.engine_container, "orch-explicit")
 
     def test_resolve_project_root_preserves_owner_repo_markers_and_rejects_traversal(self) -> None:
         ws = AgentDevcontainersWorkspace(transport="docker", projects_root="/projects")
@@ -229,7 +242,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             state_dir = Path(tmpdir) / "state"
             ws = AgentDevcontainersWorkspace(
                 transport="docker",
-                engine_container="dev-engine-box",
+                engine_container="devcontainer-orchestrator-box",
                 projects_root="/projects",
                 state_dir=state_dir,
                 runner=fake_runner,
@@ -240,7 +253,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             self.assertEqual(lease.branch, "feat/m6b")
             self.assertEqual(lease.session_sha256, _sha256("s1"))
             self.assertNotIn(SECRET_HEX, str(lease))
-            self.assertEqual(calls[0][:5], ["docker", "exec", "-i", "dev-engine-box", "dev-engine"])
+            self.assertEqual(calls[0][:5], ["docker", "exec", "-i", "devcontainer-orchestrator-box", "devcontainer-orchestrator"])
             self.assertIn("--project", calls[0])
             self.assertIn("acme/example", calls[0])
             self.assertIn("--ephemeral", calls[0])
@@ -263,12 +276,12 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             self.assertEqual(resumed.state, "active")
 
             # New instance without in-memory token loads persisted 0600 token from state_dir.
-            ws2 = AgentDevcontainersWorkspace(transport="ssh", ssh_target="vps-host", engine_container="dev-engine-box", state_dir=state_dir, runner=fake_runner)
+            ws2 = AgentDevcontainersWorkspace(transport="ssh", ssh_target="vps-host", engine_container="devcontainer-orchestrator-box", state_dir=state_dir, runner=fake_runner)
             res = ws2.exec("acme/example", "slot-1", ["pytest", "-q"], cwd="sub", timeout=60)
             self.assertEqual(res.exit_code, 0)
             self.assertEqual(res.stdout, "ok\n")
             self.assertEqual(calls[-1][:5], ["ssh", "-T", "-o", "BatchMode=yes", "vps-host"])
-            self.assertIn("docker exec -i dev-engine-box dev-engine operator exec slot-1", calls[-1][5])
+            self.assertIn("docker exec -i devcontainer-orchestrator-box devcontainer-orchestrator operator exec slot-1", calls[-1][5])
             self.assertIn(f"--lease-token {ALT_SECRET_HEX}", calls[-1][5])
 
             # Non-zero command exit returns ExecResult with redacted token.
@@ -286,7 +299,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
 
             parked = ws.park("acme/example", "slot-1", "alice", reason="handoff")
             self.assertEqual(parked.state, "parked")
-            self.assertEqual(calls[-1], ["docker", "exec", "-i", "dev-engine-box", "dev-engine", "operator", "park", "slot-1", "--holder", "alice", "--reason", "handoff", "--json"])
+            self.assertEqual(calls[-1], ["docker", "exec", "-i", "devcontainer-orchestrator-box", "devcontainer-orchestrator", "operator", "park", "slot-1", "--holder", "alice", "--reason", "handoff", "--json"])
 
             ws.release("acme/example", "slot-1", "alice", discard=True)
             self.assertFalse(tok_file.exists())
@@ -354,7 +367,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         for wid in ("@main", "main", ""):
             rd = ws.fs_read(root, wid, "a.py", offset_line=2, limit_lines=10)
             self.assertEqual(rd, {"ok": True, "path": "a.py", "content": "x=1\ny=2\n", "sha256": FILE_SHA, "total_lines": 2})
-            self.assertEqual(seen[-1][0][:5], ["dev-engine", "operator", "fs", "read", "@main"])
+            self.assertEqual(seen[-1][0][:5], ["devcontainer-orchestrator", "operator", "fs", "read", "@main"])
             self.assertEqual(seen[-1][1]["start_line"], 2)
             self.assertEqual(seen[-1][1]["end_line"], 11)
             with self.assertRaises(PermissionError):
@@ -397,23 +410,23 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
         ctx = GuardContext(session_id="worker-1", root_session_id="root-9")
 
         cases = (
-            ("read_file", ["/run/dev-engine/engine.sock"], "deny"),
+            ("read_file", ["/run/devcontainer-orchestrator/orchestrator.sock"], "deny"),
             ("read_file", ["/tmp/dg-state/agent-devcontainers-tokens/slot-1.token"], "deny"),
             ("read_file", ["/home/user/Projects/repo/.devcontainer/agent-devcontainer/agent.env"], "deny"),
             ("read_file", ["/state/signing/abcd1234/container_signing"], "deny"),
             ("write_file", ["/home/user/Projects/ws/repo/app.py"], "deny"),
             ("run_command", ["rm", "-f", "/opt/IdeaProjects/ws/repo/app.py"], "deny"),
-            ("run_command", ["dev-engine", "operator", "status", "--project", "/home/user/Projects/ws/repo"], None),
-            ("run_command", ["dev-engine", "operator", "acquire", "--project", "acme/example", "--holder", "agent"], "rewrite"),
-            ("run_command", ["docker", "exec", "-i", "dev-engine", "dev-engine", "operator", "acquire", "--holder", "agent"], "rewrite"),
-            ("run_command", ["dev-engine", "operator", "acquire", "--holder", "agent", "--session", "spoof"], "deny"),
-            ("run_command", ["dev-engine", "operator", "acquire", "--holder", "agent", "--ephemeral"], "deny"),
-            ("run_command", ["dev-engine", "operator", "acquire", "--holder", "agent", "--ephemeral", "--session", "root-9"], "ask"),
-            ("run_command", ["dev-engine", "operator", "release", "slot-1", "--holder", "agent", "--discard"], "ask"),
-            ("run_command", ["dev-engine", "operator", "park", "slot-1", "--holder", "agent"], "ask"),
-            ("run_command", ["dev-engine", "operator", "park", "slot-1", "--holder", "agent", "--reason", "done"], None),
-            ("run_command", ["dev-engine", "operator", "exec", "slot-1", "--lease-token", SECRET_HEX, "--", "ls"], "ask"),
-            ("run_command", ["dev-engine", "auth-unlock", "--project", "repo"], "ask"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "status", "--project", "/home/user/Projects/ws/repo"], None),
+            ("run_command", ["devcontainer-orchestrator", "operator", "acquire", "--project", "acme/example", "--holder", "agent"], "rewrite"),
+            ("run_command", ["docker", "exec", "-i", "devcontainer-orchestrator", "devcontainer-orchestrator", "operator", "acquire", "--holder", "agent"], "rewrite"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "acquire", "--holder", "agent", "--session", "spoof"], "deny"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "acquire", "--holder", "agent", "--ephemeral"], "deny"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "acquire", "--holder", "agent", "--ephemeral", "--session", "root-9"], "ask"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "release", "slot-1", "--holder", "agent", "--discard"], "ask"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "park", "slot-1", "--holder", "agent"], "ask"),
+            ("run_command", ["devcontainer-orchestrator", "operator", "park", "slot-1", "--holder", "agent", "--reason", "done"], None),
+            ("run_command", ["devcontainer-orchestrator", "operator", "exec", "slot-1", "--lease-token", SECRET_HEX, "--", "ls"], "ask"),
+            ("run_command", ["devcontainer-orchestrator", "auth-unlock", "--project", "repo"], "ask"),
         )
         for tool, args, expected in cases:
             with self.subTest(tool=tool, args=args):
@@ -444,7 +457,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             )
             fake_bin = tmp / "bin"
             fake_bin.mkdir()
-            de_script = fake_bin / "dev-engine"
+            de_script = fake_bin / "devcontainer-orchestrator"
             de_script.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
