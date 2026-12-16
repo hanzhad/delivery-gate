@@ -30,6 +30,8 @@ class AppHostError(RuntimeError):
 def scrub_app_env(environ: Map[str, str] | None = None, *, is_python: bool = False) -> dict[str, str]:
   src = os.environ if environ is None else environ
   out = {k: v for k, v in src.items() if k.upper() in _ENV_EXACT or k.upper().startswith(_ENV_PREFIXES)}
+  out["PYTHONUTF8"] = "1"
+  out["PYTHONIOENCODING"] = "utf-8"
   if is_python: out["PYTHONDONTWRITEBYTECODE"] = "1"
   return out
 
