@@ -42,14 +42,14 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
     index_bytes = _jb({
         "schema": 1,
         "apps": {
-            "dev-slots": {
+            "agent-devcontainers-orchestrator": {
                 "version": "1.2.0",
                 "aliases": ["agent-devcontainers"],
                 "provides": ["workspace"],
                 "summary": "Isolated devcontainer slot workspace",
                 "tags": ["docker", "workspace", "isolation"],
                 "prerequisites": ["docker"],
-                "readme": "apps/dev-slots/docs/GUIDE.md",
+                "readme": "apps/agent-devcontainers-orchestrator/docs/GUIDE.md",
             },
             "github": {
                 "version": "1.1.0",
@@ -71,7 +71,7 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
                 "version": "1.0.0",
                 "summary": "Standard Python delivery gates",
                 "tags": ["python", "ci"],
-                "requires_apps": ["dev-slots", "github"],
+                "requires_apps": ["agent-devcontainers-orchestrator", "github"],
                 "prerequisites": ["python3"],
             },
             "shared-name": {
@@ -85,7 +85,7 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
     })
     routes = {
         idx_url: index_bytes,
-        base + "apps/dev-slots/docs/GUIDE.md": b"# Dev Slots\n\nCustom README.\n",
+        base + "apps/agent-devcontainers-orchestrator/docs/GUIDE.md": b"# Agent Devcontainers Orchestrator\n\nCustom README.\n",
         base + "apps/github/README.md": b"# GitHub App\n\nDefault app README.\n",
         base + "apps/shared-name/README.md": b"# Shared App\n",
         base + "presets/python-std/README.md": b"# Python Standard\n\nDefault preset README.\n",
@@ -240,22 +240,22 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertEqual(requested, [idx_url])
             self.assertEqual(git_fetched, ["index.json"])
 
-            dev_slots = next(it for it in items if it["name"] == "dev-slots")
-            self.assertEqual(dev_slots["item_type"], "app")
-            self.assertEqual(dev_slots["kind"], "workspace")
-            self.assertEqual(dev_slots["source"], "official")
-            self.assertEqual(dev_slots["version"], "1.2.0")
-            self.assertEqual(dev_slots["tags"], ["docker", "workspace", "isolation"])
-            self.assertEqual(dev_slots["provides"], ["workspace"])
-            self.assertEqual(dev_slots["prerequisites"], ["docker"])
-            self.assertEqual(dev_slots["readme"], "apps/dev-slots/docs/GUIDE.md")
-            self.assertEqual(dev_slots["install_command"], "delivery-gate app install dev-slots")
+            ado = next(it for it in items if it["name"] == "agent-devcontainers-orchestrator")
+            self.assertEqual(ado["item_type"], "app")
+            self.assertEqual(ado["kind"], "workspace")
+            self.assertEqual(ado["source"], "official")
+            self.assertEqual(ado["version"], "1.2.0")
+            self.assertEqual(ado["tags"], ["docker", "workspace", "isolation"])
+            self.assertEqual(ado["provides"], ["workspace"])
+            self.assertEqual(ado["prerequisites"], ["docker"])
+            self.assertEqual(ado["readme"], "apps/agent-devcontainers-orchestrator/docs/GUIDE.md")
+            self.assertEqual(ado["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
 
             py_preset = next(it for it in items if it["name"] == "python-std")
             self.assertEqual(py_preset["item_type"], "preset")
             self.assertEqual(py_preset["kind"], "preset")
             self.assertEqual(py_preset["source"], "official")
-            self.assertEqual(py_preset["requires_apps"], ["dev-slots", "github"])
+            self.assertEqual(py_preset["requires_apps"], ["agent-devcontainers-orchestrator", "github"])
             self.assertEqual(py_preset["prerequisites"], ["python3"])
             self.assertEqual(py_preset["readme"], "presets/python-std/README.md")
             self.assertEqual(py_preset["install_command"], "delivery-gate init --preset official/python-std")
@@ -283,7 +283,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertEqual([i["name"] for i in by_role], ["github"])
 
             by_query_alias = catalog.search_catalog(home, "agent-devcontainers", official_index_url=idx_url, http_get=http_get, runner=runner)
-            self.assertEqual([i["name"] for i in by_query_alias], ["dev-slots"])
+            self.assertEqual([i["name"] for i in by_query_alias], ["agent-devcontainers-orchestrator", "python-std"])
 
             by_priv_source = catalog.search_catalog(home, source_name="corp-src", tag=["corp", "security"], official_index_url=idx_url, http_get=http_get, runner=runner)
             self.assertEqual([i["name"] for i in by_priv_source], ["corp-guard"])
@@ -298,9 +298,9 @@ class CatalogSearchAndShowTests(unittest.TestCase):
 
             # Alias resolution with custom readme path
             ds = catalog.show_catalog_item(home, "agent-devcontainers", official_index_url=idx_url, http_get=http_get, runner=runner)
-            self.assertEqual(ds["name"], "dev-slots")
+            self.assertEqual(ds["name"], "agent-devcontainers-orchestrator")
             self.assertIn("Custom README.", ds["readme_markdown"])
-            self.assertEqual(ds["install_command"], "delivery-gate app install dev-slots")
+            self.assertEqual(ds["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
 
             # Default app README path when readme is absent
             gh = catalog.show_catalog_item(home, "github-issues", official_index_url=idx_url, http_get=http_get, runner=runner)
@@ -343,7 +343,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertEqual(off_s.exception.code, "BLOCKED_INFRA")
 
             with self.assertRaises(mkt.MarketplaceError) as off_w:
-                catalog.show_catalog_item(home, "dev-slots", offline=True, official_index_url=idx_url, http_get=http_get)
+                catalog.show_catalog_item(home, "agent-devcontainers-orchestrator", offline=True, official_index_url=idx_url, http_get=http_get)
             self.assertEqual(off_w.exception.code, "BLOCKED_INFRA")
 
             # Unreachable README raises BLOCKED_INFRA
@@ -380,9 +380,9 @@ class CatalogCliTests(unittest.TestCase):
                 self.assertEqual(data["count"], 1)
                 self.assertEqual(data["items"][0]["name"], "python-std")
 
-                rc_txt, out_txt, err_txt = self._run_cli(["catalog", "search", "dev-slots"], env_patch)
+                rc_txt, out_txt, err_txt = self._run_cli(["catalog", "search", "agent-devcontainers-orchestrator"], env_patch)
                 self.assertEqual(rc_txt, 0, err_txt)
-                self.assertIn("official/dev-slots", out_txt)
+                self.assertIn("official/agent-devcontainers-orchestrator", out_txt)
 
                 rc_show, out_show, err_show = self._run_cli(
                     ["catalog", "show", "agent-devcontainers", "--kind", "app", "--json"],
@@ -391,8 +391,8 @@ class CatalogCliTests(unittest.TestCase):
                 self.assertEqual(rc_show, 0, err_show)
                 show_data = json.loads(out_show)
                 self.assertTrue(show_data["ok"])
-                self.assertEqual(show_data["item"]["name"], "dev-slots")
-                self.assertEqual(show_data["install_command"], "delivery-gate app install dev-slots")
+                self.assertEqual(show_data["item"]["name"], "agent-devcontainers-orchestrator")
+                self.assertEqual(show_data["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
                 self.assertIn("Custom README.", show_data["readme_markdown"])
 
                 rc_nf, out_nf, _ = self._run_cli(["catalog", "show", "nonexistent", "--json"], env_patch)

@@ -44,13 +44,13 @@ def _official_fixture() -> tuple[dict[str, bytes], list[str], str]:
     idx = _jb({
         "schema": 1,
         "apps": {
-            "dev-slots": {
+            "agent-devcontainers-orchestrator": {
                 "version": "1.2.0",
                 "provides": ["workspace"],
                 "summary": "Isolated devcontainer slot workspace",
                 "tags": ["docker", "workspace"],
                 "prerequisites": ["docker"],
-                "readme": "apps/dev-slots/README.md",
+                "readme": "apps/agent-devcontainers-orchestrator/README.md",
             },
             "bad-readme": {
                 "version": "0.1.0",
@@ -64,13 +64,13 @@ def _official_fixture() -> tuple[dict[str, bytes], list[str], str]:
                 "version": "1.0.0",
                 "summary": "Standard Python delivery gates",
                 "tags": ["python", "ci"],
-                "requires_apps": ["dev-slots"],
+                "requires_apps": ["agent-devcontainers-orchestrator"],
             },
         },
     })
     routes = {
         idx_url: idx,
-        base + "apps/dev-slots/README.md": b"# Dev Slots\n\nUse `delivery-gate` safely.\n",
+        base + "apps/agent-devcontainers-orchestrator/README.md": b"# Agent Devcontainers Orchestrator\n\nUse `delivery-gate` safely.\n",
         base + "presets/python-std/README.md": b"# Python Standard\n\nPreset docs.\n",
     }
     return routes, requested, idx_url
@@ -211,7 +211,7 @@ class CatalogServerTests(unittest.TestCase):
                 self.assertTrue(data["ok"])
                 self.assertEqual(data["errors"], [])
                 names = {(it["source"], it["item_type"], it["name"]) for it in data["items"]}
-                self.assertIn(("official", "app", "dev-slots"), names)
+                self.assertIn(("official", "app", "agent-devcontainers-orchestrator"), names)
                 self.assertIn(("official", "preset", "python-std"), names)
                 self.assertIn(("corp-src", "app", "corp-guard"), names)
                 self.assertIn(("corp-src", "preset", "corp-py"), names)
@@ -220,11 +220,11 @@ class CatalogServerTests(unittest.TestCase):
 
                 # GET /api/readme validates inputs and blocks traversal
                 for bad_qs in (
-                    "source=official&item_type=invalid&name=dev-slots",
-                    "source=../etc&item_type=app&name=dev-slots",
+                    "source=official&item_type=invalid&name=agent-devcontainers-orchestrator",
+                    "source=../etc&item_type=app&name=agent-devcontainers-orchestrator",
                     "source=official&item_type=app&name=../secret",
                     "source=official&item_type=app&name=a/b",
-                    "source=&item_type=app&name=dev-slots",
+                    "source=&item_type=app&name=agent-devcontainers-orchestrator",
                 ):
                     st_b, _, _ = _req(port, "GET", f"/api/readme?{bad_qs}")
                     self.assertEqual(st_b, 400, bad_qs)
@@ -238,12 +238,12 @@ class CatalogServerTests(unittest.TestCase):
                 self.assertEqual(st_nf, 404)
 
                 # Valid official README loads lazily
-                st_r1, _, body_r1 = _req(port, "GET", "/api/readme?source=official&item_type=app&name=dev-slots")
+                st_r1, _, body_r1 = _req(port, "GET", "/api/readme?source=official&item_type=app&name=agent-devcontainers-orchestrator")
                 self.assertEqual(st_r1, 200)
                 r1 = json.loads(body_r1.decode("utf-8"))
                 self.assertTrue(r1["ok"])
-                self.assertIn("# Dev Slots", r1["readme_markdown"])
-                self.assertEqual(r1["install_command"], "delivery-gate app install dev-slots")
+                self.assertIn("# Agent Devcontainers Orchestrator", r1["readme_markdown"])
+                self.assertEqual(r1["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
 
                 # Valid private README loads lazily
                 st_r2, _, body_r2 = _req(port, "GET", "/api/readme?source=corp-src&item_type=preset&name=corp-py")

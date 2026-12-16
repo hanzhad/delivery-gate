@@ -472,7 +472,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             proj.mkdir()
             custom_wt.mkdir(parents=True)
 
-            # 1. Multi-app payload_mapping merge (antigravity + dev-slots) preserves both apps' keys.
+            # 1. Multi-app payload_mapping merge (antigravity + agent-devcontainers-orchestrator) preserves both apps' keys.
             _install_locked_guard_app(
                 home,
                 "antigravity",
@@ -490,7 +490,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             )
             _install_locked_guard_app(
                 home,
-                "dev-slots",
+                "agent-devcontainers-orchestrator",
                 provides=["workspace", "guard"],
                 guard={
                     "mutating_tools": ["slot_write"],
@@ -502,9 +502,9 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 },
             )
             gm = cli._load_gm(home)
-            self.assertEqual(gm["payload_mapping"]["session_id_keys"], ["agSessionId", "slotSessionId"])
-            self.assertEqual(gm["payload_mapping"]["path_keys"], ["agPath", "slotPath"])
-            self.assertEqual(gm["payload_mapping"]["command_keys"], ["agCommand", "slotCommand"])
+            self.assertEqual(gm["payload_mapping"]["session_id_keys"], ["slotSessionId", "agSessionId"])
+            self.assertEqual(gm["payload_mapping"]["path_keys"], ["slotPath", "agPath"])
+            self.assertEqual(gm["payload_mapping"]["command_keys"], ["slotCommand", "agCommand"])
 
             env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(state_dir)}
             # 2. Partial payload_mapping (only path_keys set) defaults to neutral session_id/tool_name/args keys.

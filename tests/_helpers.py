@@ -42,9 +42,9 @@ for line in sys.stdin:
     else:
       res = {"decision": None}
   elif m == "workspace.acquire":
-    res = {"workspace_id": "slot-1", "kind": "dev-slots", "project_root": p["project_root"], "branch": p.get("branch", "feat/t1"), "holder": p["holder"], "state": "active", "created_at": "2026-01-01T00:00:00Z", "session_sha256": "a" * 64}
+    res = {"workspace_id": "slot-1", "kind": "agent-devcontainers-orchestrator", "project_root": p["project_root"], "branch": p.get("branch", "feat/t1"), "holder": p["holder"], "state": "active", "created_at": "2026-01-01T00:00:00Z", "session_sha256": "a" * 64}
   elif m == "workspace.status":
-    res = {"workspaces": [{"workspace_id": "slot-1", "kind": "dev-slots", "project_root": p["project_root"], "branch": "feat/t1", "holder": "sess-1", "state": "active", "created_at": "2026-01-01T00:00:00Z", "session_sha256": "a" * 64}]}
+    res = {"workspaces": [{"workspace_id": "slot-1", "kind": "agent-devcontainers-orchestrator", "project_root": p["project_root"], "branch": "feat/t1", "holder": "sess-1", "state": "active", "created_at": "2026-01-01T00:00:00Z", "session_sha256": "a" * 64}]}
   elif m == "workspace.exec":
     cmd = p.get("command") or []
     out = "sha1\n" if "rev-parse" in cmd else ""
@@ -52,7 +52,7 @@ for line in sys.stdin:
   elif m == "workspace.fs_diff":
     res = {"diff": "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-a=1\n+a=2\n"}
   elif m in ("workspace.park", "workspace.release"):
-    res = {"workspace_id": p["workspace_id"], "kind": "dev-slots", "project_root": p["project_root"], "branch": "feat/t1", "holder": p["holder"], "state": "parked" if m.endswith("park") else "released", "created_at": "2026-01-01T00:00:00Z"}
+    res = {"workspace_id": p["workspace_id"], "kind": "agent-devcontainers-orchestrator", "project_root": p["project_root"], "branch": "feat/t1", "holder": p["holder"], "state": "parked" if m.endswith("park") else "released", "created_at": "2026-01-01T00:00:00Z"}
   elif m == "workspace.verify_session_lease":
     res = {"valid": True}
   elif m == "forge.ensure_remote_branch":

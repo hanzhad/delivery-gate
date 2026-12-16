@@ -88,11 +88,11 @@ def _build_official_site() -> tuple[dict[str, bytes], list[str]]:
   base = "https://example.test/official/"
   plat = mkt.current_platform()
 
-  ds_main = b"print('dev-slots')\n"
+  ds_main = b"print('agent-devcontainers-orchestrator')\n"
   ds_manifest = _json_bytes({
       "schema": 1,
       "api_version": 1,
-      "name": "dev-slots",
+      "name": "agent-devcontainers-orchestrator",
       "version": "1.2.0",
       "aliases": ["agent-devcontainers"],
       "provides": ["workspace"],
@@ -144,12 +144,12 @@ def _build_official_site() -> tuple[dict[str, bytes], list[str]]:
   index_bytes = _json_bytes({
       "schema": 1,
       "apps": {
-          "dev-slots": {
+          "agent-devcontainers-orchestrator": {
               "version": "1.2.0",
               "aliases": ["agent-devcontainers"],
               "provides": ["workspace"],
               "summary": "Devcontainer slots workspace",
-              "manifest_url": base + "apps/dev-slots/app.json",
+              "manifest_url": base + "apps/agent-devcontainers-orchestrator/app.json",
               "manifest_sha256": _sha(ds_manifest),
           },
           "github": {
@@ -180,17 +180,17 @@ def _build_official_site() -> tuple[dict[str, bytes], list[str]]:
               "version": "1.0.0",
               "url": base + "presets/python-std.json",
               "sha256": _sha(preset_bytes),
-              "requires_apps": ["dev-slots"],
+              "requires_apps": ["agent-devcontainers-orchestrator"],
           }
       },
-      "default_apps": ["dev-slots", "github"],
+      "default_apps": ["agent-devcontainers-orchestrator", "github"],
       "default_presets": ["python-std"],
   })
 
   routes = {
       base + "index.json": index_bytes,
-      base + "apps/dev-slots/app.json": ds_manifest,
-      base + "apps/dev-slots/main.py": ds_main,
+      base + "apps/agent-devcontainers-orchestrator/app.json": ds_manifest,
+      base + "apps/agent-devcontainers-orchestrator/main.py": ds_main,
       base + "apps/github/app.json": gh_manifest,
       base + "apps/github/main.py": gh_main,
       base + "apps/antigravity/app.json": ag_manifest,
@@ -242,7 +242,7 @@ class MarketplaceTest(unittest.TestCase):
           "presets": [{"app": "official", "name": "python-std"}],
       }
       installed = mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get)
-      self.assertEqual(installed, ["dev-slots", "github", "check-run"])
+      self.assertEqual(installed, ["agent-devcontainers-orchestrator", "github", "check-run"])
       with self.assertRaises(mkt.MarketplaceError) as rev_err:
         mkt.ensure_apps_for_config(
             home,
@@ -251,12 +251,12 @@ class MarketplaceTest(unittest.TestCase):
             http_get=http_get,
         )
       self.assertEqual(rev_err.exception.code, "UNTRUSTED_APP")
-      self.assertTrue((home / "apps" / "dev-slots" / "main.py").is_file())
+      self.assertTrue((home / "apps" / "agent-devcontainers-orchestrator" / "main.py").is_file())
       self.assertTrue((home / "presets" / "official" / "python-std.json").is_file())
 
       lock_path = home / "apps.lock.json"
       self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode) & 0o222, 0)
-      trust.verify_installed_app(home, "dev-slots")
+      trust.verify_installed_app(home, "agent-devcontainers-orchestrator")
       trust.verify_installed_preset(home, "official", "python-std")
 
       # Second pass succeeds offline without extra HTTP fetches
@@ -267,9 +267,9 @@ class MarketplaceTest(unittest.TestCase):
 
       # Search, info, zip artifact install, and removal
       found = mkt.search_apps(home, "slots", official_index_url=idx_url, http_get=http_get)
-      self.assertEqual([item["name"] for item in found], ["dev-slots"])
+      self.assertEqual([item["name"] for item in found], ["agent-devcontainers-orchestrator"])
       info = mkt.app_info(home, "agent-devcontainers", official_index_url=idx_url, http_get=http_get)
-      self.assertEqual(info["name"], "dev-slots")
+      self.assertEqual(info["name"], "agent-devcontainers-orchestrator")
 
       zip_ent = mkt.install_app(home, "zip-tool", official_index_url=idx_url, http_get=http_get)
       self.assertEqual(zip_ent["kind"], "artifact")
@@ -301,11 +301,11 @@ class MarketplaceTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       home = Path(tmp) / "home"
       with self.assertRaises(mkt.MarketplaceError) as ctx:
-        mkt.install_app(home, "dev-slots", offline=True, official_index_url=idx_url, http_get=http_get)
+        mkt.install_app(home, "agent-devcontainers-orchestrator", offline=True, official_index_url=idx_url, http_get=http_get)
       self.assertEqual(ctx.exception.code, "BLOCKED_INFRA")
       with mock.patch.dict(os.environ, {"DELIVERY_GATE_OFFLINE": "1"}):
         with self.assertRaises(mkt.MarketplaceError) as env_ctx:
-          mkt.install_app(home, "dev-slots", official_index_url=idx_url, http_get=http_get)
+          mkt.install_app(home, "agent-devcontainers-orchestrator", official_index_url=idx_url, http_get=http_get)
         self.assertEqual(env_ctx.exception.code, "BLOCKED_INFRA")
       self.assertEqual(requested, [])
 
@@ -385,7 +385,7 @@ class MarketplaceTest(unittest.TestCase):
 
       cfg = {
           "version": 2,
-          "workspace": {"kind": "dev-slots"},
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
           "forge": {"kind": "github", "repo": "acme/example"},
           "presets": [{"app": "corp-src", "name": "team"}],
       }
@@ -396,7 +396,7 @@ class MarketplaceTest(unittest.TestCase):
           http_get=http_get,
           runner=_make_runner(use_archive=True),
       )
-      self.assertEqual(inst, ["dev-slots", "github", "corp-guard"])
+      self.assertEqual(inst, ["agent-devcontainers-orchestrator", "github", "corp-guard"])
       trust.verify_installed_app(home, "corp-guard")
       trust.verify_installed_preset(home, "corp-src", "team")
 
@@ -526,8 +526,8 @@ class MarketplaceTest(unittest.TestCase):
       stale = bin_dir / "stale.old"
       stale.write_bytes(b"STALE")
 
-      # Install dev-slots first so upgrade also refreshes locked apps
-      mkt.install_app(home, "dev-slots", official_index_url=idx_url, http_get=http_get)
+      # Install agent-devcontainers-orchestrator first so upgrade also refreshes locked apps
+      mkt.install_app(home, "agent-devcontainers-orchestrator", official_index_url=idx_url, http_get=http_get)
 
       chk = mkt.upgrade_core_and_apps(
           home,
@@ -556,7 +556,7 @@ class MarketplaceTest(unittest.TestCase):
           replace_fn=_fake_replace,
       )
       self.assertTrue(res["ok"])
-      self.assertEqual(res["upgraded_apps"], ["dev-slots"])
+      self.assertEqual(res["upgraded_apps"], ["agent-devcontainers-orchestrator"])
       self.assertEqual(exe_path.read_bytes(), new_bin)
       self.assertEqual((bin_dir / "delivery-gate.exe.old").read_bytes(), b"OLD-BIN")
       self.assertFalse(stale.exists())
@@ -671,12 +671,12 @@ class MarketplaceTest(unittest.TestCase):
         mkt.init_project_config(repo_dir, repo="acme/demo", forge="github")
       self.assertEqual(miss_ws.exception.code, "CONFIG_ERROR")
       with self.assertRaises(mkt.MarketplaceError) as miss_fg:
-        mkt.init_project_config(repo_dir, repo="acme/demo", workspace="dev-slots")
+        mkt.init_project_config(repo_dir, repo="acme/demo", workspace="agent-devcontainers-orchestrator")
       self.assertEqual(miss_fg.exception.code, "CONFIG_ERROR")
 
       init_res = mkt.init_project_config(
           repo_dir,
-          workspace="dev-slots",
+          workspace="agent-devcontainers-orchestrator",
           forge="github",
           presets=("official/python-std",),
           runner=_git_runner,
@@ -684,7 +684,7 @@ class MarketplaceTest(unittest.TestCase):
       self.assertTrue(init_res["ok"])
       self.assertEqual(init_res["config"]["forge"]["repo"], "acme/demo")
       with self.assertRaises(mkt.MarketplaceError) as ex:
-        mkt.init_project_config(repo_dir, repo="acme/other", workspace="dev-slots", forge="github")
+        mkt.init_project_config(repo_dir, repo="acme/other", workspace="agent-devcontainers-orchestrator", forge="github")
       self.assertEqual(ex.exception.code, "EXISTS")
 
       setup_res = mkt.run_setup(
@@ -720,7 +720,7 @@ class MarketplaceTest(unittest.TestCase):
       self.assertTrue(loaded.gates.pr_gate_required)
 
       # Tamper an installed app file and verify doctor catches it with action
-      tampered = home / "apps" / "dev-slots" / "main.py"
+      tampered = home / "apps" / "agent-devcontainers-orchestrator" / "main.py"
       trust.clear_readonly(tampered)
       tampered.write_text("print('tampered')\n", encoding="utf-8")
       doc_bad = mkt.run_doctor(home, project_root=repo_dir, runner=_git_runner)
@@ -825,7 +825,7 @@ class MarketplaceTest(unittest.TestCase):
       home = Path(tmp) / "home"
       cfg = {
           "version": 2,
-          "workspace": {"kind": "dev-slots"},
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
           "forge": {"kind": "github", "repo": "acme/example"},
           "presets": [{"app": "official", "name": "python-std"}],
       }
@@ -1109,9 +1109,9 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
 
       # Collision with non-local app requires --force.
       routes, requested = _build_official_site()
-      mkt.install_app(home, "dev-slots", official_index_url="https://example.test/official/index.json", http_get=_http_for(routes, requested))
+      mkt.install_app(home, "agent-devcontainers-orchestrator", official_index_url="https://example.test/official/index.json", http_get=_http_for(routes, requested))
       ds_local = root / "ds-local"
-      self._write_local_hook_app(ds_local, name="dev-slots", marker="local-ds")
+      self._write_local_hook_app(ds_local, name="agent-devcontainers-orchestrator", marker="local-ds")
       with self.assertRaises(mkt.MarketplaceError) as col_ctx:
         mkt.register_local_app(home, ds_local, confirm_owner=True, force=False)
       self.assertEqual(col_ctx.exception.code, "EXISTS")
@@ -1243,14 +1243,14 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       idx_url = "https://example.test/official/index.json"
       http_get = _http_for(routes, requested)
 
-      mkt.install_app(home, "dev-slots", official_index_url=idx_url, http_get=http_get)
+      mkt.install_app(home, "agent-devcontainers-orchestrator", official_index_url=idx_url, http_get=http_get)
       local_src = root / "local-hook"
       self._write_local_hook_app(local_src, name="local-hook", version="0.1.0")
       mkt.register_local_app(home, local_src, confirm_owner=True)
 
-      # upgrade_core_and_apps upgrades official dev-slots and skips local-hook.
+      # upgrade_core_and_apps upgrades official agent-devcontainers-orchestrator and skips local-hook.
       res = mkt.upgrade_core_and_apps(home, core_release_url=rel_api, official_index_url=idx_url, http_get=http_get)
-      self.assertEqual(res["upgraded_apps"], ["dev-slots"])
+      self.assertEqual(res["upgraded_apps"], ["agent-devcontainers-orchestrator"])
       self.assertEqual(trust.read_apps_lock(home)["apps"]["local-hook"]["source"], "local")
       trust.verify_installed_app(home, "local-hook")
 
@@ -1263,7 +1263,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       self.assertEqual(mkt.remove_app(home, "local-hook", confirm_owner=True), "local-hook")
       self.assertFalse((home / "apps" / "local-hook").exists())
       self.assertNotIn("local-hook", trust.read_apps_lock(home)["apps"])
-      self.assertEqual(mkt.remove_app(home, "dev-slots"), "dev-slots")
+      self.assertEqual(mkt.remove_app(home, "agent-devcontainers-orchestrator"), "agent-devcontainers-orchestrator")
 
   def test_update_presets_independent_of_apps_and_rejections(self) -> None:
     routes, requested = _build_official_site()
@@ -1316,7 +1316,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
 
       cfg = {
           "version": 2,
-          "workspace": {"kind": "dev-slots"},
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
           "forge": {"kind": "local-hook", "repo": "acme/example"},
           "presets": [
               {"app": "official", "name": "python-std"},
@@ -1326,7 +1326,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       }
       mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
       apps_before = trust.read_apps_lock(home)["apps"]
-      ds_bytes_before = (home / "apps" / "dev-slots" / "main.py").read_bytes()
+      ds_bytes_before = (home / "apps" / "agent-devcontainers-orchestrator" / "main.py").read_bytes()
 
       # Publish updated official python-std and corp-src/team presets.
       new_py_std = _json_bytes({"gates": {"pr_gate_required": True, "ci_required": True}})
@@ -1348,7 +1348,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       self.assertEqual(u_one[0]["version"], "2.0.0")
       self.assertEqual(requested, [idx_url, base + "presets/python-std.json"])
       self.assertEqual(trust.read_apps_lock(home)["apps"], apps_before)
-      self.assertEqual((home / "apps" / "dev-slots" / "main.py").read_bytes(), ds_bytes_before)
+      self.assertEqual((home / "apps" / "agent-devcontainers-orchestrator" / "main.py").read_bytes(), ds_bytes_before)
 
       # Unqualified ref unique to corp-src resolves automatically; all-preset update refreshes all remote presets and skips local/*.
       u_team = mkt.update_presets(home, "team", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
@@ -1605,6 +1605,309 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       trashed = list(trash.iterdir())
       self.assertEqual(len(trashed), 1)
       self.assertEqual(trashed[0].read_bytes(), b"OLD-EXE")
+
+  def test_app_inheritance_rejected_on_install_and_register(self) -> None:
+    base = "https://example.test/inh/"
+    idx_url = base + "index.json"
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      for key, val in (("extends", "other"), ("dependencies", ["other"]), ("requires_apps", ["other"])):
+        with self.subTest(key=key):
+          code = b"print('x')\n"
+          mf = _json_bytes({
+              "schema": 1, "api_version": 1, "name": "bad-app", "version": "1.0.0",
+              "provides": ["action"], "entrypoint": "main.py", "files": {"main.py": _sha(code)},
+              key: val,
+          })
+          idx = _json_bytes({
+              "schema": 1,
+              "apps": {"bad-app": {"version": "1.0.0", "manifest_url": base + "app.json", "manifest_sha256": _sha(mf)}},
+          })
+          routes = {idx_url: idx, base + "app.json": mf, base + "main.py": code}
+          with self.assertRaises(mkt.MarketplaceError) as inst_err:
+            mkt.install_app(home, "bad-app", official_index_url=idx_url, http_get=_http_for(routes, []))
+          self.assertEqual(inst_err.exception.code, "CONFIG_ERROR")
+
+          src = root / f"local-{key}"
+          src.mkdir()
+          (src / "main.py").write_bytes(code)
+          (src / "app.json").write_bytes(mf)
+          with self.assertRaises(mkt.MarketplaceError) as reg_err:
+            mkt.register_local_app(home, src, confirm_owner=True)
+          self.assertEqual(reg_err.exception.code, "CONFIG_ERROR")
+
+  def test_install_falls_back_to_files_on_empty_artifact_sha256(self) -> None:
+    base = "https://example.test/fb/"
+    idx_url = base + "index.json"
+    plat = mkt.current_platform()
+    script = b"print('fallback ok')\n"
+    mf_ok = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "fb-app", "version": "1.0.0",
+        "provides": ["hooks"], "entrypoint": "main.py",
+        "files": {"main.py": _sha(script)},
+        "artifacts": {plat: {"url": base + "missing.tar.gz", "sha256": "", "entrypoint": "main"}},
+    })
+    mf_no_files = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "no-files", "version": "1.0.0",
+        "provides": ["hooks"],
+        "artifacts": {plat: {"url": base + "missing.tar.gz", "sha256": "", "entrypoint": "main"}},
+    })
+    idx = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "fb-app": {"version": "1.0.0", "manifest_url": base + "apps/fb-app/app.json", "manifest_sha256": _sha(mf_ok)},
+            "no-files": {"version": "1.0.0", "manifest_url": base + "apps/no-files/app.json", "manifest_sha256": _sha(mf_no_files)},
+        },
+    })
+    routes = {
+        idx_url: idx,
+        base + "apps/fb-app/app.json": mf_ok,
+        base + "apps/fb-app/main.py": script,
+        base + "apps/no-files/app.json": mf_no_files,
+    }
+    requested: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      ent = mkt.install_app(home, "fb-app", official_index_url=idx_url, http_get=_http_for(routes, requested))
+      self.assertEqual(ent["kind"], "script")
+      self.assertEqual(ent["entrypoint"], "main.py")
+      self.assertTrue((home / "apps" / "fb-app" / "main.py").is_file())
+      self.assertNotIn(base + "missing.tar.gz", requested)
+      trust.verify_installed_app(home, "fb-app")
+
+      with self.assertRaises(mkt.MarketplaceError) as err:
+        mkt.install_app(home, "no-files", official_index_url=idx_url, http_get=_http_for(routes, requested))
+      self.assertEqual(err.exception.code, "TAMPER_DETECTED")
+
+  def test_transitive_presets_in_ensure_and_run_setup_plus_doctor_alias(self) -> None:
+    base = "https://example.test/official/"
+    idx_url = base + "index.json"
+    app_bodies = {}
+    app_manifests = {}
+    for name, prov in (
+        ("agent-devcontainers-orchestrator", ["workspace"]),
+        ("github", ["forge"]),
+        ("auto-review", ["reviewer"]),
+        ("self-review", ["hooks"]),
+        ("pr-auto-assign", ["hooks"]),
+        ("depth4-app", ["action"]),
+    ):
+      code = f"print('{name}')\n".encode("utf-8")
+      app_bodies[name] = code
+      app_manifests[name] = _json_bytes({
+          "schema": 1, "api_version": 1, "name": name, "version": "1.0.0",
+          "provides": prov, "entrypoint": "main.py", "files": {"main.py": _sha(code)},
+      })
+
+    p_d4 = _json_bytes({"version": 2, "hooks": [{"id": "d4", "stage": "open_pr", "when": "before", "mode": "sync", "app": "depth4-app", "action": "run"}]})
+    p_d3 = _json_bytes({
+        "version": 2,
+        "gates": {"reviewers": [{"kind": "auto-review"}], "max_auto_review_rejections": 3},
+        "presets": [{"app": "official", "name": "depth4"}],
+    })
+    p_d2 = _json_bytes({
+        "version": 2,
+        "workspace": {"kind": "agent-devcontainers-orchestrator"},
+        "forge": {"kind": "github"},
+        "presets": [{"app": "official", "name": "depth3"}],
+    })
+    p_d3_clean = _json_bytes({
+        "version": 2,
+        "gates": {"reviewers": [{"kind": "auto-review"}], "max_auto_review_rejections": 3},
+    })
+    p_d2_clean = _json_bytes({
+        "version": 2,
+        "workspace": {"kind": "agent-devcontainers-orchestrator"},
+        "forge": {"kind": "github"},
+        "presets": [{"app": "official", "name": "depth3_clean"}],
+    })
+    p_cyc_a = _json_bytes({"version": 2, "presets": [{"app": "official", "name": "cyc-b"}]})
+    p_cyc_b = _json_bytes({"version": 2, "presets": [{"app": "official", "name": "cyc-a"}]})
+    p_dag_leaf = _json_bytes({"version": 2, "gates": {"reviewers": [{"kind": "auto-review"}]}})
+    p_dag_left = _json_bytes({"version": 2, "workspace": {"kind": "agent-devcontainers-orchestrator"}, "presets": [{"app": "official", "name": "dag-leaf"}]})
+    p_dag_right = _json_bytes({"version": 2, "forge": {"kind": "github"}, "presets": [{"app": "official", "name": "dag-leaf"}]})
+    p_dag_root = _json_bytes({"version": 2, "presets": [{"app": "official", "name": "dag-left"}, {"app": "official", "name": "dag-right"}]})
+    off_idx = _json_bytes({
+        "schema": 1,
+        "apps": {
+            nm: {"version": "1.0.0", "manifest_url": base + f"apps/{nm}/app.json", "manifest_sha256": _sha(mf)}
+            for nm, mf in app_manifests.items()
+        },
+        "presets": {
+            "depth2": {"version": "1.0.0", "url": base + "presets/depth2.json", "sha256": _sha(p_d2), "requires_apps": []},
+            "depth3": {"version": "1.0.0", "url": base + "presets/depth3.json", "sha256": _sha(p_d3), "requires_apps": []},
+            "depth4": {"version": "1.0.0", "url": base + "presets/depth4.json", "sha256": _sha(p_d4), "requires_apps": ["depth4-app"]},
+            "depth2_clean": {"version": "1.0.0", "url": base + "presets/depth2_clean.json", "sha256": _sha(p_d2_clean), "requires_apps": []},
+            "depth3_clean": {"version": "1.0.0", "url": base + "presets/depth3_clean.json", "sha256": _sha(p_d3_clean), "requires_apps": []},
+            "cyc-a": {"version": "1.0.0", "url": base + "presets/cyc-a.json", "sha256": _sha(p_cyc_a), "requires_apps": []},
+            "cyc-b": {"version": "1.0.0", "url": base + "presets/cyc-b.json", "sha256": _sha(p_cyc_b), "requires_apps": []},
+            "dag-leaf": {"version": "1.0.0", "url": base + "presets/dag-leaf.json", "sha256": _sha(p_dag_leaf), "requires_apps": []},
+            "dag-left": {"version": "1.0.0", "url": base + "presets/dag-left.json", "sha256": _sha(p_dag_left), "requires_apps": []},
+            "dag-right": {"version": "1.0.0", "url": base + "presets/dag-right.json", "sha256": _sha(p_dag_right), "requires_apps": []},
+            "dag-root": {"version": "1.0.0", "url": base + "presets/dag-root.json", "sha256": _sha(p_dag_root), "requires_apps": []},
+        },
+        "default_apps": ["github"],
+        "default_presets": [],
+    })
+    routes = {
+        idx_url: off_idx,
+        base + "presets/depth2.json": p_d2,
+        base + "presets/depth3.json": p_d3,
+        base + "presets/depth4.json": p_d4,
+        base + "presets/depth2_clean.json": p_d2_clean,
+        base + "presets/depth3_clean.json": p_d3_clean,
+        base + "presets/cyc-a.json": p_cyc_a,
+        base + "presets/cyc-b.json": p_cyc_b,
+        base + "presets/dag-leaf.json": p_dag_leaf,
+        base + "presets/dag-left.json": p_dag_left,
+        base + "presets/dag-right.json": p_dag_right,
+        base + "presets/dag-root.json": p_dag_root,
+        **{base + f"apps/{nm}/app.json": mf for nm, mf in app_manifests.items()},
+        **{base + f"apps/{nm}/main.py": code for nm, code in app_bodies.items()},
+    }
+    http_get = _http_for(routes, [])
+
+    # 1. ensure_apps_for_config resolves local/* -> official/depth2_clean -> official/depth3_clean,
+    # rejects depth > MAX_PRESET_DEPTH and cycles with CONFIG_ERROR, and handles diamond DAGs at depth 3.
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home1"
+      loc_clean = root / "loc_clean.json"
+      loc_clean.write_text(json.dumps({
+          "version": 2,
+          "presets": [{"app": "official", "name": "depth2_clean"}],
+          "hooks": [{"id": "sr", "stage": "open_pr", "when": "before", "mode": "sync", "app": "self-review", "action": "run"}],
+      }), encoding="utf-8")
+      mkt.preset_import(home, loc_clean, name="owner-clean")
+      inst = mkt.ensure_apps_for_config(
+          home,
+          {"version": 2, "presets": [{"app": "local", "name": "owner-clean"}]},
+          official_index_url=idx_url,
+          http_get=http_get,
+      )
+      self.assertEqual(set(inst), {"self-review", "agent-devcontainers-orchestrator", "github", "auto-review"})
+      lock = trust.read_apps_lock(home)
+      self.assertIn("official/depth2_clean", lock["presets"])
+      self.assertIn("official/depth3_clean", lock["presets"])
+
+      # Depth > 3 raises CONFIG_ERROR in ensure_apps_for_config.
+      loc_deep = root / "loc_deep.json"
+      loc_deep.write_text(json.dumps({
+          "version": 2,
+          "presets": [{"app": "official", "name": "depth2"}],
+      }), encoding="utf-8")
+      mkt.preset_import(home, loc_deep, name="owner-deep")
+      with self.assertRaises(mkt.MarketplaceError) as dep_err:
+        mkt.ensure_apps_for_config(
+            home,
+            {"version": 2, "presets": [{"app": "local", "name": "owner-deep"}]},
+            official_index_url=idx_url,
+            http_get=http_get,
+        )
+      self.assertEqual(dep_err.exception.code, "CONFIG_ERROR")
+      self.assertIn("depth", str(dep_err.exception))
+      self.assertNotIn("official/depth4", trust.read_apps_lock(home)["presets"])
+
+      # Cycle (A -> B -> A) raises CONFIG_ERROR in ensure_apps_for_config.
+      with self.assertRaises(mkt.MarketplaceError) as cyc_err:
+        mkt.ensure_apps_for_config(
+            home,
+            {"version": 2, "presets": [{"app": "official", "name": "cyc-a"}]},
+            official_index_url=idx_url,
+            http_get=http_get,
+        )
+      self.assertEqual(cyc_err.exception.code, "CONFIG_ERROR")
+      self.assertIn("cycle", str(cyc_err.exception))
+
+      # Diamond DAG (root -> left -> leaf, root -> right -> leaf) succeeds at depth 3.
+      dag_home = root / "home_dag"
+      dag_inst = mkt.ensure_apps_for_config(
+          dag_home,
+          {"version": 2, "presets": [{"app": "official", "name": "dag-root"}]},
+          official_index_url=idx_url,
+          http_get=http_get,
+      )
+      self.assertEqual(set(dag_inst), {"agent-devcontainers-orchestrator", "github", "auto-review"})
+      dag_lock = trust.read_apps_lock(dag_home)
+      for pk in ("official/dag-root", "official/dag-left", "official/dag-right", "official/dag-leaf"):
+        self.assertIn(pk, dag_lock["presets"])
+
+      # run_doctor validates repo config using max_auto_review_rejections via gate_key_aliases (valid depth <= 3).
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "presets": [{"app": "local", "name": "owner-clean"}],
+          "forge": {"repo": "acme/example"},
+          "gates": {"max_auto_review_rejections": 4},
+      }), encoding="utf-8")
+      (home / "bin").mkdir(parents=True, exist_ok=True)
+      (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
+      doc = mkt.run_doctor(home, project_root=repo)
+      self.assertTrue(doc["ok"], doc)
+
+    # 2. run_setup with source_url transitively installs official/* presets and all their apps,
+    # and raises CONFIG_ERROR on preset cycles or depth > 3.
+    p_owner = _json_bytes({
+        "version": 2,
+        "presets": [{"app": "official", "name": "depth2_clean"}],
+        "hooks": [{"id": "assign", "stage": "open_pr", "when": "after", "mode": "sync", "app": "pr-auto-assign", "action": "assign"}],
+    })
+    p_owner_deep = _json_bytes({"version": 2, "presets": [{"app": "official", "name": "depth2"}]})
+    p_owner_cyc = _json_bytes({"version": 2, "presets": [{"app": "official", "name": "cyc-a"}]})
+    priv_state = {"default": "owner-strict", "presets": {
+        "owner-strict": {"version": "1.0.0", "url": "presets/owner-strict.json", "sha256": _sha(p_owner), "requires_apps": ["pr-auto-assign"]},
+    }, "files": {"presets/owner-strict.json": p_owner}}
+
+    def _priv_runner(cmd, **_kw):
+      priv_idx = _json_bytes({"schema": 1, "apps": {}, "presets": priv_state["presets"], "default_presets": [priv_state["default"]]})
+      files = {"index.json": priv_idx, **priv_state["files"]}
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        if rel in files:
+          return subprocess.CompletedProcess(cmd, 0, _make_tar_gz({rel: files[rel]}).decode("latin-1"), "")
+      return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      home2 = Path(tmp) / "home2"
+      res = mkt.run_setup(
+          home2,
+          source_url="https://git.example.com/acme/personal-presets",
+          harness="none",
+          official_index_url=idx_url,
+          http_get=http_get,
+          runner=_priv_runner,
+      )
+      self.assertTrue(res["ok"])
+      self.assertIn("personal-presets/owner-strict", res["presets"])
+      self.assertIn("official/depth2_clean", res["presets"])
+      self.assertIn("official/depth3_clean", res["presets"])
+      self.assertTrue({"github", "pr-auto-assign", "agent-devcontainers-orchestrator", "auto-review"}.issubset(set(res["apps"])))
+      trust.verify_installed_preset(home2, "official", "depth2_clean")
+      trust.verify_installed_preset(home2, "official", "depth3_clean")
+      trust.verify_installed_app(home2, "auto-review")
+      trust.verify_installed_app(home2, "pr-auto-assign")
+
+      for bad_name, bad_body, kw in (
+          ("owner-deep", p_owner_deep, "depth"),
+          ("owner-cyc", p_owner_cyc, "cycle"),
+      ):
+        with self.subTest(bad_name=bad_name):
+          priv_state["default"] = bad_name
+          priv_state["presets"] = {bad_name: {"version": "1.0.0", "url": f"presets/{bad_name}.json", "sha256": _sha(bad_body), "requires_apps": []}}
+          priv_state["files"] = {f"presets/{bad_name}.json": bad_body}
+          with self.assertRaises(mkt.MarketplaceError) as err:
+            mkt.run_setup(
+                Path(tmp) / f"home_{bad_name}",
+                source_url="https://git.example.com/acme/personal-presets",
+                harness="none",
+                official_index_url=idx_url,
+                http_get=http_get,
+                runner=_priv_runner,
+            )
+          self.assertEqual(err.exception.code, "CONFIG_ERROR")
+          self.assertIn(kw, str(err.exception))
 
 
 if __name__ == "__main__":
