@@ -1,7 +1,7 @@
 """Marketplace, tier-1/tier-2 fetching, preset import/export, setup, doctor, upgrade."""
 from __future__ import annotations
 
-import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, urllib.parse as up, urllib.request as ur
+import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, urllib.parse as up, urllib.request as ur, uuid
 from pathlib import Path
 from typing import Any, Mapping as Map
 from core import __version__, config as C
@@ -123,15 +123,158 @@ def _vsha(data: bytes, exp_raw: Any, lbl: str) -> str:
   return exp
 
 
-def _sd(src: Path, dst: Path) -> None:
-  dst.parent.mkdir(parents=True, exist_ok=True)
-  if dst.exists(): T.clear_readonly_tree(dst); sh.rmtree(dst)
-  sh.move(str(src), str(dst))
+def _prune_trash(trash_dir: Path) -> None:
+  if not trash_dir.exists() or is_path_link(trash_dir) or not trash_dir.is_dir():
+    return
+  for root, dirs, files in os.walk(trash_dir, topdown=False):
+    rp = Path(root)
+    for f in files:
+      fp = rp / f
+      try:
+        _cr(fp)
+        fp.unlink()
+      except OSError:
+        pass
+    for d in dirs:
+      dp = rp / d
+      try:
+        _cr(dp)
+        dp.rmdir()
+      except OSError:
+        pass
+  try:
+    _cr(trash_dir)
+    trash_dir.rmdir()
+  except OSError:
+    pass
+
+
+def _trash_file(path: Path, trash_dir: Path, *, replace_fn=os.replace) -> Path:
+  if is_path_link(trash_dir):
+    raise _E(f"symlink:{trash_dir}", code=_TD)
+  trash_dir.mkdir(parents=True, exist_ok=True)
+  _cr(path)
+  dst = trash_dir / f"{os.getpid()}-{uuid.uuid4().hex[:12]}-{path.name}"
+  replace_fn(path, dst)
+  return dst
+
+
+def _remove_tree_safe(dst: Path, trash_dir: Path, *, replace_fn=os.replace) -> bool:
+  if not dst.exists():
+    return True
+  T.clear_readonly_tree(dst)
+  try:
+    sh.rmtree(dst)
+    return True
+  except PermissionError:
+    pass
+  for root, dirs, files in os.walk(dst, topdown=False):
+    rp = Path(root)
+    for f in files:
+      fp = rp / f
+      _cr(fp)
+      try:
+        fp.unlink()
+      except PermissionError:
+        _trash_file(fp, trash_dir, replace_fn=replace_fn)
+    for d in dirs:
+      dp = rp / d
+      _cr(dp)
+      try:
+        dp.rmdir()
+      except OSError:
+        pass
+  _cr(dst)
+  try:
+    dst.rmdir()
+    return True
+  except OSError:
+    return False
+
+
+def _sync_dir_in_place(src: Path, dst: Path, trash_dir: Path, *, replace_fn=os.replace) -> None:
+  T.clear_readonly_tree(dst)
+  src_files: set[Path] = set()
+  src_dirs: set[Path] = set()
+  for root, dirs, files in os.walk(src):
+    rel_root = Path(root).relative_to(src)
+    if rel_root != Path("."):
+      src_dirs.add(rel_root)
+    for d in dirs:
+      src_dirs.add(rel_root / d)
+    for f in files:
+      src_files.add(rel_root / f)
+
+  for root, dirs, files in os.walk(dst, topdown=False):
+    rp = Path(root)
+    for f in files:
+      fp = rp / f
+      if fp.relative_to(dst) not in src_files:
+        _cr(fp)
+        try:
+          fp.unlink()
+        except PermissionError:
+          _trash_file(fp, trash_dir, replace_fn=replace_fn)
+    for d in dirs:
+      dp = rp / d
+      rel = dp.relative_to(dst)
+      if rel not in src_dirs:
+        _cr(dp)
+        try:
+          dp.rmdir()
+        except OSError:
+          if rel in src_files:
+            _trash_file(dp, trash_dir, replace_fn=replace_fn)
+
+  for root, _, files in os.walk(src):
+    rel_root = Path(root).relative_to(src)
+    target_root = dst / rel_root
+    target_root.mkdir(parents=True, exist_ok=True)
+    _cr(target_root)
+    for f in files:
+      sp_file = Path(root) / f
+      dp_file = target_root / f
+      tmp_file = dp_file.with_name(f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}-{f}")
+      sh.copy2(sp_file, tmp_file)
+      _cr(tmp_file)
+      if dp_file.exists():
+        _cr(dp_file)
+      try:
+        try:
+          replace_fn(tmp_file, dp_file)
+        except PermissionError:
+          _trash_file(dp_file, trash_dir, replace_fn=replace_fn)
+          replace_fn(tmp_file, dp_file)
+      except BaseException:
+        try:
+          if tmp_file.exists():
+            _cr(tmp_file)
+            tmp_file.unlink()
+        except OSError:
+          pass
+        raise
+
+
+def _apply_readonly_tree(dst: Path) -> None:
   for root, dirs, files in os.walk(dst, topdown=False):
     for f in files:
-      fp = Path(root) / f; _sr(fp, executable=(fp.suffix == ".exe") if os.name == "nt" else bool(os.stat(fp).st_mode & 0o111))
-    for d in dirs: _sr(Path(root) / d)
+      fp = Path(root) / f
+      _sr(fp, executable=(fp.suffix == ".exe") if os.name == "nt" else bool(os.stat(fp).st_mode & 0o111))
+    for d in dirs:
+      _sr(Path(root) / d)
   _sr(dst)
+
+
+def _sd(src: Path, dst: Path, *, replace_fn=os.replace) -> None:
+  dst.parent.mkdir(parents=True, exist_ok=True)
+  trash_dir = dst.parent / ".trash"
+  _prune_trash(trash_dir)
+  if dst.exists() and not _remove_tree_safe(dst, trash_dir, replace_fn=replace_fn):
+    _sync_dir_in_place(src, dst, trash_dir, replace_fn=replace_fn)
+    T.clear_readonly_tree(src)
+  else:
+    sh.move(str(src), str(dst))
+  _apply_readonly_tree(dst)
 
 
 def _fr(src, url: str, net: _N) -> bytes:
@@ -159,7 +302,7 @@ def _srcs(home: Path, sn):
   return [(sn, sm[sn])]
 
 
-def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version=None) -> dict:
+def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version=None, replace_fn=os.replace) -> dict:
   tgt, so = name_or_url.strip(), None
   if source_name: so = _srcs(home, source_name)[0][1]
   elif "/" in tgt or ":" in tgt: so = T.normalize_source_url(tgt).to_dict(); tgt = so["name"]
@@ -193,7 +336,7 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
       raise _E(f"unsupported platform:{cn}:{plat}", code=_NF)
     if not (stg / "app.json").exists(): (stg / "app.json").write_bytes(mb)
     fmap = {Path(r, f).relative_to(stg).as_posix(): T.sha256_file(Path(r, f)) for r, _, fs in os.walk(stg) for f in fs}
-    _sd(stg, home / "apps" / cn)
+    _sd(stg, home / "apps" / cn, replace_fn=replace_fn)
   le = {"version": str(mf.get("version") or im.get("version") or ""), "api_version": 1, "source": so["name"] if so else "official", "source_url": so["url"] if so else T.resolve_official_index_url(net.idx_url), "kind": kind, "platform": plat, "entrypoint": ep, "files": fmap, "installed_at": T._now()}
   _ul(home, lambda d: d["apps"].__setitem__(cn, le)); return {"name": cn, **le}
 
@@ -481,9 +624,11 @@ def remove_app(env, name: str, *, confirm_owner: bool = False) -> str:
   lock = _rl(home)
   if (lock["apps"].get(an) or {}).get("source") == "local" and not confirm_owner:
     raise _E(f"owner confirmation required to remove local app '{an}'; pass --confirm-owner", code="NEEDS_OWNER")
+  trash_dir = home / "apps" / ".trash"
+  _prune_trash(trash_dir)
   ad = home / "apps" / an
-  if ad.exists(): T.clear_readonly_tree(ad); sh.rmtree(ad)
-  elif is_path_link(ad): ad.unlink()
+  if is_path_link(ad): ad.unlink()
+  elif ad.exists(): _remove_tree_safe(ad, trash_dir)
   _ul(home, lambda d: d["apps"].pop(an, None)); return an
 
 
@@ -651,7 +796,7 @@ def _parse_checksum(stxt: str, aname: str) -> str:
 
 def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_url=None, official_index_url=None, http_get=None, runner=None, replace_fn=os.replace) -> dict:
   home, net, bin_dir = _home(env), _N(offline, official_index_url, http_get, runner), _home(env) / "bin"
-  prune_old_files(bin_dir); rel = _jl(_ht(core_release_url or CORE_RELEASE_API, net), "release", _BI)
+  prune_old_files(bin_dir); _prune_trash(home / "apps" / ".trash"); rel = _jl(_ht(core_release_url or CORE_RELEASE_API, net), "release", _BI)
   latest, plat = str(rel.get("tag_name") or "").lstrip("v"), current_platform()
   assets = {str(a.get("name") or ""): a for a in (rel.get("assets") or ()) if _im(a)}
   aname = next((n for n in assets if plat in n and n.endswith((".zip", ".tar.gz", ".tgz"))), None)
@@ -665,7 +810,7 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
     arc, stg = Path(tmp) / aname, Path(tmp) / "stg"
     ab = _ht(str(assets[aname]["browser_download_url"]), net); _vsha(ab, exp, aname); arc.write_bytes(ab)
     T.safe_extract_archive(arc, stg); replace_tree_windows_safe(stg, bin_dir, replace_fn=replace_fn)
-  up_apps = [_install(home, an, net, source_name=(None if m.get("source") == "official" else m.get("source")))["name"] for an, m in sorted(_rl(home)["apps"].items()) if m.get("source") != "local"]
+  up_apps = [_install(home, an, net, source_name=(None if m.get("source") == "official" else m.get("source")), replace_fn=replace_fn)["name"] for an, m in sorted(_rl(home)["apps"].items()) if m.get("source") != "local"]
   return {"ok": True, "current_version": __version__, "latest_version": latest, "upgraded_apps": up_apps}
 
 
