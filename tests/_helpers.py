@@ -62,9 +62,9 @@ for line in sys.stdin:
     if _find_n == 1:
       res = {"prs": []}
     else:
-      res = {"prs": [{"number": 42, "repo": p["repo"], "url": "https://example.test/pr/42", "head_ref": p["head_ref"], "head_sha": "sha1", "base_ref": "main", "base_sha": "base1", "state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "merge_state_status": "CLEAN", "author": "worker", "body": "<!-- EXECUTORS:START -->\n- worker\n<!-- EXECUTORS:END -->", "changed_files": [{"path": "app.py", "additions": 1, "deletions": 1}], "checks": [], "reviews": [], "comments": []}]}
+      res = {"prs": [{"number": 42, "repo": p["repo"], "url": "https://example.test/pr/42", "head_ref": p["head_ref"], "head_sha": "sha1", "base_ref": "main", "base_sha": "base1", "state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "merge_state_status": "CLEAN", "author": "worker", "body": "summary", "changed_files": [{"path": "app.py", "additions": 1, "deletions": 1}], "checks": [], "reviews": [], "comments": []}]}
   elif m == "forge.fetch_pr_snapshot":
-    res = {"number": p["pr_number"], "repo": p["repo"], "url": "https://example.test/pr/42", "head_ref": "feat/t1", "head_sha": "sha1", "base_ref": "main", "base_sha": "base1", "state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "merge_state_status": "CLEAN", "author": "worker", "body": "<!-- EXECUTORS:START -->\n- worker\n<!-- EXECUTORS:END -->", "changed_files": [{"path": "app.py", "additions": 1, "deletions": 1}], "checks": [], "reviews": [], "comments": []}
+    res = {"number": p["pr_number"], "repo": p["repo"], "url": "https://example.test/pr/42", "head_ref": "feat/t1", "head_sha": "sha1", "base_ref": "main", "base_sha": "base1", "state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "merge_state_status": "CLEAN", "author": "worker", "body": "summary", "changed_files": [{"path": "app.py", "additions": 1, "deletions": 1}], "checks": [], "reviews": [], "comments": []}
   elif m == "forge.compare_commits":
     res = {"files": [{"path": "app.py", "additions": 1, "deletions": 1}]}
   elif m == "forge.current_actor":

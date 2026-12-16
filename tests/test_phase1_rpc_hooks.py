@@ -349,7 +349,7 @@ class _FakeForge:
             base_ref="main",
             base_sha="b" * 40,
             title="Task 1",
-            body="<!-- EXECUTORS:START -->\n- test-agent\n<!-- EXECUTORS:END -->\n",
+            body="summary",
             author="alice",
             changed_files=(ChangedFile("core/x.py", 4, 1),),
             checks=(CheckResult("ci", "completed", "success"), CheckResult("lint", "completed", "success")),
@@ -399,12 +399,10 @@ class Phase1RpcHooksTests(unittest.TestCase):
             "BAR_EXTRA": "bar-extra",
             "UNRELATED": "drop-me",
         }
-        legacy = app_host.scrub_app_env(base_env)
-        self.assertEqual(legacy.get("GH_TOKEN"), "gh-secret")
-        self.assertEqual(legacy.get("LINEAR_API_KEY"), "lin-secret")
-        self.assertEqual(legacy.get("AGENT_DEVCONTAINERS_MODE"), "docker")
-        self.assertNotIn("FOO_KEY", legacy)
-        self.assertNotIn("UNRELATED", legacy)
+        unconfigured = app_host.scrub_app_env(base_env)
+        self.assertEqual(unconfigured.get("GIT_TERMINAL_PROMPT"), "0")
+        for dropped in ("GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY", "AGENT_DEVCONTAINERS_MODE", "FOO_KEY", "UNRELATED"):
+            self.assertNotIn(dropped, unconfigured)
 
         isolated_a = app_host.scrub_app_env(base_env, env_allowlist=["FOO_KEY"], env_prefixes=["FOO_"])
         self.assertEqual(isolated_a.get("FOO_KEY"), "foo-secret")
@@ -440,9 +438,9 @@ class Phase1RpcHooksTests(unittest.TestCase):
                     self.assertNotIn(secret, env_b)
 
                 env_leg = host.process("app-legacy").call("env.dump", {})["env"]
-                self.assertEqual(env_leg.get("GH_TOKEN"), "gh-secret")
-                self.assertEqual(env_leg.get("LINEAR_API_KEY"), "lin-secret")
-                self.assertEqual(env_leg.get("AGENT_DEVCONTAINERS_MODE"), "docker")
+                for dropped in ("GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY", "AGENT_DEVCONTAINERS_MODE", "FOO_KEY", "BAR_KEY"):
+                    self.assertNotIn(dropped, env_leg)
+                self.assertEqual(env_leg.get("GIT_TERMINAL_PROMPT"), "0")
 
                 with self.assertRaises(app_host.AppHostError) as bad_ctx:
                     host.process("app-bad")

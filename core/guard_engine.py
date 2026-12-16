@@ -1,5 +1,5 @@
 from __future__ import annotations
-import inspect, json, os, re, shlex, subprocess, time
+import inspect, json, os, re, shlex, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,14 +9,11 @@ from core.diff_policy import match_glob
 from core.models import GuardAction, GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
 _SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?>>?|&>)\S")
-_HB, _DG = re.compile(r"(?:^|[/\\'\"(\s=])\.handbook(?:[/\\'\"\s)]|$)"), re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
-_WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_file_content"); _MT = _WT | _s("delete_file move_file create_file notebook_edit slot_write slot_edit slot_put")
-_MCP_SFX = tuple(sorted("gate_override_set gate_config_set gate_config_get pr_gate_status gate_app_list gate_merge diff_check slot_acquire slot_release slot_status slot_resume slot_write slot_edit slot_exec slot_read slot_grep slot_glob slot_diff slot_park slot_put acquire release resume park".split(), key=len, reverse=True))
+_DG = re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
+_MCP_SFX = ("gate_override_set", "gate_config_set", "gate_config_get", "pr_gate_status", "gate_merge")
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
-_PG, _SS = _s("config diff-check override breaker staging receipt workspace app setup doctor upgrade preset init guard mcp catalog"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
-_VF = _s("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --slot --workspace-id --port --kind --tag")
-_TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
+_TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
 @_dc
@@ -24,7 +21,7 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
- mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); cli_subcommands: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = ()
+ mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = ()
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _er = lambda c: (c.root_session_id or "").strip() or c.session_id
 def _takes_ctx(fn) -> bool:
@@ -113,7 +110,7 @@ def _st(tk):
  return [*s, c] if c else s
 def _uk_pairs(argv: Any, *, cli_module_aliases: Sequence[str] = ()) -> list[tuple[str, bool]]:
  ps = _tokenize_shell(argv) if _is(argv, str) else (list(argv) if argv and _is(argv[0], tuple) else [(str(a), True) for a in argv])
- aliases = {"core.cli", "runtime.cli", *(str(x).strip() for x in cli_module_aliases if str(x).strip())}
+ aliases = _s3(cli_module_aliases)
  for _ in range(16):
   if not ps: break
   tk = [t for t, _ in ps]
@@ -177,11 +174,6 @@ def _mut(tk, *, has_redirect=None):
 def _cpush(tk, c, *, allow_host_git=True):
  if not tk or _cmd(tk[0]) != "git" or (gs := _gsub(tk))[0] != "push": return None
  st = {b.strip() for b in c.staging_branches if b.strip()}
- if c.state_dir:
-  for p in Path(c.state_dir, "gate-receipts").glob("staging-*.json"):
-   try:
-    if _is(b := json.loads(p.read_text()).get("staging_branch"), str): st.add(b.strip())
-   except Exception: pass
  if not st: return None
  pos, sk = [], False
  for x in gs[1]:
@@ -193,43 +185,51 @@ def _cpush(tk, c, *, allow_host_git=True):
  if hit := next((d or ":" for d in dsts if not d or any(q in d for q in "*?[") or d in st), 0): return _gd("deny", f"push staging '{hit}'")
  if dsts and "HEAD" not in dsts: return None
  gd_, br = (Path(_ap(gs[2], c.cwd)) if gs[2] else (c.cwd if allow_host_git else None)), ""
- if gd_:
-  try: s = str(c.resolve_head_branch(gd_) or "").strip() if c.resolve_head_branch else subprocess.check_output(["git", "-C", str(gd_), "rev-parse", "--abbrev-ref", "HEAD"], text=True, timeout=2, stderr=-3).strip(); br = "" if s == "HEAD" else s
+ if gd_ and c.resolve_head_branch:
+  try: s = str(c.resolve_head_branch(gd_) or "").strip(); br = "" if s == "HEAD" else s
   except Exception: pass
  return _gd("deny", f"push staging '{br}'") if br in st else (_gd("ask", "unverified push") if not br else None)
 def _chome(ps, m, c):
  if not m or not c.home_dir: return None
  b, hd, sd = _base(c), _rp(c.home_dir), (c.state_dir and _rp(c.state_dir))
- hw, wt, wrs = f"{hd}/state/worktrees", sd and f"{sd}/worktrees", tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
+ wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
+ pevs = tuple(x.lower() for x in _s3(c.protected_env_vars))
+ env_wrs = tuple(w[len(rb) + 1:] for w in wrs for rb in (hd, sd) if rb and _in(w, rb) and len(w) > len(rb) + 1)
  for raw in ps:
   if not raw or raw[:1] == "-": continue
-  lo = raw.replace("\\", "/").lower(); rp = _rp(raw, b); dgh = "delivery_gate_home" in lo
-  in_wt = ".." not in lo and bool(rp.startswith(hw + "/") or (wt and rp.startswith(wt + "/")) or any(_in(rp, w) for w in wrs) or (dgh and "/state/worktrees/" in lo))
-  if not in_wt and (dgh or _in(rp, hd) or len(hd) > 3 and hd in lo): return _pr("home_dir")
+  lo = raw.replace("\\", "/").lower(); rp = _rp(raw, b)
+  env_hit = next((ev for ev in pevs if re.search(rf"(?<![a-z0-9_]){re.escape(ev)}(?![a-z0-9_])", lo)), None)
+  ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
+  in_wt = ".." not in lo and bool(any(_in(rp, w) for w in wrs) or (env_hit and ew_hit))
+  if not in_wt and (env_hit or _in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr(env_hit or "home_dir")
  return None
 def _cperim(ps, m, c, *, dg_action: GuardAction = "deny"):
  if not m: return None
- b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
- wt, hw, rts = sd and f"{sd}/worktrees", hd and f"{hd}/state/worktrees", [_ap(r, b) for r in (c.project_root, c.cwd, *c.writable_roots) if r and str(r).strip()]
+ b, sd, hd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir))
+ rts = [_ap(r, b) for r in (c.project_root, c.cwd, *c.writable_roots) if r and str(r).strip()]
  wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
+ pevs = tuple(x.lower() for x in _s3(c.protected_env_vars))
+ env_wrs = tuple(w[len(rb) + 1:] for w in wrs for rb in (hd, sd) if rb and _in(w, rb) and len(w) > len(rb) + 1)
  for raw in ps:
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
-  psd, dgh = "pr_gate_state_dir" in lo, "delivery_gate_home" in lo
-  wr_hit = next((w for w in (wt, hw, *wrs) if w and _in(rp, w)), None)
-  in_wt = ".." not in lo and bool(wr_hit or (psd and "/worktrees/" in lo) or (dgh and "/state/worktrees/" in lo))
-  chk = (rp[len(wr_hit) + 1:] if wr_hit else lo.split("/worktrees/", 1)[1]) if in_wt else lo
-  if _HB.search(chk): return _pr(".handbook")
+  env_hit = next((ev for ev in pevs if re.search(rf"(?<![a-z0-9_]){re.escape(ev)}(?![a-z0-9_])", lo)), None)
+  ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
+  wr_hit = next((w for w in wrs if _in(rp, w)), None)
+  in_wt = ".." not in lo and bool(wr_hit or (env_hit and ew_hit))
+  chk = (rp[len(wr_hit) + 1:] if wr_hit else (lo.split(f"/{ew_hit}/", 1)[1] if ew_hit and f"/{ew_hit}/" in lo else "")) if in_wt else lo
   if _DG.search(chk): return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate")
-  if not in_wt and (psd or sd and (_in(rp, sd) or len(sd) > 3 and sd in lo)): return _pr("state_dir")
-  if not in_wt and (dgh or hd and (_in(rp, hd) or len(hd) > 3 and hd in lo)): return _pr("home_dir")
-  if "/.ssh" in lo or _in(rp, xd): return _pr("~/.ssh")
+  if not in_wt and sd and (_in(rp, sd) or (len(sd) > 3 and sd in lo)): return _pr("state_dir")
+  if not in_wt and hd and (_in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr("home_dir")
+  if not in_wt and env_hit: return _pr(env_hit)
   if c.protected_paths:
    rel = [ap[len(r) + 1:] for r in rts if _in(rp, r.lower())]
-   cands = [np, ap, *rel, *(_tl(ap.split("/worktrees/", 1)[1], (1, 2)) if "/worktrees/" in ap else (_tl(aps) if not rel and (aps := re.sub(r"^[A-Za-z]:/", "", ap).lstrip("/")) != ap else []))]
+   rel_wr = [ap[len(w) + 1:] for w in wrs if _in(rp, w) and len(ap) > len(w) + 1]
+   cands = [np, ap, *rel, *(x for rw in rel_wr for x in _tl(rw, (1, 2))), *(_tl(aps) if not rel and (aps := re.sub(r"^[A-Za-z]:/", "", ap).lstrip("/")) != ap else [])]
    for prt in c.protected_paths:
-    if _in(rp, _rp(prt, b)) or ((pn := _np(prt)) and any(match_glob(k, pn) or _in(k, pn) for k in cands)): return _pr(prt)
+    pn = _np(os.path.expanduser(prt) if prt.startswith("~") else prt)
+    if _in(rp, _rp(prt, b)) or (pn and any(match_glob(k, pn) or _in(k, pn) for k in cands)): return _pr(prt)
  return None
 def _lcfg(c, ldr):
  if not c.project_root: return None
@@ -247,28 +247,8 @@ def _cblk(c, g):
  return not any(o.session_sha256 == ss and o.gates.get("pr_gate_required") is False and (not o.expires_at or _cg.parse_utc_timestamp(o.expires_at) > now) and o.scope.get("repo", g.forge.repo) == g.forge.repo for o in g.overrides)
 def _in_rw(ps, c, g):
  b = _base(c)
- rts = [_rp(x, b) for x in (c.project_root, c.state_dir and f"{c.state_dir}/worktrees", g and g.workspace.options.get("worktrees_dir"), *c.writable_roots) if x]
- return any(any(_in(rp := _rp(raw, b), r) for r in rts) or "/worktrees/" in rp for raw in ps) or (not ps and bool(c.project_root))
-def _cpg(tk, c):
- if not tk or _cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None, None
- r, pos, sess, has_src, i = tk[1:], [], None, False, 0
- while i < len(r) and (t := r[i]) != "--":
-  if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
-  if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
-  if t in _VF and i + 1 < len(r): i += 2; continue
-  if t[:10] == "--session=": sess = t[10:]
-  elif t[:9] == "--source=": has_src = True
-  elif t[:1] != "-": pos.append(t)
-  i += 1
- eff = _er(c)
- if sess is not None and eff and sess != eff: return _gd("deny", f"foreign --session '{sess}'"), None
- sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
- wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
- trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
- if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
- pgs = (_PG | {x.lower() for x in _s3(c.cli_subcommands)}) if c.cli_subcommands else _PG
- if sess is None and eff and pos and (sub not in pgs or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
- return None, wr
+ rts = [_rp(x, b) for x in (c.project_root, *c.writable_roots) if x]
+ return any(any(_in(rp := _rp(raw, b), r) for r in rts) for raw in ps) or (not ps and bool(c.project_root))
 def _md(cur, nxt, rwa):
  if nxt is None: return cur
  if nxt.rewritten_args: rwa.update(nxt.rewritten_args)
@@ -280,7 +260,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  if err is not None: return err
  if (sk := {x.lower() for x in _s3(ctx.sensitive_keys)}) and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
   return _gd("deny", f"forbidden argument: {hit}")
- mt, et, cbt = _MT | _s3(ctx.mutating_tools), {"slot_exec"} | _s3(ctx.exec_tools), {"slot_write", "slot_edit", "slot_put"} | _s3(ctx.coordinator_blocked_tools)
+ mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
  if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
  elif _is(args, Mapping):
@@ -289,22 +269,20 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   rc = "" if rt else next((v for k in ("CommandLine", "commandLine", "command", "cmd") if _is(v := g(k), str) and v.strip()), "")
   ps = [v for k in "TargetFile target_file AbsolutePath Path path file_path DirectoryPath SearchPath target_path destination dest source src".split() if _is(v := g(k), str) and v.strip()]
   if _seq(pa := g("paths")): ps.extend(str(p) for p in pa if p)
- segs, views, wrs = (_split_segs(_tokenize_shell(rc)) if rc else ([[(a, True) for a in rt]] if rt else [])), ([_Seg(rt, False)] if rt else ([ps] if ps else [])), []
+ segs, views = (_split_segs(_tokenize_shell(rc)) if rc else ([[(a, True) for a in rt]] if rt else [])), ([_Seg(rt, False)] if rt else ([ps] if ps else []))
  def _ev(sp):
   nonlocal dec
   kp = _uk_pairs(sp, cli_module_aliases=ctx.cli_module_aliases)
   if any((not q) and t in _OPS for t, q in kp): return [_ev(s) for s in _split_segs(kp)]
   if not kp: views.append(_Seg([t for t, _ in sp], False)); return
   ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
-  pg, wc = _cpg(un, ctx); dec = _pk(dec, pg)
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(un[1:], _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
    if un != ke: dec = _pk(dec, _cperim(ke[1:], _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None:
    dec = _pk(dec, _chome(un[1:], _mut(un, has_redirect=hr), ctx))
    if un != ke: dec = _pk(dec, _chome(ke[1:], _mut(ke, has_redirect=hr), ctx))
-  if wc: wrs.append([(w, True) for w in wc])
- [_ev(x) for x in segs]; [_ev(x) for x in wrs]
+ [_ev(x) for x in segs]
  if ps:
   if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in mt, ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None: dec = _pk(dec, _chome(ps, ts in mt, ctx))
@@ -314,7 +292,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
    for v in views: dec = _md(dec, r.matcher(ts, v, ctx) if tc else r.matcher(ts, v), rwa)
   if (mf := getattr(r, "mcp_matcher", None)) is not None and _is(args, Mapping):
    dec = _md(dec, mf(ts, args, ctx) if _takes_ctx(mf) else mf(ts, args), rwa)
- if enforce_layer_b and ctx.is_coordinator and ((mw := ts in cbt or any(_mut(_uk(w, cli_module_aliases=ctx.cli_module_aliases), has_redirect=_has_redir(_uk_pairs(w, cli_module_aliases=ctx.cli_module_aliases))) for w in wrs)) or ts in _WT):
+ if enforce_layer_b and ctx.is_coordinator and ((mw := ts in cbt) or ts in mt):
   g = _lcfg(ctx, config_loader)
   if (mw or _in_rw(ps, ctx, g)) and _cblk(ctx, g): dec = _pk(dec, _gd("deny", "coordinator barrier"))
  return _gd(dec.action, dec.reason, dec.rewritten_command, rwa) if dec.action != "deny" and rwa else dec

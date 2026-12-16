@@ -39,7 +39,6 @@ class GatePolicy:
     linter_required: bool = True
     lint_check: str | None = None
     task_required: bool = False
-    test_agent_required: bool = False
     merge_policy: MergePolicy = "auto"
     allow_commit_status: bool = False
     docs_only: bool = False
@@ -221,7 +220,7 @@ class TrackerValidation:
 class PlanTicketMapping:
     parent_id: str
     slice_tickets: Mapping[str, str]
-    mode: Literal["sub_issues", "checklist"]
+    mode: str
 
 
 @dataclass(frozen=True)
@@ -321,7 +320,7 @@ class WorkspaceLease:
     session_sha256: str = ""
     branch: str = ""
     state: Literal["active", "parked", "released"] = "active"
-    worktree_path: Path | None = None
+    workspace_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -356,4 +355,3 @@ class TaskNode:
     boundaries: tuple[str, ...] = ()
     acceptance_criteria: tuple[str, ...] = ()
     test_command: str = ""
-    skip_test_writer: bool = False

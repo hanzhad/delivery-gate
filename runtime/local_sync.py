@@ -10,11 +10,15 @@ from typing import Callable, Sequence
 
 DEFAULT_SYNC_TIMEOUT = 10.0
 _H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
-_LT = re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I)
 
 
-def _redact(text: str) -> str:
-    return _H64.sub("[REDACTED]", _LT.sub(r"\1[REDACTED]\3", text))
+def _redact(text: str, sensitive_keys: Sequence[str] = ()) -> str:
+    out = text
+    keys = [re.escape(str(k).strip()) for k in sensitive_keys if str(k).strip()]
+    if keys:
+        pat = re.compile(r'(["\']?(?:' + "|".join(keys) + r')["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I)
+        out = pat.sub(r"\1[REDACTED]\3", out)
+    return _H64.sub("[REDACTED]", out)
 
 
 def _run_git(
@@ -44,6 +48,7 @@ def sync_local_checkout(
     *,
     timeout: float = DEFAULT_SYNC_TIMEOUT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sensitive_keys: Sequence[str] = (),
 ) -> str | None:
     """Fast-forward a clean local checkout on default_branch after merge.
 
@@ -63,7 +68,7 @@ def sync_local_checkout(
         br = _run_git(root, ("symbolic-ref", "--quiet", "--short", "HEAD"), timeout=timeout, runner=runner)
         if br.returncode != 0:
             err = (br.stderr or br.stdout).strip() or "detached HEAD"
-            return _redact(f"skipped local sync: cannot resolve branch ({err})")
+            return _redact(f"skipped local sync: cannot resolve branch ({err})", sensitive_keys)
         current_branch = br.stdout.strip()
         if current_branch != branch_target:
             return f"skipped local sync: branch '{current_branch}' does not match '{branch_target}'"
@@ -71,16 +76,16 @@ def sync_local_checkout(
         st = _run_git(root, ("status", "--porcelain"), timeout=timeout, runner=runner)
         if st.returncode != 0:
             err = (st.stderr or st.stdout).strip() or f"exit {st.returncode}"
-            return _redact(f"skipped local sync: git status failed ({err})")
+            return _redact(f"skipped local sync: git status failed ({err})", sensitive_keys)
         if st.stdout.strip():
             return "skipped local sync: working tree is dirty"
 
         pull = _run_git(root, ("pull", "--ff-only"), timeout=timeout, runner=runner)
         if pull.returncode != 0:
             err = (pull.stderr or pull.stdout).strip() or f"exit {pull.returncode}"
-            return _redact(f"local sync failed: {err}")
+            return _redact(f"local sync failed: {err}", sensitive_keys)
         return None
     except subprocess.TimeoutExpired:
         return f"local sync timed out after {timeout:g}s"
     except Exception as exc:  # noqa: BLE001
-        return _redact(f"local sync failed: {exc}")
+        return _redact(f"local sync failed: {exc}", sensitive_keys)

@@ -1,39 +1,18 @@
-"""Diff budget classification, unified diff parsing, and [test-writer] validation."""
+"""Diff budget classification and unified diff parsing."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import PurePosixPath
 from typing import Any, Literal, Sequence
 
-from core.models import ChangedFile, CommitInfo, DiffBudgetSummary, SizePolicy
+from core.models import ChangedFile, DiffBudgetSummary, SizePolicy
 
 Bucket = Literal["zero", "test", "prod"]
 ZERO_LOCKFILES = frozenset("package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml Cargo.lock poetry.lock Pipfile.lock uv.lock pdm.lock go.sum Gemfile.lock composer.lock flake.lock bun.lock bun.lockb mix.lock pubspec.lock Podfile.lock packages.lock.json gradle.lockfile".split())
 DEFAULT_ZERO_GLOBS = tuple("docs/** **/*.md **/*.mdx LICENSE* CHANGELOG* **/fixtures/** **/testdata/** **/__fixtures__/** **/__snapshots__/** **/*.snap **/*.golden".split())
 DEFAULT_TEST_GLOBS = tuple("**/test/** **/tests/** **/__tests__/** **/__mocks__/** **/spec/** **/specs/** **/e2e/** test_* test-* *_test.* *.test.* *.spec.* *_spec.*".split())
-HASH_EXTS = frozenset(".py .sh .bash .zsh .bats .rb .pl .r".split())
-SLASH_EXTS = frozenset(".js .jsx .ts .tsx .mjs .cjs .rs .go .java .kt .c .h .cc .cpp .cs .swift .dart .php .scala .groovy".split())
-EXECUTABLE_TEST_EXTS = (HASH_EXTS | SLASH_EXTS | {".ex", ".exs", ".lua"}) - {".h"}
-ASSERTION_RE = re.compile(r"(?:\bassert(?:_[A-Za-z0-9_]+|[A-Z][A-Za-z0-9_]*)?\b|\bexpect\s*\(|pytest\.raises\b|\bt\.(?:Fatal|Error)f?\b|\bshould(?:Be|Equal|Have|Match|Throw)\b|\.to(?:Be|Equal|Have|Match|Throw)\b)")
-SKIP_MARKER_RE = re.compile(r"(?:#\s*\[\s*ignore\b|\bpytest\.(?:mark\.)?skip(?:if)?\b|\bunittest\.skip(?:If|Unless)?\b|\bskipTest\s*\(|\bt\.Skip(?:f|Now)?\b|\b(?:xit|xdescribe|xtest)\b|(?:@|\.)skip(?:If|Unless)?\b|\bskip\s*\(|(?:^|[;&|]\s*)skip(?:\s|$))")
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 GIT_HDR_RE = re.compile(r'^diff --git (?:"([^"]+)"|(a/.+?)) (?:"([^"]+)"|(b/.+))$')
-PY_TOK_RE = re.compile(r'(""".*?"""|\'\'\'.*?\'\'\'|""".*$|\'\'\'.*$|#.*$)|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
-HASH_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|(#.*)$')
-SLASH_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\'(?:\\.|[^\'\\])*\'|(//.*|/\*.*?\*/|/\*.*)$')
-RUST_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|(//.*|/\*.*?\*/|/\*.*)$')
-MIXED_TOK_RE = re.compile(r'"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\'(?:\\.|[^\'\\])*\'|(//.*|/\*.*?\*/|/\*.*|#(?!\[).*)$')
-TEST_WRITER_PREFIX = "[test-writer] "
-
-@dataclass(frozen=True)
-class TestWriterValidation:
-    valid: bool
-    commit_sha: str | None = None
-    reason: str = ""
-    test_files: tuple[str, ...] = ()
-    added_assertions: int = 0
 
 def _split_lines(text: str) -> list[str]:
     return (text[:-1] if text.endswith("\n") else text).split("\n") if text else []
@@ -119,73 +98,3 @@ def evaluate_diff_budget(files: Sequence[ChangedFile], policy: SizePolicy | None
     exceeded = "prod" if totals["prod"][0] > cfg.max_prod_lines or totals["prod"][1] > cfg.max_prod_bytes else "test" if totals["test"][0] > cfg.max_test_lines or totals["test"][1] > cfg.max_test_bytes else "zero" if totals["zero"][1] > cfg.max_zero_bucket_bytes else None
     entries.sort(key=lambda e: (0 if e["bucket"] == exceeded else 1, -e["added_bytes"] if exceeded == "zero" else -e["additions"], -e["added_bytes"], e["path"]))
     return DiffBudgetSummary(totals["zero"][0], totals["zero"][1], totals["test"][0], totals["test"][1], totals["prod"][0], totals["prod"][1], exceeded, tuple(entries[:10]))
-
-def _strip_comments(line: str, ext: str, state: list[str | None]) -> str:
-    if state[0] is not None:
-        close = "*/" if state[0] == "/*" else state[0]
-        if (end := line.find(close)) < 0:
-            return ""
-        state[0], line = None, line[end + len(close) :]
-    if ext in SLASH_EXTS and re.match(r"^\s*\*(?:\s|$)", line):
-        return ""
-    tok_re = PY_TOK_RE if ext == ".py" else RUST_TOK_RE if ext == ".rs" else SLASH_TOK_RE if ext in SLASH_EXTS else HASH_TOK_RE if ext in HASH_EXTS else MIXED_TOK_RE
-    def _repl(m: re.Match[str]) -> str:
-        c = m.group(1)
-        if c is None:
-            return m.group(0)
-        if c.startswith("/*") and not c.endswith("*/"):
-            state[0] = "/*"
-        elif c[:3] in ('"""', "'''") and (len(c) < 6 or not c.endswith(c[:3])):
-            state[0] = c[:3]
-        return ""
-    return tok_re.sub(_repl, line)
-
-def _analyze_patch(patch: str, path: str) -> tuple[int, int, int, bool]:
-    ext, old_st, new_st, old_a, new_a, skips, shebang, in_hunk = PurePosixPath(path).suffix.lower(), [None], [None], 0, 0, 0, False, False
-    for line in _split_lines(patch):
-        if line.startswith("@@ "):
-            in_hunk, old_st[0], new_st[0] = True, None, None
-        elif in_hunk and line[:1] in ("+", "-", " "):
-            tag, raw = line[0], line[1:]
-            if tag != "-":
-                shebang = shebang or (tag == "+" and raw.startswith("#!"))
-                code = _strip_comments(raw, ext, new_st)
-                new_a, skips = new_a + bool(ASSERTION_RE.search(code)), skips + (tag == "+" and bool(SKIP_MARKER_RE.search(code)))
-            if tag != "+":
-                old_a += bool(ASSERTION_RE.search(_strip_comments(raw, ext, old_st)))
-    return new_a, old_a, skips, shebang
-
-def find_test_writer_commit(commits: Sequence[CommitInfo]) -> CommitInfo | None:
-    return next((c for c in commits if c.message.startswith(TEST_WRITER_PREFIX)), None)
-
-def validate_test_writer(commits: Sequence[CommitInfo], base_to_t_files: Sequence[ChangedFile], t_to_head_files: Sequence[ChangedFile] = (), policy: SizePolicy | None = None) -> TestWriterValidation:
-    cfg, commit = policy or SizePolicy(), find_test_writer_commit(commits)
-    if commit is None:
-        return TestWriterValidation(False, None, "missing [test-writer] commit")
-    fail = lambda msg: TestWriterValidation(False, commit.sha, msg)
-    t_tests, exec_tests, added_asserts = [], 0, 0
-    for cf in base_to_t_files:
-        path, bucket = _norm_path(cf.path), classify_path(cf.path, cfg)
-        if bucket == "prod" or (cf.previous_path and classify_path(cf.previous_path, cfg) == "prod"):
-            return fail(f"[test-writer] touched prod file '{path}'")
-        if bucket == "test":
-            new_a, old_a, skips, shebang = _analyze_patch(cf.patch, path)
-            if skips:
-                return fail(f"[test-writer] added skip marker in '{path}'")
-            if cf.status != "removed":
-                t_tests.append(path)
-                ext = PurePosixPath(path).suffix.lower()
-                exec_tests += (ext in EXECUTABLE_TEST_EXTS or (not ext and shebang)) and (cf.additions > 0 or new_a > 0)
-            added_asserts += new_a - old_a
-    if exec_tests < 1 or added_asserts < 1:
-        return fail("[test-writer] must touch >= 1 executable test file" if exec_tests < 1 else "[test-writer] must add >= 1 non-commented assertion")
-    t_set = set(t_tests)
-    for cf in t_to_head_files:
-        path, prev = _norm_path(cf.path), (_norm_path(cf.previous_path) if cf.previous_path else None)
-        if (cf.status == "removed" and path in t_set) or (cf.status == "renamed" and prev in t_set and classify_path(path, cfg) != "test"):
-            return fail(f"post-[test-writer] {'deleted' if cf.status == 'removed' else 'moved'} test file '{prev or path}'")
-        if path in t_set or prev in t_set:
-            new_a, old_a, skips, _ = _analyze_patch(cf.patch, path)
-            if skips or new_a < old_a:
-                return fail(f"post-[test-writer] {'added skip marker' if skips else 'decreased assertions'} in '{path}'")
-    return TestWriterValidation(True, commit.sha, "ok", tuple(dict.fromkeys(t_tests)), added_asserts)

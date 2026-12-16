@@ -15,9 +15,8 @@ from core.diff_policy import (
     classify_path,
     evaluate_diff_budget,
     parse_unified_diff,
-    validate_test_writer,
 )
-from core.models import ChangedFile, CommitInfo, SizePolicy
+from core.models import ChangedFile, SizePolicy
 
 
 def _patch(path: str, added: list[str] | None = None, removed: list[str] | None = None, ctx: list[str] | None = None, *, status: str = "modified", prev: str | None = None) -> ChangedFile:
@@ -227,15 +226,6 @@ class DiffBudgetTests(unittest.TestCase):
                 expected_bytes = sum(len(s.encode("utf-8")) for s in (line1, "c", "d"))
                 self.assertEqual(parsed[0].added_bytes, expected_bytes)
 
-                # _analyze_patch must not split on non-LF line separators either.
-                tw_commits = (CommitInfo("aaa111", "[test-writer] spec"),)
-                skip_patch = f"@@ -0,0 +1,2 @@\n+x = '{line1}'\n+pytest.skip('wip')\n"
-                skip_res = validate_test_writer(tw_commits, (ChangedFile("tests/test_sep.py", 2, 0, 20, "added", None, skip_patch),))
-                self.assertFalse(skip_res.valid)
-                ok_patch = f"@@ -0,0 +1,2 @@\n+x = '{line1}'\n+assert x\n"
-                ok_res = validate_test_writer(tw_commits, (ChangedFile("tests/test_sep.py", 2, 0, 20, "added", None, ok_patch),))
-                self.assertTrue(ok_res.valid, ok_res.reason)
-
         crlf_diff = "\n".join(
             [
                 "diff --git a/core/crlf.py b/core/crlf.py",
@@ -253,112 +243,6 @@ class DiffBudgetTests(unittest.TestCase):
             (ChangedFile("core/crlf.py", 2, 0, 0, "added", None, "@@ -0,0 +1,2 @@\n+a\r\n+b\r\n"),)
         )
         self.assertEqual(crlf_summary.prod_bytes, 4)
-
-
-class TestWriterContractTests(unittest.TestCase):
-    def test_writer_commit_history_and_assertion_regex(self) -> None:
-        tw_commits = (
-            CommitInfo("aaa111", "[test-writer] add failing specs"),
-            CommitInfo("bbb222", "feat: implement behavior"),
-        )
-
-        # Missing [test-writer] commit fails.
-        missing = validate_test_writer((CommitInfo("ccc333", "feat: only impl"),), (_patch("tests/test_a.py", ["assert True"]),))
-        self.assertFalse(missing.valid)
-
-        # Touching prod file in base...T fails (including rename from prod).
-        touched_prod = validate_test_writer(tw_commits, (_patch("tests/test_a.py", ["assert True"]), _patch("core/mod.py", ["x = 1"])))
-        self.assertFalse(touched_prod.valid)
-        renamed_prod = validate_test_writer(tw_commits, (_patch("tests/test_a.py", ["assert True"], status="renamed", prev="core/old.py"),))
-        self.assertFalse(renamed_prod.valid)
-
-        # Non-executable test file or zero-bucket doc does not count as executable test.
-        non_exec = validate_test_writer(tw_commits, (_patch("tests/notes.txt", ["assert True"]), _patch("tests/README.md", ["assert True"])))
-        self.assertFalse(non_exec.valid)
-
-        # Commented-out assertions across languages are rejected.
-        commented_cases = (
-            ("tests/test_a.py", ["# assert x == 1"]),
-            ("tests/test_a.py", ["x = 1  # assert x == 1"]),
-            ("tests/test_a.py", ['"""assert x == 1"""']),
-            ("tests/test_a.py", ['"""', "assert x == 1", '"""']),
-            ("tests/a.test.ts", ["// expect(1).toBe(1)"]),
-            ("tests/a.test.ts", ["/* expect(1).toBe(1) */"]),
-            ("tests/a.test.ts", ["/*", " * expect(1).toBe(1)", " */"]),
-            ("tests/a_test.rs", ["// assert_eq!(1, 1);"]),
-            ("tests/a_test.go", ['// t.Fatal("fail")']),
-            ("tests/test-a.sh", ['# assert_equal "$a" "$b"']),
-        )
-        for path, lines in commented_cases:
-            with self.subTest(commented=path, lines=lines):
-                res = validate_test_writer(tw_commits, (_patch(path, lines),))
-                self.assertFalse(res.valid, f"expected commented assertion rejected for {path}: {lines}")
-
-        # Valid non-commented assertions across Python, JS/TS, Bash, Rust, Go.
-        valid_lang_cases = (
-            ("tests/test_a.py", ["assert result == 1"]),
-            ("tests/test_a.py", ["self.assertEqual(result, 1)"]),
-            ("tests/test_a.py", ["with pytest.raises(ValueError):"]),
-            ("tests/a.test.ts", ["expect(result).toBe(1);"]),
-            ("tests/a.test.js", ["result.toEqual(1);"]),
-            ("tests/a.spec.ts", ["shouldMatch(result);"]),
-            ("tests/test-a.sh", ['assert_equal "$got" "$want"']),
-            ("tests/test-smoke", ["#!/usr/bin/env bash", 'assert_ok "$rc"']),
-            ("tests/a_test.rs", ["fn check<'a>(s: &'a str) { assert_eq!(s, \"ok\"); }"]),
-            ("tests/a_test.go", ['t.Fatal("boom")']),
-            ("tests/a_test.go", ['t.Errorf("got %d", n)']),
-        )
-        for path, lines in valid_lang_cases:
-            with self.subTest(valid_lang=path, lines=lines):
-                res = validate_test_writer(tw_commits, (_patch(path, lines),))
-                self.assertTrue(res.valid, f"expected valid for {path}: {res.reason}")
-                self.assertGreaterEqual(res.added_assertions, 1)
-
-        # Skip markers in base...T are rejected across languages.
-        skip_cases = (
-            ("tests/test_a.py", ['pytest.skip("wip")', "assert True"]),
-            ("tests/test_a.py", ["@pytest.mark.skip", "assert True"]),
-            ("tests/test_a.py", ['@unittest.skip("wip")', "assert True"]),
-            ("tests/test_a.py", ['self.skipTest("wip")', "assert True"]),
-            ("tests/a.test.ts", ['xit("wip", () => { expect(1).toBe(1); });']),
-            ("tests/a.test.ts", ['xdescribe("s", () => {});', "expect(1).toBe(1);"]),
-            ("tests/a.test.ts", ['xtest("t", () => {});', "expect(1).toBe(1);"]),
-            ("tests/a.test.ts", ['test.skip("t", () => {});', "expect(1).toBe(1);"]),
-            ("tests/a_test.rs", ["#[ignore]", "assert_eq!(1, 1);"]),
-            ("tests/a_test.go", ['t.Skip("wip")', 't.Fatal("x")']),
-            ("tests/test-a.bats", ['skip "todo"', "assert_equal 1 1"]),
-        )
-        for path, lines in skip_cases:
-            with self.subTest(skip=path, lines=lines):
-                res = validate_test_writer(tw_commits, (_patch(path, lines),))
-                self.assertFalse(res.valid, f"expected skip marker rejected for {path}: {lines}")
-
-        # Commented skip marker and benign identifier are allowed.
-        benign = validate_test_writer(
-            tw_commits,
-            (_patch("tests/test_a.py", ["# pytest.skip('commented')", "cfg = {'skip_test_writer': False}", "assert cfg"]),),
-        )
-        self.assertTrue(benign.valid, benign.reason)
-
-        # Post-[test-writer] (T...head) anti-bypass checks.
-        base_t = (_patch("tests/test_a.py", ["def test_ok():", "    assert 1 == 1"]),)
-        self.assertTrue(validate_test_writer(tw_commits, base_t, (_patch("core/impl.py", ["x = 1"]),)).valid)
-
-        # Deleting a test file from T is rejected.
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("tests/test_a.py", removed=["assert 1 == 1"], status="removed"),)).valid)
-
-        # Moving a test file from T into prod or zero is rejected.
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("core/moved.py", status="renamed", prev="tests/test_a.py"),)).valid)
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("docs/moved.md", status="renamed", prev="tests/test_a.py"),)).valid)
-
-        # Decreasing assertions in T's file (removal, comment-out, or docstring-wrap) is rejected.
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("tests/test_a.py", removed=["    assert 1 == 1"], added=["    pass"]),)).valid)
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("tests/test_a.py", removed=["    assert 1 == 1"], added=["    # assert 1 == 1"]),)).valid)
-        wrap_patch = "@@ -1,2 +1,4 @@\n def test_ok():\n+\"\"\"\n     assert 1 == 1\n+\"\"\""
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (ChangedFile("tests/test_a.py", 2, 0, 6, "modified", None, wrap_patch),)).valid)
-
-        # Introducing skip marker in T's file is rejected.
-        self.assertFalse(validate_test_writer(tw_commits, base_t, (_patch("tests/test_a.py", added=['@pytest.mark.skip'], ctx=["def test_ok():", "    assert 1 == 1"]),)).valid)
 
 
 class DiffCheckCliTests(unittest.TestCase):
@@ -410,7 +294,7 @@ class DiffCheckCliTests(unittest.TestCase):
         rc_bad, _, _ = self._run_cli(["diff-check", "--max-prod-lines", "-1"], diff)
         self.assertEqual(rc_bad, 1)
 
-    def test_git_range_and_check_test_writer(self) -> None:
+    def test_git_range_diff_check_and_removed_test_writer_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             def git(*args: str) -> None:
@@ -427,32 +311,23 @@ class DiffCheckCliTests(unittest.TestCase):
             (repo / "tests").mkdir()
             (repo / "tests" / "test_demo.py").write_text("def test_v():\n    assert 1 == 1\n", encoding="utf-8")
             git("add", ".")
-            git("commit", "-m", "[test-writer] add failing test")
+            git("commit", "-m", "test: add spec")
 
             (repo / "core").mkdir()
             (repo / "core" / "demo.py").write_text("VALUE = 1\n", encoding="utf-8")
             git("add", ".")
             git("commit", "-m", "feat: implement demo")
 
-            rc, out, err = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
-            self.assertEqual(rc, 0)
-            self.assertIn("deprecated", err.lower())
+            rc, out, err = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--format", "json"])
+            self.assertEqual((rc, err), (0, ""))
             payload = json.loads(out)
             self.assertTrue(payload["ok"])
-            self.assertTrue(payload["test_writer"]["valid"])
+            self.assertNotIn("test_writer", payload)
             self.assertEqual(payload["buckets"]["prod"]["lines"], 1)
 
-            # Tamper with test in subsequent commit -> exit 3 (FIX_CONTRACT).
-            (repo / "tests" / "test_demo.py").write_text("def test_v():\n    # assert 1 == 1\n    pass\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "fix: silence test")
-
-            rc_bad, out_bad, err_bad = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
-            self.assertEqual(rc_bad, 3)
-            self.assertIn("deprecated", err_bad.lower())
-            bad_payload = json.loads(out_bad)
-            self.assertEqual(bad_payload["status"], "FIX_CONTRACT")
-            self.assertFalse(bad_payload["test_writer"]["valid"])
+            rc_bad, out_bad, _ = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
+            self.assertEqual(rc_bad, 2)
+            self.assertEqual(json.loads(out_bad)["code"], "INVALID_ARGS")
 
 
 if __name__ == "__main__":
