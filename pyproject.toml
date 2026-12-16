@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "delivery-gate"
 version = "2.1.0"
-description = "Ports-and-adapters pull request merge gate and isolated workspace delivery CLI."
+description = "Ports-and-adapters pull request merge gate and policy CLI."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

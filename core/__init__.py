@@ -1,3 +1,3 @@
-"""Vendor-neutral policy and delivery core package."""
+"""Vendor-neutral pull request merge gate core package."""
 
 __version__ = "2.1.0"

@@ -1,12 +1,12 @@
 # hanzhad/delivery-gate
 
-Merge gate for pull requests and delivery engine for isolated workspaces.
+Merge gate and policy engine for pull requests in isolated workspaces.
 
 ## Architecture Boundaries
 
 Keep the repository separated into two layers plus external stdio apps:
 
-- `core/`: Pure stdlib domain logic (`models.py`, `ports.py`, `config.py`, `reviewers.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `delivery_engine.py`, `diff_policy.py`, `guard_engine.py`).
+- `core/`: Pure stdlib domain logic (`models.py`, `ports.py`, `config.py`, `reviewers.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
   - Never import `runtime`, `tests`, `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, or vendor tokens into `core/`.
   - Verify boundaries with `tests/test_core_purity.py`.
 - `runtime/`: Stdlib host layer (`trust.py`, `marketplace.py`, `app_host.py`, `cli_env.py`, `local_sync.py`, `cli.py`).
