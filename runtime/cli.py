@@ -14,7 +14,7 @@ from core import __version__, config as cfg_mod, delivery_engine as de, gate_eng
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy, TaskNode
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
-from runtime import app_host, catalog, cli_env, local_sync, marketplace as mkt, trust
+from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
 import contextlib, functools, hashlib, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
@@ -129,7 +129,15 @@ def _run_catalog(rem: list[str]) -> tuple[dict[str, Any], str]:
     pw.add_argument("--source", default=None)
     pw.add_argument("--kind", choices=("app", "preset"), default=None)
     pw.add_argument("--offline", action="store_true")
+    pb = sp.add_parser("browse")
+    pb.add_argument("--source", default=None)
+    pb.add_argument("--port", type=int, default=0)
+    pb.add_argument("--no-open", action="store_true")
+    pb.add_argument("--offline", action="store_true")
     n, e = p.parse_args(rem), resolve_cli_env()
+    if n.action == "browse":
+        info = catalog_server.serve_catalog(e, source_name=n.source, port=n.port, no_open=n.no_open, offline=n.offline)
+        return {"ok": True, **info}, f"Catalog browser stopped ({info['url']})"
     if n.action == "search":
         items = catalog.search_catalog(e, n.query, kind=n.kind, tag=n.tag or None, source_name=n.source, offline=n.offline)
         txt = "\n".join(f"{it['item_type']}\t{it['source']}/{it['name']}\t{it['version']}\t{it['summary']}" for it in items) or "no catalog items found"
