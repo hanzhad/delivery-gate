@@ -828,6 +828,54 @@ for line in sys.stdin:
                 with self.subTest(trust_allow=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=False).action, "allow")
 
+    def test_local_app_and_preset_update_require_owner_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            home_dir = Path(tmp) / "dg-home"
+            ctx = ge.GuardContext(session_id="sess-local", project_root=root, home_dir=home_dir)
+
+            ask_commands = (
+                "delivery-gate app register ./my-hook",
+                "delivery-gate app register ./my-hook --confirm-owner",
+                "delivery-gate app register ./my-hook --name custom --force --confirm-owner",
+                "pr-gate app register ./my-hook --confirm-owner",
+                "delivery-gate app update",
+                "delivery-gate app update dev-slots",
+                "delivery-gate app remove my-hook",
+                "delivery-gate app remove my-hook --confirm-owner",
+                "delivery-gate preset update",
+                "delivery-gate preset update python-std --source official",
+                "pr-gate preset update local/custom",
+                "python3 -m runtime.cli app register ./my-hook --confirm-owner",
+                "python -m runtime.cli preset update --source official",
+                "bash -c 'delivery-gate app register ./my-hook --confirm-owner'",
+                'env FOO=1 bash -c "delivery-gate preset update"',
+                "pwsh -NoProfile -Command 'delivery-gate app remove my-hook --confirm-owner'",
+            )
+            for enforce_layer_b in (False, True):
+                for cmd in ask_commands:
+                    with self.subTest(enforce_layer_b=enforce_layer_b, cmd=cmd):
+                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=enforce_layer_b)
+                        self.assertEqual(dec.action, "ask")
+
+                for slot_cmd in (
+                    ["delivery-gate", "app", "register", "./my-hook", "--confirm-owner"],
+                    "delivery-gate preset update --source official",
+                    ["bash", "-c", "delivery-gate app update"],
+                ):
+                    with self.subTest(enforce_layer_b=enforce_layer_b, slot_cmd=slot_cmd):
+                        dec = ge.evaluate_pre_tool("slot_exec", {"slot": "s1", "command": slot_cmd}, ctx, enforce_layer_b=enforce_layer_b)
+                        self.assertEqual(dec.action, "ask")
+
+            for allow_cmd in (
+                "delivery-gate app list --json",
+                "delivery-gate preset list --json",
+            ):
+                with self.subTest(allow_cmd=allow_cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": allow_cmd}, ctx, enforce_layer_b=False).action, "allow")
+
+
 
 class McpEngineTests(unittest.TestCase):
     @staticmethod

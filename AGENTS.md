@@ -13,8 +13,34 @@ Keep the repository separated into two layers plus external stdio apps:
   - Execute external workspace, forge, tracker, reviewer, hook, and harness apps as `api_version: 1` JSON-over-stdio subprocesses.
   - Verify every installed app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
   - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`).
-- External apps & presets (`hanzhad/delivery-gate-apps` and owner `sources.json`):
+- External apps & presets (`hanzhad/delivery-gate-apps`, owner `sources.json`, and `local` disk snapshots):
   - Never ship built-in adapters or built-in presets in `hanzhad/delivery-gate`.
+
+## App and Preset Sources
+
+Choose one of three sources based on scope, then reference installed apps identically by identifier in `.delivery-gate/config.json`:
+
+- **Public catalog (`official`):** `hanzhad/delivery-gate-apps` default catalog.
+  - Choose `official` for standard adapters, reviewers, harnesses, and presets.
+  - Run `delivery-gate app install <name>`, `delivery-gate app update [name]`, `delivery-gate app remove <name>`, and `delivery-gate preset update [ref]`.
+- **Private repository (`sources.json`):** Owner-approved private Git repository or HTTPS index.
+  - Choose `sources.json` for team or organization adapters and presets shared across developers.
+  - Run `delivery-gate app source add <url> --name <name>`, `delivery-gate app install <name> --source <name>`, `delivery-gate app source remove <name>`, and `delivery-gate preset update [ref] --source <name>`.
+- **Local disk registration (`local`):** Personal hooks and host adapters registered from disk without a Git repository.
+  - Choose `local` for personal hooks, experiments, or host-only adapters.
+  - **Warning:** Local app register, update, and remove actions require explicit owner confirmation (`--confirm-owner`).
+  - Run `delivery-gate app register ~/my-hooks/custom-hook --confirm-owner` to register or update a local app.
+  - Run `delivery-gate app remove <name> --confirm-owner` to delete a local app.
+  - Run `delivery-gate app list` to view `[official]`, `[<source>]`, or `[local]` source indicators.
+  - Run `delivery-gate preset import <file> --name <name>` to install or update a `local/<name>` preset.
+
+### Snapshot, Update, and Guard Rules
+
+- `delivery-gate app register` copies validated files into `$DELIVERY_GATE_HOME/apps/<name>/` and keeps apps working across `git` branch switches and cleans.
+- Editing files in the original source folder does not take effect until you re-run `delivery-gate app register <path> --confirm-owner`.
+- **Warning:** Modifying registered files inside `$DELIVERY_GATE_HOME/apps/<name>/` without re-registration blocks every run with `TAMPER_DETECTED`.
+- `delivery-gate app update` skips local apps; `delivery-gate preset update` refreshes `official` and `sources.json` presets without reinstalling running apps.
+- `core/guard_engine.py` returns `ask` on `app register`, `app remove`, `app install`, `app update`, `app source add|remove`, and `preset import|update`, even with `--confirm-owner`.
 
 ## Delivery & Safety Rules
 

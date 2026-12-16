@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from core import __version__, config as cfg_mod
-from runtime import marketplace as mkt, trust
+from runtime import app_host, marketplace as mkt, trust
 
 
 def _sha(data: bytes) -> str:
@@ -749,6 +749,472 @@ class MarketplaceTest(unittest.TestCase):
       self.assertTrue((home / "apps" / "root-app" / "main.py").is_file())
       self.assertFalse(any("app.json/" in ep for ep in fetched))
       trust.verify_installed_app(home, "root-app")
+
+
+class LocalAppAndPresetUpdateTests(unittest.TestCase):
+  @staticmethod
+  def _write_local_hook_app(
+      src_dir: Path,
+      *,
+      name: str | None = "my-hook",
+      version: str | None = None,
+      marker: str = "v1",
+      extra_files: dict[str, bytes] | None = None,
+  ) -> None:
+    src_dir.mkdir(parents=True, exist_ok=True)
+    main_py = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  req = json.loads(line)\n"
+        "  rid, m = req['id'], req['method']\n"
+        "  if m == 'initialize':\n"
+        "    res = {'name': 'my-hook', 'version': '1.0', 'provides': ['action'], 'actions': {'check': {'read_only': True}}}\n"
+        "  elif m == 'action.run':\n"
+        f"    res = {{'decision': 'continue', 'reason': '{marker}'}}\n"
+        "  elif m == 'shutdown':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True)\n"
+        "    break\n"
+        "  else:\n"
+        "    res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    manifest: dict[str, object] = {
+        "schema": 1,
+        "api_version": 1,
+        "provides": ["action"],
+        "entrypoint": "main.py",
+        "actions": {"check": {"read_only": True}},
+    }
+    if name is not None:
+      manifest["name"] = name
+    if version is not None:
+      manifest["version"] = version
+    (src_dir / "main.py").write_bytes(main_py)
+    (src_dir / "app.json").write_bytes(_json_bytes(manifest))
+    for rel, content in (extra_files or {}).items():
+      tp = src_dir / rel
+      tp.parent.mkdir(parents=True, exist_ok=True)
+      tp.write_bytes(content)
+
+  @staticmethod
+  def _make_dir_link(link_path: Path, target_path: Path) -> None:
+    try:
+      link_path.symlink_to(target_path, target_is_directory=True)
+    except OSError:
+      if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)], check=True, capture_output=True)
+      else:
+        raise
+
+  def test_register_local_app_lifecycle_isolation_and_tamper_recovery(self) -> None:
+    from core.hook_engine import StageHookEvent
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "work-repo"
+      subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "config", "user.email", "user@example.com"], check=True, capture_output=True)
+
+      src = repo / "local-apps" / "my-hook"
+      self._write_local_hook_app(
+          src,
+          name=None,
+          version=None,
+          marker="v1",
+          extra_files={"lib/helper.py": b"VAL = 1\n"},
+      )
+      trust.set_readonly(src / "lib" / "helper.py")
+      (src / "__pycache__").mkdir()
+      (src / "__pycache__" / "main.cpython-314.pyc").write_bytes(b"pyc")
+      (src / ".git").mkdir()
+      (src / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "commit", "-m", "add local app"], check=True, capture_output=True)
+
+      # Requires explicit owner confirmation.
+      with self.assertRaises(mkt.MarketplaceError) as no_own:
+        mkt.register_local_app(home, src, name="my-hook", confirm_owner=False)
+      self.assertEqual(no_own.exception.code, "NEEDS_OWNER")
+      self.assertFalse((home / "apps" / "my-hook").exists())
+      self.assertFalse((home / "apps.lock.json").exists())
+
+      # Register with omitted manifest name + read-only source file + excluded .git/__pycache__.
+      ent = mkt.register_local_app(home, src, name="my-hook", confirm_owner=True)
+      self.assertEqual(ent["name"], "my-hook")
+      self.assertEqual(ent["source"], "local")
+      self.assertEqual(ent["source_url"], "local")
+      self.assertEqual(ent["version"], "local")
+      self.assertEqual(ent["kind"], "script")
+      self.assertEqual(ent["entrypoint"], "main.py")
+      self.assertIn("lib/helper.py", ent["files"])
+      self.assertFalse(any(p.startswith((".git/", "__pycache__/")) for p in ent["files"]))
+      self.assertNotIn("name", json.loads((src / "app.json").read_text("utf-8")))
+
+      reg_dir = home / "apps" / "my-hook"
+      self.assertEqual(json.loads((reg_dir / "app.json").read_text("utf-8"))["name"], "my-hook")
+      self.assertFalse((reg_dir / ".git").exists())
+      self.assertFalse((reg_dir / "__pycache__").exists())
+      self.assertEqual(stat.S_IMODE((reg_dir / "main.py").stat().st_mode) & 0o222, 0)
+
+      # Uniform .delivery-gate/config.json wiring + AppHost execution.
+      cfg = {
+          "version": 2,
+          "workspace": {"kind": "my-hook"},
+          "forge": {"kind": "my-hook", "repo": "acme/example"},
+          "hooks": [{"stage": "pre-merge", "when": "before", "app": "my-hook", "action": "check"}],
+      }
+      self.assertEqual(mkt.ensure_apps_for_config(home, cfg, offline=True), [])
+      with app_host.AppHost(home, project_root=repo) as host:
+        out = host.action_resolver("my-hook", "check")(StageHookEvent("pre-merge", "before", "acme/example", repo))
+        self.assertEqual(out.reason, "v1")
+
+      # Branch-switch isolation: delete local app in a new git branch and clean untracked dirs; registered copy still runs.
+      subprocess.run(["git", "-C", str(repo), "checkout", "-b", "other-branch"], check=True, capture_output=True)
+      trust.clear_readonly_tree(src)
+      subprocess.run(["git", "-C", str(repo), "rm", "-rf", "local-apps"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "clean", "-ffdx"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "commit", "-m", "remove local-apps"], check=True, capture_output=True)
+      self.assertFalse(src.exists())
+      trust.verify_installed_app(home, "my-hook")
+      with app_host.AppHost(home, project_root=repo) as host:
+        self.assertEqual(host.action_resolver("my-hook", "check")(StageHookEvent("pre-merge", "before", "acme/example", repo)).reason, "v1")
+
+      # Tampering registered files (modify, add, delete) raises TAMPER_DETECTED across trust, ensure, and AppHost.
+      reg_main = reg_dir / "main.py"
+      trust.clear_readonly(reg_main)
+      reg_main.write_text("print('tampered')\n", encoding="utf-8")
+      for fn in (
+          lambda: trust.verify_installed_app(home, "my-hook"),
+          lambda: mkt.ensure_apps_for_config(home, cfg, offline=True),
+          lambda: app_host.AppHost(home, project_root=repo).process("my-hook"),
+      ):
+        with self.assertRaises((trust.TrustError, app_host.AppHostError)) as t_ctx:
+          fn()
+        self.assertEqual(t_ctx.exception.code, "TAMPER_DETECTED")
+
+      # Switch back and re-register without --force: restores execution and updates files/hashes cleanly.
+      subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+      self._write_local_hook_app(src, name="my-hook", version="1.1.0", marker="v2")
+      (src / "lib" / "helper.py").unlink()
+      ent2 = mkt.register_local_app(home, src, confirm_owner=True)
+      self.assertEqual(ent2["version"], "1.1.0")
+      self.assertNotIn("lib/helper.py", ent2["files"])
+      self.assertFalse((reg_dir / "lib" / "helper.py").exists())
+      with app_host.AppHost(home, project_root=repo) as host:
+        self.assertEqual(host.action_resolver("my-hook", "check")(StageHookEvent("pre-merge", "before", "acme/example", repo)).reason, "v2")
+
+      # Extra file and deleted file also trigger TAMPER_DETECTED.
+      extra = reg_dir / "extra.py"
+      trust.clear_readonly(reg_dir)
+      extra.write_text("x = 1\n", encoding="utf-8")
+      with self.assertRaises(trust.TrustError) as add_ctx:
+        trust.verify_installed_app(home, "my-hook")
+      self.assertEqual(add_ctx.exception.code, "TAMPER_DETECTED")
+      extra.unlink()
+      trust.clear_readonly(reg_main)
+      reg_main.unlink()
+      with self.assertRaises(trust.TrustError) as del_ctx:
+        trust.verify_installed_app(home, "my-hook")
+      self.assertEqual(del_ctx.exception.code, "TAMPER_DETECTED")
+
+      # Command-form apps (both file target and shell command without file at cmd[1]).
+      cmd_file_dir = root / "cmd-file-app"
+      cmd_file_dir.mkdir()
+      (cmd_file_dir / "runner.py").write_text("print('ok')\n", encoding="utf-8")
+      (cmd_file_dir / "app.json").write_bytes(_json_bytes({
+          "schema": 1, "api_version": 1, "name": "cmd-file", "provides": ["action"], "command": ["python3", "runner.py"],
+      }))
+      cf_ent = mkt.register_local_app(home, cmd_file_dir, confirm_owner=True)
+      self.assertEqual(cf_ent["entrypoint"], "runner.py")
+      trust.verify_installed_app(home, "cmd-file")
+
+      cmd_sh_dir = root / "cmd-sh-app"
+      cmd_sh_dir.mkdir()
+      (cmd_sh_dir / "app.json").write_bytes(_json_bytes({
+          "schema": 1, "api_version": 1, "name": "cmd-sh", "provides": ["action"], "command": ["sh", "-c", "echo ok"],
+      }))
+      cs_ent = mkt.register_local_app(home, cmd_sh_dir, confirm_owner=True)
+      self.assertEqual(cs_ent["entrypoint"], "")
+      trust.verify_installed_app(home, "cmd-sh")
+
+      # Collision with non-local app requires --force.
+      routes, requested = _build_official_site()
+      mkt.install_app(home, "dev-slots", official_index_url="https://example.test/official/index.json", http_get=_http_for(routes, requested))
+      ds_local = root / "ds-local"
+      self._write_local_hook_app(ds_local, name="dev-slots", marker="local-ds")
+      with self.assertRaises(mkt.MarketplaceError) as col_ctx:
+        mkt.register_local_app(home, ds_local, confirm_owner=True, force=False)
+      self.assertEqual(col_ctx.exception.code, "EXISTS")
+      forced = mkt.register_local_app(home, ds_local, confirm_owner=True, force=True)
+      self.assertEqual(forced["source"], "local")
+
+  def test_register_local_app_validation_and_security_rejections(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "dg-home"
+      home.mkdir()
+
+      with self.assertRaises(mkt.MarketplaceError) as nf:
+        mkt.register_local_app(home, root / "missing", confirm_owner=True)
+      self.assertEqual(nf.exception.code, "NOT_FOUND")
+
+      # Reject src_dir equal to, inside, or ancestor of home_dir.
+      inside_home = home / "src"
+      self._write_local_hook_app(inside_home)
+      for bad_home_rel in (home, inside_home, root):
+        with self.subTest(bad_home_rel=bad_home_rel):
+          with self.assertRaises(mkt.MarketplaceError) as hc:
+            mkt.register_local_app(home, bad_home_rel, confirm_owner=True)
+          self.assertEqual(hc.exception.code, "CONFIG_ERROR")
+
+      # Manifest validation rejections.
+      valid_base = root / "valid"
+      self._write_local_hook_app(valid_base)
+      bad_cases: list[tuple[str, dict[str, object] | str | None, dict[str, str]]] = [
+          ("empty_cli_name", None, {"name": ""}),
+          ("name_mismatch", {"schema": 1, "api_version": 1, "name": "a", "entrypoint": "main.py"}, {"name": "b"}),
+          ("missing_manifest", "__DELETE__", {}),
+          ("bad_json", "{not-json", {}),
+          ("bad_schema_bool", {"schema": True, "api_version": 1, "name": "x", "entrypoint": "main.py"}, {}),
+          ("bad_api_ver", {"schema": 1, "api_version": 2, "name": "x", "entrypoint": "main.py"}, {}),
+          ("bad_version", {"schema": 1, "api_version": 1, "name": "x", "version": "", "entrypoint": "main.py"}, {}),
+          ("bad_provides", {"schema": 1, "api_version": 1, "name": "x", "provides": "action", "entrypoint": "main.py"}, {}),
+          ("bad_aliases", {"schema": 1, "api_version": 1, "name": "x", "aliases": ["../bad"], "entrypoint": "main.py"}, {}),
+          ("no_target", {"schema": 1, "api_version": 1, "name": "x"}, {}),
+          ("missing_entry", {"schema": 1, "api_version": 1, "name": "x", "entrypoint": "nope.py"}, {}),
+          ("dir_entry", {"schema": 1, "api_version": 1, "name": "x", "entrypoint": "sub"}, {}),
+          ("bad_command", {"schema": 1, "api_version": 1, "name": "x", "command": ["python3", "../evil.py"]}, {}),
+          ("bad_files_type", {"schema": 1, "api_version": 1, "name": "x", "entrypoint": "main.py", "files": ["main.py"]}, {}),
+      ]
+      for label, mf_spec, kw in bad_cases:
+        with self.subTest(label=label):
+          case_dir = root / f"bad-{label}"
+          self._write_local_hook_app(case_dir, name="x", extra_files={"sub/a.txt": b"a"})
+          if mf_spec == "__DELETE__":
+            (case_dir / "app.json").unlink()
+          elif isinstance(mf_spec, str):
+            (case_dir / "app.json").write_text(mf_spec, encoding="utf-8")
+          elif mf_spec is not None:
+            (case_dir / "app.json").write_bytes(_json_bytes(mf_spec))
+          with self.assertRaises(mkt.MarketplaceError) as err:
+            mkt.register_local_app(home, case_dir, confirm_owner=True, **kw)
+          self.assertEqual(err.exception.code, "CONFIG_ERROR")
+
+      # Manifest files hash mismatch -> TAMPER_DETECTED.
+      tamper_dir = root / "bad-files-hash"
+      self._write_local_hook_app(tamper_dir, name="th")
+      (tamper_dir / "app.json").write_bytes(_json_bytes({
+          "schema": 1, "api_version": 1, "name": "th", "entrypoint": "main.py", "files": {"main.py": "0" * 64},
+      }))
+      with self.assertRaises(trust.TrustError) as fh_err:
+        mkt.register_local_app(home, tamper_dir, confirm_owner=True)
+      self.assertEqual(fh_err.exception.code, "TAMPER_DETECTED")
+
+      # .delivery-gate inside source dir -> TAMPER_DETECTED.
+      dg_dir = root / "has-dg"
+      self._write_local_hook_app(dg_dir, name="dg-bad", extra_files={".delivery-gate/config.json": b"{}"})
+      with self.assertRaises(trust.TrustError) as dg_err:
+        mkt.register_local_app(home, dg_dir, confirm_owner=True)
+      self.assertEqual(dg_err.exception.code, "TAMPER_DETECTED")
+
+      # Symlinks / junctions rejected (src_dir, nested dir, .git junction, and file symlink/link guard).
+      ext_target = root / "ext-target"
+      ext_target.mkdir()
+      jnc_src = root / "jnc-src"
+      self._make_dir_link(jnc_src, ext_target)
+      with self.assertRaises(trust.TrustError) as js_err:
+        mkt.register_local_app(home, jnc_src, confirm_owner=True)
+      self.assertEqual(js_err.exception.code, "TAMPER_DETECTED")
+
+      for link_name in ("sub", ".git"):
+        with self.subTest(link_name=link_name):
+          ldir = root / f"link-{link_name}"
+          self._write_local_hook_app(ldir, name="lk")
+          self._make_dir_link(ldir / link_name, ext_target)
+          with self.assertRaises(trust.TrustError) as le_err:
+            mkt.register_local_app(home, ldir, confirm_owner=True)
+          self.assertEqual(le_err.exception.code, "TAMPER_DETECTED")
+
+      file_link_dir = root / "file-link"
+      self._write_local_hook_app(file_link_dir, name="fl")
+      secret = root / "secret.txt"
+      secret.write_text("secret", encoding="utf-8")
+      try:
+        (file_link_dir / "leak.txt").symlink_to(secret)
+        with self.assertRaises(trust.TrustError) as fl_err:
+          mkt.register_local_app(home, file_link_dir, confirm_owner=True)
+        self.assertEqual(fl_err.exception.code, "TAMPER_DETECTED")
+      except OSError:
+        with mock.patch("runtime.trust.is_path_link", side_effect=lambda p: Path(p).name == "main.py"):
+          with self.assertRaises(trust.TrustError) as fl_err:
+            mkt.register_local_app(home, file_link_dir, confirm_owner=True)
+          self.assertEqual(fl_err.exception.code, "TAMPER_DETECTED")
+
+  def test_remove_local_app_and_upgrade_skips_local(self) -> None:
+    routes, requested = _build_official_site()
+    plat = mkt.current_platform()
+    new_bin = b"NEW-BIN"
+    arc_name = f"delivery-gate-v9.9.9-{plat}.zip"
+    arc_bytes = _make_zip({"delivery-gate": new_bin})
+    rel_api = "https://example.test/core/releases/latest"
+    routes[rel_api] = _json_bytes({
+        "tag_name": "v9.9.9",
+        "assets": [
+            {"name": arc_name, "browser_download_url": f"https://example.test/core/{arc_name}"},
+            {"name": f"{arc_name}.sha256", "browser_download_url": f"https://example.test/core/{arc_name}.sha256"},
+        ],
+    })
+    routes[f"https://example.test/core/{arc_name}"] = arc_bytes
+    routes[f"https://example.test/core/{arc_name}.sha256"] = f"{_sha(arc_bytes)}  {arc_name}\n".encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      idx_url = "https://example.test/official/index.json"
+      http_get = _http_for(routes, requested)
+
+      mkt.install_app(home, "dev-slots", official_index_url=idx_url, http_get=http_get)
+      local_src = root / "local-hook"
+      self._write_local_hook_app(local_src, name="local-hook", version="0.1.0")
+      mkt.register_local_app(home, local_src, confirm_owner=True)
+
+      # upgrade_core_and_apps upgrades official dev-slots and skips local-hook.
+      res = mkt.upgrade_core_and_apps(home, core_release_url=rel_api, official_index_url=idx_url, http_get=http_get)
+      self.assertEqual(res["upgraded_apps"], ["dev-slots"])
+      self.assertEqual(trust.read_apps_lock(home)["apps"]["local-hook"]["source"], "local")
+      trust.verify_installed_app(home, "local-hook")
+
+      # remove_app requires confirm_owner=True for local apps; remote apps keep existing behavior.
+      with self.assertRaises(mkt.MarketplaceError) as rem_err:
+        mkt.remove_app(home, "local-hook")
+      self.assertEqual(rem_err.exception.code, "NEEDS_OWNER")
+      self.assertTrue((home / "apps" / "local-hook").is_dir())
+
+      self.assertEqual(mkt.remove_app(home, "local-hook", confirm_owner=True), "local-hook")
+      self.assertFalse((home / "apps" / "local-hook").exists())
+      self.assertNotIn("local-hook", trust.read_apps_lock(home)["apps"])
+      self.assertEqual(mkt.remove_app(home, "dev-slots"), "dev-slots")
+
+  def test_update_presets_independent_of_apps_and_rejections(self) -> None:
+    routes, requested = _build_official_site()
+    base = "https://example.test/official/"
+    idx_url = base + "index.json"
+    team_v1 = _json_bytes({"gates": {"size": {"max_prod_lines": 400}}})
+    team_v2 = _json_bytes({"gates": {"size": {"max_prod_lines": 250}}})
+    shared_v1 = _json_bytes({"gates": {"ci_required": True}})
+    priv_idx_v1 = _json_bytes({
+        "schema": 1,
+        "apps": {},
+        "presets": {
+            "team": {"version": "1.0.0", "url": "presets/team.json", "sha256": _sha(team_v1)},
+            "shared": {"version": "1.0.0", "url": "presets/shared.json", "sha256": _sha(shared_v1)},
+        },
+    })
+    priv_idx_v2 = _json_bytes({
+        "schema": 1,
+        "apps": {},
+        "presets": {
+            "team": {"version": "2.0.0", "url": "presets/team.json", "sha256": _sha(team_v2)},
+            "shared": {"version": "1.0.0", "url": "presets/shared.json", "sha256": _sha(shared_v1)},
+        },
+    })
+    priv_state = {"idx": priv_idx_v1, "team": team_v1}
+
+    def _priv_runner(cmd, **_kw):
+      if cmd[:3] == ["gh", "auth", "status"]:
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+      if cmd[:2] == ["gh", "api"]:
+        ep = cmd[2]
+        if "contents/index.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, priv_state["idx"].decode("utf-8"), "")
+        if "contents/presets/team.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, priv_state["team"].decode("utf-8"), "")
+        if "contents/presets/shared.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, shared_v1.decode("utf-8"), "")
+      return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      http_get = _http_for(routes, requested)
+      mkt.source_add(home, "https://github.com/acme/priv-presets", name="corp-src")
+      local_src = root / "local-hook"
+      self._write_local_hook_app(local_src, name="local-hook")
+      mkt.register_local_app(home, local_src, confirm_owner=True)
+      local_p = root / "local.json"
+      local_p.write_text('{"gates": {"task_required": false}}', encoding="utf-8")
+      mkt.preset_import(home, local_p, name="my-local")
+
+      cfg = {
+          "version": 2,
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "local-hook", "repo": "acme/example"},
+          "presets": [
+              {"app": "official", "name": "python-std"},
+              {"app": "corp-src", "name": "team"},
+              {"app": "corp-src", "name": "shared"},
+          ],
+      }
+      mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      apps_before = trust.read_apps_lock(home)["apps"]
+      ds_bytes_before = (home / "apps" / "dev-slots" / "main.py").read_bytes()
+
+      # Publish updated official python-std and corp-src/team presets.
+      new_py_std = _json_bytes({"gates": {"pr_gate_required": True, "ci_required": True}})
+      off_idx = json.loads(routes[idx_url].decode("utf-8"))
+      off_idx["presets"]["python-std"] = {"version": "2.0.0", "url": base + "presets/python-std.json", "sha256": _sha(new_py_std)}
+      off_idx["presets"]["shared"] = {"version": "1.0.0", "url": base + "presets/shared.json", "sha256": _sha(shared_v1)}
+      routes[idx_url] = _json_bytes(off_idx)
+      routes[base + "presets/python-std.json"] = new_py_std
+      routes[base + "presets/shared.json"] = shared_v1
+      priv_state["idx"], priv_state["team"] = priv_idx_v2, team_v2
+
+      requested.clear()
+      # Update single official preset via core-presets alias without touching apps.
+      u_one = mkt.update_presets(home, "python-std", source_name="core-presets", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      self.assertEqual([u["ref"] for u in u_one], ["official/python-std"])
+      self.assertEqual(u_one[0]["version"], "2.0.0")
+      self.assertEqual(requested, [idx_url, base + "presets/python-std.json"])
+      self.assertEqual(trust.read_apps_lock(home)["apps"], apps_before)
+      self.assertEqual((home / "apps" / "dev-slots" / "main.py").read_bytes(), ds_bytes_before)
+
+      # Unqualified ref unique to corp-src resolves automatically; all-preset update refreshes all remote presets and skips local/*.
+      u_team = mkt.update_presets(home, "team", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      self.assertEqual([u["ref"] for u in u_team], ["corp-src/team"])
+      self.assertEqual(u_team[0]["version"], "2.0.0")
+
+      requested.clear()
+      u_all = mkt.update_presets(home, official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      self.assertEqual([u["ref"] for u in u_all], ["corp-src/shared", "corp-src/team", "official/python-std"])
+      self.assertEqual(trust.read_apps_lock(home)["apps"], apps_before)
+      self.assertEqual(trust.read_apps_lock(home)["presets"]["local/my-local"]["path"], "presets/local/my-local.json")
+      self.assertFalse(any("/apps/" in r for r in requested))
+
+      # Install official/shared too so unqualified "shared" becomes ambiguous between official and corp-src.
+      mkt.ensure_apps_for_config(home, {"version": 2, "presets": [{"app": "official", "name": "shared"}]}, official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+
+      # Error cases do not mutate lockfile.
+      lock_before = trust.read_apps_lock(home)
+      for bad_ref, bad_src, code in (
+          ("local/my-local", None, "CONFIG_ERROR"),
+          ("python-std", "local", "CONFIG_ERROR"),
+          ("official/python-std", "corp-src", "CONFIG_ERROR"),
+          ("shared", None, "CONFIG_ERROR"),
+          ("python-std", "no-such-src", "NOT_FOUND"),
+          ("official/missing", None, "NOT_FOUND"),
+      ):
+        with self.subTest(bad_ref=bad_ref, bad_src=bad_src):
+          with self.assertRaises(mkt.MarketplaceError) as err:
+            mkt.update_presets(home, bad_ref, source_name=bad_src, official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+          self.assertEqual(err.exception.code, code)
+
+      with self.assertRaises(mkt.MarketplaceError) as off_err:
+        mkt.update_presets(home, "official/python-std", offline=True, official_index_url=idx_url, http_get=http_get)
+      self.assertEqual(off_err.exception.code, "BLOCKED_INFRA")
+      self.assertEqual(trust.read_apps_lock(home), lock_before)
 
 
 if __name__ == "__main__":
