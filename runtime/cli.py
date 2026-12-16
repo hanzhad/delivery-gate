@@ -83,7 +83,7 @@ def _dispatch(args, fn):
     pre = list(rest[:rest.index("--")] if "--" in rest else rest)
     default_fmt = "json" if fn is _run_guard and "--stdin-json" in pre else "text"
     fmt, rem = _extract_trailing_format(rest, getattr(args, "format", None), default=default_fmt); prev, _JM = _JM, (_JM or fmt == "json")
-    try: pay, txt = fn(rem); rc = 0 if pay.get("ok", True) else int(pay.pop("_rc", 1)); pay.pop("_rc", None); return _emit(fmt, pay, rc, txt)
+    try: pay, txt = fn(rem, fmt) if fn is _run_app else fn(rem); rc = 0 if pay.get("ok", True) else int(pay.pop("_rc", 1)); pay.pop("_rc", None); return _emit(fmt, pay, rc, txt)
     except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, json.JSONDecodeError, ValueError, OSError) as e:
         c = getattr(e, "code", None) or ("INVALID_JSON" if isinstance(e, json.JSONDecodeError) else "ERROR")
         return _emit(fmt, {"ok": False, "code": c, "error": str(e)}, 7 if c == "BLOCKED_INFRA" else 1)
@@ -101,20 +101,100 @@ def _mkp(prog, specs):
     p = _AP(prog=prog); sp = p.add_subparsers(dest="action", required=True)
     for nm, opts in specs: _ao(sp.add_parser(nm), opts)
     return p
-def _run_app(rem):
-    p = _mkp("delivery-gate app", (("search", ("?query", "--source", "--offline!")), ("install", ("target", "--source", "--version", "--offline!")), ("update", ("?name", "--offline!")), ("remove", ("name",)), ("list", ("--project-root^",)), ("info", ("name", "--source", "--offline!"))))
+def _confirm_local_action(fmt: str, flag_confirmed: bool, prompt_text: str) -> bool:
+    if flag_confirmed:
+        return True
+    if fmt != "text" or not (sys.stdin is not None and callable(getattr(sys.stdin, "isatty", None)) and sys.stdin.isatty()):
+        return False
+    sys.stderr.write(f"{prompt_text} [y/N]: ")
+    sys.stderr.flush()
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def _run_app(rem, fmt: str = "text"):
+    p = _mkp("delivery-gate app", (
+        ("search", ("?query", "--source", "--offline!")),
+        ("install", ("target", "--source", "--version", "--offline!")),
+        ("register", ("path^", "--name", "--confirm-owner!", "--force!")),
+        ("update", ("?name", "--offline!")),
+        ("remove", ("name", "--confirm-owner!")),
+        ("list", ("--project-root^",)),
+        ("info", ("name", "--source", "--offline!")),
+    ))
     ss = p._subparsers._group_actions[0].add_parser("source").add_subparsers(dest="sa", required=True)
     for nm, opts in (("add", ("url", "--name", "--ref=main")), ("list", ()), ("remove", ("name",))): _ao(ss.add_parser(nm), opts)
     n, e = p.parse_args(rem), resolve_cli_env(); a = n.action
     if a == "source": return {"ok": True, **{"add": lambda: {"source": mkt.source_add(e, n.url, name=n.name, ref=n.ref)}, "list": lambda: {"sources": mkt.source_list(e)}, "remove": lambda: {"removed": mkt.source_remove(e, n.name)}}[n.sa]()}, "ok"
-    if a == "update": lk = trust.read_apps_lock(e.home_dir); return {"ok": True, "updated": [mkt.install_app(e, nm, source_name=(None if (s := (lk["apps"].get(nm) or {}).get("source")) in (None, "official") else str(s)), offline=n.offline) for nm in ([n.name] if n.name else sorted(lk["apps"]))]}, "ok"
-    if a != "list": return {"ok": True, **{"search": lambda: {"apps": mkt.search_apps(e, n.query, source_name=n.source, offline=n.offline)}, "install": lambda: {"app": mkt.install_app(e, n.target, source_name=n.source, version=n.version, offline=n.offline)}, "remove": lambda: {"removed": mkt.remove_app(e, n.name)}, "info": lambda: {"app": mkt.app_info(e, n.name, source_name=n.source, offline=n.offline)}}[a]()}, "ok"
+    if a == "register":
+        confirmed = _confirm_local_action(fmt, n.confirm_owner, f"Register local app from '{n.path}'")
+        ent = mkt.register_local_app(e, n.path, name=n.name, confirm_owner=confirmed, force=n.force)
+        return {"ok": True, "app": ent}, f"registered {ent['name']} [local]"
+    if a == "remove":
+        target = n.name.strip()
+        lk = trust.read_apps_lock(e.home_dir)
+        if (lk["apps"].get(target) or {}).get("source") == "local":
+            confirmed = _confirm_local_action(fmt, n.confirm_owner, f"Remove local app '{target}'")
+        else:
+            confirmed = bool(n.confirm_owner)
+        return {"ok": True, "removed": mkt.remove_app(e, target, confirm_owner=confirmed)}, f"removed {target}"
+    if a == "update":
+        lk = trust.read_apps_lock(e.home_dir)
+        if n.name:
+            target = n.name.strip()
+            if (lk["apps"].get(target) or {}).get("source") == "local":
+                raise mkt.MarketplaceError(
+                    f"local app '{target}' must be updated via 'delivery-gate app register <path> --confirm-owner'",
+                    code="CONFIG_ERROR",
+                )
+            names, skipped_local = [target], []
+        else:
+            all_names = sorted(lk["apps"])
+            skipped_local = [nm for nm in all_names if (lk["apps"].get(nm) or {}).get("source") == "local"]
+            names = [nm for nm in all_names if (lk["apps"].get(nm) or {}).get("source") != "local"]
+        updated = [
+            mkt.install_app(
+                e,
+                nm,
+                source_name=(None if (s := (lk["apps"].get(nm) or {}).get("source")) in (None, "official") else str(s)),
+                offline=n.offline,
+            )
+            for nm in names
+        ]
+        pay: dict[str, Any] = {"ok": True, "updated": updated}
+        if skipped_local:
+            pay["skipped_local"] = skipped_local
+        lines = [f"updated {u['name']}" for u in updated]
+        if skipped_local:
+            lines.append(f"skipped local: {', '.join(skipped_local)}")
+        return pay, "\n".join(lines) or "no apps updated"
+    if a != "list": return {"ok": True, **{"search": lambda: {"apps": mkt.search_apps(e, n.query, source_name=n.source, offline=n.offline)}, "install": lambda: {"app": mkt.install_app(e, n.target, source_name=n.source, version=n.version, offline=n.offline)}, "info": lambda: {"app": mkt.app_info(e, n.name, source_name=n.source, offline=n.offline)}}[a]()}, "ok"
     lk, bn = trust.read_apps_lock(e.home_dir), {}
     for nm, m in sorted(lk["apps"].items()):
-        mf = json.loads(mp.read_text("utf-8")) if (mp := e.home_dir / "apps" / nm / "app.json").is_file() else {}
-        bn[nm] = {"name": nm, "source": m.get("source", "official"), "version": m.get("version", ""), "roles": list(mf.get("provides") or ()), "actions": sorted(mf.get("actions") or ()) if isinstance(mf.get("actions"), dict) else [], "description": str(mf.get("summary") or "")}
+        mf: dict[str, Any] = {}
+        mp = e.home_dir / "apps" / nm / "app.json"
+        if mp.is_file():
+            try:
+                loaded = json.loads(mp.read_text("utf-8"))
+                if isinstance(loaded, dict):
+                    mf = loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+        src = str(m.get("source", "official"))
+        source_type = "local" if src == "local" else ("official" if src in ("", "official") else "private")
+        roles, acts = mf.get("provides"), mf.get("actions")
+        bn[nm] = {
+            "name": nm,
+            "source": src,
+            "source_type": source_type,
+            "version": m.get("version", ""),
+            "roles": list(roles) if isinstance(roles, (list, tuple)) else [],
+            "actions": sorted(acts) if isinstance(acts, dict) else [],
+            "description": str(mf.get("summary") or ""),
+        }
     pr, hn = sorted({k.split("/", 1)[0] for k in lk["presets"]}), [x["name"] for x in bn.values() if "harness" in x["roles"]]
-    apps = [bn[k] for k in sorted(bn)]; return {"ok": True, "apps": apps, "preset_providers": pr, "harnesses": hn}, "ok"
+    apps = [bn[k] for k in sorted(bn)]
+    txt = "\n".join(f"{x['name']}\t[{x['source']}]\t{x['version']}\t{','.join(x['roles']) or '-'}" for x in apps) or "no apps installed"
+    return {"ok": True, "apps": apps, "preset_providers": pr, "harnesses": hn}, txt
 def _run_catalog(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="delivery-gate catalog")
     sp = p.add_subparsers(dest="action", required=True)
@@ -147,10 +227,18 @@ def _run_catalog(rem: list[str]) -> tuple[dict[str, Any], str]:
     txt = f"{hdr}\n\n{item['readme_markdown']}" if item["readme_markdown"] else hdr
     return {"ok": True, "item": item, "install_command": item["install_command"], "readme_markdown": item["readme_markdown"]}, txt
 def _run_preset(rem):
-    p = _mkp("delivery-gate preset", (("list", ()), ("export", ("ref",)), ("import", ("file^", "--name"))))
+    p = _mkp("delivery-gate preset", (("list", ()), ("export", ("ref",)), ("import", ("file^", "--name")), ("update", ("?ref", "--source", "--offline!"))))
     p._subparsers._group_actions[0].choices["export"].add_argument("-o", "--output", type=Path, required=True)
     n, e = p.parse_args(rem), resolve_cli_env()
-    return ({"ok": True, "presets": mkt.preset_list(e)} if n.action == "list" else {"ok": True, "path": str(mkt.preset_export(e, n.ref, n.output))} if n.action == "export" else {"ok": True, "preset": mkt.preset_import(e, Path(n.file), name=n.name)}), "ok"
+    if n.action == "list":
+        return {"ok": True, "presets": mkt.preset_list(e)}, "ok"
+    if n.action == "export":
+        return {"ok": True, "path": str(mkt.preset_export(e, n.ref, n.output))}, "ok"
+    if n.action == "update":
+        updated = mkt.update_presets(e, n.ref or None, source_name=n.source, offline=n.offline)
+        txt = "\n".join(f"{u['ref']}\t{u['version']}" for u in updated) or "no presets updated"
+        return {"ok": True, "updated": updated}, txt
+    return {"ok": True, "preset": mkt.preset_import(e, Path(n.file), name=n.name)}, "ok"
 _ns = lambda nm, opts, rem: _ao(_AP(prog=f"delivery-gate {nm}"), opts).parse_args(rem)
 _run_setup = lambda r: (mkt.run_setup(resolve_cli_env(), source_url=(n := _ns("setup", ("--source", "--harness=antigravity", "--apps=", "--offline!"), r)).source, harness=n.harness, apps=tuple(x.strip() for x in n.apps.split(",") if x.strip()), offline=n.offline), "ok")
 def _run_doctor(rem):

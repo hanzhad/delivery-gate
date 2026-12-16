@@ -258,7 +258,7 @@ def _cpg(tk, c):
  if sess is not None and eff and sess != eff: return _gd("deny", f"foreign --session '{sess}'"), None
  sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
  wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
- trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "update", "remove"))) or (sub == "preset" and act == "import") or sub == "upgrade"
+ trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
  if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
  if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr

@@ -613,5 +613,303 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertTrue(json.loads(out)["ok"])
 
+  def test_local_app_register_remove_update_list_and_preset_update_cli(self) -> None:
+    class _TtyStringIO(io.StringIO):
+      def isatty(self) -> bool:
+        return True
+
+    def _run_tty(argv: list[str], *, env: dict[str, str], stdin_text: str) -> tuple[int, str, str]:
+      out, err = io.StringIO(), io.StringIO()
+      old_stdin = sys.stdin
+      try:
+        sys.stdin = _TtyStringIO(stdin_text)
+        with mock.patch.dict(os.environ, env, clear=False):
+          with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(argv)
+      finally:
+        sys.stdin = old_stdin
+      return rc, out.getvalue(), err.getvalue()
+
+    def _write_disk_app(app_dir: Path, *, name: str | None = "my-hook", summary: str = "Local hook") -> None:
+      app_dir.mkdir(parents=True, exist_ok=True)
+      code = FAKE_APP_PY.replace("__APP__", name or "my-hook").replace("__PROVIDES__", json.dumps(["hooks"])).encode("utf-8")
+      mf: dict[str, object] = {
+          "schema": 1,
+          "api_version": 1,
+          "provides": ["hooks"],
+          "summary": summary,
+          "entrypoint": "main.py",
+          "actions": {"run": {"read_only": True, "mutating": False, "description": "check"}},
+      }
+      if name is not None:
+        mf["name"] = name
+      (app_dir / "main.py").write_bytes(code)
+      (app_dir / "app.json").write_bytes(_jb(mf))
+
+    routes = _official_routes()
+    base = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/"
+    priv_preset_v1 = _jb({"gates": {"ci_required": False}})
+    priv_preset_v2 = _jb({"gates": {"ci_required": True}})
+    priv_state = {"preset": priv_preset_v1, "ver": "1.0.0"}
+
+    def _priv_runner(cmd, **_kw):
+      if cmd[:3] == ["gh", "auth", "status"]:
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+      if cmd[:2] == ["gh", "api"]:
+        ep = cmd[2]
+        if "contents/index.json" in ep:
+          idx = _jb({
+              "schema": 1,
+              "apps": {},
+              "presets": {"team": {"version": priv_state["ver"], "url": "presets/team.json", "sha256": _sha(priv_state["preset"])}},
+          })
+          return subprocess.CompletedProcess(cmd, 0, idx.decode("utf-8"), "")
+        if "contents/presets/team.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, priv_state["preset"].decode("utf-8"), "")
+      return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+
+    def _urlopen(req, timeout=30.0):
+      url = req.full_url if hasattr(req, "full_url") else str(req)
+      if url not in routes:
+        raise RuntimeError(f"404 {url}")
+      return _FakeResp(routes[url])
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+
+      # Empty app list in text mode.
+      rc, out, _ = _run_cli(["app", "list"], env=env)
+      self.assertEqual(rc, 0)
+      self.assertEqual(out.strip(), "no apps installed")
+
+      src = root / "local-hook-src"
+      _write_disk_app(src, name="my-hook")
+
+      # Non-TTY and --json without --confirm-owner fail closed with NEEDS_OWNER.
+      rc, out, _ = _run_cli(["app", "register", str(src), "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "NEEDS_OWNER")
+      rc, _, err = _run_cli(["app", "register", str(src)], env=env, stdin_text="y\n")
+      self.assertEqual(rc, 1)
+      self.assertIn("owner confirmation required", err)
+
+      # Interactive TTY: N rejects, y accepts.
+      rc, _, err = _run_tty(["app", "register", str(src)], env=env, stdin_text="N\n")
+      self.assertEqual(rc, 1)
+      self.assertIn("[y/N]:", err)
+      rc, out, err = _run_tty(["app", "register", str(src)], env=env, stdin_text="y\n")
+      self.assertEqual(rc, 0, err)
+      self.assertIn("[y/N]:", err)
+      self.assertEqual(out.strip(), "registered my-hook [local]")
+
+      # --name and --force replace collision with installed official app.
+      with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen):
+        rc, out, _ = _run_cli(["app", "install", "dev-slots", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+      _write_disk_app(root / "override-ds", name=None, summary="Local dev-slots")
+      rc, out, _ = _run_cli(["app", "register", str(root / "override-ds"), "--name", "dev-slots", "--confirm-owner", "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "EXISTS")
+      rc, out, _ = _run_cli(["app", "register", str(root / "override-ds"), "--name", "dev-slots", "--confirm-owner", "--force", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["app"]["source"], "local")
+
+      # Re-install official github + private source app entry for app list source_type coverage.
+      with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen):
+        self.assertEqual(_run_cli(["app", "install", "github", "--json"], env=env)[0], 0)
+      _install_fake_app(home, "corp-tool", ["action"])
+      trust.update_apps_lock(home, lambda d: d["apps"]["corp-tool"].__setitem__("source", "corp-src"))
+
+      # Non-dict app.json does not crash app list.
+      corp_mf = home / "apps" / "corp-tool" / "app.json"
+      trust.clear_readonly(corp_mf)
+      corp_mf.write_text("[]", encoding="utf-8")
+
+      rc, out, _ = _run_cli(["app", "list", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      by_name = {a["name"]: a for a in json.loads(out)["apps"]}
+      self.assertEqual(by_name["my-hook"]["source_type"], "local")
+      self.assertEqual(by_name["github"]["source_type"], "official")
+      self.assertEqual(by_name["corp-tool"]["source_type"], "private")
+
+      rc, out_txt, _ = _run_cli(["app", "list"], env=env)
+      self.assertEqual(rc, 0)
+      self.assertIn("my-hook\t[local]\t", out_txt)
+      self.assertIn("github\t[official]\t", out_txt)
+      self.assertIn("corp-tool\t[corp-src]\t", out_txt)
+      self.assertEqual(_run_cli(["app", "remove", "corp-tool", "--json"], env=env)[0], 0)
+
+      # app update on named local app fails with CONFIG_ERROR; app update without args skips local apps.
+      rc, out, _ = _run_cli(["app", "update", "my-hook", "--json"], env=env)
+      self.assertEqual(rc, 1)
+      up_err = json.loads(out)
+      self.assertEqual(up_err["code"], "CONFIG_ERROR")
+      self.assertIn("app register", up_err["error"])
+
+      with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen):
+        rc, out, _ = _run_cli(["app", "update", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        up_pay = json.loads(out)
+        self.assertEqual([a["name"] for a in up_pay["updated"]], ["github"])
+        self.assertEqual(sorted(up_pay["skipped_local"]), ["dev-slots", "my-hook"])
+
+      # app remove on local app requires confirmation; remote app removes without --confirm-owner.
+      rc, out, _ = _run_cli(["app", "remove", "my-hook", "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "NEEDS_OWNER")
+      rc, _, err = _run_tty(["app", "remove", "my-hook"], env=env, stdin_text="n\n")
+      self.assertEqual(rc, 1)
+      self.assertIn("[y/N]:", err)
+      rc, out, _ = _run_cli(["app", "remove", "my-hook", "--confirm-owner", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["removed"], "my-hook")
+      rc, out, _ = _run_cli(["app", "remove", "github", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+
+      # preset update (official, core-presets, private, offline, local/* rejection) without touching running apps.
+      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      mkt.source_add(home, "https://github.com/acme/priv-apps", name="corp-src")
+      local_p = root / "loc.json"
+      local_p.write_text('{"gates": {"ci_required": false}}', encoding="utf-8")
+      mkt.preset_import(home, local_p, name="mine")
+
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "presets": [{"app": "official", "name": "python-std"}, {"app": "corp-src", "name": "team"}],
+      }), encoding="utf-8")
+      with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen), mock.patch("runtime.marketplace.sp.run", side_effect=_priv_runner):
+        # Seed official/python-std and corp-src/team in lockfile via ensure_apps_for_config.
+        mkt.ensure_apps_for_config(home, json.loads((repo / ".delivery-gate" / "config.json").read_text("utf-8")))
+        cfg_mod.load_config(repo, preset_loader=lambda a, n: cli_env.load_preset(cli_env.resolve_cli_env(env), a, n))
+
+      apps_lock_before = trust.read_apps_lock(home)["apps"]
+      new_py = _jb({"gates": {"pr_gate_required": True, "ci_required": True}})
+      off_idx = json.loads(routes[base + "index.json"].decode("utf-8"))
+      off_idx["presets"]["python-std"] = {"version": "2.0.0", "url": base + "presets/python-std.json", "sha256": _sha(new_py)}
+      routes[base + "index.json"] = _jb(off_idx)
+      routes[base + "presets/python-std.json"] = new_py
+      priv_state["preset"], priv_state["ver"] = priv_preset_v2, "2.0.0"
+
+      with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen), mock.patch("runtime.marketplace.sp.run", side_effect=_priv_runner):
+        rc, out, _ = _run_cli(["preset", "update", "python-std", "--source", "core-presets", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["updated"][0]["ref"], "official/python-std")
+
+        rc, out_txt, _ = _run_cli(["preset", "update", "team", "--source", "corp-src"], env=env)
+        self.assertEqual(rc, 0, out_txt)
+        self.assertEqual(out_txt.strip(), "corp-src/team\t2.0.0")
+
+        rc, out, _ = _run_cli(["preset", "update", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([u["ref"] for u in json.loads(out)["updated"]], ["corp-src/team", "official/python-std"])
+      self.assertEqual(trust.read_apps_lock(home)["apps"], apps_lock_before)
+
+      rc, out, _ = _run_cli(["preset", "update", "local/mine", "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
+
+      rc, out, _ = _run_cli(["preset", "update", "--offline", "--json"], env=env)
+      self.assertEqual(rc, 7)
+      self.assertEqual(json.loads(out)["code"], "BLOCKED_INFRA")
+
+  def test_issue_42_end_to_end_local_hook_tamper_reregister_and_branch_clean(self) -> None:
+    def _write_e2e_hook(src_dir: Path, *, tighten: bool) -> None:
+      src_dir.mkdir(parents=True, exist_ok=True)
+      if tighten:
+        act_res = '{"decision": "tighten", "reason": "v2 hook active", "verdict": {"exit_code": 3, "status": "FIX_CONTRACT", "allow_admin": False, "reason": "v2 hook active", "details": {}}}'
+      else:
+        act_res = '{"decision": "continue", "reason": "v1 ok"}'
+      code = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  req = json.loads(line)\n"
+          "  rid, m = req['id'], req['method']\n"
+          "  if m == 'initialize':\n"
+          "    res = {'name': 'local-hook', 'version': '1.0', 'provides': ['hooks'], 'actions': {'run': {'read_only': True, 'mutating': False}}}\n"
+          "  elif m == 'action.run':\n"
+          f"    res = {act_res}\n"
+          "  elif m == 'shutdown':\n"
+          "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True)\n"
+          "    break\n"
+          "  else:\n"
+          "    res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      (src_dir / "main.py").write_bytes(code)
+      (src_dir / "app.json").write_bytes(_jb({
+          "schema": 1, "api_version": 1, "name": "local-hook", "provides": ["hooks"],
+          "entrypoint": "main.py", "actions": {"run": {"read_only": True, "mutating": False}},
+      }))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      _install_fake_app(home, "dev-slots", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+
+      # Local hook directory has NO git repo.
+      hook_src = root / "plain-disk-hook"
+      _write_e2e_hook(hook_src, tighten=False)
+      self.assertFalse((hook_src / ".git").exists())
+
+      rc, out, _ = _run_cli(["app", "register", str(hook_src), "--confirm-owner", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["app"]["source"], "local")
+
+      repo = root / "work-repo"
+      subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "config", "user.email", "user@example.com"], check=True, capture_output=True)
+      (repo / ".delivery-gate").mkdir()
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "task_required": False, "test_agent_required": False, "reviewers": []},
+          "hooks": [{"app": "local-hook", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
+      }), encoding="utf-8")
+      subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+      # Run local hook from .delivery-gate/config.json via pr-gate CLI.
+      rc, out, _ = _run_cli(["42", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["status"], "OK")
+
+      # Tampering registered file blocks execution on next run.
+      reg_main = home / "apps" / "local-hook" / "main.py"
+      trust.clear_readonly(reg_main)
+      reg_main.write_text("print('tampered')\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["42", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertIn("sha256 mismatch", json.loads(out)["reason"])
+
+      # Edit source and re-register with --confirm-owner: updated v2 hook executes.
+      _write_e2e_hook(hook_src, tighten=True)
+      rc, out, _ = _run_cli(["app", "register", str(hook_src), "--confirm-owner", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      rc, out, _ = _run_cli(["42", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 3, out)
+      pay = json.loads(out)
+      self.assertEqual(pay["status"], "FIX_CONTRACT")
+      self.assertEqual(pay["reason"], "v2 hook active")
+
+      # Branch switch and git clean in working repo leave registered local app operational.
+      (repo / "scratch.txt").write_text("temp\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feature/clean-test"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(repo), "clean", "-ffdx"], check=True, capture_output=True)
+      rc, out, _ = _run_cli(["42", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 3, out)
+      self.assertEqual(json.loads(out)["reason"], "v2 hook active")
+
 if __name__ == "__main__":
   unittest.main()

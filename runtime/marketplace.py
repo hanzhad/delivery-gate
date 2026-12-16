@@ -1,7 +1,7 @@
 """Marketplace, tier-1/tier-2 fetching, preset import/export, setup, doctor, upgrade."""
 from __future__ import annotations
 
-import hashlib, io, json, os, platform, re, shutil as sh, subprocess as sp, sys, tarfile, tempfile as tfm, urllib.parse as up, urllib.request as ur
+import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, urllib.parse as up, urllib.request as ur
 from pathlib import Path
 from typing import Any, Mapping as Map
 from core import __version__, config as C
@@ -198,6 +198,222 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
   _ul(home, lambda d: d["apps"].__setitem__(cn, le)); return {"name": cn, **le}
 
 
+def _tid(raw: Any, lbl: str, *, code: str = _CE) -> str:
+  try:
+    return T._id(raw, lbl, code=code)
+  except T.TrustError as err:
+    raise _E(str(err), code=err.code) from err
+
+
+def _trel(raw: Any, lbl: str) -> str:
+  try:
+    return T._rel(raw, lbl)
+  except T.TrustError as err:
+    raise _E(str(err), code=err.code) from err
+
+
+def _tsha(path: Path) -> str:
+  try:
+    return T.sha256_file(path)
+  except T.TrustError as err:
+    raise _E(str(err), code=err.code) from err
+
+
+def register_local_app(
+    env,
+    src_path: Path | str,
+    *,
+    name: str | None = None,
+    confirm_owner: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+  if not confirm_owner:
+    raise _E("owner confirmation required to register local app; pass --confirm-owner", code="NEEDS_OWNER")
+  home = _home(env)
+  raw_src = "" if src_path is None else str(src_path)
+  if not raw_src.strip():
+    raise _E("missing source directory", code=_NF)
+  src_dir = Path(src_path).expanduser()
+  if is_path_link(src_dir):
+    raise _E(f"symlink:{src_dir}", code=_TD)
+  if not src_dir.is_dir():
+    raise _E(f"missing source directory:{src_dir}", code=_NF)
+  home_res, src_res = home.resolve(strict=False), src_dir.resolve(strict=False)
+  if src_res == home_res or home_res in src_res.parents or src_res in home_res.parents:
+    raise _E(f"source path overlaps home_dir:{src_dir}", code=_CE)
+
+  manifest_path = src_dir / "app.json"
+  if is_path_link(manifest_path):
+    raise _E(f"symlink:{manifest_path}", code=_TD)
+  if not manifest_path.exists() or not stat.S_ISREG(manifest_path.lstat().st_mode):
+    raise _E(f"missing app.json:{src_dir}", code=_CE)
+  try:
+    mf = _jl(manifest_path.read_bytes(), "app.json", code=_CE)
+  except OSError as err:
+    raise _E(f"bad app.json:{err}", code=_CE) from err
+  if type(mf.get("schema")) is not int or mf["schema"] != 1:
+    raise _E("bad app.json: schema must be 1", code=_CE)
+  if type(mf.get("api_version")) is not int or mf["api_version"] != 1:
+    raise _E("bad app.json: api_version must be 1", code=_CE)
+
+  req_name = _tid(name, "app", code=_CE) if name is not None else None
+  mf_name = _tid(mf["name"], "app", code=_CE) if ("name" in mf and mf["name"] is not None) else None
+  if req_name is not None and mf_name is not None and req_name != mf_name:
+    raise _E(f"app name mismatch:{req_name} != {mf_name}", code=_CE)
+  cn = req_name or mf_name
+  if cn is None:
+    raise _E("bad app.json: missing name", code=_CE)
+
+  if "version" in mf and mf["version"] is not None:
+    if not isinstance(mf["version"], str) or not mf["version"].strip():
+      raise _E(f"bad app.json:{cn}: invalid version", code=_CE)
+    version = mf["version"].strip()
+  else:
+    version = "local"
+
+  if "provides" in mf and mf["provides"] is not None:
+    pv = mf["provides"]
+    if not isinstance(pv, list) or not all(isinstance(x, str) and bool(x.strip()) for x in pv):
+      raise _E(f"bad app.json:{cn}: invalid provides", code=_CE)
+  if "aliases" in mf and mf["aliases"] is not None:
+    al = mf["aliases"]
+    if not isinstance(al, list):
+      raise _E(f"bad app.json:{cn}: invalid aliases", code=_CE)
+    for item in al:
+      _tid(item, "alias", code=_CE)
+
+  ep, has_target = "", False
+  if "command" in mf and mf["command"] is not None:
+    cmd = mf["command"]
+    if (
+        not isinstance(cmd, list)
+        or not cmd
+        or not all(isinstance(x, str) and bool(x.strip()) and "\x00" not in x and ".." not in x for x in cmd)
+    ):
+      raise _E(f"bad app.json:{cn}: invalid command", code=_CE)
+    has_target = True
+    if len(cmd) > 1:
+      cand = cmd[1].replace("\\", "/")
+      cand_norm = cand[2:] if cand.startswith("./") else cand
+      if (
+          cand_norm
+          and not cand_norm.startswith("/")
+          and not re.match(r"^[A-Za-z]:", cand_norm)
+          and all(p and p not in (".", "..") for p in cand_norm.split("/"))
+      ):
+        cand_path = src_dir / cand_norm
+        if is_path_link(cand_path):
+          raise _E(f"symlink:{cand_path}", code=_TD)
+        if cand_path.is_file():
+          ep = _trel(cand_norm, cn)
+
+  if "entrypoint" in mf and mf["entrypoint"] not in (None, ""):
+    raw_ep = mf["entrypoint"]
+    if not isinstance(raw_ep, str):
+      raise _E(f"bad app.json:{cn}: invalid entrypoint", code=_CE)
+    ep = _trel(raw_ep, cn)
+    cur = src_dir
+    for part in ep.split("/"):
+      cur = cur / part
+      if is_path_link(cur):
+        raise _E(f"symlink:{cur}", code=_TD)
+    ep_path = src_dir / ep
+    if not ep_path.exists() or not stat.S_ISREG(ep_path.lstat().st_mode):
+      raise _E(f"bad app.json:{cn}: missing entrypoint {ep}", code=_CE)
+    has_target = True
+
+  if not has_target:
+    raise _E(f"bad app.json:{cn}: missing entrypoint or command", code=_CE)
+
+  if "files" in mf and mf["files"] is not None:
+    sfiles = mf["files"]
+    if not _im(sfiles):
+      raise _E(f"bad app.json:{cn}: invalid files", code=_CE)
+    for rp, exp_sha in sfiles.items():
+      rel = _trel(rp, cn)
+      if not isinstance(exp_sha, str) or not T.HEX64_RE.fullmatch(exp_sha.lower()):
+        raise _E(f"bad sha256:{cn}/{rel}", code=_TD)
+      cur = src_dir
+      for part in rel.split("/"):
+        cur = cur / part
+        if is_path_link(cur):
+          raise _E(f"symlink:{cur}", code=_TD)
+      if _tsha(src_dir / rel) != exp_sha.lower():
+        raise _E(f"sha256 mismatch:{cn}/{rel}", code=_TD)
+
+  lock = _rl(home)
+  if cn in lock["apps"] and lock["apps"][cn].get("source") != "local" and not force:
+    raise _E(f"app '{cn}' already installed from '{lock['apps'][cn].get('source')}'; pass --force to replace", code="EXISTS")
+
+  with tfm.TemporaryDirectory() as tmp:
+    stg = Path(tmp) / "stg"
+    stg.mkdir(parents=True, exist_ok=True)
+    try:
+      for root, dirs, files in os.walk(src_dir, followlinks=False):
+        rp = Path(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirs):
+          dp = rp / d
+          if is_path_link(dp):
+            raise _E(f"symlink:{dp}", code=_TD)
+          if d == ".delivery-gate":
+            raise _E(f"forbidden directory:{dp}", code=_TD)
+          if d in (".git", "__pycache__"):
+            continue
+          kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for f in sorted(files):
+          fp = rp / f
+          if is_path_link(fp):
+            raise _E(f"symlink:{fp}", code=_TD)
+          if f == ".delivery-gate":
+            raise _E(f"forbidden file:{fp}", code=_TD)
+          if f in (".git", "__pycache__"):
+            continue
+          try:
+            st = fp.lstat()
+          except OSError as err:
+            raise _E(f"unreadable file:{fp}:{err}", code=_TD) from err
+          if not stat.S_ISREG(st.st_mode):
+            raise _E(f"non-regular file:{fp}", code=_TD)
+          dst_p = stg / fp.relative_to(src_dir)
+          dst_p.parent.mkdir(parents=True, exist_ok=True)
+          sh.copy2(fp, dst_p)
+          T.clear_readonly(dst_p)
+
+      if mf.get("name") is None:
+        norm_mf = dict(mf)
+        norm_mf["name"] = cn
+        ap_json = stg / "app.json"
+        _cr(ap_json)
+        ap_json.write_text(json.dumps(norm_mf, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+      fmap = {
+          Path(r, f).relative_to(stg).as_posix(): T.sha256_file(Path(r, f))
+          for r, _, fs in os.walk(stg)
+          for f in sorted(fs)
+      }
+      if is_path_link(home) or is_path_link(home / "apps") or is_path_link(home / "apps" / cn):
+        raise _E(f"symlink:{home / 'apps' / cn}", code=_TD)
+      _sd(stg, home / "apps" / cn)
+    finally:
+      T.clear_readonly_tree(stg)
+
+  le = {
+      "version": version,
+      "api_version": 1,
+      "source": "local",
+      "source_url": "local",
+      "kind": "script",
+      "platform": current_platform(),
+      "entrypoint": ep,
+      "files": fmap,
+      "installed_at": T._now(),
+  }
+  _ul(home, lambda d: d["apps"].__setitem__(cn, le))
+  return {"name": cn, **le}
+
+
 def install_app(env, name_or_url, *, source_name=None, version=None, offline=False, official_index_url=None, http_get=None, runner=None) -> dict:
   return _install(_home(env), name_or_url, _N(offline, official_index_url, http_get, runner), source_name=source_name, version=version)
 
@@ -260,9 +476,14 @@ def ensure_apps_for_config(env, raw_or_cfg, *, offline=False, official_index_url
   return inst
 
 
-def remove_app(env, name: str) -> str:
-  home, an = _home(env), T._id(name, "app"); ad = home / "apps" / an
+def remove_app(env, name: str, *, confirm_owner: bool = False) -> str:
+  home, an = _home(env), T._id(name, "app")
+  lock = _rl(home)
+  if (lock["apps"].get(an) or {}).get("source") == "local" and not confirm_owner:
+    raise _E(f"owner confirmation required to remove local app '{an}'; pass --confirm-owner", code="NEEDS_OWNER")
+  ad = home / "apps" / an
   if ad.exists(): T.clear_readonly_tree(ad); sh.rmtree(ad)
+  elif is_path_link(ad): ad.unlink()
   _ul(home, lambda d: d["apps"].pop(an, None)); return an
 
 
@@ -299,6 +520,84 @@ preset_list = lambda env: [{"ref": k, **v} for k, v in sorted(_rl(_home(env))["p
 def preset_export(env, ref: str, output_path: Path) -> Path:
   src = _vp(_home(env), *(ref.split("/", 1) if "/" in ref else ("local", ref)))
   output_path.parent.mkdir(parents=True, exist_ok=True); output_path.write_text(src.read_text("utf-8"), "utf-8"); return output_path
+
+
+def update_presets(
+    env,
+    ref: str | None = None,
+    *,
+    source_name: str | None = None,
+    offline: bool = False,
+    official_index_url: str | None = None,
+    http_get: Any = None,
+    runner: Any = None,
+) -> list[dict[str, Any]]:
+  home, net = _home(env), _N(offline, official_index_url, http_get, runner)
+  lock = _rl(home)
+  sm = {s["name"]: s for s in _ls(home)}
+  sn: str | None = None
+  if source_name is not None:
+    norm_sn = "official" if source_name in ("official", "core-presets") else source_name
+    if norm_sn == "local":
+      raise _E("local presets must be updated via 'delivery-gate preset import'", code=_CE)
+    if norm_sn != "official" and norm_sn not in sm:
+      raise _E(f"unknown source:{source_name}", code=_NF)
+    sn = norm_sn
+  connected = ("official", *sm)
+
+  targets: list[tuple[str, str]] = []
+  if ref is None:
+    for k in sorted(lock["presets"]):
+      prov, pn = k.split("/", 1)
+      if prov not in connected:
+        continue
+      if sn is not None and prov != sn:
+        continue
+      targets.append((prov, pn))
+  else:
+    if "/" in ref:
+      raw_prov, raw_pn = ref.split("/", 1)
+      prov = _tid(raw_prov, "provider", code=_CE)
+      if prov == "core-presets":
+        prov = "official"
+      pn = _tid(raw_pn, "preset", code=_CE)
+      if sn is not None and prov != sn:
+        raise _E(f"source mismatch:{prov} != {sn}", code=_CE)
+    else:
+      pn = _tid(ref, "preset", code=_CE)
+      if sn is not None:
+        prov = sn
+      else:
+        matches = sorted({
+            k.split("/", 1)[0]
+            for k in lock["presets"]
+            if k.split("/", 1)[1] == pn and k.split("/", 1)[0] in connected
+        })
+        if len(matches) > 1:
+          raise _E(f"ambiguous preset '{pn}' across sources: {', '.join(matches)}; pass --source", code=_CE)
+        prov = matches[0] if matches else "official"
+    if prov == "local":
+      raise _E(f"local preset '{prov}/{pn}' must be updated via 'delivery-gate preset import'", code=_CE)
+    if prov not in connected:
+      raise _E(f"unknown source:{prov}", code=_NF)
+    targets.append((prov, pn))
+
+  idx_cache: dict[str, dict[str, Any]] = {}
+  plans: list[tuple[str, str, dict[str, Any], Any]] = []
+  for prov, pn in targets:
+    src_obj = None if prov == "official" else sm[prov]
+    if prov not in idx_cache:
+      idx_cache[prov] = _li(src_obj, net)
+    idx = idx_cache[prov]
+    pm = (idx.get("presets") or {}).get(pn)
+    if not _im(pm):
+      raise _E(f"unknown preset:{prov}/{pn}", code=_NF)
+    plans.append((prov, pn, dict(pm), src_obj))
+  updated: list[dict[str, Any]] = []
+  for prov, pn, pm, src_obj in plans:
+    ent = _ip(home, prov, pn, pm, src_obj, net)
+    updated.append({"ref": f"{prov}/{pn}", **ent})
+  return updated
 
 
 def preset_import(env, src_path: Path, *, name=None) -> dict:
@@ -366,7 +665,7 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
     arc, stg = Path(tmp) / aname, Path(tmp) / "stg"
     ab = _ht(str(assets[aname]["browser_download_url"]), net); _vsha(ab, exp, aname); arc.write_bytes(ab)
     T.safe_extract_archive(arc, stg); replace_tree_windows_safe(stg, bin_dir, replace_fn=replace_fn)
-  up_apps = [_install(home, an, net, source_name=(None if m.get("source") == "official" else m.get("source")))["name"] for an, m in sorted(_rl(home)["apps"].items())]
+  up_apps = [_install(home, an, net, source_name=(None if m.get("source") == "official" else m.get("source")))["name"] for an, m in sorted(_rl(home)["apps"].items()) if m.get("source") != "local"]
   return {"ok": True, "current_version": __version__, "latest_version": latest, "upgraded_apps": up_apps}
 
 

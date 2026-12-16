@@ -21,6 +21,48 @@ delivery-gate doctor --json
 3. Verify lockfile, auth, and repo config: `delivery-gate doctor --json`
 4. Initialize a repository: `delivery-gate init --repo <owner/repo> --json`
 
+## App and Preset Sources
+
+Select the source by scope; reference every installed app identically by identifier in `.delivery-gate/config.json`.
+
+### 1. Public Catalog (`official`)
+
+Choose `official` (`hanzhad/delivery-gate-apps`) for standard adapters, reviewers, harnesses, and presets.
+
+- Install: `delivery-gate app install <name> --json`
+- Update apps: `delivery-gate app update [name] --json`
+- Remove: `delivery-gate app remove <name> --json`
+- Update presets independently: `delivery-gate preset update [ref] --json`
+
+### 2. Private Repository (`sources.json`)
+
+Choose `sources.json` for team or organization adapters and presets shared across developers.
+
+- Add source: `delivery-gate app source add <url> --name <name> --json`
+- Install: `delivery-gate app install <name> --source <name> --json`
+- Update presets independently: `delivery-gate preset update [ref] --source <name> --json`
+- Remove source: `delivery-gate app source remove <name> --json`
+
+### 3. Local Disk Registration (`local`)
+
+Choose `local` for personal hooks, experiments, or host-only adapters without a Git repository.
+
+**Warning:** Registering, updating, and removing local apps require explicit owner confirmation (`--confirm-owner`).
+Guard policy returns `ask` on trust-mutating `app` and `preset` commands, even when `--confirm-owner` is present.
+
+- Register or update: `delivery-gate app register ~/my-hooks/custom-hook --confirm-owner --json`
+- Remove: `delivery-gate app remove <name> --confirm-owner --json`
+- List installed sources: `delivery-gate app list --json`
+- Import local preset: `delivery-gate preset import <file> --name <name> --json`
+
+### Snapshot and Tamper Behavior
+
+- `app register` copies validated files into `$DELIVERY_GATE_HOME/apps/<name>/` so apps survive `git` branch switches and cleans.
+- Editing files in the source folder does not take effect until you re-run `delivery-gate app register <path> --confirm-owner --json`.
+- **Warning:** Modifying files inside `$DELIVERY_GATE_HOME/apps/<name>/` without re-registration blocks execution with `TAMPER_DETECTED`.
+- `app update` skips local apps; `preset update` refreshes `official` and `sources.json` presets without reinstalling running apps.
+- `preset update` rejects `local/<name>`; run `delivery-gate preset import <file> --name <name> --json` instead.
+
 ## Discovery & Gate Operations
 
 - Search catalog apps: `delivery-gate app search <query> --json`
