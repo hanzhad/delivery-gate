@@ -287,29 +287,17 @@ class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):
             self.assertEqual(out1["apps"], ["custom-ws", "custom-harness"])
             self.assertEqual(out1["harness"], {"ok": True, "installed": ["custom-hook"]})
 
-            # Fallback when default_apps and default_harness are omitted from index.json
+            # When default_apps and default_harness are omitted from index.json, nothing is installed implicitly
             routes_fb = dict(routes)
-            fb_apps = dict(apps_meta)
-            for fb_name, fb_prov in (("local-worktree", ["workspace"]), ("antigravity", ["harness"])):
-                fb_code = harness_code.replace(b"['harness']", json.dumps(fb_prov).encode("utf-8"))
-                mf = _jb({
-                    "schema": 1, "api_version": 1, "name": fb_name, "version": "1.0.0",
-                    "provides": fb_prov, "entrypoint": "main.py", "files": {"main.py": _sha(fb_code)},
-                })
-                routes_fb[base + f"apps/{fb_name}/app.json"] = mf
-                routes_fb[base + f"apps/{fb_name}/main.py"] = fb_code
-                fb_apps[fb_name] = {
-                    "version": "1.0.0", "provides": fb_prov,
-                    "manifest_url": base + f"apps/{fb_name}/app.json", "manifest_sha256": _sha(mf),
-                }
-            routes_fb[idx_url] = _jb({"schema": 1, "apps": fb_apps})
+            routes_fb[idx_url] = _jb({"schema": 1, "apps": apps_meta})
             home2 = Path(tmp) / "h2"
             out2 = mkt.run_setup(
                 home2,
                 official_index_url=idx_url,
                 http_get=lambda req, timeout=30.0: _FakeResp(routes_fb[req.full_url]),
             )
-            self.assertEqual(out2["apps"], ["local-worktree", "antigravity"])
+            self.assertEqual(out2["apps"], [])
+            self.assertIsNone(out2["harness"])
 
     def test_cli_run_setup_omits_harness_by_default(self) -> None:
         calls: list[dict[str, object]] = []

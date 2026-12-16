@@ -136,36 +136,38 @@ def load_verified_app_manifest(home_dir: Path, app_name: str, *, lock_data: Mapp
   return validate_app_manifest(raw, app_name=an)
 
 
-def normalize_source_url(raw_url: str, *, name: str | None = None, ref: str = "main", auth: str = "auto", added_at: str | None = None) -> SourceSpec:
+def normalize_source_url(raw_url: str, *, name: str | None = None, ref: str = "main", auth: str = "auto", added_at: str | None = None, default_host: str | None = None) -> SourceSpec:
   _req(isinstance(raw_url, str) and bool(raw_url.strip()), "empty source URL")
   raw, rf = raw_url.strip(), ref.strip()
   _clean(raw, "source URL"); _req(auth == "auto", f"bad auth:{auth!r}")
-  _req(bool(rf) and not rf.startswith("/") and "\\" not in rf and ".." not in rf and not any(c.isspace() for c in rf), f"bad ref:{ref!r}")
+  _req(bool(rf) and not rf.startswith(("-", "/")) and "\\" not in rf and ".." not in rf and not any(c.isspace() for c in rf), f"bad ref:{ref!r}")
   repo: str | None = None; url = raw
   if _OR_RE.fullmatch(raw):
+    dh = str(default_host or os.environ.get("DELIVERY_GATE_SOURCE_HOST") or "").strip().lower()
+    _req(bool(dh) and not dh.startswith("-") and "/" not in dh and not any(c.isspace() for c in dh), f"source URL requires scheme/host:{raw!r}")
     o, rn = raw.split("/", 1); rn = _id(rn.removesuffix(".git"), "source")
-    repo, url, inf = f"{_id(o, 'owner')}/{rn}", f"https://github.com/{o}/{rn}", rn
+    repo, url, inf = f"{_id(o, 'owner')}/{rn}", f"https://{dh}/{o}/{rn}", rn
   elif m := _SSH_RE.fullmatch(raw):
-    _u, host, pp = m.groups(); _req(".." not in pp and "\\" not in pp, f"bad ssh:{raw!r}")
+    u, host, pp = m.groups(); _req(not u.startswith("-") and not host.startswith("-") and ".." not in pp and "\\" not in pp, f"bad ssh:{raw!r}")
     segs = [s for s in pp.lstrip("/").split("/") if s]; _req(bool(segs), f"bad ssh:{raw!r}")
     inf = _id(segs[-1].removesuffix(".git"), "source")
-    if host.lower() == "github.com" and len(segs) == 2: repo = f"{_id(segs[0], 'owner')}/{inf}"; url = f"git@github.com:{repo}.git"
+    if len(segs) == 2:
+      repo = f"{_id(segs[0], 'owner')}/{inf}"; url = f"{u}@{host.lower()}:{repo}.git"
   else:
     p = urllib.parse.urlparse(raw); sc = p.scheme.lower()
     _req(sc in ("https", "ssh") and bool(p.hostname) and not p.query and not p.fragment, f"bad URL:{raw!r}")
+    host = p.hostname.lower(); _req(not host.startswith("-") and (p.username is None or not p.username.startswith("-")), f"bad URL:{raw!r}")
     if sc == "https": _req(p.username is None and p.password is None, "credentials forbidden")
     segs = [s for s in p.path.split("/") if s]; _req(bool(segs) and ".." not in segs and "\\" not in p.path, f"bad path:{raw!r}")
-    host = p.hostname.lower()
-    if sc == "https" and host == "github.com":
-      _req(len(segs) == 2, f"bad github URL:{raw!r}")
-      o, inf = _id(segs[0], "owner"), _id(segs[1].removesuffix(".git"), "source"); repo, url = f"{o}/{inf}", f"https://github.com/{o}/{inf}"
-    elif sc == "ssh":
-      inf = _id(segs[-1].removesuffix(".git"), "source")
-      if host == "github.com" and len(segs) == 2: repo = f"{_id(segs[0], 'owner')}/{inf}"
-    elif host == "raw.githubusercontent.com" and len(segs) >= 4 and segs[-1] == "index.json":
-      o, inf = _id(segs[0], "owner"), _id(segs[1], "source"); repo = f"{o}/{inf}"
+    if sc == "https" and segs[-1] == "index.json":
+      inf = _id(segs[-2] if len(segs) >= 2 else host.split(".")[0], "source")
+    elif sc == "https":
+      _req(len(segs) == 2, f"bad HTTPS source:{raw!r}")
+      o, inf = _id(segs[0], "owner"), _id(segs[1].removesuffix(".git"), "source")
+      repo, url = f"{o}/{inf}", f"https://{p.netloc.lower()}/{o}/{inf}"
     else:
-      _req(segs[-1] == "index.json", f"bad HTTPS source:{raw!r}"); inf = _id(segs[-2] if len(segs) >= 2 else host.split(".")[0], "source")
+      inf = _id(segs[-1].removesuffix(".git"), "source")
+      if len(segs) == 2: repo = f"{_id(segs[0], 'owner')}/{inf}"
   return SourceSpec(_id(name if name is not None else inf, "source"), url, repo, rf, auth, added_at if added_at is not None else _now())
 
 
@@ -205,8 +207,15 @@ def _dedupe_sources(items: Sequence[Any]) -> list[dict[str, Any]]:
     _req(isinstance(raw, Mapping), "bad source entry")
     nm, u, rp, rf, au, at = _id(raw.get("name"), "source"), raw.get("url"), raw.get("repo"), raw.get("ref", "main"), raw.get("auth", "auto"), str(raw.get("added_at") or "")
     _req(isinstance(u, str) and bool(u.strip()) and (rp is None or (isinstance(rp, str) and bool(_OR_RE.fullmatch(rp)))) and isinstance(rf, str) and bool(rf.strip()) and au == "auto", "bad source")
+    us, rfs = u.strip(), rf.strip()
+    _req(not us.startswith("-") and not rfs.startswith("-"), "bad source")
+    if m := _SSH_RE.fullmatch(us):
+      _req(not m.group(1).startswith("-") and not m.group(2).startswith("-"), "bad source url")
+    else:
+      ps = urllib.parse.urlparse(us)
+      _req(ps.scheme.lower() in ("https", "ssh") and bool(ps.hostname) and not ps.hostname.startswith("-") and (ps.username is None or not ps.username.startswith("-")), "bad source url")
     for v, l in ((u, "url"), (rf, "ref"), (at, "added_at")): _clean(v, l)
-    _req(nm not in seen, f"dup source:{nm}"); seen.add(nm); out.append({"name": nm, "url": u.strip(), "repo": rp, "ref": rf.strip(), "auth": au, "added_at": at})
+    _req(nm not in seen, f"dup source:{nm}"); seen.add(nm); out.append({"name": nm, "url": us, "repo": rp, "ref": rfs, "auth": au, "added_at": at})
   return out
 
 
@@ -243,7 +252,7 @@ def _validate_lock(raw: Any) -> dict[str, Any]:
     apps[an] = {k: str(m.get(k) or "") for k in ("version", "source", "source_url", "platform", "installed_at")} | {"api_version": 1, "kind": m["kind"], "entrypoint": ep, "files": files}
   for key, pm in raw.get("presets", {}).items():
     _tamper(isinstance(key, str) and "/" in key and isinstance(pm, Mapping), f"bad preset:{key!r}")
-    pr, pn = key.split("/", 1); cp = _id("official" if pr == "core-presets" else pr, "provider", code="TAMPER_DETECTED"); _id(pn, "preset", code="TAMPER_DETECTED")
+    pr, pn = key.split("/", 1); cp = _id(pr, "provider", code="TAMPER_DETECTED"); _id(pn, "preset", code="TAMPER_DETECTED")
     presets[f"{cp}/{pn}"] = {"version": str(pm.get("version") or ""), "source": str(pm.get("source") or ""), "path": _rel(pm.get("path"), key), "sha256": _hex64(pm.get("sha256"), key), "installed_at": str(pm.get("installed_at") or "")}
   return {"schema": 1, "apps": apps, "presets": presets}
 
@@ -269,7 +278,7 @@ def update_apps_lock(home_dir: Path, mutator: Callable[[dict[str, Any]], None]) 
 
 
 def resolve_preset_path(home_dir: Path, provider: str, name: str, *, sources: Sequence[Mapping[str, Any]] | None = None) -> tuple[str, Path]:
-  prov, pn = _id(provider, "provider"), _id(name, "preset"); c = "official" if prov == "core-presets" else prov
+  c, pn = _id(provider, "provider"), _id(name, "preset")
   if c in ("official", "local"): return f"{c}/{pn}", home_dir / "presets" / c / f"{pn}.json"
   srcs = {str(s.get("name") or "") for s in (list(sources) if sources is not None else load_sources(home_dir))}
   pf, af = home_dir / "presets" / c / f"{pn}.json", home_dir / "apps" / c / "presets" / f"{pn}.json"

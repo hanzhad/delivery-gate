@@ -34,16 +34,15 @@ class TrustAnchorAndSourcesTests(unittest.TestCase):
 
     def test_normalize_source_url_all_forms_and_rejections(self) -> None:
         cases = (
-            ("https://github.com/acme/my-apps", "my-apps", "https://github.com/acme/my-apps", "acme/my-apps"),
-            ("https://github.com/acme/my-apps.git", "my-apps", "https://github.com/acme/my-apps", "acme/my-apps"),
-            ("acme/my-apps", "my-apps", "https://github.com/acme/my-apps", "acme/my-apps"),
-            ("git@github.com:acme/my-apps.git", "my-apps", "git@github.com:acme/my-apps.git", "acme/my-apps"),
-            ("ssh://git@github.com/acme/my-apps.git", "my-apps", "ssh://git@github.com/acme/my-apps.git", "acme/my-apps"),
+            ("https://gitlab.example.com/acme/my-apps", "my-apps", "https://gitlab.example.com/acme/my-apps", "acme/my-apps"),
+            ("https://gitlab.example.com/acme/my-apps.git", "my-apps", "https://gitlab.example.com/acme/my-apps", "acme/my-apps"),
+            ("git@example.org:acme/my-apps.git", "my-apps", "git@example.org:acme/my-apps.git", "acme/my-apps"),
+            ("ssh://git@example.com/acme/my-apps.git", "my-apps", "ssh://git@example.com/acme/my-apps.git", "acme/my-apps"),
             (
-                "https://raw.githubusercontent.com/acme/my-apps/main/index.json",
-                "my-apps",
-                "https://raw.githubusercontent.com/acme/my-apps/main/index.json",
-                "acme/my-apps",
+                "https://cdn.example.com/acme/my-apps/main/index.json",
+                "main",
+                "https://cdn.example.com/acme/my-apps/main/index.json",
+                None,
             ),
             (
                 "https://artifacts.example.com/team/index.json",
@@ -57,13 +56,22 @@ class TrustAnchorAndSourcesTests(unittest.TestCase):
                 spec = trust.normalize_source_url(raw, added_at="2026-12-15T00:00:00Z")
                 self.assertEqual((spec.name, spec.url, spec.repo, spec.auth), (exp_name, exp_url, exp_repo, "auto"))
 
+        spec_dh = trust.normalize_source_url("acme/my-apps", default_host="git.example.com", added_at="2026-12-15T00:00:00Z")
+        self.assertEqual((spec_dh.name, spec_dh.url, spec_dh.repo), ("my-apps", "https://git.example.com/acme/my-apps", "acme/my-apps"))
+
         bad_tok = "ghp_" + "a" * 36
         for bad in (
             "",
-            "http://github.com/acme/my-apps",
+            "acme/my-apps",
+            "http://git.example.com/acme/my-apps",
             "file:///tmp/index.json",
             "https://user:secret@example.com/team/index.json",
-            f"https://github.com/acme/{bad_tok}",
+            "https://--upload-pack=evil/o/r",
+            "ssh://-oProxyCommand=evil@example.com/o/r",
+            "ssh://git@-evil-host/o/r",
+            "-oX@example.com:o/r",
+            "git@-evil-host:o/r",
+            f"https://git.example.com/acme/{bad_tok}",
             "/home/user/my-apps",
             r"C:\Users\user\my-apps",
             "https://example.com/../index.json",
@@ -72,10 +80,24 @@ class TrustAnchorAndSourcesTests(unittest.TestCase):
                 with self.assertRaises(trust.TrustError):
                     trust.normalize_source_url(bad)
 
+        for bad_kw in (
+            {"ref": "--upload-pack=evil"},
+            {"raw_url": "acme/my-apps", "default_host": "-evil.example.com"},
+        ):
+            with self.subTest(bad_kw=bad_kw):
+                with self.assertRaises(trust.TrustError):
+                    trust.normalize_source_url(bad_kw.get("raw_url", "https://git.example.com/acme/my-apps"), **{k: v for k, v in bad_kw.items() if k != "raw_url"})
+
     def test_sources_json_roundtrip_and_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg-home"
-            spec = trust.normalize_source_url("acme/team-apps", name="team-apps", added_at="2026-12-15T00:00:00Z")
+            for bad_ent in (
+                {"name": "bad", "url": "-oX@example.com:o/r", "repo": None, "ref": "main", "auth": "auto"},
+                {"name": "bad", "url": "https://git.example.com/o/r", "repo": "o/r", "ref": "--upload-pack=evil", "auth": "auto"},
+            ):
+                with self.assertRaises(trust.TrustError):
+                    trust.save_sources(home, [bad_ent])
+            spec = trust.normalize_source_url("https://git.example.com/acme/team-apps", name="team-apps", added_at="2026-12-15T00:00:00Z")
             sp = trust.save_sources(home, [spec.to_dict()])
             self.assertEqual(trust.load_sources(home), [spec.to_dict()])
             if os.name != "nt":
@@ -92,7 +114,7 @@ class TrustAnchorAndSourcesTests(unittest.TestCase):
             (default_dg / "state").mkdir(parents=True)
 
             custom_home = fake_home / "AppData" / "Local" / "Temp" / "custom-dg-home"
-            spec = trust.normalize_source_url("acme/team-apps", name="team-apps", added_at="2026-12-15T00:00:00Z")
+            spec = trust.normalize_source_url("https://git.example.com/acme/team-apps", name="team-apps", added_at="2026-12-15T00:00:00Z")
             trust.save_sources(custom_home, [spec.to_dict()])
             trust.write_apps_lock(custom_home, {"schema": 1, "apps": {}, "presets": {}})
 
@@ -210,9 +232,9 @@ class LockfileAndIntegrityTests(unittest.TestCase):
     def test_preset_provider_resolution_and_sha256_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg-home"
-            trust.save_sources(home, [trust.normalize_source_url("acme/team-src").to_dict()])
+            trust.save_sources(home, [trust.normalize_source_url("https://git.example.com/acme/team-src").to_dict()])
 
-            # Official, core-presets compatibility alias, local, source, and bundled app presets.
+            # Official, local, source, and bundled app presets (no core-presets compatibility alias).
             (home / "presets" / "official").mkdir(parents=True)
             (home / "presets" / "local").mkdir(parents=True)
             (home / "presets" / "team-src").mkdir(parents=True)
@@ -237,10 +259,12 @@ class LockfileAndIntegrityTests(unittest.TestCase):
                 }
             trust.write_apps_lock(home, lock)
 
-            self.assertEqual(trust.resolve_preset_path(home, "core-presets", "std"), ("official/std", files["official/std"][0]))
+            self.assertNotEqual(trust.resolve_preset_path(home, "core-presets", "std")[0], "official/std")
+            with self.assertRaises(trust.TrustError) as ctx_cp:
+                trust.verify_installed_preset(home, "core-presets", "std")
+            self.assertEqual(ctx_cp.exception.code, "BLOCKED_INFRA")
             for prov, pname, expected in (
                 ("official", "std", files["official/std"][0]),
-                ("core-presets", "std", files["official/std"][0]),
                 ("local", "custom", files["local/custom"][0]),
                 ("team-src", "team", files["team-src/team"][0]),
                 ("my-app", "bundled", files["my-app/bundled"][0]),

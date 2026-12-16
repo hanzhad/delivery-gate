@@ -4,10 +4,12 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -84,6 +86,15 @@ def _http_for(routes: dict[str, bytes], requested: list[str]):
     return _get
 
 
+def _tar_bytes(rel: str, content: bytes) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        ti = tarfile.TarInfo(rel)
+        ti.size = len(content)
+        tf.addfile(ti, io.BytesIO(content))
+    return buf.getvalue()
+
+
 def _private_runner(*, fail: bool = False) -> tuple[object, list[str]]:
     fetched: list[str] = []
     priv_idx = _jb({
@@ -106,22 +117,19 @@ def _private_runner(*, fail: bool = False) -> tuple[object, list[str]]:
         },
     })
     files = {
-        "index.json": priv_idx.decode("utf-8"),
-        "apps/corp-guard/README.md": "# Corp Guard\n\nPrivate docs.\n",
-        "presets/corp-py/README.md": "# Corp Python\n\nPrivate preset.\n",
+        "index.json": priv_idx,
+        "apps/corp-guard/README.md": b"# Corp Guard\n\nPrivate docs.\n",
+        "presets/corp-py/README.md": b"# Corp Python\n\nPrivate preset.\n",
     }
 
     def _runner(cmd, **_kwargs):
         if fail:
-            return subprocess.CompletedProcess(cmd, 1, "", "gh auth failed")
-        if cmd[:3] == ["gh", "auth", "status"]:
-            return subprocess.CompletedProcess(cmd, 0, "logged in", "")
-        if cmd[:2] == ["gh", "api"]:
-            ep = cmd[2]
-            fetched.append(ep)
-            for rel, content in files.items():
-                if f"contents/{rel}?" in ep:
-                    return subprocess.CompletedProcess(cmd, 0, content, "")
+            return subprocess.CompletedProcess(cmd, 1, "", "git fetch failed")
+        if cmd[:2] == ["git", "archive"]:
+            rel = cmd[-1]
+            fetched.append(rel)
+            if rel in files:
+                return subprocess.CompletedProcess(cmd, 0, _tar_bytes(rel, files[rel]).decode("latin-1"), "")
         return subprocess.CompletedProcess(cmd, 1, "", "not found")
 
     return _runner, fetched
@@ -162,10 +170,10 @@ class CatalogUiTests(unittest.TestCase):
 class CatalogServerTests(unittest.TestCase):
     def test_server_binds_loopback_merges_sources_lazy_readmes_and_rejects_writes(self) -> None:
         routes, requested, idx_url = _official_fixture()
-        runner, gh_fetched = _private_runner()
+        runner, git_fetched = _private_runner()
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            mkt.source_add(home, "https://github.com/acme/corp-apps", name="corp-src")
+            mkt.source_add(home, "https://git.example.com/acme/corp-apps", name="corp-src")
             srv = catalog_server.create_catalog_server(
                 home,
                 port=0,
@@ -208,7 +216,7 @@ class CatalogServerTests(unittest.TestCase):
                 self.assertIn(("corp-src", "app", "corp-guard"), names)
                 self.assertIn(("corp-src", "preset", "corp-py"), names)
                 self.assertEqual(requested, [idx_url])
-                self.assertTrue(all("contents/index.json?" in ep for ep in gh_fetched))
+                self.assertEqual(git_fetched, ["index.json"])
 
                 # GET /api/readme validates inputs and blocks traversal
                 for bad_qs in (
@@ -253,7 +261,7 @@ class CatalogServerTests(unittest.TestCase):
         failing_runner, _ = _private_runner(fail=True)
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            mkt.source_add(home, "https://github.com/acme/broken-apps", name="broken-src")
+            mkt.source_add(home, "https://git.example.com/acme/broken-apps", name="broken-src")
             srv = catalog_server.create_catalog_server(
                 home,
                 port=0,
