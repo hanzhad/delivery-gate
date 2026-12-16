@@ -491,6 +491,96 @@ class MarketplaceTest(unittest.TestCase):
       self.assertEqual((bin_dir / "delivery-gate.exe.old").read_bytes(), b"OLD-BIN")
       self.assertFalse(stale.exists())
 
+  def test_replace_tree_windows_safe_rotates_to_unique_old_when_old_locked(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      dst_dir = root / "bin"
+      dst_dir.mkdir()
+      exe_path = dst_dir / "delivery-gate.exe"
+      old_path = dst_dir / "delivery-gate.exe.old"
+      exe_path.write_bytes(b"BIN-V1")
+      trust.set_readonly(exe_path, executable=True)
+
+      def _stage(tag: str, payload: bytes) -> Path:
+        sdir = root / f"src-{tag}"
+        sdir.mkdir()
+        (sdir / "delivery-gate.exe").write_bytes(payload)
+        return sdir
+
+      # First upgrade: target binary is locked, rotates to fixed .old name.
+      locked_tmp_hits = {"count": 0}
+
+      def _replace_v2(src: Path, dst: Path) -> None:
+        if dst == exe_path and Path(src).name.startswith(".tmp-") and locked_tmp_hits["count"] == 0:
+          locked_tmp_hits["count"] += 1
+          raise PermissionError(13, "Access is denied", str(dst))
+        os.replace(src, dst)
+
+      mkt.replace_tree_windows_safe(_stage("v2", b"BIN-V2"), dst_dir, replace_fn=_replace_v2)
+      self.assertEqual(exe_path.read_bytes(), b"BIN-V2")
+      self.assertEqual(old_path.read_bytes(), b"BIN-V1")
+
+      # Second upgrade: both target binary and fixed .old file are locked.
+      orig_unlink = Path.unlink
+      v3_tmp_blocked = {"done": False}
+
+      def _locked_old_unlink(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == old_path.resolve():
+          raise PermissionError(13, "Access is denied", str(self_path))
+        return orig_unlink(self_path, *args, **kwargs)
+
+      def _replace_v3(src: Path, dst: Path) -> None:
+        if dst == exe_path and Path(src).name.startswith(".tmp-") and not v3_tmp_blocked["done"]:
+          v3_tmp_blocked["done"] = True
+          raise PermissionError(13, "Access is denied", str(dst))
+        if dst == old_path:
+          raise PermissionError(13, "Access is denied", str(dst))
+        os.replace(src, dst)
+
+      with mock.patch.object(Path, "unlink", _locked_old_unlink):
+        mkt.replace_tree_windows_safe(_stage("v3", b"BIN-V3"), dst_dir, replace_fn=_replace_v3)
+
+      self.assertEqual(exe_path.read_bytes(), b"BIN-V3")
+      self.assertEqual(old_path.read_bytes(), b"BIN-V1")
+      unique_olds = [p for p in dst_dir.glob("delivery-gate.exe.*.old")]
+      self.assertEqual(len(unique_olds), 1)
+      self.assertEqual(unique_olds[0].read_bytes(), b"BIN-V2")
+      self.assertEqual(list(dst_dir.glob(".tmp-*")), [])
+
+      # Third upgrade: fixed .old is absent but replace_fn(dp, old) still raises PermissionError.
+      trust.clear_readonly(old_path)
+      old_path.unlink()
+      v4_tmp_blocked = {"done": False}
+
+      def _replace_v4(src: Path, dst: Path) -> None:
+        if dst == exe_path and Path(src).name.startswith(".tmp-") and not v4_tmp_blocked["done"]:
+          v4_tmp_blocked["done"] = True
+          raise PermissionError(13, "Access is denied", str(dst))
+        if dst == old_path:
+          raise PermissionError(13, "Access is denied", str(dst))
+        os.replace(src, dst)
+
+      # Keep the previous unique .old locked during v4 so we verify multiple unique .old files coexist.
+      prev_unique = unique_olds[0].resolve()
+
+      def _locked_prev_unique_unlink(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == prev_unique:
+          raise PermissionError(13, "Access is denied", str(self_path))
+        return orig_unlink(self_path, *args, **kwargs)
+
+      with mock.patch.object(Path, "unlink", _locked_prev_unique_unlink):
+        mkt.replace_tree_windows_safe(_stage("v4", b"BIN-V4"), dst_dir, replace_fn=_replace_v4)
+
+      self.assertEqual(exe_path.read_bytes(), b"BIN-V4")
+      all_unique_olds = sorted(dst_dir.glob("delivery-gate.exe.*.old"))
+      self.assertEqual(len(all_unique_olds), 2)
+      self.assertEqual({p.read_bytes() for p in all_unique_olds}, {b"BIN-V2", b"BIN-V3"})
+
+      # Once unlocked, prune_old_files removes all rotated *.old files.
+      mkt.prune_old_files(dst_dir)
+      self.assertEqual(list(dst_dir.rglob("*.old")), [])
+      self.assertEqual(exe_path.read_bytes(), b"BIN-V4")
+
   def test_init_setup_and_doctor(self) -> None:
     routes, requested = _build_official_site()
     http_get = _http_for(routes, requested)

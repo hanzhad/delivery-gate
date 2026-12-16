@@ -1,7 +1,7 @@
 """Marketplace, tier-1/tier-2 fetching, preset import/export, setup, doctor, upgrade."""
 from __future__ import annotations
 
-import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, urllib.parse as up, urllib.request as ur, uuid
+import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, time, urllib.parse as up, urllib.request as ur, uuid
 from pathlib import Path
 from typing import Any, Mapping as Map
 from core import __version__, config as C
@@ -766,19 +766,44 @@ def prune_old_files(directory: Path) -> None:
     except OSError: pass
 
 
+def _unique_old_path(dp: Path) -> Path:
+  pid, ts = os.getpid(), time.time_ns()
+  cand = dp.with_name(f"{dp.name}.{pid}.{ts}.old")
+  seq = 1
+  while cand.exists():
+    cand = dp.with_name(f"{dp.name}.{pid}.{ts}.{seq}.old")
+    seq += 1
+  return cand
+
+
 def replace_tree_windows_safe(src_dir: Path, dst_dir: Path, *, replace_fn=os.replace) -> None:
   dst_dir.mkdir(parents=True, exist_ok=True); prune_old_files(dst_dir)
   for root, _, files in os.walk(src_dir):
     rp = Path(root).relative_to(src_dir); (dst_dir / rp).mkdir(parents=True, exist_ok=True)
     for f in files:
       dp = dst_dir / rp / f; tmp = dp.with_name(f".tmp-{os.getpid()}-{f}"); sh.copy2(Path(root) / f, tmp); _cr(dp)
-      try: replace_fn(tmp, dp)
-      except PermissionError:
-        old = dp.with_name(f"{f}.old")
+      try:
+        try: replace_fn(tmp, dp)
+        except PermissionError:
+          old = dp.with_name(f"{f}.old")
+          if old.exists():
+            try: _cr(old); old.unlink()
+            except OSError: pass
+          rotated = False
+          if not old.exists():
+            try:
+              replace_fn(dp, old)
+              rotated = True
+            except PermissionError:
+              pass
+          if not rotated:
+            replace_fn(dp, _unique_old_path(dp))
+          replace_fn(tmp, dp)
+      except BaseException:
         try:
-          if old.exists(): _cr(old); old.unlink()
+          if tmp.exists(): _cr(tmp); tmp.unlink()
         except OSError: pass
-        replace_fn(dp, old); replace_fn(tmp, dp)
+        raise
       _sr(dp, executable=dp.suffix in (".exe", ".sh", ""))
 
 
