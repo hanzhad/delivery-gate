@@ -1393,7 +1393,7 @@ class InstallerAndOutOfRepoExecutionTests(unittest.TestCase):
                 })
                 self.assertEqual(res['decision'], 'allow', res)
 
-                from core import cli as core_cli
+                from runtime import cli as core_cli
                 from datetime import datetime, timedelta, timezone
                 exp = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat().replace('+00:00', 'Z')
                 ovr_json = json.dumps({'id': 'o1', 'scope': {'repo': 'acme/example'}, 'gates': {'pr_gate_required': False}, 'reason': 'test', 'expires_at': exp})

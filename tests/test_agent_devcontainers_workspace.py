@@ -16,7 +16,7 @@ from unittest import mock
 
 from adapters import cli_env
 from adapters.workspaces import AgentDevcontainersWorkspace
-from core import cli
+from runtime import cli
 from core.guard_engine import GuardContext
 from core.models import ForgeConfig, ProjectConfig, WorkspaceConfig
 from core.ports import WorkspacePort
@@ -449,7 +449,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
                     {
                         "version": 1,
                         "kind": "repo",
-                        "workspace": {"kind": "agent-devcontainers", "transport": "local", "projects_root": str(tmp)},
+                        "workspace": {"kind": "agent-devcontainers", "transport": "local"},
                         "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
                     }
                 ),
@@ -479,7 +479,7 @@ class AgentDevcontainersWorkspaceTests(unittest.TestCase):
             )
             de_script.chmod(0o755)
             state_dir = tmp / "state"
-            env = {**os.environ, "PR_GATE_STATE_DIR": str(state_dir), "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            env = {**os.environ, "PR_GATE_STATE_DIR": str(state_dir), "PR_GATE_PROJECTS_ROOT": str(tmp), "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
 
             def run_cli(argv: list[str]) -> tuple[int, str, str]:
                 out, err = io.StringIO(), io.StringIO()

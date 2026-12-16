@@ -14,7 +14,8 @@ from unittest import mock
 
 from adapters import cli_env
 from adapters.apps import self_review
-from core import cli, hook_engine as he
+from core import hook_engine as he
+from runtime import cli
 from core.models import ChangedFile, GateVerdict, HookSpec, PRSnapshot
 
 
@@ -177,7 +178,7 @@ class HookEngineTests(unittest.TestCase):
             fake_fg = mock.MagicMock()
             fake_fg.fetch_pr_snapshot.return_value = pr
             fake_fg.protected_path_globs = ()
-            srv = mcp.McpServer(mode='ro', project_root=root, config=cfg, forge=fake_fg, state=StateStore(Path(tmp) / 'st'))
+            srv = mcp.McpServer(mode='ro', project_root=root, config=cfg, forge=fake_fg, state=StateStore(Path(tmp) / 'st'), action_resolver=lambda a, act: self_review.run if (a, act) == ('self-review', 'run') else None)
             res = srv.call_tool('pr_gate_status', {'pr': 7})
             self.assertEqual((res['exit_code'], res['status']), (3, 'FIX_FINDINGS'))
 

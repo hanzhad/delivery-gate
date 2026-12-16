@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from adapters import cli_env
-from core import cli, config as cfg_mod, mcp_engine
+from core import config as cfg_mod, mcp_engine
+from runtime import cli
 
 NOW = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -1029,6 +1030,87 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             self.assertTrue(res["resolved"])
             self.assertEqual(res["config"]["forge"]["repo"], "acme/resolved")
             self.assertFalse(res["config"]["hooks"][0]["enabled"])
+
+
+
+    def test_untrusted_config_guardrails_before_preset_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            base = _sample_repo_config(version=2)
+
+            # Reject URL schemes and machine-specific home paths recursively.
+            bad_strings = (
+                "http://example.com/app",
+                "https://example.com/index.json",
+                "ssh://git@example.com/repo.git",
+                "git://example.com/repo.git",
+                "file:///tmp/app.py",
+                "/home/user/Projects/repo",
+                "/Users/user/Projects/repo",
+                r"C:\Users\user\Projects",
+                r"D:\tools\script.py",
+                "C:/Projects/repo",
+            )
+            for bad_val in bad_strings:
+                with self.subTest(bad_val=bad_val):
+                    raw = {**base, "workspace": {"kind": "local-worktree", "nested": [{"x": bad_val}]}}
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config(raw, root)
+
+            # Reject forbidden keys in raw config sections.
+            for bad_key in ("apps", "sources", "command", "artifacts", "source_url", "download_url", "url"):
+                with self.subTest(bad_key=bad_key):
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config({**base, bad_key: "x"}, root)
+                    with self.assertRaises(cfg_mod.ConfigError):
+                        cfg_mod.parse_config({**base, "forge": {**base["forge"], bad_key: "x"}}, root)
+
+            # Reject invalid identifier characters (/, \, .., whitespace) on identifier fields.
+            bad_idents = ("a/b", r"a\b", "..", ".", "a..b", "bad id")
+            for bad_id in bad_idents:
+                with self.subTest(bad_id=bad_id):
+                    for raw in (
+                        {**base, "workspace": {"kind": bad_id}},
+                        {**base, "forge": {**base["forge"], "kind": bad_id}},
+                        {**base, "trackers": [{"kind": bad_id}]},
+                        {**base, "gates": {"reviewers": [{"kind": bad_id}]}},
+                        {**base, "hooks": [{"stage": "implement", "when": "before", "mode": "sync", "app": bad_id, "action": "run"}]},
+                        {**base, "hooks": [{"stage": "implement", "when": "before", "mode": "sync", "app": "my-app", "action": bad_id}]},
+                        {**base, "presets": [{"app": bad_id, "name": "p1"}]},
+                        {**base, "presets": [{"app": "official", "name": bad_id}]},
+                    ):
+                        with self.assertRaises(cfg_mod.ConfigError):
+                            cfg_mod.parse_config(raw, root, preset_loader=lambda _a, _n: {})
+
+            # Allow / in repo, default_branch, path_rules, size globs, protected_path_globs; reject leading / and ..
+            good_slash = {
+                **base,
+                "forge": {
+                    "kind": "github",
+                    "repo": "acme/example",
+                    "default_branch": "feat/v2",
+                    "protected_path_globs": [".github/workflows/**"],
+                },
+                "gates": {
+                    "size": {"test_globs": ["tests/**/*.py"], "generated_globs": ["dist/**"], "fixture_globs": ["fixtures/**"]},
+                },
+                "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**/*.md"], "gates": {"ci_required": False}}],
+            }
+            parsed = cfg_mod.parse_config(good_slash, root)
+            self.assertEqual(parsed.forge.default_branch, "feat/v2")
+
+            for bad_rel in ("/etc/passwd", "../escape", "a/../b", r"a\b", "feat..v2"):
+                with self.subTest(bad_rel=bad_rel):
+                    for raw in (
+                        {**base, "forge": {**base["forge"], "repo": f"acme/{bad_rel}"}},
+                        {**base, "forge": {**base["forge"], "default_branch": bad_rel}},
+                        {**base, "forge": {**base["forge"], "protected_path_globs": [bad_rel]}},
+                        {**base, "gates": {"size": {"test_globs": [bad_rel]}}},
+                        {**base, "path_rules": [{"name": "r", "when_all_files_match": [bad_rel], "gates": {"ci_required": False}}]},
+                    ):
+                        with self.assertRaises(cfg_mod.ConfigError):
+                            cfg_mod.parse_config(raw, root)
 
 
 if __name__ == "__main__":

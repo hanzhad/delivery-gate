@@ -347,7 +347,7 @@ class GitHubForgeTests(unittest.TestCase):
         self.assertEqual(snap_err.mergeable, "UNKNOWN")
 
         # HumanApprovalReviewer: excludes author, bots, exclude_logins, auto-review bodies, stale SHAs; tracks latest per author ignoring COMMENTED
-        reviewer = HumanApprovalReviewer(M.ReviewerConfig("human-approval", {"min_approvals": 2, "exclude_logins": ["svc-acct"]}))
+        reviewer = HumanApprovalReviewer(M.ReviewerConfig("human-approval", {"min_approvals": 2, "exclude_logins": ["svc-acct"], "exclude_body_markers": ["<!-- auto-review:", "Automated review. Not an approval."]}))
         ctx = _eval_ctx()
         pr_revs = _pr(
             author="alice",

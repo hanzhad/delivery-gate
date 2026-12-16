@@ -1,19 +1,5 @@
-"""Check-run ReviewerPort."""
-from core import models as M
+"""Check-run ReviewerPort (re-export from core.reviewers)."""
 
-FAIL, _lw, V, _C = {"failure", "cancelled", "timed_out", "action_required"}, (lambda x: (x or "").lower()), M.ReviewerVerdict, ("completed", "complete")
-class CheckRunReviewer:
-  kind = "check-run"
-  def __init__(self, config: M.ReviewerConfig | None = None, _env: object = None) -> None:
-    o = config.options if config else {}
-    self._names = tuple(dict.fromkeys(str(n).strip() for n in [*(o.get("names") or ()), o.get("name")] if n and str(n).strip()))
-  def evaluate(self, pr: M.PRSnapshot, context: M.ReviewEvalContext) -> V:
-    if not self._names: return V("ERROR", "missing names")
-    chks, wait = [c for c in pr.checks if context.config.gates.allow_commit_status or not c.is_commit_status], []
-    for req in self._names:
-      hits = [c for c in chks if c.name.strip().lower() == req.strip().lower()]
-      if not hits: wait.append(req); continue
-      if any(_lw(c.conclusion) in FAIL for c in hits if _lw(c.status) in _C): return V("FINDINGS", f"failed:{req}")
-      if any(_lw(c.status) not in _C or _lw(c.conclusion) != "success" for c in hits): wait.append(req)
-    return V("WAIT", f"wait:{','.join(wait)}") if wait else V("CLEAN", "ok")
-  def format_rollup_bypass_marker(self, head_sha: str, slice_count: int) -> None: return None
+from core.reviewers import CheckRunReviewer
+
+__all__ = ["CheckRunReviewer"]

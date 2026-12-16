@@ -16,7 +16,8 @@ from unittest import mock
 
 from adapters import cli_env
 from adapters.workspaces import LocalWorktreeWorkspace
-from core import cli, gate_engine as ge
+from core import gate_engine as ge
+from runtime import cli
 from core.guard_engine import GuardContext
 from core.models import (
     CircuitBreakerRecord,

@@ -13,7 +13,8 @@ import sys
 import unittest
 from pathlib import Path
 
-from core import __version__, cli, models, ports
+from core import __version__, models, ports
+from runtime import cli
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "core"
@@ -59,7 +60,7 @@ class CorePurityTests(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_core_uses_only_stdlib_and_never_imports_tests(self) -> None:
-        allowed_roots = set(sys.stdlib_module_names) | {"core", "adapters"}
+        allowed_roots = set(sys.stdlib_module_names) | {"core"}
         violations: list[str] = []
         for path in sorted(CORE_DIR.rglob("*.py")):
             rel = path.relative_to(REPO_ROOT).as_posix()
