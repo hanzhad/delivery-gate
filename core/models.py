@@ -4,88 +4,26 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping
 
-MergePolicy = Literal["auto", "manual", "staging_only"]
 FilesStatus = Literal["ok", "error"]
 ReviewerStatus = Literal[
-    "CLEAN", "WAIT", "FINDINGS", "REFUSED_SIZE", "NEEDS_OWNER", "BLOCKED_INFRA", "ERROR"
+    "CLEAN",
+    "WAIT",
+    "FINDINGS",
+    "REFUSED_SIZE",
+    "NEEDS_OWNER",
+    "BLOCKED_INFRA",
+    "CIRCUIT_BREAKER",
+    "READY_NO_MERGE",
+    "ERROR",
 ]
 GuardAction = Literal["allow", "ask", "deny", "rewrite"]
 
 
 @dataclass(frozen=True)
-class SizePolicy:
-    max_prod_lines: int = 600
-    max_prod_bytes: int = 24576
-    max_test_lines: int = 1500
-    max_test_bytes: int = 61440
-    max_zero_bucket_bytes: int = 2097152
-    test_globs: tuple[str, ...] = ()
-    generated_globs: tuple[str, ...] = ()
-    fixture_globs: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ReviewerConfig:
-    kind: str
-    options: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class GatePolicy:
     pr_gate_required: bool = True
-    ci_required: bool = True
-    linter_required: bool = True
-    lint_check: str | None = None
-    task_required: bool = False
-    merge_policy: MergePolicy = "auto"
-    allow_commit_status: bool = False
-    docs_only: bool = False
-    reviewers: tuple[ReviewerConfig, ...] = ()
-    size: SizePolicy = field(default_factory=SizePolicy)
-    protected_path_globs: tuple[str, ...] = ()
-    protected_branch_globs: tuple[str, ...] = ()
-    require_owner_labels: tuple[str, ...] = ()
-    manual_merge_labels: tuple[str, ...] = ()
-    max_review_rejections: int = 3
-
-
-@dataclass(frozen=True)
-class WorkspaceConfig:
-    kind: str
-    options: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ForgeConfig:
-    kind: str
-    repo: str
-    default_branch: str = "main"
-    options: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class TrackerConfig:
-    kind: str
-    options: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class PathRule:
-    name: str
-    when_all_files_match: tuple[str, ...]
-    gates: Mapping[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class GateOverride:
-    id: str
-    scope: Mapping[str, Any]
-    gates: Mapping[str, Any]
-    reason: str
-    expires_at: str | None = None
-    session_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,18 +46,64 @@ class HookSpec:
 
 
 @dataclass(frozen=True)
+class AppBinding:
+    id: str
+    app: str
+    enabled: bool = True
+    options: Mapping[str, Any] = field(default_factory=dict)
+    hooks: tuple[HookSpec, ...] = ()
+    provides: tuple[str, ...] = ()
+    priority: int = 100
+    run_last: bool = False
+    evaluates_on_findings: bool = False
+    singleton: bool = False
+    option_weakening: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RoleOverride:
+    role: str
+    enabled: bool | None = None
+    options: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PathRule:
+    name: str
+    when_all_files_match: tuple[str, ...]
+    apps: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GateOverride:
+    id: str
+    scope: Mapping[str, Any]
+    apps: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    pr_gate_required: bool | None = None
+    reason: str = ""
+    expires_at: str | None = None
+    session_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class ProjectConfig:
     version: int
     kind: Literal["repo", "workspace"]
     project_root: Path
-    workspace: WorkspaceConfig
-    forge: ForgeConfig
-    trackers: tuple[TrackerConfig, ...] = ()
+    repo: str = ""
+    default_branch: str = "main"
     gates: GatePolicy = field(default_factory=GatePolicy)
+    apps: tuple[AppBinding, ...] = ()
     path_rules: tuple[PathRule, ...] = ()
     overrides: tuple[GateOverride, ...] = ()
     presets: tuple[PresetRef, ...] = ()
-    hooks: tuple[HookSpec, ...] = ()
+    roles: Mapping[str, RoleOverride] = field(default_factory=dict)
+
+    @property
+    def hooks(self) -> tuple[HookSpec, ...]:
+        return tuple(h for a in self.apps if a.enabled for h in a.hooks)
 
 
 @dataclass(frozen=True)
@@ -192,18 +176,6 @@ class PRSnapshot:
 
 
 @dataclass(frozen=True)
-class DiffBudgetSummary:
-    zero_lines: int = 0
-    zero_bytes: int = 0
-    test_lines: int = 0
-    test_bytes: int = 0
-    prod_lines: int = 0
-    prod_bytes: int = 0
-    exceeded_bucket: str | None = None
-    top_files: tuple[Mapping[str, Any], ...] = ()
-
-
-@dataclass(frozen=True)
 class TaskRef:
     tracker_kind: str
     key: str
@@ -233,7 +205,8 @@ class ReviewEvalContext:
     is_rollup: bool
     config: ProjectConfig
     base_sha: str = ""
-    effective_size: SizePolicy | None = None
+    finding_commits: tuple[str, ...] = ()
+    active_apps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -242,6 +215,10 @@ class ReviewerVerdict:
     reason: str
     finding_commits: frozenset[str] = field(default_factory=frozenset)
     health: Mapping[str, Any] = field(default_factory=dict)
+    verdict_status: str | None = None
+    owner_causes: tuple[str, ...] = ()
+    receipt_eligible: bool = True
+    details: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -171,6 +171,9 @@ class WorkspacePort(Protocol):
 
     def guard_rules(self) -> Sequence[CommandGuardRule]: ...
 
+    def writable_roots(self, project_root: Path) -> Sequence[Path]:
+        return ()
+
 
 @runtime_checkable
 class ForgePort(Protocol):
@@ -217,6 +220,11 @@ class TrackerPort(Protocol):
 @runtime_checkable
 class ReviewerPort(Protocol):
     """External or automated pull request reviewer contract."""
+
+    evaluates_on_findings: bool = False
+    priority: int = 100
+    run_last: bool = False
+    counts_toward_breaker: bool = True
 
     def evaluate(
         self, pr: PRSnapshot, context: ReviewEvalContext

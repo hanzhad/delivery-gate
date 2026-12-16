@@ -70,6 +70,13 @@ FORBIDDEN_SUBSTRINGS = (
     "human_approval",
     "pr-assignee",
     "pr-auto-assign",
+    "diff-budget",
+    "pr-policy",
+    "pr_policy",
+    "github-issues",
+    "github_issues",
+    "claude-code",
+    "claude_code",
 )
 FORBIDDEN_WORD_PATTERNS = (
     ("gh", re.compile(r"\bgh\b", re.IGNORECASE)),
@@ -166,16 +173,13 @@ class CorePurityTests(unittest.TestCase):
 
     def test_domain_models_are_frozen_dataclasses(self) -> None:
         expected = (
-            "SizePolicy",
-            "ReviewerConfig",
             "GatePolicy",
-            "WorkspaceConfig",
-            "ForgeConfig",
-            "TrackerConfig",
-            "PathRule",
-            "GateOverride",
             "PresetRef",
             "HookSpec",
+            "AppBinding",
+            "RoleOverride",
+            "PathRule",
+            "GateOverride",
             "ProjectConfig",
             "ChangedFile",
             "CommitInfo",
@@ -183,7 +187,6 @@ class CorePurityTests(unittest.TestCase):
             "ReviewRecord",
             "CommentRecord",
             "PRSnapshot",
-            "DiffBudgetSummary",
             "TaskRef",
             "TrackerValidation",
             "PlanTicketMapping",
@@ -209,6 +212,7 @@ class CorePurityTests(unittest.TestCase):
             cls = getattr(models, name)
             self.assertTrue(dataclasses.is_dataclass(cls), f"{name} must be a dataclass")
             self.assertTrue(cls.__dataclass_params__.frozen, f"{name} must be frozen")
+        self.assertEqual([f.name for f in dataclasses.fields(models.GatePolicy)], ["pr_gate_required"])
 
     def test_port_protocols_are_runtime_checkable(self) -> None:
         expected = (
