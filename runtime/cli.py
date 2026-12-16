@@ -237,9 +237,11 @@ def _epay(pay: dict[str, Any], pm: Mapping[str, Any]) -> tuple[str, str, bool, s
   elif isinstance(ta, Mapping): ta = _norm_args(ta, pm)
   return _fs(pay, sk), _fs(pay, rk), bool(pay.get("is_coordinator")), tn, ta
 def _mdec(a: str, ph: str, rm: Mapping[str, Any]) -> str:
-  if not rm: return ("force_ask" if a == "ask" else a) if ph == "check" else ("continue" if a == "deny" else "allow")
+  df = ("force_ask" if a == "ask" else a) if ph == "check" else ("continue" if a == "deny" else "allow")
+  if not rm: return df
   s = rm.get("check") or rm.get("pre_tool") if ph == "check" else rm.get("stop")
-  return str((s if isinstance(s, Mapping) else ({k: v for k, v in rm.items() if isinstance(v, str) and not k.startswith("stop_")} if ph == "check" else {k[5:]: v for k, v in rm.items() if k.startswith("stop_") and isinstance(v, str)})).get(a, a))
+  t = s if isinstance(s, Mapping) else ({k: v for k, v in rm.items() if isinstance(v, str) and not k.startswith("stop_")} if ph == "check" else {k[5:]: v for k, v in rm.items() if k.startswith("stop_") and isinstance(v, str)})
+  return str(t.get(a, df))
 def _ask_rules(rules: Sequence[tuple[str, Mapping[str, Any]]]) -> list[CGR]:
   out = []
   for i, (an, rl) in enumerate(rules):

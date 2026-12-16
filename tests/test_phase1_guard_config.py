@@ -586,6 +586,67 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 "allow",
             )
 
+    def test_autoreview_response_mapping_fallback_and_catalog_slot_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj, state_dir = root / "proj", root / "state"
+            proj.mkdir()
+
+            # 1. Partial response_mapping omitting "stop" falls back to stop defaults ("continue" on deny).
+            h_check = root / "dg-check-only"
+            _install_locked_guard_app(
+                h_check,
+                "h1",
+                provides=["harness"],
+                guard={"response_mapping": {"check": {"ask": "force_ask"}}},
+            )
+            rc, out, _ = _run_cli(
+                ["guard", "stop", "--stdin-json"],
+                env={"DELIVERY_GATE_HOME": str(h_check), "PR_GATE_STATE_DIR": str(state_dir)},
+                stdin_text=json.dumps({
+                    "conversationId": "sess-1",
+                    "head_sha": SHA_A,
+                    "events": [{"workspace_id": "slot-1", "action": "acquire", "stop_status": ""}],
+                }),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "continue")
+
+            # 2. Partial response_mapping omitting "check" falls back to check defaults ("force_ask" on ask).
+            h_stop = root / "dg-stop-only"
+            _install_locked_guard_app(
+                h_stop,
+                "h2",
+                provides=["harness"],
+                guard={"response_mapping": {"stop": {"deny": "halt"}}},
+            )
+            rc, out, _ = _run_cli(
+                ["guard", "check", "--stdin-json"],
+                env={"DELIVERY_GATE_HOME": str(h_stop), "PR_GATE_STATE_DIR": str(state_dir)},
+                stdin_text=json.dumps({
+                    "conversationId": "sess-1",
+                    "cwd": str(proj),
+                    "tool_name": "bash",
+                    "args": {"command": "delivery-gate upgrade"},
+                }),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "force_ask")
+
+            # 3. guard_engine recognizes catalog subcommand and --slot / --workspace-id value flags.
+            ctx = g_e.GuardContext(session_id="sess-1")
+            self.assertEqual(
+                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate catalog search foo"}, ctx).action,
+                "allow",
+            )
+            self.assertEqual(
+                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate --slot s1 catalog search foo"}, ctx).action,
+                "allow",
+            )
+            rw = g_e.evaluate_pre_tool("bash", {"command": "delivery-gate workspace acquire --slot s1 --holder dev"}, ctx)
+            self.assertEqual(rw.action, "rewrite")
+            self.assertIn("--session sess-1", rw.rewritten_command)
+
 
 if __name__ == "__main__":
     unittest.main()
