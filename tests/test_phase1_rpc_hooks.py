@@ -13,21 +13,18 @@ from typing import Any, Mapping, Sequence
 
 from core.hook_engine import HookOutcome, StageHookEvent, dispatch_hooks
 from core.models import (
+    AppBinding,
     ChangedFile,
     CheckResult,
     CommitInfo,
     ExecResult,
-    ForgeConfig,
     GatePolicy,
     HookSpec,
     MergeOutcome,
     PRSnapshot,
     ProjectConfig,
     ReviewEvalContext,
-    ReviewerConfig,
-    SizePolicy,
     TaskNode,
-    WorkspaceConfig,
     WorkspaceLease,
 )
 from core.ports import WorkspacePort
@@ -556,51 +553,52 @@ class Phase1RpcHooksTests(unittest.TestCase):
                     )
                 self.assertLess(time.monotonic() - t1, 1.0)
 
-    def test_reviewer_evaluate_forwards_base_sha_size_and_forge_compare(self) -> None:
+    def test_reviewer_evaluate_forwards_base_sha_options_and_forge_compare(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg"
             repo = Path(tmp) / "repo"
             repo.mkdir()
             _install_app(home, "rev-app")
+            rev_opts = {
+                "max_prod_lines": 111,
+                "max_prod_bytes": 2222,
+                "max_test_lines": 333,
+                "max_test_bytes": 4444,
+                "max_zero_bucket_bytes": 5555,
+                "test_globs": ["tests/**"],
+                "generated_globs": ["gen/**"],
+                "fixture_globs": ["fixtures/**"],
+            }
             cfg = ProjectConfig(
-                version=2,
+                version=3,
                 kind="repo",
                 project_root=repo,
-                workspace=WorkspaceConfig("rev-app"),
-                forge=ForgeConfig("rev-app", "acme/example", "main"),
-                gates=GatePolicy(
-                    reviewers=(ReviewerConfig("rev-app"),),
-                    size=SizePolicy(
-                        max_prod_lines=111,
-                        max_prod_bytes=2222,
-                        max_test_lines=333,
-                        max_test_bytes=4444,
-                        max_zero_bucket_bytes=5555,
-                        test_globs=("tests/**",),
-                        generated_globs=("gen/**",),
-                        fixture_globs=("fixtures/**",),
-                    ),
+                repo="acme/example",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(
+                    AppBinding("ws", "rev-app", provides=("workspace",)),
+                    AppBinding("forge", "rev-app", provides=("forge",)),
+                    AppBinding("rev", "rev-app", provides=("reviewer",), options=rev_opts),
                 ),
             )
             pr = _FakeForge().fetch_pr_snapshot("acme/example", 7)
             with app_host.AppHost(home, project_root=repo, repo="acme/example", timeout=5.0) as host:
                 host.forge_adapter("rev-app")
-                rv = host.reviewer_adapter("rev-app")
-                verdict = rv.evaluate(pr, ReviewEvalContext("acme/example", 7, pr.head_sha, False, False, cfg))
+                rv = host.reviewer_adapter("rev-app", rev_opts, binding_id="rev")
+                verdict = rv.evaluate(
+                    pr,
+                    ReviewEvalContext(
+                        "acme/example", 7, pr.head_sha, False, False, cfg,
+                        finding_commits=("c" * 40,), active_apps=("rev-app",),
+                    ),
+                )
                 self.assertEqual(verdict.status, "CLEAN")
                 ctx = verdict.health["ctx"]
                 self.assertEqual(ctx["base_sha"], pr.base_sha)
-                self.assertEqual(ctx["gates"]["base_sha"], pr.base_sha)
-                self.assertEqual(ctx["gates"]["size"], {
-                    "max_prod_lines": 111,
-                    "max_prod_bytes": 2222,
-                    "max_test_lines": 333,
-                    "max_test_bytes": 4444,
-                    "max_zero_bucket_bytes": 5555,
-                    "test_globs": ["tests/**"],
-                    "generated_globs": ["gen/**"],
-                    "fixture_globs": ["fixtures/**"],
-                })
+                self.assertEqual(ctx["finding_commits"], ["c" * 40])
+                self.assertEqual(ctx["active_apps"], ["rev-app"])
+                self.assertEqual(ctx["options"], rev_opts)
                 fc = verdict.health["forge_compare"]
                 self.assertTrue(fc["ok"])
                 self.assertEqual(fc["result"]["files"][0]["path"], "runtime/a.py")
