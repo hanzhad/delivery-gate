@@ -104,13 +104,17 @@ class AppProcess:
 
   def _ensure(self) -> dict:
     if self._proc is not None and self._proc.poll() is None: return self.metadata
-    self._q, self._nid = queue.Queue(), 1
+    self._kill()
+    self._q, self._nid, self.metadata = queue.Queue(), 1, {}
     try:
-      self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
+      self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
     except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}") from err
-    threading.Thread(target=self._reader, args=(self._proc.stdout,), daemon=True).start()
-    res = self._rpc("initialize", self.init_params)
-    if not isinstance(res, Map): self._kill(); raise AppHostError(f"bad initialize:{self.app_name}")
+    try:
+      threading.Thread(target=self._reader, args=(self._proc.stdout,), daemon=True).start()
+      res = self._rpc("initialize", self.init_params)
+      if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}")
+    except BaseException:
+      self._kill(); raise
     self.metadata = dict(res); return self.metadata
 
   def call(self, method: str, params: Map[str, Any] | None = None, *, timeout: float | None = None) -> Any:

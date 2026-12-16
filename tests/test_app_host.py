@@ -139,7 +139,7 @@ while True:
 """
 
 
-def _install_fake_app(home: Path, app_name: str = "demo-app") -> Path:
+def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = FAKE_APP_SCRIPT) -> Path:
     app_dir = home / "apps" / app_name
     app_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -151,7 +151,7 @@ def _install_fake_app(home: Path, app_name: str = "demo-app") -> Path:
         "command": ["python3", "server.py"],
     }
     (app_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (app_dir / "server.py").write_text(FAKE_APP_SCRIPT, encoding="utf-8")
+    (app_dir / "server.py").write_text(script, encoding="utf-8")
     files = {
         "app.json": trust.sha256_file(app_dir / "app.json"),
         "server.py": trust.sha256_file(app_dir / "server.py"),
@@ -331,6 +331,81 @@ class AppHostTests(unittest.TestCase):
                     with self.assertRaises(app_host.AppHostError):
                         ws.exec(Path(tmp), "slot-1", bad_cmd)
                     self.assertIsNone(proc._proc)
+
+    def test_stderr_flood_does_not_deadlock(self) -> None:
+        flood_script = r"""import json, sys
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    sys.stderr.write("e" * (192 * 1024) + "\n")
+    sys.stderr.flush()
+    if m == "initialize":
+        res = {"name": "flood-app", "version": "1.0.0"}
+    elif m == "shutdown":
+        res = {"bye": True}
+    else:
+        res = {"ok": True}
+    sys.stdout.write(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}) + "\n")
+    sys.stdout.flush()
+    if m == "shutdown":
+        break
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            _install_fake_app(home, "flood-app", script=flood_script)
+            with app_host.AppHost(home, timeout=2.0) as host:
+                proc = host.process("flood-app")
+                meta = proc.start()
+                self.assertEqual(meta["name"], "flood-app")
+                self.assertEqual(proc.call("ping", {}), {"ok": True})
+
+    def test_initialize_failure_kills_process_and_respawns(self) -> None:
+        flaky_script = r"""import json, sys
+from pathlib import Path
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    p = req.get("params") or {}
+    if m == "initialize":
+        marker = Path(p["config"]["options"]["marker"])
+        if not marker.exists():
+            marker.write_text("1", encoding="utf-8")
+            resp = {"api_version": 1, "id": rid, "ok": False, "error": {"code": "INIT_FAIL", "message": "not ready"}}
+        else:
+            resp = {"api_version": 1, "id": rid, "ok": True, "result": {"name": "flaky-app", "version": "1.0.0"}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif m == "shutdown":
+        sys.stdout.write(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"bye": True}}) + "\n")
+        sys.stdout.flush()
+        break
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            marker = Path(tmp) / "init.marker"
+            _install_fake_app(home, "flaky-app", script=flaky_script)
+            with app_host.AppHost(home, timeout=2.0) as host:
+                proc = host.process("flaky-app", {"marker": str(marker)})
+                with self.assertRaises(app_host.AppHostError) as ctx:
+                    proc.start()
+                self.assertEqual(ctx.exception.code, "INIT_FAIL")
+                self.assertIsNone(proc._proc)
+                self.assertEqual(proc.metadata, {})
+
+                meta = proc.start()
+                self.assertEqual(meta, {"name": "flaky-app", "version": "1.0.0"})
+                self.assertIsNotNone(proc._proc)
+                self.assertIsNone(proc._proc.poll())
 
 
 if __name__ == "__main__":
