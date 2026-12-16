@@ -174,29 +174,6 @@ def _lb_gm(cfg, sd):
         except Exception: r = None
         return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == int(pn) and r.head_sha.lower() == sha.lower()) else GD("ask", "no receipt")
     return CGR("b-gm", mcp_matcher=_gm)
-_CVF, _CSS = frozenset("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --slot --workspace-id".split()), frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
-def _cnm(r: str) -> str: b = r.replace("\\", "/").rsplit("/", 1)[-1].lower(); return next((b[:-len(e)] for e in (".exe", ".cmd", ".bat", ".ps1", ".sh", ".py") if b.endswith(e)), b)
-def _cli_guard_rule() -> CGR:
-  def _ev(tk: Sequence[str], ctx: Any) -> GD | None:
-    if not tk or _cnm(tk[0]) not in ("pr-gate", "delivery-gate"): return None
-    r, pos, sess, src, i = list(tk[1:]), [], None, False, 0
-    while i < len(r) and (t := r[i]) != "--":
-      if t in ("--session", "--source") and i + 1 < len(r):
-        if t == "--session": sess = r[i + 1]
-        else: src = True
-        i += 2; continue
-      if t in _CVF and i + 1 < len(r): i += 2; continue
-      if t[:10] == "--session=": sess = t[10:]
-      elif t[:9] == "--source=": src = True
-      elif t[:1] != "-": pos.append(t)
-      i += 1
-    eff = ((getattr(ctx, "root_session_id", "") or "").strip() or getattr(ctx, "session_id", "")) if ctx else ""
-    if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
-    sub, act, a2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
-    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or (sub == "setup" and src) or (sub == "app" and ((act == "source" and a2 in ("add", "remove")) or act in ("install", "update", "remove"))) or (sub == "preset" and act == "import") or sub == "upgrade": return GD("ask", f"{_cnm(tk[0])} {sub}")
-    if (sub, act) == ("workspace", "run") and "--" in tk and (inn := _ev(list(tk[tk.index("--") + 1:]), ctx)): return inn
-    return GD("rewrite", "--session", shlex.join([*tk, "--session", eff])) if sess is None and eff and pos and (sub not in SUBCOMMANDS or (sub, act) in _CSS) else None
-  return CGR("cli-trust", matcher=lambda _t, tk, c=None: _ev(tk, c))
 _ssq = lambda v: ((v.strip(),) if v.strip() else ()) if isinstance(v, str) else (tuple(str(x).strip() for x in v if isinstance(x, str) and str(x).strip()) if isinstance(v, (list, tuple)) else ())
 _fs = lambda d, ks: next((str(d[k]).strip() for k in ks if d.get(k) is not None and str(d[k]).strip()), "")
 _fv = lambda d, ks, df=None: next((d[k] for k in ks if k in d and d[k] is not None), df)
@@ -286,8 +263,8 @@ def _run_guard(rem):
       for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
         with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
           if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
-      rls = [_cli_guard_rule(), *_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
-      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+      rls = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), cli_subcommands=SUBCOMMANDS, writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
       d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     eff, sha = rsid or sid, str(g("head_sha") or "")

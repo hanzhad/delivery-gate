@@ -15,7 +15,7 @@ _MCP_SFX = tuple(sorted("gate_override_set gate_config_set gate_config_get pr_ga
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 _PG, _SS = _s("config diff-check override breaker staging receipt workspace app setup doctor upgrade preset init guard mcp catalog"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
-_VF = _s("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --slot --workspace-id")
+_VF = _s("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --slot --workspace-id --port --kind --tag")
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
@@ -24,7 +24,7 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
- mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = ()
+ mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); cli_subcommands: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = ()
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _er = lambda c: (c.root_session_id or "").strip() or c.session_id
 def _takes_ctx(fn) -> bool:
@@ -266,7 +266,8 @@ def _cpg(tk, c):
  wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
  trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "update", "remove"))) or (sub == "preset" and act == "import") or sub == "upgrade"
  if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
- if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
+ pgs = (_PG | {x.lower() for x in _s3(c.cli_subcommands)}) if c.cli_subcommands else _PG
+ if sess is None and eff and pos and (sub not in pgs or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr
 def _md(cur, nxt, rwa):
  if nxt is None: return cur

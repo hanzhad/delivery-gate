@@ -633,19 +633,36 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["decision"], "force_ask")
 
-            # 3. guard_engine recognizes catalog subcommand and --slot / --workspace-id value flags.
-            ctx = g_e.GuardContext(session_id="sess-1")
+            # 3. Single canonical CLI parser in guard_engine (no duplicate _cli_guard_rule in runtime.cli).
+            for removed in ("_cli_guard_rule", "_CVF", "_CSS", "_cnm"):
+                self.assertFalse(hasattr(cli, removed), f"runtime.cli should not retain {removed}")
+            ctx = g_e.GuardContext(session_id="sess-1", cli_subcommands=cli.SUBCOMMANDS)
+            for allow_cmd in (
+                "delivery-gate catalog search foo",
+                "delivery-gate catalog browse --port 8080",
+                "delivery-gate catalog search --kind app foo",
+                "delivery-gate --slot s1 catalog search foo",
+            ):
+                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": allow_cmd}, ctx).action, "allow")
             self.assertEqual(
-                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate catalog search foo"}, ctx).action,
-                "allow",
-            )
-            self.assertEqual(
-                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate --slot s1 catalog search foo"}, ctx).action,
+                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate customcmd"}, g_e.GuardContext(session_id="sess-1", cli_subcommands=("customcmd",))).action,
                 "allow",
             )
             rw = g_e.evaluate_pre_tool("bash", {"command": "delivery-gate workspace acquire --slot s1 --holder dev"}, ctx)
             self.assertEqual(rw.action, "rewrite")
             self.assertIn("--session sess-1", rw.rewritten_command)
+            for ask_cmd in (
+                "delivery-gate setup --source https://example.com/idx.json",
+                "delivery-gate override clear --id ovr1",
+                "delivery-gate config set --project-root . --stdin-json",
+                "delivery-gate upgrade",
+                "delivery-gate workspace run --slot s1 -- delivery-gate upgrade",
+            ):
+                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": ask_cmd}, ctx).action, "ask")
+            self.assertEqual(
+                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate 42 --session other-sess"}, ctx).action,
+                "deny",
+            )
 
 
 if __name__ == "__main__":
