@@ -21,6 +21,11 @@ GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | {"lint_check", "merge_policy"
 SCOPE_KEYS = {"repo", "pr", "task", "session", "session_sha256"}
 TOP_KEYS = {"version", "kind", "inherit", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "overrides", "repos"}
 PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit", "apps"), {"version", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks"}
+FORBIDDEN_CONFIG_KEYS = frozenset({"apps", "sources", "command", "artifacts", "source_url", "download_url", "url"})
+IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_URL_SCHEME_RE = re.compile(r"(?:https?|ssh|git|file)://", re.IGNORECASE)
+_HOME_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])/(?:home|Users)/[^/\s'\"]+")
+_WIN_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[A-Za-z]:[/\\]")
 HOOK_STAGES = ("acquire", "test_writer", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge")
 HOOK_REQUIRED = {"stage", "when", "mode", "app", "action"}
 HOOK_KEYS = HOOK_REQUIRED | {"id", "timeout_sec", "enabled", "options"}
@@ -38,6 +43,92 @@ def _str(v: Any, name: str, code: str = "CONFIG_ERROR") -> str:
     _req(isinstance(v, str) and bool(v.strip()), f"bad {name}", code); return v.strip()
 def _map(v: Any, name: str, code: str = "CONFIG_ERROR") -> Mapping[str, Any]:
     _req(isinstance(v, Mapping), f"bad {name}", code); return v
+def _ident(v: Any, name: str, code: str = "CONFIG_ERROR") -> str:
+    s = _str(v, name, code)
+    _req(bool(IDENT_RE.fullmatch(s)) and s != "." and ".." not in s, f"bad {name}", code); return s
+def _rel_slash(v: Any, name: str, code: str = "CONFIG_ERROR") -> str:
+    s = _str(v, name, code)
+    _req(not s.startswith("/") and "\\" not in s and ".." not in s.split("/") and ".." not in s, f"bad {name}", code); return s
+def _walk_untrusted(val: Any, path: str, code: str, *, allow_repo_keys: bool = False) -> None:
+    if isinstance(val, str):
+        _req(not _URL_SCHEME_RE.search(val), f"forbidden URL scheme in {path}", code)
+        _req(not _HOME_PATH_RE.search(val), f"forbidden home path in {path}", code)
+        _req(not _WIN_DRIVE_RE.search(val), f"forbidden drive path in {path}", code)
+        return
+    if isinstance(val, Mapping):
+        for k, v in val.items():
+            ks = str(k)
+            if not allow_repo_keys:
+                _req(ks not in FORBIDDEN_CONFIG_KEYS, f"forbidden key {k!r}", code)
+            _walk_untrusted(v, f"{path}.{ks}", code, allow_repo_keys=(not allow_repo_keys and path == "config" and ks == "repos" and val.get("kind") == "workspace"))
+        return
+    if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
+        for idx, item in enumerate(val):
+            _walk_untrusted(item, f"{path}[{idx}]", code)
+def _validate_gates_raw(raw_g: Any, code: str) -> None:
+    gm = _map(raw_g, "gates", code)
+    if "reviewers" in gm:
+        _req(isinstance(gm["reviewers"], list), "bad reviewers", code)
+        for rv in gm["reviewers"]: _ident(_map(rv, "reviewers", code).get("kind"), "reviewers.kind", code)
+    if "size" in gm:
+        sm = _map(gm["size"], "size", code)
+        for gk in SIZE_GLOBS:
+            if gk in sm:
+                _req(isinstance(sm[gk], list), f"bad {gk}", code)
+                for g in sm[gk]: _rel_slash(g, f"size.{gk}", code)
+def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
+    if "presets" in m:
+        _req(isinstance(m["presets"], list), "bad presets", code)
+        for it in m["presets"]:
+            pm = _map(it, "preset", code)
+            _ident(pm.get("name"), "preset.name", code)
+            if pm.get("app") is not None: _ident(pm.get("app"), "preset.app", code)
+    if "workspace" in m:
+        wm = _map(m["workspace"], "workspace", code)
+        if "kind" in wm: _ident(wm.get("kind"), "workspace.kind", code)
+    if "forge" in m:
+        fm = _map(m["forge"], "forge", code)
+        if "kind" in fm: _ident(fm.get("kind"), "forge.kind", code)
+        if "repo" in fm and fm["repo"] is not None:
+            slug = _rel_slash(fm.get("repo"), "forge.repo", code); pts = slug.split("/")
+            _req(len(pts) >= 2 and all(pt and pt != "." for pt in pts), "bad forge.repo", code)
+        if "default_branch" in fm and fm["default_branch"] is not None: _rel_slash(fm.get("default_branch"), "forge.default_branch", code)
+        for opt_src in (fm, fm.get("options") if isinstance(fm.get("options"), Mapping) else {}):
+            if "protected_path_globs" in opt_src and opt_src["protected_path_globs"] is not None:
+                _req(isinstance(opt_src["protected_path_globs"], list), "bad protected_path_globs", code)
+                for g in opt_src["protected_path_globs"]: _rel_slash(g, "forge.options.protected_path_globs", code)
+    if "trackers" in m:
+        _req(isinstance(m["trackers"], list), "bad trackers", code)
+        for t in m["trackers"]: _ident(_map(t, "trackers", code).get("kind"), "trackers.kind", code)
+    if "gates" in m: _validate_gates_raw(m["gates"], code)
+    if "path_rules" in m:
+        _req(isinstance(m["path_rules"], list), "bad path_rules", code)
+        for pr in m["path_rules"]:
+            pm = _map(pr, "path_rule", code)
+            if "when_all_files_match" in pm:
+                _req(isinstance(pm["when_all_files_match"], list), "bad path_rule", code)
+                for g in pm["when_all_files_match"]: _rel_slash(g, "path_rule.when_all_files_match", code)
+            if "gates" in pm: _validate_gates_raw(pm["gates"], code)
+    if "hooks" in m:
+        _req(isinstance(m["hooks"], list), "bad hooks", code)
+        for hk in m["hooks"]:
+            hm = _map(hk, "hook", code)
+            if "app" in hm: _ident(hm.get("app"), "hooks.app", code)
+            if "action" in hm: _ident(hm.get("action"), "hooks.action", code)
+    if "overrides" in m:
+        _req(isinstance(m["overrides"], list), "bad overrides", code)
+        for ov in m["overrides"]:
+            om = _map(ov, "override", code)
+            if "gates" in om: _validate_gates_raw(om["gates"], code)
+    if "repos" in m and isinstance(m["repos"], Mapping):
+        for rk, rv in m["repos"].items():
+            _rel_slash(rk, "repos.key", code)
+            if isinstance(rv, Mapping): _validate_untrusted_fields(rv, code)
+def _validate_untrusted_raw(raw: Any, code: str = "CONFIG_ERROR") -> Mapping[str, Any]:
+    m = _map(raw, "config", code)
+    _walk_untrusted(m, "config", code)
+    _validate_untrusted_fields(m, code)
+    return m
 def hash_session_id(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
 def parse_utc_timestamp(raw: Any) -> datetime:
@@ -103,7 +194,7 @@ def _expand_presets(raw_p: Any, ldr: PresetLoader | None, *, d: int = 1, stk: tu
     lys: list[dict[str, Any]] = []; refs: list[PresetRef] = []
     for it in raw_p:
         pm = _map(it, "preset"); _req(not (set(pm) - {"app", "name"}), "bad preset ref")
-        nm, ap = _str(pm.get("name"), "preset.name"), "local" if pm.get("app") is None else _str(pm.get("app"), "preset.app")
+        nm, ap = _ident(pm.get("name"), "preset.name"), "local" if pm.get("app") is None else _ident(pm.get("app"), "preset.app")
         _req(d <= MAX_PRESET_DEPTH and (ap, nm) not in stk, f"bad preset: {ap}/{nm}")
         pd = ldr(ap, nm)
         _req(isinstance(pd, Mapping) and all(k not in pd for k in PRESET_FORBIDDEN) and not (set(pd) - PRESET_KEYS), f"bad preset {ap}/{nm}")
@@ -118,13 +209,13 @@ def _parse_hooks(raw: Any) -> tuple[HookSpec, ...]:
         hid = _str(hm["id"], "id") if hm.get("id") not in (None, "") else ""
         st, wh, md = _str(hm.get("stage"), "stage"), _str(hm.get("when"), "when"), _str(hm.get("mode"), "mode")
         _req(st in HOOK_STAGES and wh in ("before", "after") and md in ("sync", "async"), "bad hook")
-        ap, ac, ts, en = _str(hm.get("app"), "app"), _str(hm.get("action"), "action"), hm.get("timeout_sec", 30), hm.get("enabled", True)
+        ap, ac, ts, en = _ident(hm.get("app"), "app"), _ident(hm.get("action"), "action"), hm.get("timeout_sec", 30), hm.get("enabled", True)
         _req(type(ts) is int and ts > 0 and type(en) is bool, "bad hook")
         out.append(HookSpec(hid, st, wh, md, ap, ac, ts, en, dict(_map(hm.get("options", {}), "options"))))
     return tuple(out)
 def _kind_list(raw: Any, cls: type[_T], name: str) -> tuple[_T, ...]:
     _req(isinstance(raw, list), f"bad {name}")
-    return tuple(cls(kind=_str(_map(e, name).get("kind"), f"{name}.kind"), options={k: v for k, v in e.items() if k != "kind"}) for e in raw)
+    return tuple(cls(kind=_ident(_map(e, name).get("kind"), f"{name}.kind"), options={k: v for k, v in e.items() if k != "kind"}) for e in raw)
 def _parse_gates(raw: Any, base: GatePolicy | None = None) -> GatePolicy:
     m = _map(raw, "gates"); _req(not (set(m) - GATE_KEYS), "bad gates")
     cur, upd = base or GatePolicy(), {}
@@ -176,10 +267,10 @@ def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tu
     _req("apps" not in raw and not (set(raw) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "bad hdr")
     _v2(raw, ver)
     ws_in, fg_in = _map(raw.get("workspace"), "workspace"), raw.get("forge")
-    ws = WorkspaceConfig(_str(ws_in.get("kind"), "workspace.kind"), {k: v for k, v in ws_in.items() if k != "kind"})
+    ws = WorkspaceConfig(_ident(ws_in.get("kind"), "workspace.kind"), {k: v for k, v in ws_in.items() if k != "kind"})
     if kind == "repo":
         fm = _map(fg_in, "forge"); slug = _str(fm.get("repo"), "forge.repo"); _req("/" in slug, "bad forge.repo")
-        fg = ForgeConfig(_str(fm.get("kind"), "forge.kind"), slug, _str(fm.get("default_branch", "main"), "default_branch"), {k: v for k, v in fm.items() if k not in ("kind", "repo", "default_branch")})
+        fg = ForgeConfig(_ident(fm.get("kind"), "forge.kind"), slug, _str(fm.get("default_branch", "main"), "default_branch"), {k: v for k, v in fm.items() if k not in ("kind", "repo", "default_branch")})
     else:
         _map(raw.get("repos"), "repos")
         fg = ForgeConfig(str(fg_in.get("kind", "")) if isinstance(fg_in, Mapping) else "", str(fg_in.get("repo", "")) if isinstance(fg_in, Mapping) else "")
@@ -233,7 +324,7 @@ def _iter_project_dirs(parent: Path, depth: int) -> list[Path]:
         if depth > 1 and not is_path_link(child) and child.is_dir(): out.extend(_iter_project_dirs(child, depth - 1))
     return out
 def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None) -> ProjectConfig:
-    m = _map(raw, "config"); ver = m.get("version")
+    m = _validate_untrusted_raw(raw); ver = m.get("version")
     _req("apps" not in m and not (set(m) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS, "bad hdr")
     _v2(m, ver)
     if "inherit" in m:
@@ -246,17 +337,17 @@ def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | 
     if "presets" in m: acc["presets"] = [{"app": r.app, "name": r.name} for r in refs]
     return _parse_merged(acc, project_root, preset_refs=tuple(refs), now=now, require_unexpired=require_unexpired)
 def _merge_parent(root: Path, raw: Mapping[str, Any], code: str = "CONFIG_ERROR", *, preset_loader=None, expand_presets: bool = False) -> tuple[dict[str, Any], tuple[PresetRef, ...]]:
-    m = _map(raw, "config", code); _req("apps" not in m, "apps forbidden", code)
+    m = _validate_untrusted_raw(raw, code); _req("apps" not in m, "apps forbidden", code)
     depth = _parse_inherit_depth(m.get("inherit", False), code)
     if not depth: return dict(m), ()
     _req(m.get("kind") != "workspace", "workspace cannot inherit", code)
     parent_root = _resolve_parent_root(root, depth, code)
-    parent = _read_json(_check_symlinks(parent_root, code), code)
+    parent = _validate_untrusted_raw(_read_json(_check_symlinks(parent_root, code), code), code)
     _req("apps" not in parent and parent.get("inherit", False) is False and parent.get("kind") == "workspace", "bad inherit parent", code)
     pv = parent.get("version"); _req(type(pv) is int and pv in SUPPORTED_VERSIONS, "bad hdr", code)
     repos = _map(parent.get("repos"), "repos", code)
     rel, raw_entry = _lookup_workspace_repo(repos, root, parent_root)
-    entry = _map(raw_entry, f"repo {chr(39)}{rel}{chr(39)}", code)
+    entry = _map(raw_entry, f"repo {chr(39)}{rel}{chr(39)}", code); _validate_untrusted_fields(entry, code)
     cv = m.get("version", pv); _req("apps" not in entry, "apps forbidden", code)
     _v2(parent, pv, code)
     _v2(entry, cv, code); _v2(m, cv, code)
@@ -311,6 +402,8 @@ def write_config(project_root: Path, raw: Mapping[str, Any], *, now: datetime | 
     _save_config(project_root, stored); return cfg
 def add_override(project_root: Path, override_raw: Mapping[str, Any], *, session_id: str | None = None, now: datetime | None = None, preset_loader=None) -> GateOverride:
     cand, ts = dict(_map(override_raw, "override")), now or datetime.now(timezone.utc)
+    _walk_untrusted(cand, "override", "CONFIG_ERROR")
+    if "gates" in cand: _validate_gates_raw(cand["gates"], "CONFIG_ERROR")
     cfg, raw = load_config(project_root, now=ts, preset_loader=preset_loader), _read_json(_check_symlinks(project_root))
     if session_id:
         raw_sc = cand.get("scope"); _req(raw_sc is None or isinstance(raw_sc, Mapping), "bad scope"); sc = dict(raw_sc or {})

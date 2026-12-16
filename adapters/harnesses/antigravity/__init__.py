@@ -1,1 +1,0 @@
-"""Antigravity IDE harness adapter."""

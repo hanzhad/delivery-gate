@@ -190,11 +190,6 @@ class DeliveryEngine:
     self.post_merge_sync = post_merge_sync
 
   def _resolve_actions(self) -> Callable[[str, str], Any] | None:
-    if self.action_resolver is not None: return self.action_resolver
-    if not any(h.enabled for h in self.config.hooks): return None
-    from adapters.cli_env import resolve_cli_env
-    from adapters.registry import ExtensionRegistry
-    self.action_resolver = ExtensionRegistry.from_env(resolve_cli_env(), project_root=self.config.project_root).resolve_action
     return self.action_resolver
 
   def _hook(self, stage: str, when: Literal["before", "after"], task: TaskNode, wid: str, br: str, base: str, pr: int | None = None, sha: str = "", v: GateVerdict | None = None) -> tuple[str, str, GateVerdict | None] | None:

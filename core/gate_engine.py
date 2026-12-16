@@ -55,11 +55,6 @@ def _st_reg(st, fg, r, br, df):
   if not (rec := st.read_staging(r, br)) or rec.default_branch != df: return None, f"unregistered '{br}'"
   return (None, bad) if (fg and (bad := _bad_prs(fg, r, br, df))) else (rec, None)
 _SETTLED_EVALS: dict[tuple[int, str, int, str], Any] = {}
-def _def_ar(cfg):
-  if not any(h.enabled for h in cfg.hooks): return None
-  from adapters.cli_env import resolve_cli_env
-  from adapters.registry import ExtensionRegistry
-  return ExtensionRegistry.from_env(resolve_cli_env(), project_root=cfg.project_root).resolve_action
 def _hook_ev(stage, when, pr, config, *, forge=None, workspace=None, session_id=None, workspace_id="", task_id=None, read_only=True, verdict=None):
   return StageHookEvent(stage=stage, when=when, repo=pr.repo, project_root=config.project_root, workspace_id=workspace_id or "", branch=pr.head_ref, base_branch=pr.base_ref, pr_number=pr.number, head_sha=pr.head_sha, task_id=task_id or "", session_id=session_id or "", read_only=read_only, verdict=verdict, workspace=workspace, forge=forge, pr=pr)
 def _apply_hook_res(res_v, dr, *, preserve_status=False):
@@ -78,7 +73,7 @@ def _apply_hook_res(res_v, dr, *, preserve_status=False):
     res_v = replace(res_v, details={**res_v.details, "hook_lattice_rejections": list(dr.rejected)})
   return res_v
 def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, protected_path_globs=(), read_only=True, now=None, action_resolver=None, _run_hooks=True, _confirm_owner=False):
-  ar = (action_resolver or _def_ar(config)) if (_run_hooks and config.hooks) else None
+  ar = action_resolver if (_run_hooks and config.hooks) else None
   if _run_hooks and config.hooks:
     dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only), action_resolver=ar)
     if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
@@ -189,7 +184,7 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       if max_polls is not None and polls >= max_polls: return v
       sleep_fn(poll_interval); continue
     if pr and config.hooks:
-      ar = opts.get("action_resolver") or _def_ar(config); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+      ar = opts.get("action_resolver"); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
       dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
       v = _apply_hook_res(v, dr0)
       if dr0.ok and dr0.outcome.decision == "continue":
@@ -212,7 +207,7 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
   eopts = {k: val for k, val in opts.items() if k != "_run_eval_hooks"}
   v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
   if (v0.exit_code or v0.status != "OK") and not (confirm_owner and v0.status == "NEEDS_OWNER" and v0.details.get("owner_causes")): return v0
-  ar = (opts.get("action_resolver") or _def_ar(config)) if config.hooks else None
+  ar = opts.get("action_resolver") if config.hooks else None
   ws = opts.get("workspace"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
   if config.hooks:
     dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)

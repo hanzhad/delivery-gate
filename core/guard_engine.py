@@ -14,7 +14,8 @@ _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_
 _MCP_SFX = tuple(sorted("gate_override_set gate_config_set gate_config_get pr_gate_status gate_app_list gate_merge diff_check slot_acquire slot_release slot_status slot_resume slot_write slot_edit slot_exec slot_read slot_grep slot_glob slot_diff slot_park slot_put acquire release resume park".split(), key=len, reverse=True))
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
-_PG, _SS = _s("config diff-check override breaker staging receipt workspace"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
+_PG, _SS = _s("config diff-check override breaker staging receipt workspace app setup doctor upgrade preset init deliver guard mcp"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
+_VF = _s("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode")
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
@@ -54,10 +55,10 @@ def unwrap_mcp_call(tool_name: str, args: Any) -> tuple[str, Any, str | None, Gu
   return normalize_mcp_tool_name(rn), dict(ra or {}), ak, None
 
 def _tokenize_shell(text: str, *, posix: bool = True) -> list[tuple[str, bool]]:
-  out, buf, q, i, n = [], [], False, 0, len(text)
+  out, buf, q, wp, i, n = [], [], False, False, 0, len(text)
   def flush():
-    nonlocal q
-    if buf or q: out.append(("".join(buf), q)); buf.clear(); q = False
+    nonlocal q, wp
+    if buf or q: out.append(("".join(buf), q)); buf.clear(); q = wp = False
   while i < n:
     ch = text[i]
     if ch in " \t\r": flush(); i += 1
@@ -67,7 +68,9 @@ def _tokenize_shell(text: str, *, posix: bool = True) -> list[tuple[str, bool]]:
         if qc == '"' and posix and text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\$`\n': buf.append(text[i + 1]); i += 2
         else: buf.append(text[i]); i += 1
       i += i < n
-    elif ch == "\\" and posix and i + 1 < n: q = True; buf.append(text[i + 1]); i += 2
+    elif ch == "\\" and posix and i + 1 < n:
+      if wp or (not q and len(buf) == 2 and buf[0].isalpha() and buf[1] == ":"): wp = True; buf.append(ch); i += 1
+      else: q = True; buf.append(text[i + 1]); i += 2
     elif ch in "\n;": flush(); out.append((ch, False)); i += 1
     elif ch in "&|":
       flush(); op = "&>" if ch == "&" and text[i + 1:i + 2] == ">" else (ch * 2 if text[i + 1:i + 2] == ch else ch)
@@ -137,7 +140,7 @@ def _uk_pairs(argv: Any) -> list[tuple[str, bool]]:
   elif _PY.match(ex):
    while i < n and (t := tk[i]) != "--":
     if t in ("-W", "-X"): i += 2
-    elif t == "-m" and tk[i + 1:i + 2] == ["core.cli"]: inl = [("pr-gate", False), *ps[i + 2:]]; break
+    elif t == "-m" and i + 1 < n and tk[i + 1] in ("core.cli", "runtime.cli"): inl = [("pr-gate", False), *ps[i + 2:]]; break
     elif t in ("-c", "-m"): return ps
     elif t[:1] == "-": i += 1
     else: break
@@ -191,17 +194,27 @@ def _cpush(tk, c, *, allow_host_git=True):
   try: s = subprocess.check_output(["git", "-C", str(gd_), "rev-parse", "--abbrev-ref", "HEAD"], text=True, timeout=2, stderr=-3).strip(); br = "" if s == "HEAD" else s
   except Exception: pass
  return _gd("deny", f"push staging '{br}'") if br in st else (_gd("ask", "unverified push") if not br else None)
+def _chome(ps, m, c):
+ if not m or not c.home_dir: return None
+ b, hd, sd = _base(c), _rp(c.home_dir), (c.state_dir and _rp(c.state_dir))
+ hw, wt = f"{hd}/state/worktrees", sd and f"{sd}/worktrees"
+ for raw in ps:
+  if not raw or raw[:1] == "-": continue
+  lo = raw.replace("\\", "/").lower(); rp = _rp(raw, b); dgh = "delivery_gate_home" in lo
+  in_wt = ".." not in lo and bool(rp.startswith(hw + "/") or (wt and rp.startswith(wt + "/")) or (dgh and "/state/worktrees/" in lo))
+  if not in_wt and (dgh or _in(rp, hd) or len(hd) > 3 and hd in lo): return _pr("home_dir")
+ return None
 def _cperim(ps, m, c, *, dg_action: GuardAction = "deny"):
  if not m: return None
  b, sd, hd, xd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir)), _rp("~/.ssh")
- wt, rts = sd and f"{sd}/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
+ wt, hw, rts = sd and f"{sd}/worktrees", hd and f"{hd}/state/worktrees", [_ap(r) for r in (c.project_root, c.cwd) if r]
  for raw in ps:
   if not raw or raw[:1] == "-": continue
   lo = raw.replace("\\", "/").lower()
   ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
   psd, dgh = "pr_gate_state_dir" in lo, "delivery_gate_home" in lo
-  in_wt = ".." not in lo and bool((wt and rp.startswith(wt + "/")) or ((psd or dgh) and "/worktrees/" in lo))
-  chk = (rp[len(wt) + 1:] if wt and rp.startswith(wt + "/") else lo.split("/worktrees/", 1)[1]) if in_wt else lo
+  in_wt = ".." not in lo and bool((wt and rp.startswith(wt + "/")) or (hw and rp.startswith(hw + "/")) or (psd and "/worktrees/" in lo) or (dgh and "/state/worktrees/" in lo))
+  chk = (rp[len(wt) + 1:] if wt and rp.startswith(wt + "/") else (rp[len(hw) + 1:] if hw and rp.startswith(hw + "/") else lo.split("/worktrees/", 1)[1])) if in_wt else lo
   if _HB.search(chk): return _pr(".handbook")
   if _DG.search(chk): return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate")
   if not in_wt and (psd or sd and (_in(rp, sd) or len(sd) > 3 and sd in lo)): return _pr("state_dir")
@@ -213,13 +226,9 @@ def _cperim(ps, m, c, *, dg_action: GuardAction = "deny"):
    for prt in c.protected_paths:
     if _in(rp, _rp(prt, b)) or ((pn := _np(prt)) and any(match_glob(k, pn) or _in(k, pn) for k in cands)): return _pr(prt)
  return None
-def _dlcfg(rt):
- from adapters.cli_env import resolve_cli_env
- from adapters.registry import ExtensionRegistry
- return _cg.load_config(rt, preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=rt).load_preset)
 def _lcfg(c, ldr):
  if not c.project_root: return None
- rt, fn, now = Path(c.project_root), ldr or _dlcfg, time.monotonic(); k = (str(rt), id(fn))
+ rt, fn, now = Path(c.project_root), ldr or _cg.load_config, time.monotonic(); k = (str(rt), id(fn))
  if c.config_cache_ttl > 0 and k in _CC and _CC[k][2] is fn and now - _CC[k][0] < c.config_cache_ttl: return _CC[k][1]
  try: g = fn(rt)
  except Exception: g = None
@@ -236,18 +245,21 @@ def _in_rw(ps, c, g):
  return any(any(_in(rp := _rp(raw, b), r) for r in rts) or "/worktrees/" in rp for raw in ps) or (not ps and bool(c.project_root))
 def _cpg(tk, c):
  if not tk or _cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None, None
- r, pos, sess, i = tk[1:], [], None, 0
+ r, pos, sess, has_src, i = tk[1:], [], None, False, 0
  while i < len(r) and (t := r[i]) != "--":
-  if t == "--format": i += 2; continue
   if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
+  if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
+  if t in _VF and i + 1 < len(r): i += 2; continue
   if t[:10] == "--session=": sess = t[10:]
+  elif t[:9] == "--source=": has_src = True
   elif t[:1] != "-": pos.append(t)
   i += 1
  eff = _er(c)
  if sess is not None and eff and sess != eff: return _gd("deny", f"foreign --session '{sess}'"), None
- sub, act = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else "")
+ sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
  wr = list(tk[tk.index("--") + 1:]) if (sub, act) == ("workspace", "run") and "--" in tk else None
- if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear"): return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
+ trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "update", "remove"))) or (sub == "preset" and act == "import") or sub == "upgrade"
+ if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return _gd("ask", f"{_cmd(tk[0])} {sub}"), wr
  if sess is None and eff and pos and (sub not in _PG or (sub, act) in _SS): return _gd("rewrite", "--session", shlex.join([*tk, "--session", eff])), wr
  return None, wr
 def _md(cur, nxt, rwa):
@@ -276,9 +288,14 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts != "slot_exec"))), _cperim(un[1:], _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
    if un != ke: dec = _pk(dec, _cperim(ke[1:], _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
+  elif ctx.home_dir is not None:
+   dec = _pk(dec, _chome(un[1:], _mut(un, has_redirect=hr), ctx))
+   if un != ke: dec = _pk(dec, _chome(ke[1:], _mut(ke, has_redirect=hr), ctx))
   if wc: wrs.append([(w, True) for w in wc])
  [_ev(x) for x in segs]; [_ev(x) for x in wrs]
- if ps and enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in _MT, ctx, dg_action=delivery_gate_action))
+ if ps:
+  if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in _MT, ctx, dg_action=delivery_gate_action))
+  elif ctx.home_dir is not None: dec = _pk(dec, _chome(ps, ts in _MT, ctx))
  for r in adapter_rules:
   if r.matcher is not None:
    tc = _takes_ctx(r.matcher)

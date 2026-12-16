@@ -12,8 +12,8 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-pr-gate = "core.cli:main"
-delivery-gate = "core.cli:main"
+pr-gate = "runtime.cli:main"
+delivery-gate = "runtime.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*", "adapters*"]
+include = ["core*", "runtime*"]

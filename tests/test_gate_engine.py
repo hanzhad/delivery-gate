@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import io
 import json
 import os
@@ -16,8 +19,9 @@ from pathlib import Path
 from typing import Any, Sequence
 from unittest import mock
 
-from adapters import cli_env
-from core import cli, config as cfg_mod, gate_engine as ge, hook_engine as he
+from runtime import cli_env
+from core import config as cfg_mod, gate_engine as ge, hook_engine as he
+from runtime import cli
 from core.models import (
     ChangedFile, CheckResult, GateVerdict, HookSpec, CircuitBreakerRecord, CommentRecord,
     CommitInfo, ForgeConfig, GateOverride, GatePolicy, GateReceipt, MergeOutcome,
@@ -191,42 +195,49 @@ class StateStoreTests(unittest.TestCase):
 
             receipt = GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE, None, None, "2026-12-13T00:00:00Z")
             r_path = store.save_receipt(receipt)
-            self.assertEqual(stat.S_IMODE(r_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(r_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_receipt("acme/example", SHA_A), receipt)
 
             staging = StagingRecord(1, "acme/example", "feat/wave", "main", SHA_BASE, SHA_A, (SHA_A,), "2026-12-13T00:00:00Z")
             s_path = store.save_staging(staging)
             self.assertTrue(s_path.name.startswith("staging-"))
-            self.assertEqual(stat.S_IMODE(s_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(s_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_staging("acme/example", "feat/wave"), staging)
 
             cb = CircuitBreakerRecord(1, "acme/example", 42, "feat/demo", "slot-1", "ENG-7", "0" * 64, 3, "2026-12-13T00:00:00Z")
             b_path = store.save_circuit_breaker(cb)
             self.assertTrue(b_path.name.endswith("--pr-42.json"))
-            self.assertEqual(stat.S_IMODE(b_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(b_path.stat().st_mode), 0o600)
             self.assertEqual(store.find_circuit_breaker(repo="acme/example", workspace_id="slot-1"), cb)
 
             l_path = store.save_local_lease("wt-1", {"holder": "bot", "state": "active"})
-            self.assertEqual(stat.S_IMODE(l_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(l_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_local_lease("wt-1"), {"holder": "bot", "state": "active"})
             self.assertTrue(store.delete_local_lease("wt-1"))
             self.assertIn("worktrees", store.worktree_path("acme/example", "wt-1").parts)
 
             with store.merge_lock("acme/example", "main") as lock_path:
-                self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+                if fcntl is not None:
+                    fd = os.open(lock_path, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+
+            if fcntl is not None:
                 fd = os.open(lock_path, os.O_RDWR)
                 try:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
-
-            fd = os.open(lock_path, os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def test_rejects_symlinks_and_corrupt_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -640,7 +651,7 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         def run_cli(*argv: str) -> tuple[int, str]:
             out = io.StringIO()
             with mock.patch.dict(os.environ, env_vars, clear=False), \
-                 mock.patch.dict(cli_env.FORGE_FACTORIES, {"github": lambda c, e: forge}, clear=False), \
+                 mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: cli_env.RuntimeAdapters(forge=forge)), \
                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main(list(argv))
             return rc, out.getvalue().strip()
@@ -991,13 +1002,22 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
         self.assertEqual(fg_wf.events, [])
 
-        # 6. protect_workflows=False allows workflow edits to pass when paired with GitHubForge.from_config + build_adapters.
-        cfg_nowf = _make_config(self.root, forge_options={"protect_workflows": False})
-        reg_nowf = cli_env.build_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", self.root / "pr"))
-        pr_wf_ok = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
-        fg_nowf = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_nowf.forge.protected_path_globs)
-        v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
-        self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
+        # 6. protect_workflows=False strips .github/workflows/** via runtime adapter wiring.
+        from tests.test_cli_v2 import _install_fake_app
+        dg_home = self.root / "dg_home"
+        _install_fake_app(dg_home, "local-worktree", ["workspace"])
+        _install_fake_app(dg_home, "github", ["forge"])
+        from dataclasses import replace as _replace
+        cfg_nowf = _replace(_make_config(self.root, forge_options={"protect_workflows": False}), trackers=())
+        reg_nowf = cli_env.build_runtime_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", self.root / "pr", dg_home, dg_home / "apps", dg_home / "presets"))
+        try:
+            self.assertEqual(reg_nowf.protected_path_globs, ())
+            pr_wf_ok = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
+            fg_nowf = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_nowf.protected_path_globs)
+            v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
+            self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
+        finally:
+            reg_nowf.close()
 
     def test_owner_override_record_requires_exact_repo_pr_head_sha_and_session(self) -> None:
         from core.config import hash_session_id

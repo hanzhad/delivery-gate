@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Scan a tree or git history for content that must not be published.
 
-    scan.py --tree PATH [--deny-file FILE]
-    scan.py --history [--range A..B] [--deny-file FILE]
+    scan.py --tree PATH [--deny-file FILE] [--own-repo OWNER/REPO]
+    scan.py --history [--range A..B] [--deny-file FILE] [--own-repo OWNER/REPO]
 
 Exit code 0 means zero findings; exit code 1 means one or more findings;
 exit code 2 means usage or git failure. Standard library only.
@@ -72,7 +72,7 @@ def email_allowed(addr: str) -> bool:
     return addr in ALLOWED_EMAILS or addr.split("@", 1)[1] in ALLOWED_EMAIL_DOMAINS
 
 
-def categories(line: str, deny: list[tuple[int, str]]) -> list[str]:
+def categories(line: str, deny: list[tuple[int, str]], *, own_repo: str = OWN_REPO) -> list[str]:
     found: list[str] = []
     if any(rx.search(line) for rx in TOKEN_RES):
         found.append("token")
@@ -83,7 +83,7 @@ def categories(line: str, deny: list[tuple[int, str]]) -> list[str]:
         found.append("email")
     refs = list(REPO_REF_RE.finditer(line)) + list(URL_REF_RE.finditer(line))
     bad_ref = any(
-        (m.group(1) + "/" + m.group(2)).lower() != OWN_REPO
+        (m.group(1) + "/" + m.group(2)).lower() != own_repo
         and m.group(1).lower() not in SYNTHETIC_TEST_OWNERS
         for m in refs
     )
@@ -106,25 +106,25 @@ def drop_allowed_emails(line: str) -> str:
     )
 
 
-def scan_text(where: str, text: str, deny: list[tuple[int, str]], start: int = 1, exempt=None) -> list[str]:
+def scan_text(where: str, text: str, deny: list[tuple[int, str]], start: int = 1, exempt=None, *, own_repo: str = OWN_REPO) -> list[str]:
     findings: list[str] = []
     for offset, line in enumerate(text.splitlines()):
         if exempt and exempt(line):
             line = drop_allowed_emails(line)
-        for cat in categories(line, deny):
+        for cat in categories(line, deny, own_repo=own_repo):
             findings.append(f"{where}:{start + offset}: {cat}")
     return findings
 
 
-def scan_name(where: str, path: str, deny: list[tuple[int, str]]) -> list[str]:
+def scan_name(where: str, path: str, deny: list[tuple[int, str]], *, own_repo: str = OWN_REPO) -> list[str]:
     return [
         f"{where}:0: {cat}"
-        for cat in categories("/" + path, deny)
+        for cat in categories("/" + path, deny, own_repo=own_repo)
         if cat in ("home path", "email") or cat.startswith("deny-list")
     ]
 
 
-def scan_tree(root: str, deny: list[tuple[int, str]]) -> list[str]:
+def scan_tree(root: str, deny: list[tuple[int, str]], *, own_repo: str = OWN_REPO) -> list[str]:
     findings: list[str] = []
     if os.path.isfile(root):
         files = [(root, root)]
@@ -138,7 +138,7 @@ def scan_tree(root: str, deny: list[tuple[int, str]]) -> list[str]:
     named = not os.path.isfile(root)
     for index, (full, label) in enumerate(files, 1):
         if named:
-            findings += scan_name(f"[file name {index}]", label, deny)
+            findings += scan_name(f"[file name {index}]", label, deny, own_repo=own_repo)
         if os.path.islink(full):
             continue
         with open(full, "rb") as fh:
@@ -146,7 +146,7 @@ def scan_tree(root: str, deny: list[tuple[int, str]]) -> list[str]:
         if b"\0" in data[:8000]:
             findings.append(f"{label}:0: binary file")
             continue
-        findings += scan_text(label, data.decode("utf-8", errors="replace"), deny)
+        findings += scan_text(label, data.decode("utf-8", errors="replace"), deny, own_repo=own_repo)
     return findings
 
 
@@ -173,7 +173,7 @@ def added_lines(sha: str):
             number += 1
 
 
-def scan_history(rev_args: list[str], deny: list[tuple[int, str]]) -> list[str]:
+def scan_history(rev_args: list[str], deny: list[tuple[int, str]], *, own_repo: str = OWN_REPO) -> list[str]:
     findings: list[str] = []
     log = git("log", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e", *rev_args)
     for record in log.split("\x1e"):
@@ -183,18 +183,18 @@ def scan_history(rev_args: list[str], deny: list[tuple[int, str]]) -> list[str]:
         sha, author, committer, message = record.split("\x1f", 3)
         short = sha[:12]
         always = lambda _line: True
-        findings += scan_text(f"{short}[author]", author, deny, exempt=always)
-        findings += scan_text(f"{short}[committer]", committer, deny, exempt=always)
-        findings += scan_text(f"{short}[message]", message, deny, exempt=TRAILER_RE.match)
+        findings += scan_text(f"{short}[author]", author, deny, exempt=always, own_repo=own_repo)
+        findings += scan_text(f"{short}[committer]", committer, deny, exempt=always, own_repo=own_repo)
+        findings += scan_text(f"{short}[message]", message, deny, exempt=TRAILER_RE.match, own_repo=own_repo)
         paths = git("show", "--format=", "--root", "-m", "--name-only", "--diff-filter=AR", "-z", "--no-color", sha)
         for name in (p for p in paths.split("\0") if p):
-            findings += scan_name(f"{short}[path]", name, deny)
+            findings += scan_name(f"{short}[path]", name, deny, own_repo=own_repo)
         numstat = git("-c", "core.quotepath=off", "show", "--format=", "--root", "-m", "--numstat", "--diff-filter=AR", "--no-color", sha)
         for line in numstat.splitlines():
             if line.startswith("-\t-\t"):
                 findings.append(f"{short}[path]:0: binary file")
         for number, text in added_lines(sha):
-            findings += scan_text(f"{short}[diff]", text, deny, start=number)
+            findings += scan_text(f"{short}[diff]", text, deny, start=number, own_repo=own_repo)
     return findings
 
 
@@ -204,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--range", metavar="A..B")
     parser.add_argument("--deny-file", metavar="PATH")
+    parser.add_argument("--own-repo", metavar="OWNER/REPO")
     args = parser.parse_args(argv)
     if bool(args.tree) == args.history:
         parser.error("give exactly one of --tree and --history")
@@ -217,9 +218,12 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             print("cannot read the deny file", file=sys.stderr)
             return 2
+    own_repo = (args.own_repo if args.own_repo is not None else os.environ.get("SCAN_OWN_REPO") or OWN_REPO).strip().lower()
+    if not own_repo or "/" not in own_repo:
+        parser.error("--own-repo must be OWNER/REPO")
     try:
-        findings = scan_tree(args.tree, deny) if args.tree else scan_history(
-            [args.range] if args.range else ["--all"], deny
+        findings = scan_tree(args.tree, deny, own_repo=own_repo) if args.tree else scan_history(
+            [args.range] if args.range else ["--all"], deny, own_repo=own_repo
         )
     except (OSError, RuntimeError) as err:
         print(f"scan failed: {err}", file=sys.stderr)

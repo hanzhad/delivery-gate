@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-from core import cli
+from runtime import cli
 from core.diff_policy import (
     classify_path,
     evaluate_diff_budget,
