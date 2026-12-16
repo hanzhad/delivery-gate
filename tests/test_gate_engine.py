@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import io
 import json
 import os
@@ -192,42 +195,49 @@ class StateStoreTests(unittest.TestCase):
 
             receipt = GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE, None, None, "2026-12-13T00:00:00Z")
             r_path = store.save_receipt(receipt)
-            self.assertEqual(stat.S_IMODE(r_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(r_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_receipt("acme/example", SHA_A), receipt)
 
             staging = StagingRecord(1, "acme/example", "feat/wave", "main", SHA_BASE, SHA_A, (SHA_A,), "2026-12-13T00:00:00Z")
             s_path = store.save_staging(staging)
             self.assertTrue(s_path.name.startswith("staging-"))
-            self.assertEqual(stat.S_IMODE(s_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(s_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_staging("acme/example", "feat/wave"), staging)
 
             cb = CircuitBreakerRecord(1, "acme/example", 42, "feat/demo", "slot-1", "ENG-7", "0" * 64, 3, "2026-12-13T00:00:00Z")
             b_path = store.save_circuit_breaker(cb)
             self.assertTrue(b_path.name.endswith("--pr-42.json"))
-            self.assertEqual(stat.S_IMODE(b_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(b_path.stat().st_mode), 0o600)
             self.assertEqual(store.find_circuit_breaker(repo="acme/example", workspace_id="slot-1"), cb)
 
             l_path = store.save_local_lease("wt-1", {"holder": "bot", "state": "active"})
-            self.assertEqual(stat.S_IMODE(l_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(l_path.stat().st_mode), 0o600)
             self.assertEqual(store.read_local_lease("wt-1"), {"holder": "bot", "state": "active"})
             self.assertTrue(store.delete_local_lease("wt-1"))
             self.assertIn("worktrees", store.worktree_path("acme/example", "wt-1").parts)
 
             with store.merge_lock("acme/example", "main") as lock_path:
-                self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+                if fcntl is not None:
+                    fd = os.open(lock_path, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+
+            if fcntl is not None:
                 fd = os.open(lock_path, os.O_RDWR)
                 try:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
-
-            fd = os.open(lock_path, os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def test_rejects_symlinks_and_corrupt_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

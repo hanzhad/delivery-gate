@@ -6,6 +6,8 @@ from pathlib import Path
 from core import models as M
 try: import fcntl
 except ImportError: fcntl = None  # type: ignore[assignment]
+try: import msvcrt
+except ImportError: msvcrt = None  # type: ignore[assignment]
 _SAFE, _sup = re.compile(r"[^A-Za-z0-9._-]+"), contextlib.suppress
 class _LockEntry:
   __slots__ = ("cond", "owner", "depth", "waiters", "fd")
@@ -116,6 +118,9 @@ class StateStore:
       try:
         fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600); _fchmod(fd, 0o600)
         if fcntl: fcntl.flock(fd, fcntl.LOCK_EX)
+        elif msvcrt:  # pragma: no cover
+          if os.fstat(fd).st_size == 0: os.write(fd, b"0")
+          os.lseek(fd, 0, os.SEEK_SET); msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
         ent.fd = fd
       except BaseException:
         if fd is not None: os.close(fd)
@@ -130,6 +135,8 @@ class StateStore:
         try:
           if fcntl and ent.fd is not None:
             with _sup(OSError): fcntl.flock(ent.fd, fcntl.LOCK_UN)
+          elif msvcrt and ent.fd is not None:  # pragma: no cover
+            with _sup(OSError): os.lseek(ent.fd, 0, os.SEEK_SET); msvcrt.locking(ent.fd, msvcrt.LK_UNLCK, 1)
         finally:
           if ent.fd is not None: os.close(ent.fd)
           with _LOCK_GUARD:
