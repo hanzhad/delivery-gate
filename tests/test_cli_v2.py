@@ -340,7 +340,10 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["decision"], "allow")
 
-  def test_guard_check_denies_forge_protected_path_globs(self) -> None:
+  def test_guard_check_allows_workflows_unless_guard_protected_paths_set(self) -> None:
+    from core import gate_engine as ge
+    from core.models import ChangedFile, CheckResult, PRSnapshot
+
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
@@ -349,7 +352,8 @@ class CliV2Tests(unittest.TestCase):
       _install_fake_app(home, "dev-slots", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
       _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
-      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+      cfg_path = repo / ".delivery-gate" / "config.json"
+      cfg_path.write_text(json.dumps({
           "version": 1,
           "kind": "repo",
           "workspace": {"kind": "dev-slots"},
@@ -362,11 +366,126 @@ class CliV2Tests(unittest.TestCase):
           "tool_name": "write_file",
           "args": {"TargetFile": str(repo / ".github" / "workflows" / "ci.yml")},
       })
+      # forge.initialize protected_path_globs alone does not block editing workflows in guard check.
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "allow")
+
+      # PR gate still enforces NEEDS_OWNER via protect_workflows / forge.protected_path_globs.
+      ce = cli_env.resolve_cli_env(env)
+      cfg = cfg_mod.load_config(repo)
+      adapters = cli_env.build_runtime_adapters(cfg, ce)
+      try:
+        self.assertEqual(adapters.protected_path_globs, (".github/workflows/**",))
+        snap = PRSnapshot(
+            repo="acme/example",
+            number=42,
+            state="OPEN",
+            is_draft=False,
+            mergeable="MERGEABLE",
+            head_ref="feat/wf",
+            head_sha="a" * 40,
+            base_ref="main",
+            base_sha="b" * 40,
+            title="wf",
+            body="<!-- EXECUTORS:START -->\n- w\n<!-- EXECUTORS:END -->",
+            author="worker",
+            changed_files=(ChangedFile(".github/workflows/ci.yml", 1, 0, 10),),
+            checks=(CheckResult("ci", "completed", "success"), CheckResult("lint", "completed", "success")),
+        )
+        verdict = ge.decide_pr_gate(snap, cfg, forge=adapters.forge, state=StateStore(ce.state_dir), read_only=True)
+        self.assertEqual((verdict.exit_code, verdict.status), (5, "NEEDS_OWNER"))
+        self.assertIn("protected_paths", verdict.details.get("owner_causes", ()))
+      finally:
+        adapters.close()
+
+      # Explicit forge.options.guard_protected_paths denies via guard check.
+      cfg_path.write_text(json.dumps({
+          "version": 1,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main", "guard_protected_paths": [".github/workflows/**"]},
+      }), encoding="utf-8")
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
       self.assertEqual(rc, 0, out)
       res = json.loads(out)
       self.assertEqual(res["decision"], "deny")
       self.assertIn(".github/workflows", res["reason"])
+
+      # Explicit gates.protected_path_globs also denies via guard check.
+      cfg_path.write_text(json.dumps({
+          "version": 1,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "gates": {"protected_path_globs": [".github/workflows/**"]},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "deny")
+
+  def test_guard_check_populates_writable_roots_from_workspace_status(self) -> None:
+    from core.models import WorkspaceLease
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      wt_path = root / "custom-slots" / "slot-1"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      wt_path.mkdir(parents=True)
+      _install_fake_app(home, "dev-slots", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 1,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "gates": {"protected_path_globs": ["secrets/**"]},
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      fake_ws = mock.MagicMock()
+      fake_ws.status.return_value = (
+          WorkspaceLease("slot-1", repo, "sess-1", state="active", workspace_path=wt_path),
+      )
+      fake_ws.guard_rules.return_value = ()
+      fake_fg = mock.MagicMock()
+      fake_fg.guard_rules.return_value = ()
+      fake_reg = cli_env.RuntimeAdapters(workspace=fake_ws, forge=fake_fg)
+
+      with mock.patch("runtime.cli_env.build_runtime_adapters", return_value=fake_reg):
+        # Coordinator barrier blocks write inside workspace_path returned by workspace.status.
+        rc, out, _ = _run_cli(
+            ["guard", "check", "--stdin-json", "--json"],
+            env=env,
+            stdin_text=json.dumps({
+                "project_root": str(repo),
+                "session_id": "coord-1",
+                "is_coordinator": True,
+                "tool_name": "write_file",
+                "args": {"TargetFile": str(wt_path / "src" / "a.py")},
+            }),
+        )
+        self.assertEqual(rc, 0, out)
+        res = json.loads(out)
+        self.assertEqual(res["decision"], "deny")
+        self.assertEqual(res["reason"], "coordinator barrier")
+
+        # Worker write inside workspace_path still enforces protected_path_globs relative to workspace_path.
+        rc, out, _ = _run_cli(
+            ["guard", "check", "--stdin-json", "--json"],
+            env=env,
+            stdin_text=json.dumps({
+                "project_root": str(repo),
+                "session_id": "worker-1",
+                "is_coordinator": False,
+                "tool_name": "write_file",
+                "args": {"TargetFile": str(wt_path / "secrets" / "k.txt")},
+            }),
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["decision"], "deny")
 
   def test_guard_stdin_json_defaults_to_json_and_respects_format(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:

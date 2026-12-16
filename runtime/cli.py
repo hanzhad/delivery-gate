@@ -396,7 +396,7 @@ def _run_guard(rem):
     if ns.action == "check":
       if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
       gp = lc.forge.options.get("guard_protected_paths") if lc else ()
-      prot = tuple(dict.fromkeys((*gm["protected_paths"], *(pts.protected_path_globs if pts else ()), *(getattr(lc.gates, "protected_path_globs", ()) if lc else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str)))))
+      prot = tuple(dict.fromkeys((*gm["protected_paths"], *(getattr(lc.gates, "protected_path_globs", ()) if lc else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str) and x))))
       stgs = [lc.forge.default_branch] if lc and lc.forge.default_branch else []
       for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
         with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
@@ -404,7 +404,11 @@ def _run_guard(rem):
       ldr_fn = (lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None
       extra = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
       rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
-      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+      wrs = [str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")]
+      if pts and pts.workspace and rt:
+        with contextlib.suppress(Exception):
+          wrs.extend(str(ls.workspace_path) for ls in pts.workspace.status(rt) if ls.workspace_path)
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=tuple(dict.fromkeys(wrs)), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
       d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     eff, sha = rsid or sid, str(g("head_sha") or "")
