@@ -22,6 +22,7 @@ class StageHookEvent:
     head_sha: str = ''; task_id: str = ''; session_id: str = ''; read_only: bool = False
     verdict: GateVerdict | None = None; workspace: Any = None; forge: Any = None; pr: Any = None
     options: Mapping[str, Any] = field(default_factory=dict)
+    task: Any = None; subagent_runner: Any = None; implementer_session: str = ''
 
 
 @dataclass(frozen=True)
