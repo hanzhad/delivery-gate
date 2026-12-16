@@ -8,11 +8,11 @@ from typing import Any, Mapping
 from core.reviewers import CheckRunReviewer as _CR, HumanApprovalReviewer as _HR
 from runtime import app_host as ah, marketplace as mkt, trust
 
-_PK, _D = ("PR_GATE_PROJECTS_ROOT", "DEV_CONTAINER_PROJECTS_ROOT"), Path.home() / ".delivery-gate"
+_D = Path.home() / ".delivery-gate"
 
 @dataclass(frozen=True)
 class CliEnv:
-  state_dir: Path; projects_root: Path; home_dir: Path = _D; apps_dir: Path = _D / "apps"; presets_dir: Path = _D / "presets"; projects_root_override: str = ""
+  state_dir: Path; home_dir: Path = _D; apps_dir: Path = _D / "apps"; presets_dir: Path = _D / "presets"
 
 @dataclass(frozen=True)
 class RuntimeAdapters:
@@ -29,8 +29,7 @@ _es = lambda e, ks: next((v for k in ks if (v := (os.environ if e is None else e
 _ep = lambda e, k, d: Path(v).expanduser() if (v := _es(e, k)) else d
 resolve_home_dir = lambda env=None: _ep(env, ("DELIVERY_GATE_HOME",), _D)
 resolve_state_dir = lambda env=None: _ep(env, ("PR_GATE_STATE_DIR",), resolve_home_dir(env) / "state")
-resolve_projects_root = lambda env=None: _ep(env, _PK, Path.home() / "Projects")
-resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), resolve_projects_root(env), (h := resolve_home_dir(env)), h / "apps", h / "presets", _es(env, _PK))
+resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), (h := resolve_home_dir(env)), h / "apps", h / "presets")
 
 def load_preset(env, app, name):
   h = resolve_home_dir() if env is None else (env if isinstance(env, Path) else Path(env.home_dir))
@@ -49,7 +48,7 @@ def _aliases(h):
 def build_runtime_adapters(config, env=None, *, app_host=None, offline=False, official_index_url=None, http_get=None, runner=None):
   c, ce = config, env or resolve_cli_env(); mkt.ensure_apps_for_config(ce, c, offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
   am, r = _aliases(ce.home_dir), (lambda k: am.get(k, k))
-  h = app_host or ah.AppHost(ce.home_dir, project_root=c.project_root, repo=c.forge.repo, default_branch=c.forge.default_branch, state_dir=ce.state_dir, projects_root=ce.projects_root)
+  h = app_host or ah.AppHost(ce.home_dir, project_root=c.project_root, repo=c.forge.repo, default_branch=c.forge.default_branch, state_dir=ce.state_dir)
   ws = h.workspace_adapter(w, c.workspace.options) if (w := r(c.workspace.kind)) in am else None
   fg = h.forge_adapter(f, c.forge.options) if (f := r(c.forge.kind)) in am else None
   trs = tuple(h.tracker_adapter(k, t.options) for t in c.trackers if (k := r(t.kind)) in am)

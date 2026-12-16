@@ -15,7 +15,7 @@ from runtime import trust
 
 _ENV_EXACT = frozenset({
   "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
-  "DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR", "PR_GATE_PROJECTS_ROOT",
+  "DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR",
   "GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY", "SSH_AUTH_SOCK", "SYSTEMROOT", "COMSPEC",
 })
 _ENV_PREFIXES = ("AGENT_DEVCONTAINERS_", "DEVCONTAINER_ORCHESTRATOR_", "AUTO_REVIEW_", "GIT_")
@@ -268,9 +268,9 @@ class SubprocessReviewerAdapter:
 
 
 class AppHost:
-  def __init__(self, home_dir: Path, *, project_root: Path | None = None, repo: str = "", default_branch: str = "main", state_dir: Path | None = None, projects_root: Path | None = None, timeout: float = 30.0, environ: Map[str, str] | None = None) -> None:
+  def __init__(self, home_dir: Path, *, project_root: Path | None = None, repo: str = "", default_branch: str = "main", state_dir: Path | None = None, timeout: float = 30.0, environ: Map[str, str] | None = None) -> None:
     self.home_dir, self.project_root, self.repo, self.default_branch = Path(home_dir), project_root, repo, default_branch
-    self.state_dir, self.projects_root = state_dir or (self.home_dir / "state"), projects_root or (Path.home() / "Projects")
+    self.state_dir = state_dir or (self.home_dir / "state")
     self.timeout, self.environ, self._procs, self._lock = float(timeout), environ, {}, threading.Lock()
 
   def process(self, app_name: str, options: Map[str, Any] = ()) -> AppProcess:
@@ -283,7 +283,7 @@ class AppHost:
       init_p = {
         "app": app_name,
         "config": {"repo": self.repo, "default_branch": self.default_branch, "project_root": str(self.project_root) if self.project_root else "", "options": opts},
-        "env": {"home_dir": str(self.home_dir), "state_dir": str(self.state_dir), "projects_root": str(self.projects_root)},
+        "env": {"home_dir": str(self.home_dir), "state_dir": str(self.state_dir)},
       }
       proc = AppProcess(app_name, cmd, env=scrub_app_env(self.environ, is_python=is_py), cwd=cwd, init_params=init_p, timeout=self.timeout)
       self._procs[key] = proc; return proc

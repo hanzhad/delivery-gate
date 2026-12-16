@@ -298,9 +298,6 @@ def _parse_inherit_depth(raw: Any, code: str = "CONFIG_ERROR") -> int:
         parts = raw.split("/")
         if 1 <= len(parts) <= MAX_INHERIT_DEPTH and all(p == ".." for p in parts): return len(parts)
     raise ConfigError("bad inherit", code=code)
-def _try_inherit_depth(raw: Any) -> int:
-    try: return _parse_inherit_depth(raw)
-    except ConfigError: return 0
 def _resolve_parent_root(root: Path, depth: int, code: str = "CONFIG_ERROR") -> Path:
     _check_symlinks(root, code)
     cur = root
@@ -313,22 +310,6 @@ def _resolve_parent_root(root: Path, depth: int, code: str = "CONFIG_ERROR") -> 
 def _lookup_workspace_repo(repos: Mapping[str, Any], root: Path, parent_root: Path) -> tuple[str, Any]:
     rel = root.relative_to(parent_root).as_posix()
     return rel, (repos[rel] if rel in repos else repos.get(root.name))
-def _resolve_workspace_repo_path(workspace_root: Path, key: Any, code: str = "CONFIG_ERROR") -> Path:
-    _req(isinstance(key, str) and bool(key) and "\\" not in key and not key.startswith("/"), f"bad repo key: {key!r}", code)
-    parts = key.split("/")
-    _req(all(p and p not in (".", "..") and ":" not in p for p in parts), f"bad repo key: {key!r}", code)
-    cur = workspace_root
-    for part in parts:
-        cur = cur / part
-        _req(not is_path_link(cur), f"symlink: {cur}", code)
-    return cur
-def _iter_project_dirs(parent: Path, depth: int) -> list[Path]:
-    out: list[Path] = []
-    for child in sorted(parent.iterdir()):
-        if child.name.startswith("."): continue
-        out.append(child)
-        if depth > 1 and not is_path_link(child) and child.is_dir(): out.extend(_iter_project_dirs(child, depth - 1))
-    return out
 def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None) -> ProjectConfig:
     m = _validate_untrusted_raw(raw); ver = m.get("version")
     _req("apps" not in m and not (set(m) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS, "bad hdr")
@@ -423,46 +404,12 @@ def clear_override(project_root: Path, override_id: str) -> str:
     kept = [o for o in ovrs if not (isinstance(o, Mapping) and o.get("id") == override_id)]
     _req(len(kept) < len(ovrs), f"not found: {override_id}", "NOT_FOUND")
     _save_config(project_root, {**raw, "overrides": kept}); return override_id
-def _opt_json(path: Path) -> dict[str, Any]:
-    try: d = json.loads(path.read_text(encoding="utf-8")); return d if isinstance(d, dict) else {}
-    except (OSError, json.JSONDecodeError): return {}
-def discover_project_root_by_repo(projects_root: Path, repo: str) -> Path:
-    _req(projects_root.exists() and not is_path_link(projects_root) and projects_root.is_dir(), f"bad root: {projects_root}", "NEEDS_OWNER")
-    matches, seen = [], set()
-    for cand in _iter_project_dirs(projects_root, 3):
-        d = _opt_json(cand / ".delivery-gate" / "config.json")
-        if d.get("kind") == "workspace" and isinstance(d.get("repos"), Mapping):
-            keys = [n for n, e in d["repos"].items() if isinstance(e, Mapping) and isinstance(e.get("forge"), Mapping) and e["forge"].get("repo") == repo]
-            if not keys: continue
-            _check_symlinks(cand, "NEEDS_OWNER")
-            for n in keys:
-                hit = _resolve_workspace_repo_path(cand, n, "NEEDS_OWNER")
-                if not hit.exists(): continue
-                _req(hit.is_dir(), f"bad path: {hit}", "NEEDS_OWNER")
-                _check_symlinks(hit, "NEEDS_OWNER"); _merge_parent(hit, _read_json(hit / ".delivery-gate" / "config.json", "NEEDS_OWNER"), "NEEDS_OWNER")
-                if hit.resolve() not in seen: seen.add(hit.resolve()); matches.append(hit)
-            continue
-        depth = _try_inherit_depth(d.get("inherit", False))
-        if depth > 0:
-            cur: Path | None = cand
-            for _ in range(depth):
-                if cur is None or cur.parent == cur: cur = None; break
-                cur = cur.parent
-            if cur is None or not cur.is_relative_to(projects_root): continue
-            repos = _opt_json(cur / ".delivery-gate" / "config.json").get("repos")
-            raw_entry = _lookup_workspace_repo(repos, cand, cur)[1] if isinstance(repos, Mapping) else None
-            entry_repo = raw_entry["forge"].get("repo") if isinstance(raw_entry, Mapping) and isinstance(raw_entry.get("forge"), Mapping) else None
-            child_repo = d["forge"].get("repo") if isinstance(d.get("forge"), Mapping) else None
-            hits = [cand] if (child_repo or entry_repo) == repo else []
-        else: hits = [cand] if isinstance(d.get("forge"), Mapping) and d["forge"].get("repo") == repo else []
-        if not hits: continue
-        _check_symlinks(cand, "NEEDS_OWNER")
-        for hit in hits:
-            _req(not is_path_link(hit) and hit.is_dir(), f"bad path: {hit}", "NEEDS_OWNER")
-            _check_symlinks(hit, "NEEDS_OWNER"); _merge_parent(hit, _read_json(hit / ".delivery-gate" / "config.json", "NEEDS_OWNER"), "NEEDS_OWNER")
-            if hit.resolve() not in seen: seen.add(hit.resolve()); matches.append(hit)
-    _req(len(matches) == 1, f"missing '{repo}'" if not matches else f"collision '{repo}'", "NEEDS_OWNER")
-    return matches[0]
+def find_project_root(start: Path) -> Path | None:
+    d = start if start.is_dir() else start.parent
+    while not (is_path_link(d / ".delivery-gate") or (d / ".delivery-gate" / "config.json").exists()):
+        if d.parent == d: return None
+        d = d.parent
+    return d
 def _flat(obj: Any) -> dict[str, Any]:
     return {"kind": obj.kind, **dict(obj.options)}
 def override_to_dict(ovr: GateOverride) -> dict[str, Any]:

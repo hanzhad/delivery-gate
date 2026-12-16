@@ -245,11 +245,9 @@ class CliV2Tests(unittest.TestCase):
       ce = cli_env.resolve_cli_env({
           "DELIVERY_GATE_HOME": str(home),
           "PR_GATE_STATE_DIR": str(root / "st"),
-          "PR_GATE_PROJECTS_ROOT": str(root / "projs"),
       })
       self.assertEqual(ce.home_dir, home)
       self.assertEqual(ce.state_dir, root / "st")
-      self.assertEqual(ce.projects_root, root / "projs")
 
       _install_fake_app(home, "dev-slots", ["workspace", "guard"], aliases=["agent-devcontainers"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"], aliases=["github-issues"])
@@ -305,7 +303,7 @@ class CliV2Tests(unittest.TestCase):
       home = root / "home"
       repo = root / "repo"
       repo.mkdir()
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen):
         rc, out, _ = _run_cli(["setup", "--harness", "antigravity", "--json"], env=env)
@@ -421,7 +419,7 @@ class CliV2Tests(unittest.TestCase):
 
       th = threading.Thread(target=_caller, daemon=True)
       th.start()
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       old_in, old_out = sys.stdin, sys.stdout
       try:
         sys.stdin, sys.stdout = in_r, out_w
@@ -457,7 +455,7 @@ class CliV2Tests(unittest.TestCase):
           "workspace": {"kind": "dev-slots"},
           "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
       }), encoding="utf-8")
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir)}
 
       # Layer A outside repo: $DELIVERY_GATE_HOME/** write denied, state/worktrees allowed, trust CLI asks
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
@@ -510,7 +508,7 @@ class CliV2Tests(unittest.TestCase):
           "workspace": {"kind": "dev-slots"},
           "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
       }), encoding="utf-8")
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       pay = json.dumps({
           "project_root": str(repo),
@@ -527,7 +525,7 @@ class CliV2Tests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
       self.assertEqual(rc, 0, out)
@@ -566,7 +564,7 @@ class CliV2Tests(unittest.TestCase):
           "workspace": {"kind": "dev-slots"},
           "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
       }), encoding="utf-8")
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       orig_close = cli_env.RuntimeAdapters.close
 
       with mock.patch.object(cli_env.RuntimeAdapters, "close", autospec=True, side_effect=orig_close) as close_spy:
@@ -644,6 +642,62 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(res_row["triage"]["decision"], "split")
       self.assertEqual(res_row["triage"]["split_tasks"][0]["task_id"], "T1a")
 
+
+  def test_cli_cwd_walkup_combined_flags_and_repo_mismatch(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "custom" / "my-repo"
+      sub = repo / "a" / "b"
+      sub.mkdir(parents=True)
+      cfg_mod.write_config(
+          repo,
+          {
+              "version": 1,
+              "workspace": {"kind": "local-worktree"},
+              "forge": {"kind": "github", "repo": "acme/local", "default_branch": "main"},
+          },
+      )
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      fake_ws = mock.MagicMock()
+      fake_ws.status.return_value = []
+      fake_reg = cli_env.RuntimeAdapters(workspace=fake_ws)
+
+      with mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: fake_reg):
+        # Works from repo root without --project-root.
+        prev = Path.cwd()
+        try:
+          os.chdir(repo)
+          rc, out, _ = _run_cli(["config", "get", "--json"], env=env)
+          self.assertEqual(rc, 0, out)
+          self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+
+          # Works from nested subdirectory without --project-root.
+          os.chdir(sub)
+          rc, out, _ = _run_cli(["config", "get", "--json"], env=env)
+          self.assertEqual(rc, 0, out)
+          self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+
+          rc, out, _ = _run_cli(["workspace", "status", "--json"], env=env)
+          self.assertEqual(rc, 0, out)
+          self.assertTrue(json.loads(out)["ok"])
+
+          # Mismatched --repo against cwd -> CONFIG_ERROR.
+          rc, out, _ = _run_cli(["config", "get", "--repo", "acme/other", "--json"], env=env)
+          self.assertEqual(rc, 1)
+          self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
+          self.assertIn("project_root required", json.loads(out)["error"])
+        finally:
+          os.chdir(prev)
+
+        # Works with --project-root and --repo together from outside the repo.
+        rc, out, _ = _run_cli(["config", "get", "--project-root", str(repo), "--repo", "acme/local", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+
+        rc, out, _ = _run_cli(["workspace", "status", "--project-root", str(repo), "--repo", "acme/local", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(json.loads(out)["ok"])
 
 if __name__ == "__main__":
   unittest.main()

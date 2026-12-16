@@ -277,7 +277,7 @@ for line in sys.stdin:
             trust.set_readonly(ad / "app.json")
             trust.update_apps_lock(home, lambda d: d["apps"]["local-worktree"].__setitem__("files", {"app.json": hashlib.sha256(mb).hexdigest(), "main.py": hashlib.sha256(sb).hexdigest()}))
             cfg = _make_config(root, workspace_options={"worktrees_dir": str(wt_dir)})
-            reg = cli_env.build_runtime_adapters(cfg, cli_env.CliEnv(state_dir, Path(tmp) / "projects", home, home / "apps", home / "presets"))
+            reg = cli_env.build_runtime_adapters(cfg, cli_env.CliEnv(state_dir, home, home / "apps", home / "presets"))
             try:
                 assert reg.forge is not None and reg.workspace is not None
                 rules = (*reg.forge.guard_rules(), *reg.workspace.guard_rules())
@@ -1303,6 +1303,57 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
             self.assertEqual(len(closed), 3)
 
+
+    def test_mcp_requires_project_root_and_rejects_repo_mismatch(self) -> None:
+        ro_tools = mcp.McpServer(mode="ro").list_tools()
+        rw_tools = mcp.McpServer(mode="rw").list_tools()
+        all_tools = ro_tools + rw_tools
+        self.assertEqual(len(all_tools), 5)
+        for tool in all_tools:
+            schema = tool["inputSchema"]
+            self.assertIn("project_root", schema["required"], tool["name"])
+            self.assertIn("description", schema["properties"]["project_root"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "custom-dir" / "anywhere-repo"
+            root.mkdir(parents=True)
+            cfg_mod.write_config(
+                root,
+                {
+                    "version": 1,
+                    "workspace": {"kind": "local-worktree"},
+                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                },
+            )
+            ro_srv = mcp.McpServer(mode="ro")
+            rw_srv = mcp.McpServer(mode="rw")
+
+            # Missing project_root without injected self._root -> CONFIG_ERROR.
+            for srv, name, args in (
+                (ro_srv, "gate_config_get", {}),
+                (ro_srv, "pr_gate_status", {"pr": 1}),
+                (rw_srv, "gate_merge", {"pr": 1}),
+                (rw_srv, "gate_config_set", {"config": {}}),
+                (rw_srv, "gate_override_set", {"override": {}}),
+            ):
+                res = srv.call_tool(name, args)
+                self.assertFalse(res["ok"], name)
+                self.assertEqual(res["code"], "CONFIG_ERROR", name)
+
+            # Explicit project_root works anywhere on disk.
+            ok_res = ro_srv.call_tool("gate_config_get", {"project_root": str(root)})
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertEqual(ok_res["config"]["forge"]["repo"], "acme/example")
+
+            # Explicit project_root with matching repo succeeds.
+            ok_match = ro_srv.call_tool("gate_config_get", {"project_root": str(root), "repo": "acme/example"})
+            self.assertTrue(ok_match["ok"], ok_match)
+
+            # Explicit project_root with mismatched repo -> CONFIG_ERROR.
+            bad_res = ro_srv.call_tool("gate_config_get", {"project_root": str(root), "repo": "acme/other"})
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["code"], "CONFIG_ERROR")
+            self.assertIn("repo mismatch", bad_res["error"])
 
 if __name__ == "__main__":
     unittest.main()

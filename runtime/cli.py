@@ -181,22 +181,17 @@ def _read_j1(inp):
                 if isinstance(o := json.loads("".join(b)), dict): return o
                 raise ValueError("object required")
     raise ValueError("bad stdin")
-def _find_root(env, req, cwd=None):
+def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
-    if rp := str(req.get("repo") or "").strip():
-        with contextlib.suppress(cfg_mod.ConfigError): return cfg_mod.discover_project_root_by_repo(env.projects_root, rp)
-    if cwd is None: return None
-    d = cwd if cwd.is_dir() else cwd.parent
-    while not (is_path_link(d / ".delivery-gate") or (d / ".delivery-gate" / "config.json").exists()):
-        if d.parent == d: return None
-        d = d.parent
-    return d
+    return cfg_mod.find_project_root(cwd) if cwd is not None else None
 def _handle_deliver(args):
     _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); pts = None
     _w = lambda d: (sys.stdout.write(json.dumps({"api_version": 1, "type": "result", **d}, sort_keys=True) + "\n"), sys.stdout.flush())
     try:
         req, env = _read_j1(sys.stdin), cli_env.resolve_cli_env()
-        cfg = cfg_mod.load_config(_find_root(env, req) or Path.cwd(), preset_loader=lambda a, n: cli_env.load_preset(env, a, n))
+        cfg = cfg_mod.load_config(_find_root(req, Path.cwd()) or Path.cwd(), preset_loader=lambda a, n: cli_env.load_preset(env, a, n))
+        if (rp := str(req.get("repo") or "").strip()) and cfg.forge.repo != rp:
+            raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.forge.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
         pts = cli_env.build_runtime_adapters(cfg, env)
         if not pts.workspace or not pts.forge: raise app_host.AppHostError("missing adapters", code="BLOCKED_INFRA")
         sw = {"v": None}; _sy = lambda r, b: (sw.__setitem__("v", w) if (w := local_sync.sync_local_checkout(r, b)) else None) or sw["v"]
@@ -224,7 +219,7 @@ def _run_guard(rem):
     if not isinstance(pay, dict): raise ValueError("object required")
     env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
     sid, rsid, ic = str(g("session_id") or g("conversationId") or g("sessionId") or "").strip(), str(g("root_session_id") or "").strip(), bool(g("is_coordinator"))
-    rt, ldr = _find_root(env, pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
+    rt, ldr = _find_root(pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
     lc = cfg_mod.load_config(rt, preset_loader=ldr) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
     pts = cli_env.build_runtime_adapters(lc, env) if lc else None
     try:
@@ -248,14 +243,13 @@ def _run_guard(rem):
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
-    g = pg.add_mutually_exclusive_group(); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
+    pg.add_argument("--project-root", type=Path); pg.add_argument("--repo")
     for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--resolved", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
     ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
     ns = p.parse_args(rem)
     if ns.action == "get":
         env = resolve_cli_env()
-        rt = cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd())
-        reg = _reg_for(env, rt); cfg = cfg_mod.load_config(rt, preset_loader=reg.load_preset)
+        cfg = _lcfg(env, ns); reg = _reg_for(env, cfg.project_root)
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
         eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
         pts = build_adapters(cfg, env, registry=reg)
@@ -336,11 +330,15 @@ def _emit_v(f, v):
   return v.exit_code
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
 _eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, str(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, str(e))
-_lcfg = lambda e, ns: (rt := cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()), cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset))[1]
+def _lcfg(e, ns):
+  rt = Path(ns.project_root).expanduser() if getattr(ns, "project_root", None) else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
+  cfg = cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset)
+  if (rp := str(getattr(ns, "repo", None) or "").strip()) and cfg.forge.repo != rp:
+    raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.forge.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
+  return cfg
 def _lw(p, loc=None, ws=0, opts=()):
-  mx = p.add_mutually_exclusive_group
-  if loc is not None: g = mx(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
-  if ws: w = mx(); w.add_argument("--workspace-id"); w.add_argument("--slot")
+  if loc is not None: p.add_argument("--project-root", type=Path); p.add_argument("--repo")
+  if ws: w = p.add_mutually_exclusive_group(); w.add_argument("--workspace-id"); w.add_argument("--slot")
   for o in opts: p.add_argument(o)
 def _dispatch_rc(cmd):
   def _h(args):
@@ -398,7 +396,7 @@ def _run_workspace(args):
  try:
   p=_AP(prog="pr-gate workspace");_lw(p,0);sp=p.add_subparsers(dest="action",required=True);ps={}
   for k,fs in (("acquire","--holder! --session --ephemeral? --wait? --timeout#"),("resume","--holder! --session"),("run","--cwd --timeout#"),("park","--holder! --reason"),("release","--holder! --discard?"),("status","")):
-   s=sp.add_parser(k);g=s.add_mutually_exclusive_group();g.add_argument("--project-root",type=Path,default=argparse.SUPPRESS);g.add_argument("--repo",default=argparse.SUPPRESS);ps[k]=s
+   s=sp.add_parser(k);s.add_argument("--project-root",type=Path,default=argparse.SUPPRESS);s.add_argument("--repo",default=argparse.SUPPRESS);ps[k]=s
    if k!="acquire":_lw(s,None,1)
    for f in fs.split():s.add_argument(f.rstrip("!?#"),**({"required":True} if f[-1]=="!" else {"action":"store_true"} if f[-1]=="?" else {"type":int} if f[-1]=="#" else {}))
   ps["run"].add_argument("cmd",nargs=argparse.REMAINDER)
@@ -428,7 +426,6 @@ def _handle_mcp(args: argparse.Namespace) -> int:
     env = resolve_cli_env(); reg = _reg_for(env); sync_local_checkout = local_sync.sync_local_checkout
     server = McpServer(
         mode=args.mode,
-        projects_root=env.projects_root,
         state=StateStore(env.state_dir),
         preset_loader=reg.load_preset,
         adapter_factory=lambda c: build_adapters(c, env, registry=reg),
