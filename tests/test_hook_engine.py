@@ -114,7 +114,7 @@ class HookEngineTests(unittest.TestCase):
         self.assertEqual(calls, ['ro_fn'])
 
     def test_self_review_action_and_cli_app_list_registration(self) -> None:
-        from tests.test_cli_v2 import _install_fake_app
+        from tests._helpers import install_fake_app as _install_fake_app
         sr_py = """import json, sys
 for line in sys.stdin:
   if not line.strip(): continue

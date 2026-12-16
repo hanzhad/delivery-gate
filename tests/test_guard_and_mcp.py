@@ -192,8 +192,8 @@ class GuardEngineTests(unittest.TestCase):
             ("sh -e /usr/local/bin/pr-gate.sh --version", ("/usr/local/bin/pr-gate", "--version")),
             ("dash -- pr-gate.cmd status", ("pr-gate", "status")),
             ("zsh -x script.ps1 arg", ("script", "arg")),
-            ("python3 scripts/install-antigravity.py --check", ("scripts/install-antigravity", "--check")),
-            ("python3.11 /opt/tools/install-antigravity.py --dry-run", ("/opt/tools/install-antigravity", "--dry-run")),
+            ("python3 scripts/install_tool.py --check", ("scripts/install_tool", "--check")),
+            ("python3.11 /opt/tools/install_tool.py --dry-run", ("/opt/tools/install_tool", "--dry-run")),
             ("env FOO=1 -u BAR -C /tmp bash -c 'gh.exe pr merge 1'", ("gh", "pr", "merge", "1")),
             ("env -S 'python3 -m core.cli diff-check'", ("pr-gate", "diff-check")),
             ("env -S 'python3 -m runtime.cli diff-check'", ("pr-gate", "diff-check")),
@@ -209,22 +209,22 @@ class GuardEngineTests(unittest.TestCase):
 
         def _capture_install(_tool: str, tokens) -> GuardDecision | None:
             seen_views.append(tuple(tokens))
-            if any(t.endswith("scripts/install-antigravity.py") for t in tokens):
+            if any(t.endswith("scripts/install_tool.py") for t in tokens):
                 return GuardDecision("ask", "installer matched full path")
             return None
 
         dec = ge.evaluate_pre_tool(
             "run_command",
-            {"CommandLine": "env DEBUG=1 python3.11 scripts/install-antigravity.py --check"},
+            {"CommandLine": "env DEBUG=1 python3.11 scripts/install_tool.py --check"},
             ge.GuardContext(session_id="sess-1"),
             adapter_rules=(CommandGuardRule("installer-path", _capture_install),),
         )
         self.assertEqual(dec.action, "ask")
         self.assertIn("installer matched full path", dec.reason)
-        self.assertTrue(any("scripts/install-antigravity.py" in v for v in seen_views))
+        self.assertTrue(any("scripts/install_tool.py" in v for v in seen_views))
 
     def test_integration_with_stdio_app_guard_rules(self) -> None:
-        from tests.test_cli_v2 import _install_fake_app
+        from tests._helpers import install_fake_app as _install_fake_app
         import hashlib
         from runtime import trust
         lw_py = """import json, pathlib, sys
@@ -1246,7 +1246,7 @@ class McpEngineTests(unittest.TestCase):
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
             ]
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            from tests.test_cli_v2 import _install_fake_app
+            from tests._helpers import install_fake_app as _install_fake_app
             _install_fake_app(Path(tmp) / "dg_home", "local-worktree", ["workspace"])
             _install_fake_app(Path(tmp) / "dg_home", "github", ["forge"])
             env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
