@@ -474,6 +474,57 @@ while True:
                     app_host._build_command(home, "demo-app", le)
             self.assertEqual(ctx.exception.code, "BLOCKED_INFRA")
 
+    def test_scrub_app_env_sets_utf8_unconditionally(self) -> None:
+        base = {"PATH": "/usr/bin", "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252", "UNRELATED": "drop"}
+        env_bin = app_host.scrub_app_env(base, is_python=False)
+        self.assertEqual(env_bin["PYTHONUTF8"], "1")
+        self.assertEqual(env_bin["PYTHONIOENCODING"], "utf-8")
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", env_bin)
+        self.assertNotIn("UNRELATED", env_bin)
+
+        env_py = app_host.scrub_app_env(base, is_python=True)
+        self.assertEqual(env_py["PYTHONUTF8"], "1")
+        self.assertEqual(env_py["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(env_py["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertNotIn("UNRELATED", env_py)
+
+    def test_non_ascii_payload_roundtrip(self) -> None:
+        utf8_script = r"""import json, os, sys
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    p = req.get("params") or {}
+    if m == "initialize":
+        res = {"name": "utf8-app", "version": "1.0.0"}
+    elif m == "shutdown":
+        res = {"bye": True}
+    else:
+        res = {
+            "echo": p.get("text"),
+            "pythonutf8": os.environ.get("PYTHONUTF8"),
+            "pythonioencoding": os.environ.get("PYTHONIOENCODING"),
+        }
+    sys.stdout.write(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    if m == "shutdown":
+        break
+"""
+        payload = "feat/a \u2192 main — caf\u00e9 \u65e5\u672c\u8a9e"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            _install_fake_app(home, "utf8-app", script=utf8_script)
+            with app_host.AppHost(home, timeout=2.0) as host:
+                proc = host.process("utf8-app")
+                res = proc.call("echo", {"text": payload})
+                self.assertEqual(res["echo"], payload)
+                self.assertEqual(res["pythonutf8"], "1")
+                self.assertEqual(res["pythonioencoding"], "utf-8")
+
 
 if __name__ == "__main__":
     unittest.main()
