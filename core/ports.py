@@ -8,6 +8,7 @@ from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 from core.models import (
     ChangedFile,
     CommandGuardRule,
+    CommitInfo,
     ExecResult,
     MergeOutcome,
     PRSnapshot,
@@ -107,6 +108,50 @@ class WorkspacePort(Protocol):
         *,
         expected_sha256: str | None = None,
     ) -> dict[str, Any]: ...
+
+    def commit_log(
+        self, project_root: Path, workspace_id: str, *, base_ref: str | None = None
+    ) -> Sequence[CommitInfo]: ...
+
+    def compare_commits(
+        self, project_root: Path, workspace_id: str, base_oid: str, head_oid: str
+    ) -> Sequence[ChangedFile]: ...
+
+    def fetch(
+        self, project_root: Path, workspace_id: str, ref: str, *, remote: str = "origin"
+    ) -> None: ...
+
+    def checkout(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        branch: str,
+        *,
+        start_point: str | None = None,
+        create: bool = False,
+    ) -> None: ...
+
+    def is_ancestor(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        ancestor_ref: str,
+        descendant_ref: str = "HEAD",
+    ) -> bool: ...
+
+    def rebase(
+        self, project_root: Path, workspace_id: str, onto_ref: str
+    ) -> ExecResult: ...
+
+    def push(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        branch: str,
+        *,
+        remote: str = "origin",
+        force_with_lease: bool = False,
+    ) -> None: ...
 
     def park(
         self,

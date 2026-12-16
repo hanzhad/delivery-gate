@@ -183,7 +183,7 @@ for line in sys.stdin:
                 ws_clean = _ROWorkspace("diff --git a/src/app.py b/src/app.py\n@@ -1 +1,2 @@\n def f():\n+    return 1\n")
                 out_clean = sr_fn(he.StageHookEvent(stage="open_pr", when="before", project_root=home, workspace_id="slot-1", base_branch="main", workspace=ws_clean, options={"require_clean": True, "max_files": 3}))
                 self.assertEqual(out_clean.decision, "continue")
-                self.assertEqual(ws_clean.calls, ["fs_diff:slot-1:origin/main"])
+                self.assertEqual(ws_clean.calls, ["fs_diff:slot-1:main"])
                 ws_dirty = _ROWorkspace("diff --git a/src/app.py b/src/app.py\n@@ -1 +1,2 @@\n def f():\n+    breakpoint()\n")
                 self.assertEqual(sr_fn(he.StageHookEvent(stage="open_pr", when="before", project_root=home, workspace_id="slot-1", base_branch="main", workspace=ws_dirty, options={"require_clean": False})).decision, "continue")
                 out_strict = sr_fn(he.StageHookEvent(stage="open_pr", when="before", project_root=home, workspace_id="slot-1", base_branch="main", workspace=ws_dirty, options={"require_clean": True}))
