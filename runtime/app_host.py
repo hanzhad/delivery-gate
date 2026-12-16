@@ -556,6 +556,37 @@ class AppHost:
     _run.mutating = bool(meta.get("mutating", False))  # type: ignore[attr-defined]
     return _run
 
+  def run_mcp_action(
+    self,
+    app_name: str,
+    action: str,
+    arguments: Map[str, Any],
+    *,
+    mode: str = "ro",
+    session_id: str | None = None,
+    tool_name: str = "",
+  ) -> dict[str, Any]:
+    if mode not in ("ro", "rw"): raise AppHostError(f"bad mode:{mode!r}", code="INVALID_ARGS")
+    proc = self.process(app_name)
+    actions = proc.start().get("actions") or {}
+    if action not in actions: actions = (proc.call("action.describe", {}) or {}).get("actions") or {}
+    if action not in actions: raise AppHostError(f"unknown action {app_name}:{action}", code="APP_ERROR")
+    meta = actions[action] if isinstance(actions[action], Map) else {}
+    if mode == "ro" and (meta.get("mutating") is True or meta.get("read_only") is False):
+      raise AppHostError(f"mutating action forbidden in ro mode: {app_name}:{action}", code="FORBIDDEN_TOOL_MODE")
+    wid = str(arguments.get("workspace_id") or "")
+    ev_p = {
+      "stage": "mcp_tool", "when": "before", "repo": self.repo,
+      "project_root": str(self.project_root) if self.project_root else None,
+      "workspace_id": wid, "session_id": session_id, "read_only": mode == "ro",
+      "options": {"tool": tool_name or action, "arguments": dict(arguments)},
+    }
+    cb = _hook_cb(StageHookEvent("mcp_tool", "before", project_root=self.project_root, repo=self.repo, workspace_id=wid, session_id=session_id, read_only=(mode == "ro")), self._forge) if self._forge is not None else None
+    r = proc.call("action.run", {"action": action, "event": ev_p, "arguments": dict(arguments)}, callback_handler=cb)
+    out = dict(r) if isinstance(r, Map) else {"ok": True, "result": r}
+    out.setdefault("ok", True)
+    return out
+
   def harness_call(self, app_name: str, op: str, *, target_dir: Path | None = None, delivery_gate_bin: str = "delivery-gate", os_name: str | None = None) -> dict:
     r = self.process(app_name).call(f"harness.{op}", {"target_dir": str(target_dir) if target_dir else None, "delivery_gate_bin": delivery_gate_bin, "os_name": os_name or os.name})
     return dict(r) if isinstance(r, Map) else {"result": r}

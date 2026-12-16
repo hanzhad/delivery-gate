@@ -469,6 +469,9 @@ def register_local_app(
 
   if not has_target:
     raise _E(f"bad app.json:{cn}: missing entrypoint or command", code=_CE)
+  if hasattr(T, "validate_app_manifest"):
+    try: T.validate_app_manifest(mf, app_name=cn)
+    except T.TrustError as err: raise _E(str(err), code=err.code) from err
 
   if "files" in mf and mf["files"] is not None:
     sfiles = mf["files"]

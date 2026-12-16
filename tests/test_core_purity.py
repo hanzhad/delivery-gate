@@ -189,6 +189,7 @@ class CorePurityTests(unittest.TestCase):
             "ExecResult",
             "GuardDecision",
             "CommandGuardRule",
+            "AdapterMcpTool",
             "TaskNode",
         )
         models_tree = ast.parse((CORE_DIR / "models.py").read_text(encoding="utf-8"), filename="core/models.py")
