@@ -292,7 +292,9 @@ def _resolve_parent_root(root: Path, depth: int, code: str = "CONFIG_ERROR") -> 
 def _lookup_workspace_repo(repos: Mapping[str, Any], root: Path, parent_root: Path) -> tuple[str, Any]:
     rel = root.relative_to(parent_root).as_posix()
     return rel, (repos[rel] if rel in repos else repos.get(root.name))
-def _translate_legacy(*_a: Any, **_kw: Any) -> ProjectConfig: raise ConfigError("legacy v1/v2 requires migration")
+def _translate_legacy(raw: _M, project_root: Path, **kw: Any) -> ProjectConfig:
+  from core.config_migrate import merge_and_translate_legacy
+  return merge_and_translate_legacy(raw, project_root, **kw)
 def parse_config(raw: _M, project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, app_manifest_loader: AppManifestLoader | None = None, **kw: Any) -> ProjectConfig:
   m = _validate_untrusted_raw(raw); ver, kind = m.get("version"), m.get("kind", "repo"); _req(type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "hdr")
   if "inherit" in m and _parse_inherit_depth(m["inherit"]) and kind == "workspace": raise ConfigError("ws inherit")
@@ -322,7 +324,57 @@ def _glob_match(path: str, pattern: str) -> bool:
 def extract_pr_strengthen_directives(body: str, labels: Sequence[str] = (), *, manual_merge_labels: Sequence[str] = ()) -> dict[str, Any]:
     mml = {str(x).strip().lower() for x in manual_merge_labels if str(x).strip()}
     return {"merge_policy": "manual"} if (PR_MANUAL_RE.search(body or "") or ({x.strip().lower() for x in labels} & mml)) else {}
-def resolve_effective_gates(*_a: Any, **_kw: Any) -> tuple[GatePolicy, dict[str, Any]]: raise ConfigError("pending m1a-3")
+def _apply_delta(apps_map: dict[str, AppBinding], roles_map: dict[str, RoleOverride], pr_req: bool, *, base_en: Mapping[str, bool], apps_delta: Mapping[str, _M] = {}, roles_delta: Mapping[str, _M] = {}, pr_gate_delta: bool | None = None) -> bool:
+  if pr_gate_delta is not None: pr_req = pr_gate_delta
+  for rk, r_raw in roles_delta.items():
+    rd, cur = _nd(_map(r_raw, "r"), ROLE_KEYS, False), roles_map.get(rk)
+    roles_map[rk] = RoleOverride(rk, rd.get("enabled", cur.enabled if cur else None), _deep_merge(cur.options if cur else {}, rd.get("options", {})))
+    for aid, b in list(apps_map.items()):
+      if rk in b.provides:
+        en = False if rd.get("enabled") is False else (base_en.get(aid, b.enabled) if rd.get("enabled") is True else b.enabled)
+        apps_map[aid] = replace(b, enabled=en, options=_deep_merge(b.options, rd["options"]) if rd.get("options") else b.options)
+  for aid, a_raw in apps_delta.items():
+    ad = _nd(_map(a_raw, "a"), APP_RES)
+    if aid not in apps_map:
+      if ad.get("enabled") is False and not ad.get("options") and "hooks" not in ad: continue
+      raise ConfigError(f"unknown app in delta: {aid}")
+    b = apps_map[aid]
+    hooks = _parse_hooks(_mhooks([_dc(h) for h in b.hooks], ad["hooks"]), da=b.app) if "hooks" in ad else b.hooks
+    apps_map[aid] = replace(b, enabled=ad.get("enabled", b.enabled), options=_deep_merge(b.options, ad["options"]) if "options" in ad else b.options, hooks=hooks)
+  return pr_req
+def resolve_effective_config(cfg: ProjectConfig, *, changed_files: Sequence[str] | None = None, pr_number: int | None = None, task_id: str | None = None, session_id: str | None = None, head_ref: str | None = None, workspace: WorkspacePort | None = None, now: datetime | None = None) -> tuple[ProjectConfig, dict[str, Any]]:
+  ts = now or datetime.now(timezone.utc)
+  s_sha = hash_session_id(session_id) if session_id and str(session_id).strip() else None
+  base_en, apps_map, roles_map, pr_req = {b.id: b.enabled for b in cfg.apps}, {b.id: b for b in cfg.apps}, dict(cfg.roles), cfg.gates.pr_gate_required
+  matched: list[str] = []
+  if changed_files:
+    cfiles = list(changed_files)
+    for rule in cfg.path_rules:
+      if all(any(_glob_match(cf, pat) for pat in rule.when_all_files_match) for cf in cfiles):
+        pr_req = _apply_delta(apps_map, roles_map, pr_req, base_en=base_en, apps_delta=rule.apps, roles_delta=rule.roles)
+        matched.append(rule.name)
+  applied, skipped = [], []
+  for ovr in cfg.overrides:
+    if ovr.expires_at is not None and parse_utc_timestamp(ovr.expires_at) <= ts: skipped.append({"id": ovr.id, "reason": "expired"}); continue
+    sc = ovr.scope
+    if ("repo" in sc and sc["repo"] not in ("*", cfg.repo)) or ("pr" in sc and sc["pr"] != pr_number) or ("task" in sc and sc["task"] != task_id):
+      skipped.append({"id": ovr.id, "reason": "scope_mismatch"}); continue
+    if ovr.session_sha256 is not None and s_sha != ovr.session_sha256: skipped.append({"id": ovr.id, "reason": "session_mismatch"}); continue
+    if is_weakening_override(ovr, cfg) and ovr.session_sha256 is not None and workspace is not None and head_ref:
+      if not session_id or not workspace.verify_session_lease(cfg.project_root, head_ref, session_id):
+        skipped.append({"id": ovr.id, "reason": "session_lease_mismatch"}); continue
+    pr_req = _apply_delta(apps_map, roles_map, pr_req, base_en=base_en, apps_delta=ovr.apps, roles_delta=ovr.roles, pr_gate_delta=ovr.pr_gate_required)
+    applied.append(override_to_dict(ovr))
+  eff_apps = tuple(apps_map[b.id] for b in cfg.apps if b.id in apps_map)
+  act = [b for b in eff_apps if b.enabled]
+  _req(sum(1 for b in act if "workspace" in b.provides) <= 1 and sum(1 for b in act if "forge" in b.provides) <= 1, "role_card")
+  cts: dict[str, int] = {}
+  for b in act:
+    if b.singleton: cts[b.app] = cts.get(b.app, 0) + 1; _req(cts[b.app] <= 1, b.app)
+  return replace(cfg, gates=GatePolicy(pr_gate_required=pr_req), apps=eff_apps, roles=roles_map), {"matched_path_rules": matched, "applied_overrides": applied, "skipped_overrides": skipped}
+def resolve_effective_gates(cfg: ProjectConfig, **kw: Any) -> tuple[GatePolicy, dict[str, Any]]:
+  eff, meta = resolve_effective_config(cfg, **kw)
+  return eff.gates, meta
 def _save_config(root: Path, data: Mapping[str, Any]) -> None:
     dg = root / ".delivery-gate"; dg.mkdir(exist_ok=True); _check_symlinks(root)
     for name, content in ((".gitignore", "*\n"), ("config.json", json.dumps(data, indent=2) + "\n")):
@@ -338,7 +390,28 @@ def write_config(project_root: Path, raw: _M, *, now: datetime | None = None, **
   cfg = _resolve_raw(project_root, m, now=ts, require_unexpired=True, **kw)
   stored = {**m, **({"overrides": [_val_ovr(o, cfg, ts, True)[1] for o in m["overrides"]]} if m.get("version") == 3 and "overrides" in m else {})}
   _save_config(project_root, stored); return cfg
-def add_override(*_a: Any, **_kw: Any) -> GateOverride: raise ConfigError("pending m1a-3")
+def add_override(project_root: Path, raw_override: _M, *, session_id: str | None = None, now: datetime | None = None, **kw: Any) -> GateOverride:
+  ts = now or datetime.now(timezone.utc)
+  _check_symlinks(project_root)
+  _req(project_root.is_dir(), f"missing: {project_root}")
+  raw = _read_json(project_root / ".delivery-gate" / "config.json")
+  _req(raw.get("version") not in (1, 2) and not any(k in raw for k in LEGACY_TOP_KEYS), "migrate config to v3 before adding override")
+  base_cfg = _resolve_raw(project_root, raw, now=ts, require_unexpired=False, **kw)
+  _req(base_cfg.version == CONFIG_VERSION, "migrate config to v3 before adding override")
+  _walk_untrusted(raw_override, "override", "CONFIG_ERROR")
+  om = dict(_map(raw_override, "override"))
+  _req("gates" not in om, "legacy override.gates requires v3 apps/roles")
+  if "apps" in om: _va(om["apps"], "override.apps", "CONFIG_ERROR")
+  if "roles" in om: _vr(om["roles"], "override.roles", "CONFIG_ERROR")
+  sc = dict(_map(om.get("scope"), "scope"))
+  if session_id and "session" not in sc and "session_sha256" not in sc and "pr" not in sc and "task" not in sc:
+    sc["session_sha256"] = hash_session_id(session_id)
+  om["scope"] = sc
+  ovr, stored_ovr = _val_ovr(om, base_cfg, ts, True)
+  existing = list(raw.get("overrides", []))
+  _req(all(not (_is(o, _Mp) and o.get("id") == ovr.id) for o in existing), f"duplicate override: {ovr.id}")
+  _save_config(project_root, {**raw, "overrides": [*existing, stored_ovr]})
+  return ovr
 def clear_override(project_root: Path, override_id: str) -> str:
     raw = _read_json(_check_symlinks(project_root)); ovrs = raw.get("overrides", []); _req(isinstance(ovrs, list), "bad overrides")
     kept = [o for o in ovrs if not (isinstance(o, Mapping) and o.get("id") == override_id)]

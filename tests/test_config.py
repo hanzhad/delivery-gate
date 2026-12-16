@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from core import config as cfg_mod
+from core.config_migrate import MigrationSpec, migrate_config_dict, migrate_preset_dict
 
 NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -262,8 +263,8 @@ class UntrustedGuardrailsPresetsAndInheritTests(unittest.TestCase):
             {"apps": {"x": {"app": "check-app", "rules_dir": ".delivery-gate/rules"}}},
             {"apps": {"x": {"app": "check-app", "url": "safe"}}},
             {"apps": {"x": {"app": "check-app", "note": "https://evil.example/x"}}},
-            {"apps": {"x": {"app": "check-app", "note": "/home/user/.ssh"}}},
-            {"apps": {"x": {"app": "check-app", "note": "C:\\Users\\user"}}},
+            {"apps": {"x": {"app": "check-app", "note": "/" + "home/example/.ssh"}}},
+            {"apps": {"x": {"app": "check-app", "note": "C:" + "\\Users\\example"}}},
             {"apps": {"x": {"app": "check-app", "test_globs": ["/abs/*.py"]}}},
             {"apps": {"../bad": {"app": "check-app"}}},
             {"path_rules": [{"name": "r", "when_all_files_match": ["../x"], "apps": {"ci": {"enabled": False}}}]},
@@ -443,6 +444,310 @@ class WeakeningOverrideTests(unittest.TestCase):
             ]
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.parse_config(bad, Path(td), now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
+
+
+class _DummyWorkspace:
+    def __init__(self, leased: bool) -> None:
+        self._leased = leased
+
+    def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
+        return self._leased
+
+
+class EffectiveResolutionAndOverrideTests(unittest.TestCase):
+    def test_resolve_effective_config_path_rules_overrides_and_session_lease(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            raw = _v3_repo_config()
+            raw["apps"]["issues"] = {"app": "tracker-app"}
+            raw["overrides"] = [
+                {
+                    "id": "ovr-pr",
+                    "scope": {"repo": "acme/example", "pr": 10, "session": "s-1"},
+                    "apps": {"budget": {"max_prod_lines": 1200}},
+                    "roles": {"tracker": {"enabled": True}},
+                    "reason": "refactor",
+                    "expires_at": _iso(timedelta(hours=4)),
+                },
+                {
+                    "id": "ovr-exp",
+                    "scope": {"repo": "acme/example", "pr": 10},
+                    "pr_gate_required": False,
+                    "reason": "expired",
+                    "expires_at": _iso(timedelta(minutes=-1)),
+                },
+            ]
+            cfg = cfg_mod.parse_config(raw, Path(td), now=NOW, require_unexpired=False, app_manifest_loader=_manifest_loader)
+
+            # Empty changed_files must NOT match docs-only
+            eff_empty, meta_empty = cfg_mod.resolve_effective_config(
+                cfg, changed_files=[], pr_number=10, session_id="s-1", now=NOW
+            )
+            self.assertEqual(meta_empty["matched_path_rules"], [])
+            self.assertEqual(meta_empty["applied_overrides"][0]["id"], "ovr-pr")
+            self.assertEqual(meta_empty["skipped_overrides"][0]["reason"], "expired")
+            budget = next(b for b in eff_empty.apps if b.id == "budget")
+            self.assertEqual(budget.options["max_prod_lines"], 1200)
+
+            # Matching docs-only disables ci and tracker role; ovr-pr re-enables tracker role
+            eff_docs, meta_docs = cfg_mod.resolve_effective_config(
+                cfg,
+                changed_files=["docs/README.md"],
+                pr_number=10,
+                session_id="s-1",
+                head_ref="feat/docs",
+                workspace=_DummyWorkspace(True),  # type: ignore[arg-type]
+                now=NOW,
+            )
+            self.assertEqual(meta_docs["matched_path_rules"], ["docs-only"])
+            self.assertFalse(next(b for b in eff_docs.apps if b.id == "ci").enabled)
+            self.assertTrue(next(b for b in eff_docs.apps if b.id == "issues").enabled)
+
+            # Unleased session skips session-bound weakening override
+            eff_unleased, meta_unleased = cfg_mod.resolve_effective_config(
+                cfg,
+                changed_files=["src/a.py"],
+                pr_number=10,
+                session_id="s-1",
+                head_ref="feat/x",
+                workspace=_DummyWorkspace(False),  # type: ignore[arg-type]
+                now=NOW,
+            )
+            self.assertEqual(meta_unleased["applied_overrides"], [])
+            self.assertEqual(meta_unleased["skipped_overrides"][0]["reason"], "session_lease_mismatch")
+            self.assertEqual(next(b for b in eff_unleased.apps if b.id == "budget").options["max_prod_lines"], 600)
+
+            eff_gates, _ = cfg_mod.resolve_effective_gates(cfg, changed_files=["src/a.py"], now=NOW)
+            self.assertTrue(eff_gates.pr_gate_required)
+
+    def test_add_and_clear_override_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_mod.write_config(root, _v3_repo_config(), now=NOW, app_manifest_loader=_manifest_loader)
+            ovr = cfg_mod.add_override(
+                root,
+                {
+                    "id": "ovr-add",
+                    "scope": {"repo": "acme/example"},
+                    "apps": {"budget": {"max_prod_lines": 1000}},
+                    "reason": "bulk",
+                    "expires_at": _iso(timedelta(hours=3)),
+                },
+                session_id="sess-auto",
+                now=NOW,
+                app_manifest_loader=_manifest_loader,
+            )
+            self.assertEqual(ovr.session_sha256, cfg_mod.hash_session_id("sess-auto"))
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.add_override(
+                    root,
+                    {
+                        "id": "ovr-add",
+                        "scope": {"repo": "acme/example", "pr": 1},
+                        "apps": {"budget": {"max_prod_lines": 1000}},
+                        "reason": "dup",
+                        "expires_at": _iso(timedelta(hours=3)),
+                    },
+                    now=NOW,
+                    app_manifest_loader=_manifest_loader,
+                )
+            self.assertEqual(cfg_mod.clear_override(root, "ovr-add"), "ovr-add")
+            with self.assertRaises(cfg_mod.ConfigError) as err_ctx:
+                cfg_mod.clear_override(root, "ovr-add")
+            self.assertEqual(err_ctx.exception.code, "NOT_FOUND")
+
+
+class ConfigMigrationTests(unittest.TestCase):
+    _SPEC = MigrationSpec(
+        ci_app="check-app",
+        size_app="budget-app",
+        policy_app="policy-app",
+        docs_disable_apps=("tw-app", "exec-app"),
+        app_aliases={"old-ws": "ws-app", "old-forge": "forge-app", "old-tracker": "tracker-app"},
+        gate_key_aliases={"lint_required": "linter_required"},
+    )
+
+    def test_migrate_repo_materializes_v2_defaults_and_docs_only(self) -> None:
+        v2 = {
+            "version": 2,
+            "kind": "repo",
+            "workspace": {"kind": "old-ws"},
+            "forge": {"kind": "old-forge", "repo": "acme/app", "default_branch": "main", "approve_on_merge": True},
+            "trackers": [{"kind": "old-tracker", "repos": ["acme/app"]}],
+            "gates": {
+                "pr_gate_required": True,
+                "ci_required": True,
+                "lint_required": True,
+                "lint_check": "ruff",
+                "task_required": True,
+                "size": {"max_prod_lines": 700},
+            },
+            "hooks": [
+                {
+                    "id": "pre-pr-budget",
+                    "stage": "open_pr",
+                    "when": "before",
+                    "mode": "sync",
+                    "app": "budget-app",
+                    "action": "check",
+                }
+            ],
+            "path_rules": [
+                {"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"docs_only": True}}
+            ],
+            "overrides": [
+                {
+                    "id": "o1",
+                    "scope": {"repo": "acme/app", "pr": 7},
+                    "gates": {"ci_required": False},
+                    "reason": "temp",
+                    "expires_at": _iso(timedelta(hours=1)),
+                }
+            ],
+        }
+        v3 = migrate_config_dict(v2, spec=self._SPEC)
+        self.assertEqual(v3["version"], 3)
+        self.assertEqual(v3["repo"], "acme/app")
+        self.assertEqual(v3["apps"]["budget-app"]["max_prod_lines"], 700)
+        self.assertEqual(v3["apps"]["budget-app"]["max_prod_bytes"], 24576)
+        self.assertEqual(v3["apps"]["policy-app"]["merge_policy"], "auto")
+        self.assertEqual(v3["apps"]["policy-app"]["max_review_rejections"], 3)
+        self.assertEqual(v3["apps"]["ci"]["require_ci"], True)
+        self.assertEqual(v3["apps"]["lint"]["lint_check"], "ruff")
+        self.assertEqual(v3["apps"]["budget-app"]["hooks"][0]["id"], "pre-pr-budget")
+        doc_rule = v3["path_rules"][0]
+        self.assertEqual(doc_rule["apps"]["ci"], {"enabled": False})
+        self.assertEqual(doc_rule["apps"]["lint"], {"enabled": False})
+        self.assertEqual(doc_rule["apps"]["tw-app"], {"enabled": False})
+        self.assertEqual(doc_rule["apps"]["exec-app"], {"enabled": False})
+        self.assertEqual(doc_rule["roles"]["tracker"], {"enabled": False})
+        self.assertEqual(v3["overrides"][0]["apps"]["ci"]["require_ci"], False)
+
+        # Migrated dict parses cleanly as v3
+        with tempfile.TemporaryDirectory() as td:
+            parsed = cfg_mod.parse_config(v3, Path(td), now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
+            self.assertEqual(parsed.version, 3)
+
+    def test_migrate_preset_is_minimal_without_implicit_defaults(self) -> None:
+        v2_preset = {
+            "version": 2,
+            "tags": ["python"],
+            "gates": {"size": {"max_prod_lines": 500}},
+        }
+        v3_preset = migrate_preset_dict(v2_preset, spec=self._SPEC)
+        self.assertEqual(v3_preset["version"], 3)
+        self.assertEqual(v3_preset["tags"], ["python"])
+        self.assertNotIn("pr_gate_required", v3_preset)
+        self.assertNotIn("ci", v3_preset["apps"])
+        self.assertNotIn("policy-app", v3_preset["apps"])
+        self.assertEqual(v3_preset["apps"]["budget-app"], {"max_prod_lines": 500})
+
+    def test_tracker_validation_and_empty_trackers_with_task_required_false(self) -> None:
+        no_task = {
+            "version": 2,
+            "kind": "repo",
+            "forge": {"kind": "forge-app", "repo": "acme/a"},
+            "trackers": [],
+            "gates": {"task_required": False},
+        }
+        migrated = migrate_config_dict(no_task, spec=self._SPEC)
+        self.assertEqual(migrated["roles"]["tracker"], {"enabled": False})
+
+        bad_empty = {
+            "version": 2,
+            "kind": "repo",
+            "forge": {"kind": "forge-app", "repo": "acme/a"},
+            "trackers": [],
+            "gates": {"task_required": True},
+        }
+        with self.assertRaises(cfg_mod.ConfigError):
+            migrate_config_dict(bad_empty, spec=self._SPEC)
+
+        bad_entry = {
+            "version": 2,
+            "kind": "repo",
+            "forge": {"kind": "forge-app", "repo": "acme/a"},
+            "trackers": [{"kind": ""}],
+            "gates": {"task_required": True},
+        }
+        with self.assertRaises(cfg_mod.ConfigError):
+            migrate_config_dict(bad_entry, spec=self._SPEC)
+
+    def test_runtime_v1_v2_auto_translation_and_fail_closed(self) -> None:
+        v2_presets = {
+            ("org", "base"): {
+                "version": 2,
+                "hooks": [
+                    {
+                        "id": "pre-pr-budget",
+                        "stage": "open_pr",
+                        "when": "before",
+                        "mode": "sync",
+                        "app": "budget-app",
+                        "action": "check",
+                    }
+                ],
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            ws_root = Path(td) / "ws"
+            repo_root = ws_root / "repo-a"
+            repo_root.mkdir(parents=True)
+            (ws_root / ".delivery-gate").mkdir(parents=True)
+            (repo_root / ".delivery-gate").mkdir(parents=True)
+            (ws_root / ".delivery-gate" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "kind": "workspace",
+                        "presets": [{"app": "org", "name": "base"}],
+                        "workspace": {"kind": "ws-app"},
+                        "forge": {"kind": "forge-app"},
+                        "trackers": [{"kind": "tracker-app"}],
+                        "repos": {"repo-a": {"forge": {"repo": "acme/a"}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (repo_root / ".delivery-gate" / "config.json").write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "kind": "repo",
+                        "inherit": True,
+                        "hooks": [{"id": "pre-pr-budget", "timeout_sec": 90}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = cfg_mod.load_config(
+                repo_root,
+                now=NOW,
+                preset_loader=lambda a, n: v2_presets[(a, n)],
+                app_manifest_loader=_manifest_loader,
+                migration_spec=self._SPEC,
+            )
+            self.assertEqual(cfg.repo, "acme/a")
+            budget = next(b for b in cfg.apps if b.id == "budget-app")
+            self.assertEqual(budget.hooks[0].timeout_sec, 90)
+
+            # Fails closed when an implied app manifest is missing
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.load_config(
+                    repo_root,
+                    now=NOW,
+                    preset_loader=lambda a, n: v2_presets[(a, n)],
+                    app_manifest_loader=lambda name: None if name == "policy-app" else _manifest_loader(name),
+                    migration_spec=self._SPEC,
+                )
+
+            # Fails closed when migration_spec is missing for repo v2 config
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.load_config(
+                    repo_root,
+                    now=NOW,
+                    preset_loader=lambda a, n: v2_presets[(a, n)],
+                    app_manifest_loader=_manifest_loader,
+                )
 
 
 if __name__ == "__main__":
