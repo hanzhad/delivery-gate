@@ -890,6 +890,146 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 finally:
                     proc._abort_rpc = orig_abort  # type: ignore[method-assign]
 
+    def test_stale_gen1_pumper_finally_does_not_clear_gen2_pumping_flag(self) -> None:
+        race_script = r"""import json, sys
+
+held = []
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    rid, m = req["id"], req["method"]
+    if m == "initialize":
+        send({"api_version": 1, "id": rid, "ok": True, "result": {"name": "race-app", "version": "1.0.0"}})
+    elif m == "shutdown":
+        send({"api_version": 1, "id": rid, "ok": True, "result": {"bye": True}})
+        break
+    elif m == "slow.hold":
+        held.append(rid)
+    elif m == "slow.release":
+        for h_id in held:
+            send({"api_version": 1, "id": h_id, "ok": True, "result": {"held": True}})
+        held.clear()
+        send({"api_version": 1, "id": rid, "ok": True, "result": {"released": True}})
+    elif m == "fast.ping":
+        send({"api_version": 1, "id": rid, "ok": True, "result": {"pong": True}})
+    else:
+        send({"api_version": 1, "id": rid, "ok": False, "error": {"code": "UNKNOWN_METHOD", "message": m}})
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg"
+            _install_app(home, "race-app", script=race_script)
+            with app_host.AppHost(home, timeout=5.0) as host:
+                proc = host.process("race-app")
+                self.assertEqual(proc.start()["name"], "race-app")
+                self.assertEqual(proc._gen, 1)
+
+                q1 = proc._q
+                orig_q1_get = q1.get
+                gen1_entered = threading.Event()
+                gen1_release = threading.Event()
+
+                def gated_q1_get(timeout: float | None = None) -> str | None:
+                    gen1_entered.set()
+                    gen1_release.wait(timeout=5.0)
+                    return orig_q1_get(timeout=timeout)
+
+                q1.get = gated_q1_get  # type: ignore[method-assign]
+                gen1_errs: list[BaseException] = []
+
+                def run_gen1() -> None:
+                    try:
+                        proc.call("fast.ping", {}, timeout=5.0)
+                    except BaseException as exc:
+                        gen1_errs.append(exc)
+
+                t_gen1 = threading.Thread(target=run_gen1, daemon=True)
+                t_gen1.start()
+                self.assertTrue(gen1_entered.wait(timeout=2.0))
+
+                proc._kill(expected_gen=1)
+                self.assertIsNone(proc._proc)
+                self.assertEqual(proc.start()["name"], "race-app")
+                self.assertEqual(proc._gen, 2)
+                gen2_proc = proc._proc
+                self.assertIsNotNone(gen2_proc)
+
+                q2 = proc._q
+                self.assertIsNot(q2, q1)
+                orig_q2_get = q2.get
+                gen2_pumping = threading.Event()
+                gen2_release_q = threading.Event()
+                first_q2 = [True]
+
+                def gated_q2_get(timeout: float | None = None) -> str | None:
+                    if first_q2[0]:
+                        first_q2[0] = False
+                        gen2_pumping.set()
+                        gen2_release_q.wait(timeout=5.0)
+                    return orig_q2_get(timeout=timeout)
+
+                q2.get = gated_q2_get  # type: ignore[method-assign]
+
+                orig_wait = proc._rx_cond.wait
+                short_waiting = threading.Event()
+
+                def tracked_wait(timeout: float | None = None) -> bool:
+                    short_waiting.set()
+                    return orig_wait(timeout=timeout)
+
+                proc._rx_cond.wait = tracked_wait  # type: ignore[method-assign]
+
+                pump_res: list[Any] = []
+                pump_errs: list[BaseException] = []
+                short_res: list[Any] = []
+                short_errs: list[BaseException] = []
+
+                def run_gen2_pump() -> None:
+                    try:
+                        pump_res.append(proc.call("slow.hold", {}, timeout=5.0))
+                    except BaseException as exc:
+                        pump_errs.append(exc)
+
+                def run_gen2_short() -> None:
+                    try:
+                        short_res.append(proc.call("fast.ping", {}, timeout=0.6))
+                    except BaseException as exc:
+                        short_errs.append(exc)
+
+                t_pump = threading.Thread(target=run_gen2_pump, daemon=True)
+                t_pump.start()
+                self.assertTrue(gen2_pumping.wait(timeout=2.0))
+
+                t_short = threading.Thread(target=run_gen2_short, daemon=True)
+                t_short.start()
+                self.assertTrue(short_waiting.wait(timeout=2.0))
+
+                gen1_release.set()
+                t_gen1.join(timeout=2.0)
+                self.assertFalse(t_gen1.is_alive())
+                with proc._rx_cond:
+                    self.assertTrue(proc._pumping)
+
+                gen2_release_q.set()
+                t_short.join(timeout=2.0)
+                self.assertFalse(t_short.is_alive())
+                self.assertEqual(short_errs, [])
+                self.assertEqual(short_res, [{"pong": True}])
+
+                self.assertEqual(proc.call("slow.release", {}, timeout=2.0), {"released": True})
+                t_pump.join(timeout=2.0)
+                self.assertFalse(t_pump.is_alive())
+                self.assertEqual(pump_errs, [])
+                self.assertEqual(pump_res, [{"held": True}])
+                self.assertIs(proc._proc, gen2_proc)
+                self.assertEqual(proc._gen, 2)
+                self.assertGreaterEqual(len(gen1_errs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,25 +34,17 @@ class AppHostError(RuntimeError):
 
 def _val_env(raw: Any, lbl: str) -> tuple[str, ...]:
   if isinstance(raw, (str, bytes)) or not isinstance(raw, Seq):
-    raise AppHostError(f"bad {lbl}: must be list of strings", code="TRUST_ERROR")
-  out: list[str] = []
+    raise AppHostError(f"bad {lbl}", code="TRUST_ERROR")
+  out = []
   for x in raw:
-    if not isinstance(x, str) or not x.strip():
-      raise AppHostError(f"bad {lbl} entry:{x!r}", code="TRUST_ERROR")
+    if not isinstance(x, str) or not x.strip(): raise AppHostError(f"bad {lbl}:{x!r}", code="TRUST_ERROR")
     out.append(x.strip().upper())
   return tuple(out)
 
 
-def scrub_app_env(
-  environ: Map[str, str] | None = None,
-  *,
-  is_python: bool = False,
-  env_allowlist: Seq[str] | None = None,
-  env_prefixes: Seq[str] | None = None,
-) -> dict[str, str]:
+def scrub_app_env(environ: Map[str, str] | None = None, *, is_python: bool = False, env_allowlist: Seq[str] | None = None, env_prefixes: Seq[str] | None = None) -> dict[str, str]:
   src = os.environ if environ is None else environ
-  if env_allowlist is None and env_prefixes is None:
-    exact, pfxs = _ENV_EXACT, _ENV_PREFIXES
+  if env_allowlist is None and env_prefixes is None: exact, pfxs = _ENV_EXACT, _ENV_PREFIXES
   else:
     exact = _OS_BASE_ENV | (frozenset(_val_env(env_allowlist, "env_allowlist")) if env_allowlist is not None else frozenset())
     pfxs = _OS_BASE_PREFIXES + (_val_env(env_prefixes, "env_prefixes") if env_prefixes is not None else ())
@@ -68,23 +60,19 @@ def _read_app_manifest(home_dir: Path, app_name: str) -> dict[str, Any]:
   if not mp.is_file(): return {}
   try: mf = json.loads(mp.read_text(encoding="utf-8"))
   except (OSError, json.JSONDecodeError) as err: raise AppHostError(f"bad app.json:{app_name}:{err}") from err
-  if not isinstance(mf, Map): raise AppHostError(f"bad app.json:{app_name}:not object", code="TRUST_ERROR")
+  if not isinstance(mf, Map): raise AppHostError(f"bad app.json:{app_name}", code="TRUST_ERROR")
   return dict(mf)
 
 
 def _python_exe() -> str:
   if not getattr(sys, "frozen", False) and Path(sys.executable).stem.lower().startswith("python"):
     return sys.executable
-  if py := (shutil.which("python3") or shutil.which("python")):
-    return py
+  if py := (shutil.which("python3") or shutil.which("python")): return py
   raise AppHostError("python interpreter not found for script app", code="BLOCKED_INFRA")
 
 
 def _build_command(home_dir: Path, app_name: str, le: Map[str, Any]) -> tuple[list[str], Path, bool]:
-  app_dir, mp, mf = home_dir / "apps" / app_name, home_dir / "apps" / app_name / "app.json", {}
-  if mp.is_file():
-    try: mf = json.loads(mp.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as err: raise AppHostError(f"bad app.json:{app_name}:{err}") from err
+  app_dir, mf = home_dir / "apps" / app_name, _read_app_manifest(home_dir, app_name)
   rc = mf.get("command") if le.get("kind") == "script" else None
   if isinstance(rc, Seq) and not isinstance(rc, (str, bytes)) and rc:
     cmd = [str(x) for x in rc]
@@ -167,18 +155,8 @@ class AppProcess:
       if rm := [st for st in cands if st["match_repo"] == cb_repo]: return rm[-1]
     return cands[-1] if len(cands) == 1 else None
 
-  def _rpc(
-    self,
-    method: str,
-    params: Map[str, Any],
-    *,
-    timeout: float | None = None,
-    callback_handler: Callable[[str, Map[str, Any], float], Any] | None = None,
-    max_callbacks: int = 16,
-    callback_scope: Map[str, Any] | None = None,
-  ) -> Any:
-    eff = self.timeout if timeout is None else float(timeout)
-    tl_dl, now = getattr(_RPC_TL, "deadline", None), time.monotonic()
+  def _rpc(self, method: str, params: Map[str, Any], *, timeout: float | None = None, callback_handler: Callable[[str, Map[str, Any], float], Any] | None = None, max_callbacks: int = 16, callback_scope: Map[str, Any] | None = None) -> Any:
+    eff, tl_dl, now = (self.timeout if timeout is None else float(timeout)), getattr(_RPC_TL, "deadline", None), time.monotonic()
     if tl_dl is not None:
       if tl_dl <= now: raise AppHostError(f"timeout:{self.app_name}:{method}")
       eff = min(eff, tl_dl - now)
@@ -186,21 +164,18 @@ class AppProcess:
     ev_m = params.get("event") if isinstance(params.get("event"), Map) else {}
     ctx_m = params.get("context") if isinstance(params.get("context"), Map) else {}
     sc_m = callback_scope if isinstance(callback_scope, Map) else {}
-    m_wid = sc_m.get("workspace_id") or params.get("workspace_id") or ev_m.get("workspace_id")
-    m_repo = sc_m.get("repo") or params.get("repo") or ev_m.get("repo") or ctx_m.get("repo")
     state: dict[str, Any] = {
-      "resp": _PENDING, "handler": callback_handler, "max_callbacks": max_callbacks,
-      "cb_count": 0, "deadline": dl, "cb_q": queue.Queue(), "match_wid": m_wid, "match_repo": m_repo,
+      "resp": _PENDING, "handler": callback_handler, "max_callbacks": max_callbacks, "cb_count": 0, "deadline": dl,
+      "cb_q": queue.Queue(), "match_wid": sc_m.get("workspace_id") or params.get("workspace_id") or ev_m.get("workspace_id"),
+      "match_repo": sc_m.get("repo") or params.get("repo") or ev_m.get("repo") or ctx_m.get("repo"),
     }
 
     need_kill, write_err = False, None
     with self._lock:
       proc, gen = self._proc, self._gen
-      if proc is None or proc.stdin is None or proc.poll() is not None:
-        need_kill, rid, q, pending = True, -1, self._q, self._pending
+      if proc is None or proc.stdin is None or proc.poll() is not None: need_kill, rid, q, pending = True, -1, self._q, self._pending
       else:
-        rid = self._nid; self._nid += 1
-        q, pending = self._q, self._pending
+        rid = self._nid; self._nid += 1; q, pending = self._q, self._pending
         with self._rx_cond: pending[rid] = state
         frame = json.dumps({"api_version": 1, "id": rid, "method": method, "params": params}, separators=(",", ":")) + "\n"
         try: proc.stdin.write(frame); proc.stdin.flush()
@@ -213,14 +188,14 @@ class AppProcess:
     val: dict[str, Any] = {}
     try:
       while True:
-        cb_item: tuple[Any, str, Map[str, Any]] | None = None
-        timed_out = False
+        cb_item, timed_out = None, False
         with self._rx_cond:
           slot = state["resp"]
           if slot is not _PENDING:
             ok, out = slot
             if ok: val = out; break
             raise out
+          if self._gen != gen: raise AppHostError(f"{self.app_name} terminated")
           try: cb_item = state["cb_q"].get_nowait()
           except queue.Empty:
             rem = dl - time.monotonic()
@@ -230,14 +205,10 @@ class AppProcess:
         if timed_out: raise self._abort_rpc(f"timeout:{self.app_name}:{method}", expected_gen=gen)
 
         if cb_item is not None:
-          cb_id, cb_m, cb_p = cb_item
-          state["cb_count"] += 1
-          if state["cb_count"] > state["max_callbacks"]:
-            raise self._abort_rpc(f"callback budget exceeded:{self.app_name}:{method}", code="CALLBACK_BUDGET_EXCEEDED", expected_gen=gen)
-          rem_cb = dl - time.monotonic()
-          if rem_cb <= 0: raise self._abort_rpc(f"timeout:{self.app_name}:{method}", expected_gen=gen)
-          if cb_m not in _ALLOWED_CALLBACKS:
-            cb_frame: dict[str, Any] = {"api_version": 1, "id": cb_id, "ok": False, "error": {"code": "FORBIDDEN_CALLBACK", "message": f"forbidden callback: {cb_m}"}}
+          cb_id, cb_m, cb_p = cb_item; state["cb_count"] += 1
+          if state["cb_count"] > state["max_callbacks"]: raise self._abort_rpc(f"cb budget:{self.app_name}:{method}", code="CALLBACK_BUDGET_EXCEEDED", expected_gen=gen)
+          if (rem_cb := dl - time.monotonic()) <= 0: raise self._abort_rpc(f"timeout:{self.app_name}:{method}", expected_gen=gen)
+          if cb_m not in _ALLOWED_CALLBACKS: cb_frame: dict[str, Any] = {"api_version": 1, "id": cb_id, "ok": False, "error": {"code": "FORBIDDEN_CALLBACK", "message": f"forbidden:{cb_m}"}}
           else:
             prev_dl = getattr(_RPC_TL, "deadline", None)
             _RPC_TL.deadline = dl if prev_dl is None else min(prev_dl, dl)
@@ -250,43 +221,36 @@ class AppProcess:
           except AppHostError: self._kill(expected_gen=gen); raise
           continue
 
-        unhandled_cb: tuple[Any, str] | None = None
-        bad_id = False
+        unhandled_cb, bad_id = None, False
         try:
           try: raw = q.get(timeout=rem)
           except queue.Empty as err: raise self._abort_rpc(f"timeout:{self.app_name}:{method}", expected_gen=gen) from err
           if raw is None: raise self._abort_rpc(f"EOF:{self.app_name}:{method}", expected_gen=gen)
           try: resp = json.loads(raw)
           except ValueError as err: raise self._abort_rpc(f"bad JSON:{self.app_name}:{err}", expected_gen=gen) from err
-          if not isinstance(resp, Map) or resp.get("api_version") != 1:
-            raise self._abort_rpc(f"protocol error:{self.app_name}:{method}", expected_gen=gen)
+          if not isinstance(resp, Map) or resp.get("api_version") != 1: raise self._abort_rpc(f"protocol error:{self.app_name}:{method}", expected_gen=gen)
           if "method" in resp:
             if "id" not in resp: raise self._abort_rpc(f"protocol error:{self.app_name}:{method}", expected_gen=gen)
             cb_m, cb_p = resp.get("method"), resp.get("params")
             cb_m_s, cb_p_m = (cb_m if isinstance(cb_m, str) else ""), (cb_p if isinstance(cb_p, Map) else {})
             with self._rx_cond:
-              owner = self._match_cb_owner(cb_p_m, resp)
-              if owner is not None:
-                owner["cb_q"].put((resp["id"], cb_m_s, cb_p_m))
-                self._rx_cond.notify_all()
-              else:
-                unhandled_cb = (resp["id"], cb_m_s)
+              if self._gen != gen: raise AppHostError(f"{self.app_name} terminated")
+              if (owner := self._match_cb_owner(cb_p_m, resp)) is not None: owner["cb_q"].put((resp["id"], cb_m_s, cb_p_m)); self._rx_cond.notify_all()
+              else: unhandled_cb = (resp["id"], cb_m_s)
           else:
             resp_id = resp.get("id")
             with self._rx_cond:
+              if self._gen != gen: raise AppHostError(f"{self.app_name} terminated")
               target = pending.get(resp_id)
               if target is None or target["resp"] is not _PENDING: bad_id = True
-              else:
-                target["resp"] = (True, resp)
-                self._rx_cond.notify_all()
+              else: target["resp"] = (True, resp); self._rx_cond.notify_all()
         finally:
           with self._rx_cond:
-            self._pumping = False
-            self._rx_cond.notify_all()
+            if self._gen == gen: self._pumping = False; self._rx_cond.notify_all()
         if bad_id: raise self._abort_rpc(f"protocol error:{self.app_name}:{method}", expected_gen=gen)
         if unhandled_cb is not None:
           cb_id, cb_m = unhandled_cb
-          try: self._write_frame({"api_version": 1, "id": cb_id, "ok": False, "error": {"code": "FORBIDDEN_CALLBACK", "message": f"forbidden callback: {cb_m}"}})
+          try: self._write_frame({"api_version": 1, "id": cb_id, "ok": False, "error": {"code": "FORBIDDEN_CALLBACK", "message": f"forbidden:{cb_m}"}})
           except AppHostError: self._kill(expected_gen=gen); raise
     finally:
       with self._rx_cond: pending.pop(rid, None)
@@ -303,10 +267,11 @@ class AppProcess:
     with self._lifecycle_lock:
       if self._proc is not None and self._proc.poll() is None: return self.metadata
       self._kill()
-      self._gen += 1
       q: queue.Queue[str | None] = queue.Queue()
       self._q, self._nid, self.metadata = q, 1, {}
-      with self._rx_cond: self._pending, self._pumping = {}, False
+      with self._rx_cond:
+        self._gen += 1
+        self._pending, self._pumping = {}, False
       try:
         self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
       except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}") from err
@@ -399,25 +364,20 @@ class SubprocessWorkspaceAdapter:
   def fs_diff(self, pr: Path, wid: str, *, base_ref: str | None = None) -> dict: return dict(self._w("fs_diff", pr, wid, base_ref=base_ref))
   def fs_write(self, pr: Path, wid: str, path: str, content: str, *, expected_sha256: str | None = None) -> dict: return dict(self._w("fs_write", pr, wid, path=path, content=content, expected_sha256=expected_sha256))
   def fs_edit(self, pr: Path, wid: str, path: str, edits: Seq[Map[str, str]], *, expected_sha256: str | None = None) -> dict: return dict(self._w("fs_edit", pr, wid, path=path, edits=[dict(e) for e in edits], expected_sha256=expected_sha256))
-  def commit_log(self, project_root: Path, workspace_id: str, *, base_ref: str | None = None) -> tuple[CommitInfo, ...]:
-    r = self._w("commit_log", project_root, workspace_id, base_ref=base_ref)
-    items = r.get("commits") or [] if isinstance(r, Map) else r
-    return tuple(CommitInfo(_s(c["sha"]), _s(c.get("message")), tuple(_s(p) for p in (c.get("parents") or ()))) for c in items)
-  def compare_commits(self, project_root: Path, workspace_id: str, base_oid: str, head_oid: str) -> tuple[ChangedFile, ...]:
-    r = self._w("compare_commits", project_root, workspace_id, base_oid=base_oid, head_oid=head_oid)
+  def commit_log(self, pr: Path, wid: str, *, base_ref: str | None = None) -> tuple[CommitInfo, ...]:
+    r = self._w("commit_log", pr, wid, base_ref=base_ref)
+    return tuple(CommitInfo(_s(c["sha"]), _s(c.get("message")), tuple(_s(p) for p in (c.get("parents") or ()))) for c in (r.get("commits") or [] if isinstance(r, Map) else r))
+  def compare_commits(self, pr: Path, wid: str, base_oid: str, head_oid: str) -> tuple[ChangedFile, ...]:
+    r = self._w("compare_commits", pr, wid, base_oid=base_oid, head_oid=head_oid)
     return tuple(_to_cf(x) for x in (r.get("files") or [] if isinstance(r, Map) else r))
-  def fetch(self, project_root: Path, workspace_id: str, ref: str, *, remote: str = "origin") -> None:
-    self._w("fetch", project_root, workspace_id, ref=ref, remote=remote)
-  def checkout(self, project_root: Path, workspace_id: str, branch: str, *, start_point: str | None = None, create: bool = False) -> None:
-    self._w("checkout", project_root, workspace_id, branch=branch, start_point=start_point, create=create)
-  def is_ancestor(self, project_root: Path, workspace_id: str, ancestor_ref: str, descendant_ref: str = "HEAD") -> bool:
-    r = self._w("is_ancestor", project_root, workspace_id, ancestor_ref=ancestor_ref, descendant_ref=descendant_ref)
+  def fetch(self, pr: Path, wid: str, ref: str, *, remote: str = "origin") -> None: self._w("fetch", pr, wid, ref=ref, remote=remote)
+  def checkout(self, pr: Path, wid: str, branch: str, *, start_point: str | None = None, create: bool = False) -> None: self._w("checkout", pr, wid, branch=branch, start_point=start_point, create=create)
+  def is_ancestor(self, pr: Path, wid: str, ancestor_ref: str, descendant_ref: str = "HEAD") -> bool:
+    r = self._w("is_ancestor", pr, wid, ancestor_ref=ancestor_ref, descendant_ref=descendant_ref)
     return bool(r["is_ancestor"] if "is_ancestor" in r else r.get("ancestor", False)) if isinstance(r, Map) else bool(r)
-  def rebase(self, project_root: Path, workspace_id: str, onto_ref: str) -> ExecResult:
-    r = self._w("rebase", project_root, workspace_id, onto_ref=onto_ref)
-    return ExecResult(int(r["exit_code"]), str(r.get("stdout") or ""), str(r.get("stderr") or ""))
-  def push(self, project_root: Path, workspace_id: str, branch: str, *, remote: str = "origin", force_with_lease: bool = False) -> None:
-    self._w("push", project_root, workspace_id, branch=branch, remote=remote, force_with_lease=force_with_lease)
+  def rebase(self, pr: Path, wid: str, onto_ref: str) -> ExecResult:
+    r = self._w("rebase", pr, wid, onto_ref=onto_ref); return ExecResult(int(r["exit_code"]), str(r.get("stdout") or ""), str(r.get("stderr") or ""))
+  def push(self, pr: Path, wid: str, branch: str, *, remote: str = "origin", force_with_lease: bool = False) -> None: self._w("push", pr, wid, branch=branch, remote=remote, force_with_lease=force_with_lease)
   def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return _to_lease(self._w("park", project_root, workspace_id, holder=holder, reason=reason))
   def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None: self._w("release", project_root, workspace_id, holder=holder, discard=discard)
   def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
@@ -475,11 +435,10 @@ def _ser_task(task: Any) -> dict[str, Any] | None:
 
 def _forge_compare_cb(forge: Any, default_repo: str) -> Callable[[str, Map[str, Any], float], Any]:
   def _cb(method: str, params: Map[str, Any], _rem: float) -> Any:
-    if method != "host.forge_compare": raise AppHostError(f"forbidden callback: {method}", code="FORBIDDEN_CALLBACK")
-    repo = str(params.get("repo") or default_repo)
-    base_oid, head_oid = str(params.get("base_oid") or ""), str(params.get("head_oid") or "")
-    if not (repo and base_oid and head_oid): raise AppHostError("host.forge_compare requires repo, base_oid, head_oid", code="INVALID_PARAMS")
-    return {"files": [asdict(f) for f in forge.compare_commits(repo, base_oid, head_oid)]}
+    if method != "host.forge_compare": raise AppHostError(f"forbidden:{method}", code="FORBIDDEN_CALLBACK")
+    repo, bo, ho = str(params.get("repo") or default_repo), str(params.get("base_oid") or ""), str(params.get("head_oid") or "")
+    if not (repo and bo and ho): raise AppHostError("missing repo/base_oid/head_oid", code="INVALID_PARAMS")
+    return {"files": [asdict(f) for f in forge.compare_commits(repo, bo, ho)]}
   return _cb
 
 
@@ -487,36 +446,31 @@ def _hook_cb(ev: StageHookEvent, default_forge: Any) -> Callable[[str, Map[str, 
   def _cb(method: str, params: Map[str, Any], _rem: float) -> Any:
     if method == "host.forge_compare":
       fg = ev.forge if ev.forge is not None else default_forge
-      if fg is None: raise AppHostError("forge adapter not available", code="FORBIDDEN_CALLBACK")
+      if fg is None: raise AppHostError("forge unavailable", code="FORBIDDEN_CALLBACK")
       return _forge_compare_cb(fg, ev.repo)(method, params, _rem)
     if method in ("host.workspace_compare", "host.workspace_commit_log"):
-      if ev.workspace is None or not ev.workspace_id: raise AppHostError("workspace not available", code="FORBIDDEN_CALLBACK")
+      if ev.workspace is None or not ev.workspace_id: raise AppHostError("workspace unavailable", code="FORBIDDEN_CALLBACK")
       wid = str(params.get("workspace_id") or ev.workspace_id)
       if wid != ev.workspace_id: raise AppHostError("workspace_id mismatch", code="FORBIDDEN_CALLBACK")
       if method == "host.workspace_compare":
         b, h = str(params.get("base_oid") or ""), str(params.get("head_oid") or "")
-        if not (b and h): raise AppHostError("host.workspace_compare requires base_oid, head_oid", code="INVALID_PARAMS")
+        if not (b and h): raise AppHostError("missing base_oid/head_oid", code="INVALID_PARAMS")
         return {"files": [asdict(f) for f in ev.workspace.compare_commits(ev.project_root, wid, b, h)]}
       br = params["base_ref"] if "base_ref" in params else (ev.base_branch or None)
       return {"commits": [asdict(c) for c in ev.workspace.commit_log(ev.project_root, wid, base_ref=br)]}
     if method == "host.run_subagent":
-      runner = getattr(ev, "subagent_runner", None)
-      if runner is None: raise AppHostError("subagent_runner not available", code="FORBIDDEN_CALLBACK")
-      ro_raw = params.get("read_only")
-      if ro_raw is not None and not isinstance(ro_raw, bool): raise AppHostError("read_only must be bool", code="INVALID_PARAMS")
-      if ev.read_only and ro_raw is not True: raise AppHostError("mutating subagent forbidden in read_only hook", code="FORBIDDEN_CALLBACK")
-      ro = bool(ro_raw) if ro_raw is not None else False
-      role, prompt = str(params.get("role") or "").strip(), str(params.get("prompt") or "")
-      if not (role and prompt): raise AppHostError("host.run_subagent requires role and prompt", code="INVALID_PARAMS")
+      if (runner := getattr(ev, "subagent_runner", None)) is None: raise AppHostError("subagent_runner unavailable", code="FORBIDDEN_CALLBACK")
+      if (ro_raw := params.get("read_only")) is not None and not isinstance(ro_raw, bool): raise AppHostError("read_only must be bool", code="INVALID_PARAMS")
+      if ev.read_only and ro_raw is not True: raise AppHostError("read_only violation", code="FORBIDDEN_CALLBACK")
+      ro, role, prompt = bool(ro_raw) if ro_raw is not None else False, str(params.get("role") or "").strip(), str(params.get("prompt") or "")
+      if not (role and prompt): raise AppHostError("missing role/prompt", code="INVALID_PARAMS")
       ctx = dict(params.get("context") or {}) if isinstance(params.get("context"), Map) else {}
       imp_s = str(getattr(ev, "implementer_session", "") or "")
-      raw_hs = str(params.get("hook_session") or params.get("session_id") or ctx.get("session_id") or "").strip()
-      hook_session = raw_hs or f"hook-{secrets.token_hex(6)}"
-      if (imp_s and hook_session == imp_s) or (ev.session_id and hook_session == ev.session_id):
-        raise AppHostError("hook_session must differ from implementer_session and session_id", code="SESSION_ISOLATION_ERROR")
-      ctx["session_id"] = hook_session
-      return {"output": str(runner.run_agent(role, prompt, read_only=ro, context=ctx)), "hook_session": hook_session}
-    raise AppHostError(f"forbidden callback: {method}", code="FORBIDDEN_CALLBACK")
+      hs = str(params.get("hook_session") or params.get("session_id") or ctx.get("session_id") or "").strip() or f"hook-{secrets.token_hex(6)}"
+      if (imp_s and hs == imp_s) or (ev.session_id and hs == ev.session_id): raise AppHostError("session collision", code="SESSION_ISOLATION_ERROR")
+      ctx["session_id"] = hs
+      return {"output": str(runner.run_agent(role, prompt, read_only=ro, context=ctx)), "hook_session": hs}
+    raise AppHostError(f"forbidden:{method}", code="FORBIDDEN_CALLBACK")
   return _cb
 
 
