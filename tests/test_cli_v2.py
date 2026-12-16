@@ -805,5 +805,133 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 3, out)
       self.assertEqual(json.loads(out)["reason"], "v2 hook active")
 
+  def test_build_runtime_adapters_installs_check_run_and_human_approval_from_index(self) -> None:
+    routes = _official_routes()
+    base = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/"
+    idx = json.loads(routes[base + "index.json"].decode("utf-8"))
+    for rev_name in ("check-run", "human-approval"):
+      code = FAKE_APP_PY.replace("__APP__", rev_name).replace("__PROVIDES__", json.dumps(["reviewer"])).encode("utf-8")
+      mf = _jb({
+          "schema": 1, "api_version": 1, "name": rev_name, "version": "1.0.0",
+          "provides": ["reviewer"], "summary": f"Official {rev_name}",
+          "entrypoint": "main.py", "files": {"main.py": _sha(code)},
+      })
+      routes[base + f"apps/{rev_name}/app.json"] = mf
+      routes[base + f"apps/{rev_name}/main.py"] = code
+      idx["apps"][rev_name] = {
+          "version": "1.0.0", "provides": ["reviewer"], "summary": f"Official {rev_name}",
+          "manifest_url": base + f"apps/{rev_name}/app.json", "manifest_sha256": _sha(mf),
+      }
+    routes[base + "index.json"] = _jb(idx)
+
+    def _http_get(req, timeout=30.0):
+      url = req.full_url if hasattr(req, "full_url") else str(req)
+      if url not in routes:
+        raise RuntimeError(f"404 {url}")
+      return _FakeResp(routes[url])
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "gates": {"reviewers": [{"kind": "check-run"}, {"kind": "human-approval"}]},
+      }), encoding="utf-8")
+      ce = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")})
+      cfg = cfg_mod.load_config(repo)
+      adapters = cli_env.build_runtime_adapters(cfg, ce, http_get=_http_get)
+      try:
+        self.assertEqual(len(adapters.reviewers), 2)
+        self.assertTrue((home / "apps" / "check-run").is_dir())
+        self.assertTrue((home / "apps" / "human-approval").is_dir())
+      finally:
+        adapters.close()
+
+  def test_stdio_reviewer_run_last_orders_needs_owner_after_findings(self) -> None:
+    from core import gate_engine as ge
+    from core.models import PRSnapshot
+
+    rev_tpl = r"""import json, sys
+for line in sys.stdin:
+  line = line.strip()
+  if not line:
+    continue
+  req = json.loads(line)
+  rid, m = req["id"], req["method"]
+  if m == "initialize":
+    res = {"name": "__NAME__", "version": "1.0.0", "provides": ["reviewer"], "run_last": __RUN_LAST__}
+  elif m == "shutdown":
+    print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"ok": True}}), flush=True)
+    break
+  elif m == "reviewer.evaluate":
+    res = {"status": "__STATUS__", "reason": "__REASON__"}
+  else:
+    res = {"ok": True}
+  print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)
+"""
+
+    def _install_rev(home: Path, name: str, status: str, reason: str, run_last: bool) -> None:
+      _install_fake_app(home, name, ["reviewer"])
+      app_dir = home / "apps" / name
+      main_p, man_p = app_dir / "main.py", app_dir / "app.json"
+      trust.clear_readonly(main_p)
+      trust.clear_readonly(man_p)
+      script = (
+          rev_tpl.replace("__NAME__", name)
+          .replace("__RUN_LAST__", "True" if run_last else "False")
+          .replace("__STATUS__", status)
+          .replace("__REASON__", reason)
+          .encode("utf-8")
+      )
+      main_p.write_bytes(script)
+      man = json.loads(man_p.read_text("utf-8"))
+      man["files"]["main.py"] = _sha(script)
+      man_b = _jb(man)
+      man_p.write_bytes(man_b)
+      trust.set_readonly(main_p, executable=True)
+      trust.set_readonly(man_p)
+      trust.update_apps_lock(home, lambda d: d["apps"][name].__setitem__("files", {"app.json": _sha(man_b), "main.py": _sha(script)}))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "dev-slots", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      _install_rev(home, "rev-owner", "NEEDS_OWNER", "needs owner", True)
+      _install_rev(home, "rev-findings", "FINDINGS", "fix bug", False)
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "gates": {
+              "ci_required": False,
+              "linter_required": False,
+              "reviewers": [{"kind": "rev-owner"}, {"kind": "rev-findings"}],
+          },
+      }), encoding="utf-8")
+      ce = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")})
+      cfg = cfg_mod.load_config(repo)
+      adapters = cli_env.build_runtime_adapters(cfg, ce)
+      try:
+        self.assertTrue(adapters.reviewers[0].run_last)
+        self.assertFalse(adapters.reviewers[1].run_last)
+        pr = PRSnapshot(
+            repo="acme/example", number=42, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+            head_ref="feat/t1", head_sha="a" * 40, base_ref="main", base_sha="b" * 40,
+            title="t", body="", author="worker",
+        )
+        verdict = ge.decide_pr_gate(pr, cfg, forge=adapters.forge, state=StateStore(ce.state_dir), reviewers=adapters.reviewers)
+        self.assertEqual((verdict.exit_code, verdict.status), (3, "FIX_FINDINGS"))
+      finally:
+        adapters.close()
+
 if __name__ == "__main__":
   unittest.main()

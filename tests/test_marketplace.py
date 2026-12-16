@@ -214,6 +214,20 @@ def _http_for(routes: dict[str, bytes], requested: list[str]):
 class MarketplaceTest(unittest.TestCase):
   def test_auto_install_official_alias_artifact_and_offline_cached(self) -> None:
     routes, requested = _build_official_site()
+    base = "https://example.test/official/"
+    cr_main = b"import sys\n"
+    cr_manifest = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "check-run", "version": "1.0.0",
+        "provides": ["reviewer"], "entrypoint": "main.py", "files": {"main.py": _sha(cr_main)},
+    })
+    idx_obj = json.loads(routes[base + "index.json"].decode("utf-8"))
+    idx_obj["apps"]["check-run"] = {
+        "version": "1.0.0", "provides": ["reviewer"], "summary": "Check-run reviewer",
+        "manifest_url": base + "apps/check-run/app.json", "manifest_sha256": _sha(cr_manifest),
+    }
+    routes[base + "index.json"] = _json_bytes(idx_obj)
+    routes[base + "apps/check-run/app.json"] = cr_manifest
+    routes[base + "apps/check-run/main.py"] = cr_main
     http_get = _http_for(routes, requested)
     idx_url = "https://example.test/official/index.json"
     with tempfile.TemporaryDirectory() as tmp:
@@ -227,7 +241,7 @@ class MarketplaceTest(unittest.TestCase):
           "presets": [{"app": "official", "name": "python-std"}],
       }
       installed = mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get)
-      self.assertEqual(installed, ["dev-slots", "github"])
+      self.assertEqual(installed, ["dev-slots", "github", "check-run"])
       self.assertTrue((home / "apps" / "dev-slots" / "main.py").is_file())
       self.assertTrue((home / "presets" / "official" / "python-std.json").is_file())
 

@@ -8,7 +8,6 @@ from core import __version__, config as C
 from core.state_store import is_path_link
 from runtime import app_host, trust as T
 
-BUILTIN_REVIEWERS = frozenset({"check-run", "human-approval"})
 CORE_RELEASE_API = "https://api.github.com/repos/hanzhad/delivery-gate/releases/latest"
 DEFAULT_BASE_APPS = ("local-worktree", "dev-slots", "github", "self-review", "auto-review", "antigravity")
 _GH_RE = re.compile(r"^(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
@@ -569,7 +568,7 @@ def _needed(raw, src_names=()):
   for sec in (g(raw, "workspace"), g(raw, "forge")):
     if k := g(sec, "kind"): apps.append(str(k))
   apps.extend(str(k) for t in g(raw, "trackers") or () if (k := g(t, "kind")))
-  apps.extend(str(k) for rv in g(g(raw, "gates"), "reviewers") or () if (k := g(rv, "kind")) and k not in BUILTIN_REVIEWERS)
+  apps.extend(str(k) for rv in g(g(raw, "gates"), "reviewers") or () if (k := g(rv, "kind")))
   apps.extend(str(a) for h in g(raw, "hooks") or () if g(h, "enabled", True) and (a := g(h, "app")))
   for pr in g(raw, "presets") or ():
     if pn := g(pr, "name"):

@@ -478,6 +478,11 @@ class SubprocessReviewerAdapter:
   def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, forge: Any = None, forge_provider: Callable[[], Any] | None = None) -> None:
     self._proc, self.kind, self.options = proc, app_name, dict(options)
     self._forge, self._forge_provider = forge, forge_provider
+  @property
+  def run_last(self) -> bool:
+    if "run_last" in self.options: return bool(self.options["run_last"])
+    meta = self._proc.start()
+    return bool(meta.get("run_last", False)) if isinstance(meta, Map) else False
   def evaluate(self, pr: PRSnapshot, context: ReviewEvalContext) -> ReviewerVerdict:
     base_sha = getattr(context, "base_sha", "") or pr.base_sha
     eff_size = getattr(context, "effective_size", None) or context.config.gates.size
