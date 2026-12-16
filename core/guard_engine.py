@@ -255,6 +255,15 @@ def _md(cur, nxt, rwa):
  return _pk(cur, nxt)
 def _find_sensitive(v: Any, ks: set[str]) -> str | None:
  return next((h for x in (v.values() if _is(v, Mapping) else v) if (h := _find_sensitive(x, ks))), next((str(k) for k in v if str(k).strip().lower() in ks), None) if _is(v, Mapping) else None) if (_is(v, Mapping) or _seq(v)) else None
+def _bind_dg_mcp(ts: str, args: Any, ctx: GuardContext) -> GuardDecision | None:
+ eff = _er(ctx).strip()
+ if ts not in ("gate_override_set", "gate_merge") or not eff or not _is(args, Mapping): return None
+ if (rs := args.get("session")) is not None and str(rs).strip():
+  if str(rs).strip() != eff: return _gd("deny", f"foreign session '{str(rs).strip()}'")
+ if ts == "gate_override_set" and _is(ov := args.get("override"), Mapping) and _is(sc := ov.get("scope"), Mapping):
+  if (os_ := sc.get("session")) is not None and str(os_).strip() and str(os_).strip() != eff: return _gd("deny", f"foreign session '{str(os_).strip()}'")
+  if (oh := sc.get("session_sha256")) is not None and str(oh).strip() and str(oh).strip().lower() != _cg.hash_session_id(eff): return _gd("deny", "foreign session_sha256")
+ return _gd("rewrite", "bind session", rewritten_args={"session": eff}) if not (rs is not None and str(rs).strip()) else None
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: GuardAction = "deny") -> GuardDecision:
  raw_args = args; ts, args, _ak, err = unwrap_mcp_call(tool_name, args, mcp_tool_suffixes=ctx.mcp_tool_suffixes)
  if err is not None: return err
@@ -262,6 +271,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   return _gd("deny", f"forbidden argument: {hit}")
  mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
+ if enforce_layer_b: dec = _md(dec, _bind_dg_mcp(ts, args, ctx), rwa)
  if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
  elif _is(args, Mapping):
   g = args.get

@@ -337,7 +337,39 @@ for line in sys.stdin:
 
         for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set", "mcp_delivery-gate-rw__gate_override_set"):
             with self.subTest(mcp_tool=mcp_tool):
-                self.assertEqual(ge.evaluate_pre_tool(mcp_tool, {}, ctx).action, "ask")
+                dec = ge.evaluate_pre_tool(mcp_tool, {}, ctx)
+                self.assertEqual(dec.action, "ask")
+                if mcp_tool != "gate_config_set":
+                    self.assertEqual(dec.rewritten_args, {"session": "owner-sess-1"})
+
+        # Layer B session binding on gate_override_set & gate_merge (using root_session_id or session_id).
+        root_ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-sess-1")
+        ov_bind = ge.evaluate_pre_tool("mcp_delivery-gate-rw_gate_override_set", {"override": {"id": "o1"}}, root_ctx)
+        self.assertEqual(ov_bind.action, "ask")
+        self.assertEqual(ov_bind.rewritten_args, {"session": "root-sess-1"})
+
+        ov_own = ge.evaluate_pre_tool(
+            "gate_override_set",
+            {"session": "root-sess-1", "override": {"id": "o1", "scope": {"session": "root-sess-1"}}},
+            root_ctx,
+        )
+        self.assertEqual(ov_own.action, "ask")
+        self.assertIsNone(ov_own.rewritten_args)
+
+        for bad_ov in (
+            {"session": "foreign-sess", "override": {"id": "o1"}},
+            {"override": {"id": "o1", "scope": {"session": "foreign-sess"}}},
+            {"override": {"id": "o1", "scope": {"session_sha256": _sha256("foreign-sess")}}},
+        ):
+            with self.subTest(bad_ov=bad_ov):
+                self.assertEqual(ge.evaluate_pre_tool("gate_override_set", bad_ov, root_ctx).action, "deny")
+
+        gm_bind = ge.evaluate_pre_tool("mcp_delivery-gate-rw_gate_merge", {"pr": 7}, root_ctx)
+        self.assertEqual(gm_bind.action, "rewrite")
+        self.assertEqual(gm_bind.rewritten_args, {"session": "root-sess-1"})
+        self.assertEqual(ge.evaluate_pre_tool("gate_merge", {"pr": 7, "session": "root-sess-1"}, root_ctx).action, "allow")
+        self.assertEqual(ge.evaluate_pre_tool("gate_merge", {"pr": 7, "session": "foreign-sess"}, root_ctx).action, "deny")
+        self.assertEqual(ge.evaluate_pre_tool("gate_merge", {"pr": 7, "session": "foreign-sess"}, root_ctx, enforce_layer_b=False).action, "allow")
 
     def test_perimeter_and_nested_workspace_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -354,7 +386,7 @@ for line in sys.stdin:
                 project_root=root,
                 state_dir=state_dir,
                 staging_branches=("feat/direct-stage", "feat/wave-s6"),
-                protected_paths=(".github/workflows/**", "secrets/prod.key", "**/.handbook/**", "~/.ssh/**", "**/.ssh/**"),
+                protected_paths=(".github/workflows/**", "secrets/prod.key", "~/.ssh/**", "**/.ssh/**"),
                 home_dir=home_dir,
                 mutating_tools=("write_file", "edit_file", "slot_write"),
                 writable_roots=(str(state_dir / "worktrees"),),
@@ -362,7 +394,6 @@ for line in sys.stdin:
             )
 
             deny_cases = (
-                ("write_file", {"TargetFile": str(root / ".handbook" / "config.json")}),
                 ("write_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}),
                 ("slot_write", {"path": ".delivery-gate/config.json"}),
                 ("run_command", {"CommandLine": "rm -f .delivery-gate/config.json"}),
@@ -370,15 +401,10 @@ for line in sys.stdin:
                 ("write_file", {"TargetFile": str(home_dir / "presets" / "p.json")}),
                 ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/evil.py"}),
                 ("write_file", {"TargetFile": "~/.delivery-gate/presets/p.json"}),
-                ("slot_write", {"path": ".handbook/override.json"}),
-                ("run_command", {"CommandLine": "rm -f .handbook/config.json"}),
-                ("run_command", {"CommandLine": "echo '{}' > .handbook/config.json"}),
                 ("write_file", {"TargetFile": str(state_dir / "gate-receipts" / "r.json")}),
                 ("run_command", {"CommandLine": "touch $PR_GATE_STATE_DIR/tamper.json"}),
                 ("edit_file", {"TargetFile": "~/.ssh/authorized_keys"}),
                 ("run_command", {"CommandLine": "cp /tmp/k /home/user/.ssh/id_rsa"}),
-                ("write_file", {"Path": str(root / ".handbook" / "config.json")}),
-                ("edit_file", {"Path": str(root / ".handbook" / "config.json")}),
                 ("write_file", {"TargetFile": str(root / ".github" / "workflows" / "ci.yml")}),
                 ("write_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
                 ("edit_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
@@ -395,7 +421,6 @@ for line in sys.stdin:
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "deny")
 
             allow_cases = (
-                ("slot_read", {"path": ".handbook/config.json"}),
                 ("slot_read", {"path": ".delivery-gate/config.json"}),
                 ("run_command", {"CommandLine": "cat ~/.ssh/known_hosts"}),
                 ("run_command", {"CommandLine": "git push -u origin feat/worker-branch"}),

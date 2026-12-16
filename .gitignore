@@ -1,6 +1,5 @@
 # Local engine and gate state
 .devcontainer/
-.handbook/
 project.env
 .env
 
