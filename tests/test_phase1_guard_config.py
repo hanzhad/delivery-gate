@@ -308,7 +308,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                     (["run_cmd", "delivery-gate upgrade"], "force_ask", None),
                     (["run_cmd", "python3 -m runtime.cli 42 --session other-sess"], "deny", None),
                     (["run_cmd", "python3 -m core.cli workspace acquire --holder h1"], "rewrite", "--session sess-1"),
-                    (["run_cmd", "delivery-gate workspace run --slot s1 -- delivery-gate upgrade"], "force_ask", None),
+                    (["run_cmd", "delivery-gate workspace run --workspace-id s1 -- delivery-gate upgrade"], "force_ask", None),
                 ]
                 for (_tn, cmdline), exp_dec, exp_substr in cli_cases:
                     with self.subTest(cmdline=cmdline):
@@ -366,9 +366,10 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 state_dir=state_dir,
                 cwd=proj,
                 home_dir=home,
+                staging_branches=("staging/s1",),
                 protected_paths=("internal/keys/**",),
                 mcp_tool_suffixes=("custom_put",),
-                mutating_tools=("custom_put",),
+                mutating_tools=("custom_put", "write_file"),
                 coordinator_blocked_tools=("custom_put",),
                 exec_tools=("custom_exec",),
                 cli_module_aliases=("alt.cli",),
@@ -407,6 +408,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 cwd=proj,
                 home_dir=home,
                 writable_roots=(str(home / "sandbox"),),
+                mutating_tools=("write_file",),
                 cli_module_aliases=("alt.cli",),
                 sensitive_keys=("Secret_Key",),
             )
@@ -418,8 +420,13 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 g_e.evaluate_pre_tool("write_file", {"path": str(home / "apps" / "f.txt")}, ctx_worker).action,
                 "deny",
             )
-            # cli_module_aliases unwraps python -m alt.cli into pr-gate
-            d_alias = g_e.evaluate_pre_tool("bash", {"command": "python3 -m alt.cli setup --source https://example.com/i.json"}, ctx_worker)
+            # cli_module_aliases unwraps python -m alt.cli into pr-gate via build_cli_guard_rule
+            d_alias = g_e.evaluate_pre_tool(
+                "bash",
+                {"command": "python3 -m alt.cli setup --source https://example.com/i.json"},
+                ctx_worker,
+                adapter_rules=(cli.build_cli_guard_rule(),),
+            )
             self.assertEqual(d_alias.action, "ask")
             # sensitive_keys recursive case-insensitive match
             d_sens = g_e.evaluate_pre_tool("read_file", {"a": [{"SECRET_KEY": "123"}]}, ctx_worker)
@@ -471,11 +478,14 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 "antigravity",
                 provides=["harness"],
                 guard={
+                    "mutating_tools": ["write_file"],
                     "payload_mapping": {
                         "session_id_keys": ["agSessionId"],
                         "path_keys": ["agPath"],
                         "command_keys": ["agCommand"],
+                        "mcp_wrapper": {"tool": "call_mcp_tool", "name_keys": ["ToolName"], "args_keys": ["Arguments"]},
                     },
+                    "response_mapping": {"check": {"ask": "force_ask"}},
                 },
             )
             _install_locked_guard_app(
@@ -497,25 +507,23 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             self.assertEqual(gm["payload_mapping"]["command_keys"], ["agCommand", "slotCommand"])
 
             env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(state_dir)}
-            # 2. Partial payload_mapping (only path_keys set) still preserves default toolCall extraction.
+            # 2. Partial payload_mapping (only path_keys set) defaults to neutral session_id/tool_name/args keys.
             with tempfile.TemporaryDirectory() as tmp2:
                 home_partial = Path(tmp2) / "dg-partial"
                 _install_locked_guard_app(
                     home_partial,
                     "partial-harness",
                     provides=["harness"],
-                    guard={"payload_mapping": {"path_keys": ["customPath"]}},
+                    guard={"mutating_tools": ["write_file"], "payload_mapping": {"path_keys": ["customPath"]}},
                 )
                 rc, out, err = _run_cli(
                     ["guard", "check", "--stdin-json"],
                     env={"DELIVERY_GATE_HOME": str(home_partial), "PR_GATE_STATE_DIR": str(state_dir)},
                     stdin_text=json.dumps({
-                        "conversationId": "sess-partial",
+                        "session_id": "sess-partial",
                         "cwd": str(proj),
-                        "toolCall": {
-                            "name": "write_file",
-                            "args": {"customPath": str(home_partial / "apps" / "x.py")},
-                        },
+                        "tool_name": "write_file",
+                        "args": {"customPath": str(home_partial / "apps" / "x.py")},
                     }),
                 )
                 self.assertEqual((rc, err), (0, ""))
@@ -561,6 +569,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 home_dir=home,
                 writable_roots=(str(custom_wt),),
                 protected_paths=("secrets/**", "nested/dir/**"),
+                mutating_tools=("write_file",),
             )
             self.assertEqual(
                 g_e.evaluate_pre_tool("write_file", {"path": str(custom_wt / "secrets" / "k.txt")}, posix_ctx).action,
@@ -576,6 +585,7 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 cwd=Path(r"D:\other") if os.name == "nt" else None,
                 writable_roots=(r"C:\custom-slots\slot-1",),
                 protected_paths=("secrets/**",),
+                mutating_tools=("write_file",),
             )
             self.assertEqual(
                 g_e.evaluate_pre_tool("write_file", {"path": r"C:\custom-slots\slot-1\secrets\k.txt"}, win_ctx).action,
@@ -586,13 +596,40 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 "allow",
             )
 
-    def test_autoreview_response_mapping_fallback_and_catalog_slot_flags(self) -> None:
+    def test_neutral_unmapped_guard_and_single_cli_guard_rule(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             proj, state_dir = root / "proj", root / "state"
             proj.mkdir()
 
-            # 1. Partial response_mapping omitting "stop" falls back to stop defaults ("continue" on deny).
+            # 1. Unmapped harness defaults to neutral payload keys and raw action values (no force_ask/continue).
+            h_neutral = root / "dg-neutral"
+            _install_locked_guard_app(h_neutral, "h0", provides=["harness"], guard={})
+            rc, out, _ = _run_cli(
+                ["guard", "check", "--stdin-json"],
+                env={"DELIVERY_GATE_HOME": str(h_neutral), "PR_GATE_STATE_DIR": str(state_dir)},
+                stdin_text=json.dumps({
+                    "session_id": "sess-1",
+                    "cwd": str(proj),
+                    "tool_name": "bash",
+                    "args": {"command": "delivery-gate upgrade"},
+                }),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "ask")
+            rc, out, _ = _run_cli(
+                ["guard", "stop", "--stdin-json"],
+                env={"DELIVERY_GATE_HOME": str(h_neutral), "PR_GATE_STATE_DIR": str(state_dir)},
+                stdin_text=json.dumps({
+                    "session_id": "sess-1",
+                    "head_sha": SHA_A,
+                    "events": [{"workspace_id": "slot-1", "action": "acquire", "stop_status": ""}],
+                }),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["decision"], "deny")
+
+            # 2. Partial response_mapping omitting "stop" falls back to raw action ("deny") on stop.
             h_check = root / "dg-check-only"
             _install_locked_guard_app(
                 h_check,
@@ -604,63 +641,66 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
                 ["guard", "stop", "--stdin-json"],
                 env={"DELIVERY_GATE_HOME": str(h_check), "PR_GATE_STATE_DIR": str(state_dir)},
                 stdin_text=json.dumps({
-                    "conversationId": "sess-1",
+                    "session_id": "sess-1",
                     "head_sha": SHA_A,
                     "events": [{"workspace_id": "slot-1", "action": "acquire", "stop_status": ""}],
                 }),
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out)["decision"], "continue")
+            self.assertEqual(json.loads(out)["decision"], "deny")
 
-            # 2. Partial response_mapping omitting "check" falls back to check defaults ("force_ask" on ask).
+            # 3. Partial response_mapping omitting "check" falls back to raw action ("ask") on check.
             h_stop = root / "dg-stop-only"
             _install_locked_guard_app(
                 h_stop,
                 "h2",
                 provides=["harness"],
-                guard={"response_mapping": {"stop": {"deny": "halt"}}},
+                guard={"response_mapping": {"stop": {"deny": "continue"}}},
             )
             rc, out, _ = _run_cli(
                 ["guard", "check", "--stdin-json"],
                 env={"DELIVERY_GATE_HOME": str(h_stop), "PR_GATE_STATE_DIR": str(state_dir)},
                 stdin_text=json.dumps({
-                    "conversationId": "sess-1",
+                    "session_id": "sess-1",
                     "cwd": str(proj),
                     "tool_name": "bash",
                     "args": {"command": "delivery-gate upgrade"},
                 }),
             )
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out)["decision"], "force_ask")
+            self.assertEqual(json.loads(out)["decision"], "ask")
 
-            # 3. Single canonical CLI parser in guard_engine (no duplicate _cli_guard_rule in runtime.cli).
-            for removed in ("_cli_guard_rule", "_CVF", "_CSS", "_cnm"):
-                self.assertFalse(hasattr(cli, removed), f"runtime.cli should not retain {removed}")
-            ctx = g_e.GuardContext(session_id="sess-1", cli_subcommands=cli.SUBCOMMANDS)
+            # 4. CLI guard rule lives in runtime.cli.build_cli_guard_rule (removed from core/guard_engine.py).
+            for removed in ("_cpg", "_PG", "_VF", "_SS"):
+                self.assertFalse(hasattr(g_e, removed), f"core.guard_engine should not retain {removed}")
+            cli_rules = (cli.build_cli_guard_rule(),)
+            ctx = g_e.GuardContext(session_id="sess-1", cli_module_aliases=("core.cli", "runtime.cli"))
             for allow_cmd in (
                 "delivery-gate catalog search foo",
                 "delivery-gate catalog browse --port 8080",
                 "delivery-gate catalog search --kind app foo",
-                "delivery-gate --slot s1 catalog search foo",
+                "delivery-gate --workspace-id s1 catalog search foo",
+                "delivery-gate receipt --branch feat/x verify",
             ):
-                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": allow_cmd}, ctx).action, "allow")
-            self.assertEqual(
-                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate customcmd"}, g_e.GuardContext(session_id="sess-1", cli_subcommands=("customcmd",))).action,
-                "allow",
-            )
-            rw = g_e.evaluate_pre_tool("bash", {"command": "delivery-gate workspace acquire --slot s1 --holder dev"}, ctx)
+                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": allow_cmd}, ctx, adapter_rules=cli_rules).action, "allow")
+            rw = g_e.evaluate_pre_tool("bash", {"command": "delivery-gate workspace acquire --workspace-id s1 --holder dev"}, ctx, adapter_rules=cli_rules)
             self.assertEqual(rw.action, "rewrite")
             self.assertIn("--session sess-1", rw.rewritten_command)
+            rw_wrap = g_e.evaluate_pre_tool("bash", {"command": "delivery-gate workspace run --workspace-id s1 -- delivery-gate 12"}, ctx, adapter_rules=cli_rules)
+            self.assertEqual(rw_wrap.action, "rewrite")
+            self.assertTrue((rw_wrap.rewritten_command or "").startswith("delivery-gate workspace run --workspace-id s1 -- "))
+            self.assertIn("--session sess-1", rw_wrap.rewritten_command or "")
             for ask_cmd in (
                 "delivery-gate setup --source https://example.com/idx.json",
                 "delivery-gate override clear --id ovr1",
                 "delivery-gate config set --project-root . --stdin-json",
+                "delivery-gate breaker --pr 12 clear",
                 "delivery-gate upgrade",
-                "delivery-gate workspace run --slot s1 -- delivery-gate upgrade",
+                "delivery-gate workspace run --workspace-id s1 -- delivery-gate upgrade",
             ):
-                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": ask_cmd}, ctx).action, "ask")
+                self.assertEqual(g_e.evaluate_pre_tool("bash", {"command": ask_cmd}, ctx, adapter_rules=cli_rules).action, "ask")
             self.assertEqual(
-                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate 42 --session other-sess"}, ctx).action,
+                g_e.evaluate_pre_tool("bash", {"command": "delivery-gate 42 --session other-sess"}, ctx, adapter_rules=cli_rules).action,
                 "deny",
             )
 

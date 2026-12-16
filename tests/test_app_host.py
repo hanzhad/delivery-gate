@@ -53,6 +53,7 @@ while True:
             "version": "1.2.3",
             "provides": ["workspace", "forge", "tracker", "reviewer", "hooks", "guard", "harness"],
             "protected_path_globs": [".github/workflows/**"],
+            "run_last": True,
             "actions": {"scan": {"read_only": True, "mutating": False, "description": "ro scan"}},
         })
     elif m == "shutdown":
@@ -63,7 +64,8 @@ while True:
     elif m == "workspace.acquire":
         ok({
             "workspace_id": "slot-1", "project_root": p["project_root"], "holder": p["holder"],
-            "branch": "feat/x", "state": "active", "env_seen": dict(os.environ),
+            "branch": "feat/x", "state": "active", "workspace_path": p["project_root"] + "/wt-1",
+            "env_seen": dict(os.environ),
             "dont_write_bytecode": sys.flags.dont_write_bytecode,
         })
     elif m in ("workspace.resume", "workspace.park"):
@@ -149,6 +151,8 @@ def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = F
         "api_version": 1,
         "provides": ["workspace", "forge", "tracker", "reviewer", "hooks", "guard", "harness"],
         "command": ["python3", "server.py"],
+        "env_allowlist": ["GH_TOKEN", "LINEAR_API_KEY"],
+        "env_prefixes": ["AGENT_DEVCONTAINERS_"],
     }
     (app_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
     (app_dir / "server.py").write_text(script, encoding="utf-8")
@@ -228,7 +232,9 @@ class AppHostTests(unittest.TestCase):
 
                 # WorkspacePort operations
                 self.assertEqual(ws.resolve_project_root(str(repo_dir)), repo_dir)
-                self.assertEqual(ws.acquire(repo_dir, "alice").workspace_id, "slot-1")
+                lease = ws.acquire(repo_dir, "alice")
+                self.assertEqual(lease.workspace_id, "slot-1")
+                self.assertEqual(lease.workspace_path, Path(str(repo_dir) + "/wt-1"))
                 self.assertEqual(ws.resume(repo_dir, "slot-1", "alice").state, "active")
                 self.assertEqual(ws.status(repo_dir)[0].holder, "alice")
                 self.assertTrue(ws.verify_session_lease(repo_dir, "feat/x", "s-ok"))
@@ -274,6 +280,8 @@ class AppHostTests(unittest.TestCase):
                 self.assertEqual(rv.health(cfg)["demo"]["ws"], "demo-app")
                 self.assertTrue(rv.health(cfg)["demo"]["allow_cs"])
                 self.assertEqual(rv.format_rollup_bypass_marker("a" * 40, 2), f"marker:{'a' * 40}:2")
+                self.assertTrue(rv.run_last)
+                self.assertFalse(host.reviewer_adapter("demo-app", {"run_last": False}).run_last)
 
                 # Hook action_resolver + diff_text injection + dispatch_hooks
                 act_fn = host.action_resolver("demo-app", "scan")
@@ -475,12 +483,24 @@ while True:
             self.assertEqual(ctx.exception.code, "BLOCKED_INFRA")
 
     def test_scrub_app_env_sets_utf8_unconditionally(self) -> None:
-        base = {"PATH": "/usr/bin", "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252", "UNRELATED": "drop"}
+        base = {
+            "PATH": "/usr/bin",
+            "GH_TOKEN": "gh-secret",
+            "GITHUB_TOKEN": "gh2-secret",
+            "LINEAR_API_KEY": "lin-secret",
+            "AGENT_DEVCONTAINERS_MODE": "docker",
+            "DEVCONTAINER_ORCHESTRATOR_X": "1",
+            "AUTO_REVIEW_KEY": "ar-secret",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": "cp1252",
+            "UNRELATED": "drop",
+        }
         env_bin = app_host.scrub_app_env(base, is_python=False)
         self.assertEqual(env_bin["PYTHONUTF8"], "1")
         self.assertEqual(env_bin["PYTHONIOENCODING"], "utf-8")
         self.assertNotIn("PYTHONDONTWRITEBYTECODE", env_bin)
-        self.assertNotIn("UNRELATED", env_bin)
+        for dropped in ("UNRELATED", "GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY", "AGENT_DEVCONTAINERS_MODE", "DEVCONTAINER_ORCHESTRATOR_X", "AUTO_REVIEW_KEY"):
+            self.assertNotIn(dropped, env_bin)
 
         env_py = app_host.scrub_app_env(base, is_python=True)
         self.assertEqual(env_py["PYTHONUTF8"], "1")

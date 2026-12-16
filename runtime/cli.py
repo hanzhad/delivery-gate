@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
-from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
-from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy
+from core.diff_policy import evaluate_diff_budget, parse_unified_diff
+from core.models import CommandGuardRule as CGR, GateVerdict, GuardDecision as GD, SizePolicy
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
 import contextlib, functools, hashlib, re, shlex, threading
@@ -246,7 +246,11 @@ def _run_doctor(rem):
     r = mkt.run_doctor(resolve_cli_env(), project_root=n.project_root or (Path.cwd() if (Path.cwd() / ".delivery-gate" / "config.json").exists() else None))
     return ({**r, "_rc": 1} if not r["ok"] else r), "ok"
 _run_upgrade = lambda r: (mkt.upgrade_core_and_apps(resolve_cli_env(), check_only=(n := _ns("upgrade", ("--check!", "--offline!"), r)).check, offline=n.offline), "ok")
-_run_init = lambda r: (mkt.init_project_config(((n := _ns("init", ("--project-root^", "--repo", "--workspace=local-worktree", "--forge=github", "--default-branch=main", "--preset*", "--force!"), r)).project_root or Path(".")).resolve(), repo=n.repo, workspace=n.workspace, forge=n.forge, default_branch=n.default_branch, presets=tuple(n.preset), force=n.force), "ok")
+def _run_init(rem):
+    n = _ns("init", ("--project-root^", "--repo", "--workspace", "--forge", "--default-branch=main", "--preset*", "--force!"), rem)
+    if not (n.workspace and n.workspace.strip()) or not (n.forge and n.forge.strip()):
+        raise ValueError("--workspace and --forge are required")
+    return mkt.init_project_config((n.project_root or Path(".")).resolve(), repo=n.repo, workspace=n.workspace.strip(), forge=n.forge.strip(), default_branch=n.default_branch, presets=tuple(n.preset), force=n.force), "ok"
 def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
     return cfg_mod.find_project_root(cwd) if cwd is not None else None
@@ -285,15 +289,47 @@ def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
   if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
   if pk and (ep := [str(o[k]) for k in pk if isinstance(o.get(k), str) and o[k].strip()]): o["paths"] = [*(list(o["paths"]) if isinstance(o.get("paths"), list) else []), *ep]
   return o
+_CLI_VF = frozenset("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config".split())
+_CLI_SS = frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
+def _cli_cmd(t: str) -> str:
+  b = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
+  return next((b[:-len(e)] for e in (".exe", ".cmd", ".bat", ".ps1", ".sh", ".py") if b.endswith(e)), b)
+def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: g_e.GuardAction = "ask", extra_rules: Sequence[CGR] = ()) -> CGR:
+  def _ev(_ts: str, tk: Sequence[str], ctx: Any = None) -> GD | None:
+    if not tk or _cli_cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None
+    r, pos, sess, has_src, i = list(tk[1:]), [], None, False, 0
+    while i < len(r) and (t := r[i]) != "--":
+      if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
+      if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
+      if t in _CLI_VF and i + 1 < len(r): i += 2; continue
+      if t[:10] == "--session=": sess = t[10:]
+      elif t[:9] == "--source=": has_src = True
+      elif t[:1] != "-": pos.append(t)
+      i += 1
+    eff = ((getattr(ctx, "root_session_id", "") or "").strip() or getattr(ctx, "session_id", "")) if ctx else ""
+    if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
+    sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
+    trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
+    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
+    if (sub, act) == ("workspace", "run") and "--" in tk and (inner := list(tk[tk.index("--") + 1:])) and ctx is not None:
+      if enforce_layer_b and ctx.is_coordinator and g_e._mut(g_e._uk(inner, cli_module_aliases=ctx.cli_module_aliases), has_redirect=g_e._has_redir(g_e._uk_pairs(inner, cli_module_aliases=ctx.cli_module_aliases))) and g_e._cblk(ctx, g_e._lcfg(ctx, config_loader)):
+        return GD("deny", "coordinator barrier")
+      sd = g_e.evaluate_pre_tool("run_command", {"argv": inner}, ctx, adapter_rules=(rule, *extra_rules), config_loader=config_loader, enforce_layer_b=enforce_layer_b, delivery_gate_action=delivery_gate_action)
+      if sd.action == "rewrite" and sd.rewritten_command: return GD("rewrite", sd.reason, shlex.join([*tk[:tk.index("--") + 1], *shlex.split(sd.rewritten_command)]))
+      if sd.action != "allow": return sd
+    if sess is None and eff and pos and (sub not in SUBCOMMANDS or (sub, act) in _CLI_SS): return GD("rewrite", "--session", shlex.join([*tk, "--session", eff]))
+    return None
+  rule = CGR("cli-guard", matcher=_ev); return rule
 def _epay(pay: dict[str, Any], pm: Mapping[str, Any]) -> tuple[str, str, bool, str, Any]:
-  sk, rk = ("session_id", *(_ep_k(pm, "session_id") or ("conversationId", "sessionId"))), ("root_session_id", *_ep_k(pm, "root_session_id"))
+  sk, rk = ("session_id", *_ep_k(pm, "session_id")), ("root_session_id", *_ep_k(pm, "root_session_id"))
   ts = pm.get("tool_call") or pm.get("tool_call_key")
-  tck, tcn, tca = (_ep_k(ts, "", ("toolCall",)), _ep_k(ts, "name", ("name",)), _ep_k(ts, "args", ("args",))) if isinstance(ts, Mapping) else (_ssq(ts) or ("toolCall",), _ssq(pm.get("tool_call_name_key") or pm.get("tool_call_name_keys") or "name"), _ssq(pm.get("tool_call_args_key") or pm.get("tool_call_args_keys") or "args"))
+  tck, tcn, tca = (_ep_k(ts, ""), _ep_k(ts, "name", ("name",)), _ep_k(ts, "args", ("args",))) if isinstance(ts, Mapping) else (_ssq(ts), _ssq(pm.get("tool_call_name_key") or pm.get("tool_call_name_keys") or "name"), _ssq(pm.get("tool_call_args_key") or pm.get("tool_call_args_keys") or "args"))
   tnk, tak = ("tool_name", *_ep_k(pm, "tool_name")), ("args", *(_ep_k(pm, "tool_args") or _ep_k(pm, "args")))
-  tc = next((pay[k] for k in tck if isinstance(pay.get(k), Mapping)), None)
+  tc = next((pay[k] for k in tck if isinstance(pay.get(k), Mapping)), None) if tck else None
   tn, ta = (_fs(tc, tcn), _fv(tc, tca, {})) if tc is not None else (_fs(pay, tnk), _fv(pay, tak, {}))
   mw = pm.get("mcp_wrapper") if isinstance(pm.get("mcp_wrapper"), Mapping) else {}
-  if tn in (_ep_k(mw, "tool") or _ep_k(pm, "mcp_wrapper_tool") or ("call_mcp_tool",)) and isinstance(ta, Mapping):
+  mwt = _ep_k(mw, "tool") or _ep_k(pm, "mcp_wrapper_tool")
+  if mwt and tn in mwt and isinstance(ta, Mapping):
     ia = _fv(ta, _ep_k(mw, "args") or _ep_k(pm, "mcp_args") or ("Arguments", "arguments"), {})
     if isinstance(ia, str):
       with contextlib.suppress(ValueError):
@@ -302,11 +338,10 @@ def _epay(pay: dict[str, Any], pm: Mapping[str, Any]) -> tuple[str, str, bool, s
   elif isinstance(ta, Mapping): ta = _norm_args(ta, pm)
   return _fs(pay, sk), _fs(pay, rk), bool(pay.get("is_coordinator")), tn, ta
 def _mdec(a: str, ph: str, rm: Mapping[str, Any]) -> str:
-  df = ("force_ask" if a == "ask" else a) if ph == "check" else ("continue" if a == "deny" else "allow")
-  if not rm: return df
+  if not rm: return a
   s = rm.get("check") or rm.get("pre_tool") if ph == "check" else rm.get("stop")
   t = s if isinstance(s, Mapping) else ({k: v for k, v in rm.items() if isinstance(v, str) and not k.startswith("stop_")} if ph == "check" else {k[5:]: v for k, v in rm.items() if k.startswith("stop_") and isinstance(v, str)})
-  return str(t.get(a, df))
+  return str(t.get(a, a))
 def _ask_rules(rules: Sequence[tuple[str, Mapping[str, Any]]]) -> list[CGR]:
   out = []
   for i, (an, rl) in enumerate(rules):
@@ -338,7 +373,7 @@ def _run_guard(rem):
       if pts and pts.workspace and rt:
         gr = gd.resolve(strict=False)
         for ls in pts.workspace.status(rt):
-          if ls.worktree_path and ls.branch and (gr == (wr := ls.worktree_path.resolve(strict=False)) or wr in gr.parents): return ls.branch.strip()
+          if ls.workspace_path and ls.branch and (gr == (wr := ls.workspace_path.resolve(strict=False)) or wr in gr.parents): return ls.branch.strip()
     with contextlib.suppress(Exception):
       if (p := subprocess.run(["git", "-C", str(gd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0: return "" if (s := p.stdout.strip()) == "HEAD" else s
     return ""
@@ -351,12 +386,14 @@ def _run_guard(rem):
       for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
         with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
           if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
-      rls = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
-      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), cli_subcommands=SUBCOMMANDS, writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
-      d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
+      ldr_fn = (lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None
+      extra = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
+      rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+      d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     eff, sha = rsid or sid, str(g("head_sha") or "")
-    evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state in ("active", "creating") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
+    evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state not in ("parked", "released") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
     rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
     cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
     d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
@@ -424,26 +461,11 @@ def _handle_diff_check(args: argparse.Namespace) -> int:
         policy = _load_size_policy(args)
         diff_text = _git_out(args.cwd, "diff", "-M", args.range) if args.range else (sys.stdin.buffer.read().decode("utf-8", errors="replace") if hasattr(sys.stdin, "buffer") else sys.stdin.read())
         summary = evaluate_diff_budget(parse_unified_diff(diff_text), policy)
-        tw = None
-        if args.check_test_writer:
-            print("warning: --check-test-writer is deprecated and will be removed in a future release", file=sys.stderr)
-            if not args.range or ".." not in args.range:
-                raise ValueError("--check-test-writer requires --range <base>..<head> or <base>...<head>")
-            sep = "..." if "..." in args.range else ".."
-            base_ref, head_ref = args.range.split(sep, 1)
-            head_ref = head_ref or "HEAD"
-            base_sha = _git_out(args.cwd, "merge-base", base_ref, head_ref).strip() if sep == "..." else base_ref
-            log = _git_out(args.cwd, "log", "--reverse", "--format=%H%x1f%P%x1f%B%x1e", f"{base_sha}..{head_ref}")
-            commits = [CommitInfo(p[0], p[2].strip(), tuple(p[1].split())) for rec in log.split("\x1e") if rec.strip() and len(p := rec.strip("\n").split("\x1f", 2)) == 3]
-            t_c = find_test_writer_commit(commits)
-            tw = validate_test_writer(commits, parse_unified_diff(_git_out(args.cwd, "diff", "-M", f"{base_sha}..{t_c.sha}")) if t_c else (), parse_unified_diff(_git_out(args.cwd, "diff", "-M", f"{t_c.sha}..{head_ref}")) if t_c else (), policy)
     except (OSError, ValueError, TypeError, RuntimeError) as err:
         print(json.dumps({"ok": False, "code": "ERROR", "error": str(err)}, sort_keys=True) if fmt in ("json", "ndjson") else f"1|ERROR|0|{err}", file=sys.stdout if fmt in ("json", "ndjson") else sys.stderr)
         return 1
-    code, status, reason = (3, "FIX_CONTRACT", tw.reason) if tw and not tw.valid else (5, "PR_TOO_LARGE", f"bucket '{summary.exceeded_bucket}' exceeded limit") if summary.exceeded_bucket else (0, "OK", f"prod={summary.prod_lines}L/{summary.prod_bytes}B test={summary.test_lines}L/{summary.test_bytes}B zero={summary.zero_bytes}B")
+    code, status, reason = (5, "PR_TOO_LARGE", f"bucket '{summary.exceeded_bucket}' exceeded limit") if summary.exceeded_bucket else (0, "OK", f"prod={summary.prod_lines}L/{summary.prod_bytes}B test={summary.test_lines}L/{summary.test_bytes}B zero={summary.zero_bytes}B")
     payload: dict[str, object] = {"ok": code == 0, "status": status, "reason": reason, "exceeded_bucket": summary.exceeded_bucket, "buckets": {"zero": {"lines": summary.zero_lines, "bytes": summary.zero_bytes}, "test": {"lines": summary.test_lines, "bytes": summary.test_bytes}, "prod": {"lines": summary.prod_lines, "bytes": summary.prod_bytes}}, "top_files": list(summary.top_files)}
-    if tw is not None:
-        payload["test_writer"] = {"valid": tw.valid, "commit_sha": tw.commit_sha, "reason": tw.reason, "test_files": list(tw.test_files), "added_assertions": tw.added_assertions}
     print(json.dumps(payload, sort_keys=True) if fmt in ("json", "ndjson") else f"{code}|{status}|0|{reason}")
     return code
 
@@ -452,7 +474,7 @@ _AP, _GERR = _JAP, (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError
 def _emit_v(f, v):
   print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
   return v.exit_code
-_ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
+_ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None))
 _eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, str(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, str(e))
 def _lcfg(e, ns):
   rt = Path(ns.project_root).expanduser() if getattr(ns, "project_root", None) else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
@@ -462,7 +484,7 @@ def _lcfg(e, ns):
   return cfg
 def _lw(p, loc=None, ws=0, opts=()):
   if loc is not None: p.add_argument("--project-root", type=Path); p.add_argument("--repo")
-  if ws: w = p.add_mutually_exclusive_group(); w.add_argument("--workspace-id"); w.add_argument("--slot")
+  if ws: p.add_argument("--workspace-id")
   for o in opts: p.add_argument(o)
 def _dispatch_rc(cmd):
   def _h(args):
@@ -473,7 +495,7 @@ def _dispatch_rc(cmd):
         for a in ("init", "check"): s = sp.add_parser(a); s.add_argument("branch"); _lw(s, 1)
       elif cmd == "breaker":
         s = sp.add_parser("clear"); _lw(s, 0); g = s.add_mutually_exclusive_group(required=True); g.add_argument("--pr", type=int)
-        for f in ("--workspace-id", "--slot", "--task"): g.add_argument(f)
+        for f in ("--workspace-id", "--task"): g.add_argument(f)
       else: _lw(sp.add_parser("verify"), 1, 1, ("--branch", "--head-sha", "--holder-session-sha256"))
       ns, env = p.parse_args(rem), resolve_cli_env(); st, ws = StateStore(env.state_dir), _ws(ns)
       if cmd == "breaker":
@@ -513,7 +535,7 @@ def _is_pr_gate(argv):
   return False
 
 
-_ld=lambda l:{**asdict(l),"project_root":str(l.project_root),"worktree_path":str(l.worktree_path) if l.worktree_path else None}
+_ld=lambda l:{**asdict(l),"project_root":str(l.project_root),"workspace_path":str(l.workspace_path) if l.workspace_path else None}
 def _run_workspace(args):
  fmt,rem=_extract_trailing_format(getattr(args,"rest",()),getattr(args,"format",None));pts=None
  okw=lambda r,m=None:_emit(fmt,{"ok":True,"workspace":_ld(r)},0,m or r.workspace_id)
@@ -527,7 +549,7 @@ def _run_workspace(args):
   ns,env=p.parse_args(rem),resolve_cli_env();cfg=_lcfg(env,ns);pts=build_adapters(cfg,env);ws=pts.workspace
   if not ws:return _ev(fmt,f"no adapter for {cfg.workspace.kind}")
   wid,act,pr=_ws(ns),ns.action,cfg.project_root
-  if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id or --slot required")
+  if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id required")
   if act=="acquire":return okw(ws.acquire(pr,ns.holder,session_id=ns.session,ephemeral=ns.ephemeral,wait=ns.wait,timeout=ns.timeout))
   if act=="resume":return okw(ws.resume(pr,wid,ns.holder,session_id=ns.session))
   if act=="run":
@@ -554,6 +576,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         preset_loader=reg.load_preset,
         adapter_factory=lambda c: build_adapters(c, env, registry=reg),
         post_merge_sync=sync_local_checkout,
+        sensitive_keys=tuple(_load_gm(env.home_dir)["sensitive_keys"]),
     )
     return serve_stdio(args.mode, server=server)
 
@@ -586,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Output format (default: text).",
         )
         if name == "diff-check":
-            for opt, kw in (("--range", {"default": None}), ("--cwd", {"default": "."}), ("--config", {"default": None}), ("--check-test-writer", {"action": "store_true"})):
+            for opt, kw in (("--range", {"default": None}), ("--cwd", {"default": "."}), ("--config", {"default": None})):
                 sub.add_argument(opt, **kw)
             for flag in ("max-prod-lines", "max-prod-bytes", "max-test-lines", "max-test-bytes", "max-zero-bucket-bytes"):
                 sub.add_argument(f"--{flag}", type=int, default=None)

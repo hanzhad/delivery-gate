@@ -15,7 +15,6 @@ from core.ports import ForgePort, WorkspacePort
 from core.state_store import StateStore
 
 _H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
-_LT = re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I)
 _S, _I, _B, _O = ({"type": x} for x in ("string", "integer", "boolean", "object"))
 _A = lambda i: {"type": "array", "items": i}
 _PR_PROP = {**_S, "description": "Absolute path to the repository root containing .delivery-gate/config.json"}
@@ -31,7 +30,7 @@ _t = lambda n, p, r=(): {
 }
 
 RO_TOOLS: tuple[dict[str, Any], ...] = (
-    _t("pr_gate_status", {"pr": _I, "repo": _S, "staging_base": _S, "session": _S, "slot": _S}, ("pr",)),
+    _t("pr_gate_status", {"pr": _I, "repo": _S, "staging_base": _S, "session": _S, "workspace_id": _S}, ("pr",)),
     _t("gate_config_get", {"repo": _S, "pr": _I, "task": _S, "session": _S, "files": _A(_S)}),
 )
 
@@ -44,7 +43,7 @@ RW_TOOLS: tuple[dict[str, Any], ...] = (
             "expected_head_sha": _S,
             "staging_base": _S,
             "session": _S,
-            "slot": _S,
+            "workspace_id": _S,
             "confirm_owner": {**_B, "default": False},
         },
         ("pr",),
@@ -54,16 +53,38 @@ RW_TOOLS: tuple[dict[str, Any], ...] = (
 )
 
 _MAPS = {"ro": {t["name"]: t for t in RO_TOOLS}, "rw": {t["name"]: t for t in RW_TOOLS}}
-_red = lambda t: _H64.sub("[REDACTED]", _LT.sub(r"\1[REDACTED]\3", t))
+_red = lambda t, skr=None: _H64.sub("[REDACTED]", skr.sub(r"\1[REDACTED]\3", t) if skr else t)
+
+
+def _red_obj(v: Any, skr: Any = None) -> Any:
+    if isinstance(v, str):
+        return _red(v, skr)
+    if isinstance(v, Mapping):
+        return {k: _red_obj(val, skr) for k, val in v.items()}
+    if isinstance(v, tuple):
+        return tuple(_red_obj(x, skr) for x in v)
+    if isinstance(v, list):
+        return [_red_obj(x, skr) for x in v]
+    return v
 _ga = lambda o, k, d=None: getattr(o, k, d) if o else d
 _er = lambda c, m: {"ok": False, "code": c, "error": m}
 _cout = lambda c: {"ok": True, "project_root": str(c.project_root), "config": _cg.config_to_dict(c)}
 
 
-def _lt(o: Any) -> bool:
+def _has_sensitive(o: Any, ks: set[str]) -> str | None:
+    if not ks:
+        return None
     if isinstance(o, Mapping):
-        return any(str(k).lower() == "lease_token" or _lt(v) for k, v in o.items())
-    return isinstance(o, Sequence) and not isinstance(o, (str, bytes)) and any(_lt(v) for v in o)
+        for k, v in o.items():
+            if str(k).strip().lower() in ks:
+                return str(k)
+            if hit := _has_sensitive(v, ks):
+                return hit
+    elif isinstance(o, Sequence) and not isinstance(o, (str, bytes)):
+        for v in o:
+            if hit := _has_sensitive(v, ks):
+                return hit
+    return None
 
 
 class McpServer:
@@ -82,6 +103,7 @@ class McpServer:
         preset_loader: Callable[[str, str], Mapping[str, Any]] | None = None,
         action_resolver: Callable[[str, str], Any] | None = None,
         post_merge_sync: Callable[[Path, str], str | None] | None = None,
+        sensitive_keys: Sequence[str] = (),
     ) -> None:
         if mode not in _MAPS:
             raise ValueError(mode)
@@ -90,6 +112,8 @@ class McpServer:
         self._ldr = config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader)))
         self._fac, self.session_id, self._ar = adapter_factory, session_id, action_resolver
         self._sync = post_merge_sync
+        self._sk = {str(k).strip().lower() for k in sensitive_keys if str(k).strip()}
+        self._skr = re.compile(r'(["\']?(?:' + "|".join(re.escape(k) for k in sorted(self._sk)) + r')["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I) if self._sk else None
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
@@ -119,8 +143,8 @@ class McpServer:
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
         a = dict(arguments or {})
         g = a.get
-        if _lt(a):
-            return _er("FORBIDDEN_ARG", "lease_token forbidden")
+        if hit := _has_sensitive(a, self._sk):
+            return _er("FORBIDDEN_ARG", f"{hit} forbidden")
         if name not in _MAPS[self.mode]:
             return _er("UNKNOWN_TOOL", f"unknown tool '{name}'")
         sess = g("session") or self.session_id
@@ -140,7 +164,7 @@ class McpServer:
                         raise RuntimeError("no forge")
                     rp = str(g("repo") or c.forge.repo)
                     pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
-                    ws, sb, slot = self._ws or _ga(rg, "workspace"), g("staging_base"), str(g("slot") or "")
+                    ws, sb, wid = self._ws or _ga(rg, "workspace"), g("staging_base"), str(g("workspace_id") or "")
                     ar, tr, rv = self._ar or _ga(rg, "action_resolver"), _ga(rg, "trackers", ()), _ga(rg, "reviewers", ())
                     if name == "pr_gate_status":
                         v = _ge.decide_pr_gate(
@@ -154,10 +178,17 @@ class McpServer:
                             read_only=True,
                             staging_base=sb,
                             session_id=sess,
-                            workspace_id=slot,
+                            workspace_id=wid,
                             action_resolver=ar,
                         )
-                        return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
+                        return {
+                            "ok": not v.exit_code,
+                            "exit_code": v.exit_code,
+                            "status": v.status,
+                            "allow_admin": v.allow_admin,
+                            "reason": _red(v.reason, self._skr),
+                            "details": _red_obj(dict(v.details), self._skr),
+                        }
                     raw_confirm = g("confirm_owner", False)
                     if type(raw_confirm) is not bool:
                         raise ValueError("confirm_owner must be boolean")
@@ -196,25 +227,25 @@ class McpServer:
                         reviewers=rv,
                         workspace=ws,
                         session_id=sess,
-                        workspace_id=slot,
+                        workspace_id=wid,
                         staging_base=sb,
                         action_resolver=ar,
                         expected_head_sha=str(exp_sha) if exp_sha is not None else pr_snap.head_sha,
                         confirm_owner=confirm_owner,
                         post_merge_sync=self._resolve_sync(),
                     )
-                    details = dict(v.details)
+                    details = _red_obj(dict(v.details), self._skr)
                     resp: dict[str, Any] = {
                         "ok": v.exit_code == 0,
                         "exit_code": v.exit_code,
                         "status": v.status,
                         "merge_policy": eff.merge_policy,
                         "allow_admin": v.allow_admin,
-                        "reason": _red(v.reason),
+                        "reason": _red(v.reason, self._skr),
                         "details": details,
                     }
                     if warn := details.get("sync_warning"):
-                        safe_warn = _red(str(warn))
+                        safe_warn = _red(str(warn), self._skr)
                         details["sync_warning"] = safe_warn
                         resp["sync_warning"] = safe_warn
                     return resp
@@ -226,7 +257,7 @@ class McpServer:
                 return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
             return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}
         except Exception as err:
-            return _er(getattr(err, "code", "ERROR"), _red(str(err)))
+            return _er(getattr(err, "code", "ERROR"), _red(str(err), self._skr))
 
 
 def _rmsg(st: BinaryIO | TextIO) -> tuple[str | None, bool]:

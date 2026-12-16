@@ -203,9 +203,12 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertTrue(json.loads(out)["ok"])
 
-        rc, out, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--workspace", "dev-slots", "--preset", "official/python-std", "--json"], env=env)
+        rc, out, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--workspace", "dev-slots", "--forge", "github", "--preset", "official/python-std", "--json"], env=env)
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/example")
+
+        rc_no_ws, _, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--json"], env=env)
+        self.assertEqual(rc_no_ws, 1)
 
         rc, out, _ = _run_cli(["app", "search", "slots", "--json"], env=env)
         self.assertEqual(rc, 0, out)
@@ -277,6 +280,19 @@ class CliV2Tests(unittest.TestCase):
       (repo / ".delivery-gate").mkdir(parents=True)
       _install_fake_app(home, "dev-slots", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(
+          home,
+          "antigravity",
+          ["harness"],
+          guard={
+              "mutating_tools": ["write_file"],
+              "payload_mapping": {
+                  "session_id_keys": ["conversationId", "sessionId"],
+                  "tool_call": {"keys": ["toolCall"], "name_keys": ["name"], "args_keys": ["args"]},
+              },
+              "response_mapping": {"check": {"ask": "force_ask"}, "stop": {"deny": "continue"}},
+          },
+      )
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
           "version": 1,
           "kind": "repo",
@@ -330,6 +346,7 @@ class CliV2Tests(unittest.TestCase):
       (repo / ".delivery-gate").mkdir(parents=True)
       _install_fake_app(home, "dev-slots", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
           "version": 1,
           "kind": "repo",
@@ -353,6 +370,7 @@ class CliV2Tests(unittest.TestCase):
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
@@ -401,7 +419,7 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(close_spy.call_count, 1)
 
         close_spy.reset_mock()
-        rc, out, _ = _run_cli(["workspace", "run", "--project-root", str(repo), "--slot", "slot-1", "--json"], env=env)
+        rc, out, _ = _run_cli(["workspace", "run", "--project-root", str(repo), "--workspace-id", "slot-1", "--json"], env=env)
         self.assertEqual(rc, 1, out)
         self.assertEqual(close_spy.call_count, 1)
 

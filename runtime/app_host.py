@@ -19,8 +19,6 @@ _OS_BASE_ENV = frozenset({
   "SSH_AUTH_SOCK", "SYSTEMROOT", "COMSPEC",
 })
 _OS_BASE_PREFIXES = ("GIT_",)
-_ENV_EXACT = _OS_BASE_ENV | frozenset({"GH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY"})
-_ENV_PREFIXES = ("AGENT_DEVCONTAINERS_", "DEVCONTAINER_ORCHESTRATOR_", "AUTO_REVIEW_", *_OS_BASE_PREFIXES)
 _ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.workspace_compare", "host.workspace_commit_log", "host.run_subagent"})
 _PENDING = object()
 _RPC_TL = threading.local()
@@ -44,10 +42,8 @@ def _val_env(raw: Any, lbl: str) -> tuple[str, ...]:
 
 def scrub_app_env(environ: Map[str, str] | None = None, *, is_python: bool = False, env_allowlist: Seq[str] | None = None, env_prefixes: Seq[str] | None = None) -> dict[str, str]:
   src = os.environ if environ is None else environ
-  if env_allowlist is None and env_prefixes is None: exact, pfxs = _ENV_EXACT, _ENV_PREFIXES
-  else:
-    exact = _OS_BASE_ENV | (frozenset(_val_env(env_allowlist, "env_allowlist")) if env_allowlist is not None else frozenset())
-    pfxs = _OS_BASE_PREFIXES + (_val_env(env_prefixes, "env_prefixes") if env_prefixes is not None else ())
+  exact = _OS_BASE_ENV | (frozenset(_val_env(env_allowlist, "env_allowlist")) if env_allowlist is not None else frozenset())
+  pfxs = _OS_BASE_PREFIXES + (_val_env(env_prefixes, "env_prefixes") if env_prefixes is not None else ())
   out = {k: v for k, v in src.items() if k.upper() in exact or (pfxs and k.upper().startswith(pfxs))}
   out["PYTHONUTF8"] = "1"
   out["PYTHONIOENCODING"] = "utf-8"
@@ -318,7 +314,7 @@ def _to_pr(d: Map[str, Any]) -> PRSnapshot:
     tuple(CommentRecord(_s(c["id"]), _s(c["author"]), _s(c.get("body")), _s(c.get("created_at"))) for c in (d.get("comments") or ())),
     _s(d.get("review_decision")),
   )
-_to_lease = lambda d: WorkspaceLease(_s(d["workspace_id"]), Path(_s(d.get("project_root"), ".")), _s(d.get("holder")), _s(d.get("session_sha256")), _s(d.get("branch")), _s(d.get("state"), "active"), Path(_s(d["worktree_path"])) if d.get("worktree_path") else None)  # type: ignore[arg-type]
+_to_lease = lambda d: WorkspaceLease(_s(d["workspace_id"]), Path(_s(d.get("project_root"), ".")), _s(d.get("holder")), _s(d.get("session_sha256")), _s(d.get("branch")), _s(d.get("state"), "active"), Path(_s(d["workspace_path"])) if d.get("workspace_path") else None)  # type: ignore[arg-type]
 _ser_pr = asdict
 def _ser_gctx(ctx: Any) -> dict:
   if ctx is None: return {}

@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from core.models import CommandGuardRule
-from runtime import app_host, cli_env
+from runtime import app_host, cli, cli_env
 from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
     ChangedFile,
@@ -23,6 +23,7 @@ from core.models import (
     ForgeConfig,
     GateOverride,
     GatePolicy,
+    GateVerdict,
     GuardDecision,
     MergeOutcome,
     PRSnapshot,
@@ -195,8 +196,6 @@ class GuardEngineTests(unittest.TestCase):
             ("python3 scripts/install_tool.py --check", ("scripts/install_tool", "--check")),
             ("python3.11 /opt/tools/install_tool.py --dry-run", ("/opt/tools/install_tool", "--dry-run")),
             ("env FOO=1 -u BAR -C /tmp bash -c 'gh.exe pr merge 1'", ("gh", "pr", "merge", "1")),
-            ("env -S 'python3 -m core.cli diff-check'", ("pr-gate", "diff-check")),
-            ("env -S 'python3 -m runtime.cli diff-check'", ("pr-gate", "diff-check")),
             ("pwsh -NoProfile -Command 'gh pr merge 1'", ("gh", "pr", "merge", "1")),
             ("powershell -ExecutionPolicy Bypass -File tool.bat --flag", ("tool", "--flag")),
             ("cmd /c gh.exe pr close 5", ("gh", "pr", "close", "5")),
@@ -204,6 +203,11 @@ class GuardEngineTests(unittest.TestCase):
         for cmd, expected in cases:
             with self.subTest(cmd=cmd):
                 self.assertEqual(ge.unwrap_command_tokens(cmd), expected)
+        for cmd in ("env -S 'python3 -m core.cli diff-check'", "env -S 'python3 -m runtime.cli diff-check'"):
+            self.assertEqual(
+                ge.unwrap_command_tokens(cmd, cli_module_aliases=("core.cli", "runtime.cli")),
+                ("pr-gate", "diff-check"),
+            )
 
         seen_views: list[tuple[str, ...]] = []
 
@@ -290,18 +294,19 @@ for line in sys.stdin:
                 reg.close()
 
     def test_asymmetric_overrides_and_session_ownership(self) -> None:
-        ctx = ge.GuardContext(session_id="owner-sess-1")
+        ctx = ge.GuardContext(session_id="owner-sess-1", cli_module_aliases=("core.cli", "runtime.cli"))
+        cli_rules = (cli.build_cli_guard_rule(),)
         rewrite_cmds = (
             "pr-gate 42",
             "delivery-gate 42",
             "bash delivery-gate.sh config get --format json",
             "bash pr-gate.sh config get --format json",
             "python3 -m core.cli workspace acquire --holder dev",
-            "pr-gate workspace resume --slot slot-1 --holder dev",
+            "pr-gate workspace resume --workspace-id slot-1 --holder dev",
         )
         for cmd in rewrite_cmds:
             with self.subTest(rewrite=cmd):
-                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx)
+                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules)
                 self.assertEqual(dec.action, "rewrite")
                 self.assertTrue((dec.rewritten_command or "").endswith("--session owner-sess-1"))
 
@@ -313,11 +318,11 @@ for line in sys.stdin:
             "pr-gate workspace acquire --holder dev --session foreign-sess",
         ):
             with self.subTest(foreign=foreign_cmd):
-                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": foreign_cmd}, ctx)
+                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": foreign_cmd}, ctx, adapter_rules=cli_rules)
                 self.assertEqual(dec.action, "deny")
                 self.assertIn("foreign --session", dec.reason)
 
-        own_ok = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session owner-sess-1"}, ctx)
+        own_ok = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session owner-sess-1"}, ctx, adapter_rules=cli_rules)
         self.assertEqual(own_ok.action, "allow")
 
         for ask_cmd in (
@@ -328,7 +333,7 @@ for line in sys.stdin:
             "pr-gate breaker clear --repo acme/example --pr 1",
         ):
             with self.subTest(ask_cmd=ask_cmd):
-                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx).action, "ask")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx, adapter_rules=cli_rules).action, "ask")
 
         for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set", "mcp_delivery-gate-rw__gate_override_set"):
             with self.subTest(mcp_tool=mcp_tool):
@@ -348,9 +353,12 @@ for line in sys.stdin:
                 session_id="sess-p",
                 project_root=root,
                 state_dir=state_dir,
-                staging_branches=("feat/direct-stage",),
-                protected_paths=(".github/workflows/**", "secrets/prod.key"),
+                staging_branches=("feat/direct-stage", "feat/wave-s6"),
+                protected_paths=(".github/workflows/**", "secrets/prod.key", "**/.handbook/**", "~/.ssh/**", "**/.ssh/**"),
                 home_dir=home_dir,
+                mutating_tools=("write_file", "edit_file", "slot_write"),
+                writable_roots=(str(state_dir / "worktrees"),),
+                protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"),
             )
 
             deny_cases = (
@@ -396,7 +404,14 @@ for line in sys.stdin:
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
-            ctx_n = ge.GuardContext(session_id="sess-n", project_root=root, state_dir=dg_state, home_dir=home_dir)
+            ctx_n = ge.GuardContext(
+                session_id="sess-n",
+                project_root=root,
+                state_dir=dg_state,
+                home_dir=home_dir,
+                mutating_tools=("write_file",),
+                writable_roots=(str(dg_state / "worktrees"),),
+            )
             self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}, ctx_n).action, "allow")
             self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / ".delivery-gate" / "config.json")}, ctx_n).action, "deny")
 
@@ -414,7 +429,14 @@ for line in sys.stdin:
             subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
 
-            ctx_stage = ge.GuardContext(session_id="sess-push", cwd=repo, staging_branches=("feat/direct-stage",))
+            ctx_stage = ge.GuardContext(
+                session_id="sess-push",
+                cwd=repo,
+                staging_branches=("feat/direct-stage",),
+                resolve_head_branch=lambda gd: subprocess.check_output(
+                    ["git", "-C", str(gd), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+                ).strip() if gd else "",
+            )
             for cmd in (
                 "git push",
                 "git push origin",
@@ -496,14 +518,18 @@ for line in sys.stdin:
                 project_root=root,
                 state_dir=state_dir,
                 config_cache_ttl=15.0,
+                mutating_tools=("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "slot_write", "slot_edit"),
+                coordinator_blocked_tools=("slot_write", "slot_edit", "slot_put"),
+                mcp_tool_suffixes=("slot_write", "slot_edit", "slot_put"),
+                writable_roots=(str(wt_dir),),
             )
 
             blocked_calls = (
                 ("slot_write", {"slot": "slot-1", "path": "src/a.py", "content": "x"}),
                 ("slot_edit", {"slot": "slot-1", "path": "src/a.py", "edits": []}),
                 ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "a.py", "content": "x"}}),
-                ("run_command", {"CommandLine": "pr-gate workspace run --slot slot-1 -- rm -f src/a.py"}),
-                ("run_command", {"CommandLine": "pr-gate workspace run --slot slot-1 -- git commit -m x"}),
+                ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- rm -f src/a.py"}),
+                ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- git commit -m x"}),
                 ("write_file", {"TargetFile": str(root / "src" / "a.py")}),
                 ("write_file", {"Path": str(root / "src" / "a.py")}),
                 ("edit_file", {"TargetFile": str(wt_dir / "wt-1" / "src" / "a.py")}),
@@ -521,17 +547,19 @@ for line in sys.stdin:
             def _load_expired(_r: Path) -> ProjectConfig:
                 return cfg_expired
 
+            cli_rules = (cli.build_cli_guard_rule(config_loader=_load_locked),)
             for tool, args in blocked_calls:
                 with self.subTest(blocked=tool):
-                    dec = ge.evaluate_pre_tool(tool, args, ctx, config_loader=_load_locked)
+                    dec = ge.evaluate_pre_tool(tool, args, ctx, adapter_rules=cli_rules, config_loader=_load_locked)
                     self.assertEqual(dec.action, "deny")
                     self.assertEqual(dec.reason, "coordinator barrier")
 
             self.assertEqual(
                 ge.evaluate_pre_tool(
                     "run_command",
-                    {"CommandLine": "pr-gate workspace run --slot slot-1 -- python3 -m unittest"},
+                    {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- python3 -m unittest"},
                     ctx,
+                    adapter_rules=cli_rules,
                     config_loader=_load_locked,
                 ).action,
                 "allow",
@@ -558,7 +586,7 @@ for line in sys.stdin:
                 ge.evaluate_pre_tool(
                     "slot_write",
                     {"slot": "slot-1", "path": "src/a.py", "content": "x"},
-                    ge.GuardContext(session_id="other-sess", is_coordinator=True, project_root=root, state_dir=state_dir),
+                    ge.GuardContext(session_id="other-sess", is_coordinator=True, project_root=root, state_dir=state_dir, coordinator_blocked_tools=("slot_write",)),
                     config_loader=_load_unlocked,
                 ).action,
                 "deny",
@@ -613,7 +641,7 @@ for line in sys.stdin:
             (ge.SessionLeaseEvent("slot-2", "resume"), ge.SessionLeaseEvent("slot-2", "park")),
             (ge.SessionLeaseEvent("slot-3", "acquire", stop_status="CIRCUIT_BREAKER"),),
             (ge.SessionLeaseEvent("slot-4", "resume", stop_status="SLICE_TOO_LARGE"),),
-            (ge.SessionLeaseEvent("slot-5", "acquire"), ge.SessionLeaseEvent("slot-5", "status", stop_status="NEEDS_META")),
+            (ge.SessionLeaseEvent("slot-5", "acquire"), ge.SessionLeaseEvent("slot-5", "status", stop_status="READY_NO_MERGE")),
         )
         for idx, evs in enumerate(exempt_streams):
             with self.subTest(case=idx):
@@ -627,13 +655,14 @@ for line in sys.stdin:
             root = Path(tmp) / "repo"
             state_dir = Path(tmp) / "state"
             root.mkdir()
-            # effective_root = root_session_id or session_id in _cpg and _cblk.
-            ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=True, project_root=root, state_dir=state_dir)
-            rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx)
+            # effective_root = root_session_id or session_id in build_cli_guard_rule and _cblk.
+            ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=True, project_root=root, state_dir=state_dir, mutating_tools=("write_file",))
+            cli_rules = (cli.build_cli_guard_rule(),)
+            rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx, adapter_rules=cli_rules)
             self.assertEqual(rw_pg.action, "rewrite")
             self.assertTrue((rw_pg.rewritten_command or "").endswith("--session root-1"))
-            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx).action, "allow")
-            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx).action, "deny")
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx, adapter_rules=cli_rules).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx, adapter_rules=cli_rules).action, "deny")
 
             cfg_worker_only = _make_config(root, overrides=(GateOverride(id="o-w", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="w", expires_at=_future_iso(), session_sha256=_sha256("worker-1")),))
             cfg_root_ok = _make_config(root, overrides=(GateOverride(id="o-r", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="r", expires_at=_future_iso(), session_sha256=_sha256("root-1")),))
@@ -680,6 +709,9 @@ for line in sys.stdin:
                 root_session_id="root-1",
                 project_root=root,
                 staging_branches=("feat/stage", "main"),
+                mcp_tool_suffixes=("acquire", "slot_exec", "slot_put"),
+                exec_tools=("slot_exec",),
+                mutating_tools=("slot_write", "slot_edit", "slot_put"),
             )
 
             # Fail-closed call_mcp_tool validation on malformed JSON, non-dict Arguments/arguments, missing ToolName.
@@ -696,10 +728,10 @@ for line in sys.stdin:
                     self.assertEqual(dec.action, "deny")
 
             # Normalize mcp_* tool names and merge rewritten_args alongside ask decision.
-            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_acquire"), "acquire")
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_acquire", mcp_tool_suffixes=("acquire",)), "acquire")
             self.assertEqual(ge.normalize_mcp_tool_name("mcp_delivery-gate-rw_gate_merge"), "gate_merge")
             self.assertEqual(ge.normalize_mcp_tool_name("mcp_delivery-gate-rw__gate_override_set"), "gate_override_set")
-            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_slot_exec"), "slot_exec")
+            self.assertEqual(ge.normalize_mcp_tool_name("mcp_agent-mcp_slot_exec", mcp_tool_suffixes=("slot_exec",)), "slot_exec")
 
             bind_rule = CommandGuardRule(
                 "bind",
@@ -765,8 +797,8 @@ for line in sys.stdin:
                 with self.subTest(mut_op=mut_args):
                     self.assertEqual(ge.evaluate_pre_tool(mut_tool, mut_args, ctx).action, "deny")
 
-            # Coordinator barrier also denies slot_put.
-            coord_ctx = ge.GuardContext(session_id="c1", is_coordinator=True, project_root=root)
+            # Coordinator barrier also denies slot_put via coordinator_blocked_tools.
+            coord_ctx = ge.GuardContext(session_id="c1", is_coordinator=True, project_root=root, coordinator_blocked_tools=("slot_put",))
             cfg_locked = _make_config(root, pr_gate_required=True)
             self.assertEqual(
                 ge.evaluate_pre_tool("slot_put", {"slot": "s1", "path": "a.py"}, coord_ctx, config_loader=lambda _: cfg_locked).action,
@@ -778,7 +810,15 @@ for line in sys.stdin:
     def test_layer_a_home_dir_and_trust_cli_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home_dir = Path(tmp) / "dg-home"
-            ctx = ge.GuardContext(session_id="sess-a", home_dir=home_dir)
+            ctx = ge.GuardContext(
+                session_id="sess-a",
+                home_dir=home_dir,
+                mutating_tools=("write_file", "edit_file", "slot_write"),
+                writable_roots=(str(home_dir / "state" / "worktrees"),),
+                protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"),
+                cli_module_aliases=("core.cli", "runtime.cli"),
+            )
+            cli_rules = (cli.build_cli_guard_rule(enforce_layer_b=False),)
 
             # Layer A denies writes to $DELIVERY_GATE_HOME/** even when enforce_layer_b=False.
             for tool, args in (
@@ -815,7 +855,7 @@ for line in sys.stdin:
                 "python3 -m runtime.cli app install dev-slots",
             ):
                 with self.subTest(trust_ask=cmd):
-                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=False).action, "ask")
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "ask")
 
             # Read-only or non-source subcommands stay allowed without --session rewrite.
             for cmd in (
@@ -826,14 +866,15 @@ for line in sys.stdin:
                 "delivery-gate preset list --json",
             ):
                 with self.subTest(trust_allow=cmd):
-                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=False).action, "allow")
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
 
     def test_local_app_and_preset_update_require_owner_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
             home_dir = Path(tmp) / "dg-home"
-            ctx = ge.GuardContext(session_id="sess-local", project_root=root, home_dir=home_dir)
+            ctx = ge.GuardContext(session_id="sess-local", project_root=root, home_dir=home_dir, cli_module_aliases=("core.cli", "runtime.cli"))
+            cli_rules = (cli.build_cli_guard_rule(enforce_layer_b=False),)
 
             ask_commands = (
                 "delivery-gate app register ./my-hook",
@@ -856,7 +897,7 @@ for line in sys.stdin:
             for enforce_layer_b in (False, True):
                 for cmd in ask_commands:
                     with self.subTest(enforce_layer_b=enforce_layer_b, cmd=cmd):
-                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, enforce_layer_b=enforce_layer_b)
+                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=enforce_layer_b)
                         self.assertEqual(dec.action, "ask")
 
                 for slot_cmd in (
@@ -865,7 +906,7 @@ for line in sys.stdin:
                     ["bash", "-c", "delivery-gate app update"],
                 ):
                     with self.subTest(enforce_layer_b=enforce_layer_b, slot_cmd=slot_cmd):
-                        dec = ge.evaluate_pre_tool("slot_exec", {"slot": "s1", "command": slot_cmd}, ctx, enforce_layer_b=enforce_layer_b)
+                        dec = ge.evaluate_pre_tool("slot_exec", {"slot": "s1", "command": slot_cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=enforce_layer_b)
                         self.assertEqual(dec.action, "ask")
 
             for allow_cmd in (
@@ -873,7 +914,7 @@ for line in sys.stdin:
                 "delivery-gate preset list --json",
             ):
                 with self.subTest(allow_cmd=allow_cmd):
-                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": allow_cmd}, ctx, enforce_layer_b=False).action, "allow")
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": allow_cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
 
 
 
@@ -937,7 +978,12 @@ class McpEngineTests(unittest.TestCase):
         self.assertEqual(len(rw_names), 3)
         self.assertFalse(any(n.startswith("slot_") for n in ro_names + rw_names))
         gm_props = next(t for t in mcp.RW_TOOLS if t["name"] == "gate_merge")["inputSchema"]["properties"]
+        pg_props = next(t for t in mcp.RO_TOOLS if t["name"] == "pr_gate_status")["inputSchema"]["properties"]
         self.assertEqual(gm_props["confirm_owner"], {"type": "boolean", "default": False})
+        self.assertIn("workspace_id", gm_props)
+        self.assertIn("workspace_id", pg_props)
+        self.assertNotIn("slot", gm_props)
+        self.assertNotIn("slot", pg_props)
 
         for mode in ("ro", "rw"):
             srv = mcp.McpServer(mode=mode)
@@ -947,7 +993,7 @@ class McpEngineTests(unittest.TestCase):
         snap = PRSnapshot(
             repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
             head_ref="feat/d1", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
-            title="d1", body="<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->", author="alice",
+            title="d1", body="summary", author="alice",
         )
         boom_forge = _FakeForge(snap, fetch_error=RuntimeError(f"boom lease_token=rawtok secret={SHA_64}"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -957,8 +1003,8 @@ class McpEngineTests(unittest.TestCase):
                 root,
                 {"version": 1, "kind": "repo", "workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "repo": "acme/example"}},
             )
-            ro_boom = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=boom_forge, session_id="sess-ro")
-            rw_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=boom_forge, session_id="sess-rw")
+            ro_boom = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=boom_forge, session_id="sess-ro", sensitive_keys=("lease_token",))
+            rw_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=boom_forge, session_id="sess-rw", sensitive_keys=("lease_token",))
 
             for bad_args in (
                 {"pr": 7, "lease_token": "secret"},
@@ -985,6 +1031,35 @@ class McpEngineTests(unittest.TestCase):
             self.assertNotIn("rawtok", err_res["error"])
             self.assertNotIn(SHA_64, err_res["error"])
             self.assertIn("[REDACTED]", err_res["error"])
+
+            leak_snap = PRSnapshot(
+                repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                head_ref="feat/d1", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
+                title="d1", body="summary", author="alice",
+                changed_files=(ChangedFile(f"secret/lease_token=rawtok/{SHA_64}.py", 1, 0),),
+                checks=(CheckResult("ci", "completed", "success"), CheckResult("lint", "completed", "success")),
+            )
+            ro_leak = mcp.McpServer(
+                mode="ro", project_root=root, config=cfg,
+                forge=_FakeForge(leak_snap, protected_path_globs=("secret/**",)),
+                state=StateStore(Path(tmp) / "state-leak"), session_id="sess-ro",
+                sensitive_keys=("lease_token",),
+            )
+            st_res = ro_leak.call_tool("pr_gate_status", {"pr": 7})
+            self.assertEqual(st_res["status"], "NEEDS_OWNER")
+            st_dump = json.dumps(st_res)
+            self.assertNotIn("rawtok", st_dump)
+            self.assertNotIn(SHA_64, st_dump)
+            self.assertIn("[REDACTED]", st_res["reason"])
+            with mock.patch.object(
+                mcp._ge,
+                "decide_pr_gate",
+                return_value=GateVerdict(5, "NEEDS_OWNER", False, f"lease_token=rawtok {SHA_64}", {"nested": [f"lease_token=rawtok {SHA_64}"]}),
+            ):
+                det_res = ro_leak.call_tool("pr_gate_status", {"pr": 7})
+                self.assertNotIn("rawtok", json.dumps(det_res))
+                self.assertNotIn(SHA_64, json.dumps(det_res))
+                self.assertIn("[REDACTED]", det_res["details"]["nested"][0])
 
             o_res = rw_srv.call_tool(
                 "gate_override_set",
@@ -1028,7 +1103,7 @@ class McpEngineTests(unittest.TestCase):
                 base_ref="main",
                 base_sha="0" * 40,
                 title="d1",
-                body="<!-- EXECUTORS:START -->\n- implementer: d1 [a]\n<!-- EXECUTORS:END -->",
+                body="summary",
                 author="alice",
                 changed_files=(ChangedFile("src/app.py", 1, 0, 8),),
                 checks=(CheckResult("unit", "completed", "success"),),
@@ -1193,7 +1268,7 @@ class McpEngineTests(unittest.TestCase):
                 if cmd[-1] == "HEAD": return subprocess.CompletedProcess(cmd, 0, "main\n", "")
                 if "--porcelain" in cmd: return subprocess.CompletedProcess(cmd, 0, "", "")
                 return subprocess.CompletedProcess(cmd, 1, "", f"fatal: auth failed lease_token=rawtok {SHA_64}")
-            warn_err = sync_local_checkout(root, "main", runner=_fake_err) or ""
+            warn_err = sync_local_checkout(root, "main", runner=_fake_err, sensitive_keys=("lease_token",)) or ""
             self.assertIn("[REDACTED]", warn_err)
             self.assertNotIn("rawtok", warn_err)
             self.assertNotIn(SHA_64, warn_err)
@@ -1208,7 +1283,7 @@ class McpEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._init_git_repo(Path(tmp) / "repo")
             cfg = cfg_mod.load_config(root)
-            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg)
+            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, sensitive_keys=("lease_token",))
 
             reqs = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -1336,7 +1411,7 @@ class McpEngineTests(unittest.TestCase):
                         self.forge.fetch_pr_snapshot.side_effect = RuntimeError("boom")
                     else:
                         from core.models import PRSnapshot
-                        self.forge.fetch_pr_snapshot.return_value = PRSnapshot("acme/example", 42, "OPEN", False, "MERGEABLE", "feat/x", "a" * 40, "main", "b" * 40, "t", "<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->", "u")
+                        self.forge.fetch_pr_snapshot.return_value = PRSnapshot("acme/example", 42, "OPEN", False, "MERGEABLE", "feat/x", "a" * 40, "main", "b" * 40, "t", "summary", "u")
 
                 def collect_reviewer_health(self, _c: object) -> dict[str, object]:
                     return {}

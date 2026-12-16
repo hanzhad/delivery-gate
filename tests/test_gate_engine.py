@@ -737,12 +737,12 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
 
         # Active circuit breaker blocks receipt verify with exit 5, cleared by breaker clear.
         self.state.save_circuit_breaker(CircuitBreakerRecord(1, "acme/example", 42, "feat/demo", "slot-1", "ENG-1", "", 3, "2026-12-13T00:00:00Z"))
-        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--workspace-id", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
         self.assertEqual(rc, 5)
-        rc, txt = run_cli("breaker", "clear", "--repo", "acme/example", "--slot", "slot-1", "--format", "json")
+        rc, txt = run_cli("breaker", "clear", "--repo", "acme/example", "--workspace-id", "slot-1", "--format", "json")
         self.assertEqual(rc, 0, txt)
         self.assertEqual(json.loads(txt)["cleared_count"], 1)
-        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--workspace-id", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
         self.assertEqual(rc, 0)
 
         # pr_gate_required=False -> NOT_REQUIRED (exit 0).
