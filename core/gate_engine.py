@@ -4,7 +4,7 @@ import re, time
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from core import models as M
-from core.config import extract_pr_strengthen_directives as _pr_str, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_gates as _res_g
+from core.config import _glob_match as _bmatch, extract_pr_strengthen_directives as _pr_str, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_gates as _res_g
 from core.diff_policy import evaluate_diff_budget as _budget, find_test_writer_commit as _find_tw, match_glob, validate_test_writer as _val_tw
 from core.hook_engine import HookLatticeError, StageHookEvent, dispatch_hooks, enforce_monotonic_verdict
 from core.state_store import StateStoreError
@@ -17,7 +17,7 @@ _iso = lambda t=None: (t or datetime.now(timezone.utc)).astimezone(timezone.utc)
 format_verdict = lambda v: f"{v.exit_code}|{v.status}|{int(v.allow_admin)}|{v.reason}"
 _v = lambda c, s, r, **d: M.GateVerdict(c, s, False, r, d)
 _fc, _er = (lambda r, **d: _v(3, "FIX_CONTRACT", r, **d)), (lambda r, **d: _v(1, "ERROR", r, **d))
-_bad_st = lambda b, df: not (s := b.strip()) or s in ("main", "master", df) or s.startswith("release/")
+_bad_st = lambda b, df, globs=(): not (s := b.strip()) or s == df or any(_bmatch(s, g) for g in (tuple(str(x).strip() for x in globs if str(x).strip()) or ("main", "master", "release/**")))
 _is_h = lambda r: getattr(r, "kind", "") == "human-approval"
 def _is_rollup(pr, rec, df):
   if not rec or (rec.repo, rec.staging_branch, rec.default_branch) != (pr.repo, pr.head_ref, df) or not rec.verified_commits or not pr.commits: return False, 0
@@ -41,17 +41,18 @@ def _eval_ci(chks, ci, lint, lchk):
   if not lint: return None
   t = lchk.strip().lower() if lchk else None; hit = (lambda n: n.strip().lower() == t) if t else (lambda n: bool(LINT_RE.search(n)))
   return _ci_v([_cst(c.status, c.conclusion) for c in chks if hit(c.name)] + [_cst(str(s.get("status") or ("completed" if s.get("conclusion") else "in_progress")), None if s.get("conclusion") is None else str(s.get("conclusion"))) for c in chks for s in c.steps if hit(str(s.get("name", "")))], "lint")
-def _pglobs(exp, fg, cfg):
+def _pglobs(exp, fg, cfg, eff=None):
   a, o = getattr(fg, "protected_path_globs", ()), cfg.forge.options
-  return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), o.get("protected_path_globs", ()), o.get("protected_workflow_globs", ())) for g in s if isinstance(g, str) and g))
+  gp = getattr(eff if eff is not None else cfg.gates, "protected_path_globs", ())
+  return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), gp, o.get("protected_path_globs", ()), o.get("protected_workflow_globs", ())) for g in s if isinstance(g, str) and g))
 def _audit_rcpt(fg, st, pr, status, v, ts, oid=None):
   for o in v.details.get("weakening_overrides", ()):
     b = f"<!-- gate-override-audit --> Applied override {o['id']} ({','.join(sorted(o.get('gates', {})))}): {o['reason']}"
     if not any(b in c.body for c in pr.comments): fg.post_comment(pr.repo, pr.number, b)
   d = v.details; st.save_receipt(M.GateReceipt(1, True, status, pr.repo, pr.number, pr.head_sha, pr.base_ref, oid, d.get("override_id"), d.get("override_session_sha256"), _iso(ts)))
 _bad_prs = lambda fg, r, br, df: next((f"{br}->{o.base_ref}" for o in fg.find_open_prs_by_head(r, br) if o.state.upper() == "OPEN" and o.base_ref != df), None)
-def _st_reg(st, fg, r, br, df):
-  if _bad_st(br, df): return None, f"bad '{br}'"
+def _st_reg(st, fg, r, br, df, globs=()):
+  if _bad_st(br, df, globs): return None, f"bad '{br}'"
   if not (rec := st.read_staging(r, br)) or rec.default_branch != df: return None, f"unregistered '{br}'"
   return (None, bad) if (fg and (bad := _bad_prs(fg, r, br, df))) else (rec, None)
 _SETTLED_EVALS: dict[tuple[int, str, int, str], Any] = {}
@@ -99,7 +100,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       rollup, slices = _is_rollup(pr, state.read_staging(r, hr), df)
     else:
       if br != staging_base: return _fc("base!=staging")
-      if se := _st_reg(state, forge, r, staging_base, df)[1]: return _fc(se)
+      if se := _st_reg(state, forge, r, staging_base, df, config.gates.protected_branch_globs)[1]: return _fc(se)
     if pr.files_status != "ok": return _er(f"files={pr.files_status}")
     paths, ot = [f.path for f in pr.changed_files], {o.scope["task"] for o in config.overrides if "task" in o.scope}
     eff, meta = _res_g(config, changed_files=paths, pr_number=n, task_id=next((t for t in sorted(tids) if t in ot), task_id or next(iter(sorted(tids)), None)), session_id=session_id, head_ref=hr, workspace=workspace, now=ts)
@@ -117,7 +118,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if not (tw := _val_tw(pr.commits, forge.compare_commits(r, pr.base_sha, tc.sha), () if tc.sha == sha else forge.compare_commits(r, tc.sha, sha), eff.size)).valid: return fc(tw.reason)
     if not rollup and (bg := _budget(pr.changed_files, eff.size)).exceeded_bucket: return ret(5, "PR_TOO_LARGE", bg.exceeded_bucket, diff_budget=asdict(bg))
     if cv := _eval_ci([c for c in pr.checks if eff.allow_commit_status or not c.is_commit_status], eff.ci_required, eff.linter_required, eff.lint_check): return replace(cv, details={**cm, **cv.details})
-    fcs, causes, ctx = set(), [], M.ReviewEvalContext(r, n, sha, eff.docs_only, rollup, config)
+    fcs, causes, ctx = set(), [], M.ReviewEvalContext(r, n, sha, eff.docs_only, rollup, config, base_sha=pr.base_sha, effective_size=eff.size)
     for rev in [x for x in reviewers if not _is_h(x)] + [x for x in reviewers if _is_h(x)]:
       if rollup and not _is_h(rev) and (mk := rev.format_rollup_bypass_marker(sha, slices)) is not None:
         if not read_only and not any(mk in c.body for c in pr.comments): forge.post_comment(r, n, mk)
@@ -129,8 +130,9 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
         return ret(5, "CIRCUIT_BREAKER", f"{len(fcs)} commits", circuit_breaker=asdict(rec))
       if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
       if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
-    if h := next((p for g in _pglobs(protected_path_globs, forge, config) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
-    if "no-review" in {l.strip().lower() for l in pr.labels}: causes.append(("no_review_label", "no-review"))
+    if h := next((p for g in _pglobs(protected_path_globs, forge, config, eff) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
+    rol = {x.strip().lower() for x in getattr(eff, "require_owner_labels", ()) if str(x).strip()} or {"no-review"}
+    if hits := sorted(rol & {l.strip().lower() for l in pr.labels}): causes.append(("no_review_label", ",".join(hits)))
     rd = (pr.review_decision or "").strip().upper()
     if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
     aom = False
@@ -161,7 +163,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       else:
         return ret(5, "NEEDS_OWNER", ";".join(x for _, x in causes), owner_causes=[k for k, _ in causes], receipt_eligible=all(k != "no_review_label" for k, _ in causes))
     mp = eff.merge_policy
-    if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels).get("merge_policy") == "manual":
+    if mp == "manual" or (mp == "staging_only" and br == df) or _pr_str(pr.body, pr.labels, manual_merge_labels=getattr(eff, "manual_merge_labels", ())).get("merge_policy") == "manual":
       return ret(0, "READY_NO_MERGE", mp, receipt_eligible=True)
     return ret(0, "OK", "ok", **({"approve_on_merge": True} if aom else {}))
   except StateStoreError as err: return _er(str(err))
@@ -245,7 +247,7 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
   return mv
 def init_staging(repo, branch, config, *, forge, state, now=None):
   df = config.forge.default_branch
-  if _bad_st(branch, df): raise ValueError(f"disallowed '{branch}'")
+  if _bad_st(branch, df, config.gates.protected_branch_globs): raise ValueError(f"disallowed '{branch}'")
   if bad := _bad_prs(forge, repo, branch, df): raise ValueError(bad)
   with state.merge_lock(repo, branch):
     if ex := state.read_staging(repo, branch):
@@ -254,7 +256,7 @@ def init_staging(repo, branch, config, *, forge, state, now=None):
     if not (oid := forge.ensure_remote_branch(repo, branch, df)): raise ValueError("empty OID")
     rec = M.StagingRecord(1, repo, branch, df, oid, oid, (), _iso(now)); state.save_staging(rec); return rec
 def check_staging(repo, branch, config, *, state, forge=None):
-  rec, err = _st_reg(state, forge, repo, branch, config.forge.default_branch)
+  rec, err = _st_reg(state, forge, repo, branch, config.forge.default_branch, config.gates.protected_branch_globs)
   return _fc(err) if err or not rec else _v(0, "OK", "ok", staging=asdict(rec))
 def verify_receipt(config, *, state, workspace_id=None, branch=None, head_sha=None, holder_session_sha256=None):
   rp, hs = config.forge.repo, holder_session_sha256

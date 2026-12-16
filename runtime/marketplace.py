@@ -316,6 +316,9 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
   murl = str(im.get("manifest_url") or f"apps/{cn}/app.json"); mb = _fr(so, murl, net); _vsha(mb, im.get("manifest_sha256"), f"{cn}/app.json")
   mf = _jl(mb, "app.json")
   if mf.get("schema") != 1 or mf.get("api_version") != 1 or mf.get("name") != cn: raise _E(f"bad app.json:{cn}", code=_TD)
+  if hasattr(T, "validate_app_manifest"):
+    try: T.validate_app_manifest(mf, app_name=cn)
+    except T.TrustError as err: raise _E(str(err), code=err.code) from err
   plat, arts, sfiles = current_platform(), mf.get("artifacts") or im.get("artifacts") or {}, mf.get("files") or {}
   with tfm.TemporaryDirectory() as tmp:
     stg, dl, kind, ep = Path(tmp) / "s", Path(tmp) / "d", "presets", ""; stg.mkdir(); dl.mkdir()
@@ -794,9 +797,17 @@ def _parse_checksum(stxt: str, aname: str) -> str:
   return ""
 
 
+def resolve_core_release_url(core_release_url: str | None = None, *, environ: Map[str, str] | None = None) -> str:
+  raw = core_release_url
+  if raw is None and not (raw := str((os.environ if environ is None else environ).get("DELIVERY_GATE_RELEASE_URL") or "").strip()): return CORE_RELEASE_API
+  p = up.urlparse(raw)
+  if p.scheme not in ("https", "http") or not p.netloc: raise _E(f"bad release URL:{raw!r}")
+  return raw
+
+
 def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_url=None, official_index_url=None, http_get=None, runner=None, replace_fn=os.replace) -> dict:
   home, net, bin_dir = _home(env), _N(offline, official_index_url, http_get, runner), _home(env) / "bin"
-  prune_old_files(bin_dir); _prune_trash(home / "apps" / ".trash"); rel = _jl(_ht(core_release_url or CORE_RELEASE_API, net), "release", _BI)
+  prune_old_files(bin_dir); _prune_trash(home / "apps" / ".trash"); rel = _jl(_ht(resolve_core_release_url(core_release_url), net), "release", _BI)
   latest, plat = str(rel.get("tag_name") or "").lstrip("v"), current_platform()
   assets = {str(a.get("name") or ""): a for a in (rel.get("assets") or ()) if _im(a)}
   aname = next((n for n in assets if plat in n and n.endswith((".zip", ".tar.gz", ".tgz"))), None)
@@ -826,9 +837,10 @@ def init_project_config(project_root: Path, *, repo=None, workspace="local-workt
   C._validate_untrusted_raw(raw, _CE); C._save_config(project_root, raw); return {"ok": True, "path": str(cp), "config": raw}
 
 
-def run_setup(env, *, source_url=None, harness="antigravity", apps=(), offline=False, delivery_gate_bin="delivery-gate", os_name=None, official_index_url=None, http_get=None, runner=None) -> dict:
+def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, delivery_gate_bin="delivery-gate", os_name=None, official_index_url=None, http_get=None, runner=None) -> dict:
   home, net = _home(env), _N(offline, official_index_url, http_get, runner)
-  off_idx = _li(None, net); want = list(apps) if apps else [a for a in DEFAULT_BASE_APPS if _ri(off_idx, a) is not None]
+  off_idx = _li(None, net); base_apps = [str(a).strip() for a in (off_idx.get("default_apps") or ()) if str(a).strip()] or DEFAULT_BASE_APPS
+  want = list(apps) if apps else [a for a in base_apps if _ri(off_idx, a) is not None]
   ia = [_install(home, a, net)["name"] for a in want]; ip = []
   for pn in off_idx.get("default_presets") or ():
     if _im(pm := (off_idx.get("presets") or {}).get(pn)): _ip(home, "official", str(pn), pm, None, net); ip.append(f"official/{pn}")
@@ -839,10 +851,11 @@ def run_setup(env, *, source_url=None, harness="antigravity", apps=(), offline=F
         for req in pm.get("requires_apps") or ():
           if str(req) not in _alias_map(home, _rl(home)): ia.append(_install(home, str(req), net)["name"])
         _ip(home, spec["name"], str(pn), pm, spec, net); ip.append(f"{spec['name']}/{pn}")
+  dh = off_idx.get("default_harness"); eh = (str(dh).strip() if isinstance(dh, str) and dh.strip() else "antigravity") if harness is None else harness
   hr = None
-  if harness and harness != "none":
-    if harness not in ia and _ri(off_idx, harness) is not None: ia.append(_install(home, harness, net)["name"])
-    with app_host.AppHost(home) as ah: hr = ah.harness_install(harness, delivery_gate_bin=delivery_gate_bin, os_name=os_name)
+  if eh and eh != "none":
+    if eh not in ia and _ri(off_idx, eh) is not None: ia.append(_install(home, eh, net)["name"])
+    with app_host.AppHost(home) as ah: hr = ah.harness_install(eh, delivery_gate_bin=delivery_gate_bin, os_name=os_name)
   return {"ok": True, "apps": ia, "presets": ip, "harness": hr}
 
 
