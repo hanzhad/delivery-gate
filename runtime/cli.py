@@ -8,14 +8,14 @@ import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
-import contextlib, functools, hashlib
+import contextlib, functools, hashlib, re, shlex, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
@@ -152,7 +152,7 @@ def _run_preset(rem):
     n, e = p.parse_args(rem), resolve_cli_env()
     return ({"ok": True, "presets": mkt.preset_list(e)} if n.action == "list" else {"ok": True, "path": str(mkt.preset_export(e, n.ref, n.output))} if n.action == "export" else {"ok": True, "preset": mkt.preset_import(e, Path(n.file), name=n.name)}), "ok"
 _ns = lambda nm, opts, rem: _ao(_AP(prog=f"delivery-gate {nm}"), opts).parse_args(rem)
-_run_setup = lambda r: (mkt.run_setup(resolve_cli_env(), source_url=(n := _ns("setup", ("--source", "--harness=antigravity", "--apps=", "--offline!"), r)).source, harness=n.harness, apps=tuple(x.strip() for x in n.apps.split(",") if x.strip()), offline=n.offline), "ok")
+_run_setup = lambda r: (mkt.run_setup(resolve_cli_env(), source_url=(n := _ns("setup", ("--source", "--harness", "--apps=", "--offline!"), r)).source, apps=tuple(x.strip() for x in n.apps.split(",") if x.strip()), offline=n.offline, **({"harness": n.harness} if n.harness is not None else {})), "ok")
 def _run_doctor(rem):
     n = _ns("doctor", ("--project-root^", "--offline!"), rem)
     r = mkt.run_doctor(resolve_cli_env(), project_root=n.project_root or (Path.cwd() if (Path.cwd() / ".delivery-gate" / "config.json").exists() else None))
@@ -174,32 +174,128 @@ def _lb_gm(cfg, sd):
         except Exception: r = None
         return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == int(pn) and r.head_sha.lower() == sha.lower()) else GD("ask", "no receipt")
     return CGR("b-gm", mcp_matcher=_gm)
+_CVF, _CSS = frozenset("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --slot --workspace-id".split()), frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
+def _cnm(r: str) -> str: b = r.replace("\\", "/").rsplit("/", 1)[-1].lower(); return next((b[:-len(e)] for e in (".exe", ".cmd", ".bat", ".ps1", ".sh", ".py") if b.endswith(e)), b)
+def _cli_guard_rule() -> CGR:
+  def _ev(tk: Sequence[str], ctx: Any) -> GD | None:
+    if not tk or _cnm(tk[0]) not in ("pr-gate", "delivery-gate"): return None
+    r, pos, sess, src, i = list(tk[1:]), [], None, False, 0
+    while i < len(r) and (t := r[i]) != "--":
+      if t in ("--session", "--source") and i + 1 < len(r):
+        if t == "--session": sess = r[i + 1]
+        else: src = True
+        i += 2; continue
+      if t in _CVF and i + 1 < len(r): i += 2; continue
+      if t[:10] == "--session=": sess = t[10:]
+      elif t[:9] == "--source=": src = True
+      elif t[:1] != "-": pos.append(t)
+      i += 1
+    eff = ((getattr(ctx, "root_session_id", "") or "").strip() or getattr(ctx, "session_id", "")) if ctx else ""
+    if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
+    sub, act, a2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
+    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or (sub == "setup" and src) or (sub == "app" and ((act == "source" and a2 in ("add", "remove")) or act in ("install", "update", "remove"))) or (sub == "preset" and act == "import") or sub == "upgrade": return GD("ask", f"{_cnm(tk[0])} {sub}")
+    if (sub, act) == ("workspace", "run") and "--" in tk and (inn := _ev(list(tk[tk.index("--") + 1:]), ctx)): return inn
+    return GD("rewrite", "--session", shlex.join([*tk, "--session", eff])) if sess is None and eff and pos and (sub not in SUBCOMMANDS or (sub, act) in _CSS) else None
+  return CGR("cli-trust", matcher=lambda _t, tk, c=None: _ev(tk, c))
+_ssq = lambda v: ((v.strip(),) if v.strip() else ()) if isinstance(v, str) else (tuple(str(x).strip() for x in v if isinstance(x, str) and str(x).strip()) if isinstance(v, (list, tuple)) else ())
+_fs = lambda d, ks: next((str(d[k]).strip() for k in ks if d.get(k) is not None and str(d[k]).strip()), "")
+_fv = lambda d, ks, df=None: next((d[k] for k in ks if k in d and d[k] is not None), df)
+_GLKS = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
+_ep_k = lambda d, k, df=(): _ssq(d.get(f"{k}_keys" if k else "keys") or d.get(f"{k}_key" if k else "key") or d.get(k) or df)
+def _mrg_v(c: Any, n: Any) -> Any:
+  if isinstance(n, Mapping): b = dict(c) if isinstance(c, Mapping) else {}; return {**b, **{k: _mrg_v(b.get(k), v) for k, v in n.items()}}
+  if isinstance(n, (list, tuple)): o = list(c) if isinstance(c, (list, tuple)) else ([c] if isinstance(c, str) and c else []); return [*o, *(x for x in n if x not in o)]
+  return n
+def _load_gm(hd: Path) -> dict[str, Any]:
+  lk = trust.read_apps_lock(hd); m: dict[str, Any] = {**{k: [] for k in _GLKS}, "ask_rules": [], "payload_mapping": {}, "response_mapping": {}}
+  for an in sorted(lk.get("apps") or {}):
+    if not isinstance(gd := trust.load_verified_app_manifest(hd, an, lock_data=lk).get("guard"), Mapping): continue
+    for k in _GLKS: m[k].extend(x for x in (gd.get(k) or ()) if isinstance(x, str) and x not in m[k])
+    m["ask_rules"].extend((an, dict(r)) for r in (gd.get("ask_rules") or ()) if isinstance(r, Mapping))
+    for mk in ("payload_mapping", "response_mapping"):
+      if isinstance(mv := gd.get(mk), Mapping): m[mk] = _mrg_v(m[mk], mv)
+  return m
+def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
+  ck, pk, o = _ep_k(pm, "command"), _ep_k(pm, "path"), dict(d)
+  if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
+  if pk and (ep := [str(o[k]) for k in pk if isinstance(o.get(k), str) and o[k].strip()]): o["paths"] = [*(list(o["paths"]) if isinstance(o.get("paths"), list) else []), *ep]
+  return o
+def _epay(pay: dict[str, Any], pm: Mapping[str, Any]) -> tuple[str, str, bool, str, Any]:
+  sk, rk = ("session_id", *(_ep_k(pm, "session_id") or ("conversationId", "sessionId"))), ("root_session_id", *_ep_k(pm, "root_session_id"))
+  ts = pm.get("tool_call") or pm.get("tool_call_key")
+  tck, tcn, tca = (_ep_k(ts, "", ("toolCall",)), _ep_k(ts, "name", ("name",)), _ep_k(ts, "args", ("args",))) if isinstance(ts, Mapping) else (_ssq(ts) or ("toolCall",), _ssq(pm.get("tool_call_name_key") or pm.get("tool_call_name_keys") or "name"), _ssq(pm.get("tool_call_args_key") or pm.get("tool_call_args_keys") or "args"))
+  tnk, tak = ("tool_name", *_ep_k(pm, "tool_name")), ("args", *(_ep_k(pm, "tool_args") or _ep_k(pm, "args")))
+  tc = next((pay[k] for k in tck if isinstance(pay.get(k), Mapping)), None)
+  tn, ta = (_fs(tc, tcn), _fv(tc, tca, {})) if tc is not None else (_fs(pay, tnk), _fv(pay, tak, {}))
+  mw = pm.get("mcp_wrapper") if isinstance(pm.get("mcp_wrapper"), Mapping) else {}
+  if tn in (_ep_k(mw, "tool") or _ep_k(pm, "mcp_wrapper_tool") or ("call_mcp_tool",)) and isinstance(ta, Mapping):
+    ia = _fv(ta, _ep_k(mw, "args") or _ep_k(pm, "mcp_args") or ("Arguments", "arguments"), {})
+    if isinstance(ia, str):
+      with contextlib.suppress(ValueError):
+        if isinstance(p := json.loads(ia), dict): ia = p
+    tn, ta = "call_mcp_tool", {"ToolName": _fs(ta, _ep_k(mw, "name") or _ep_k(pm, "mcp_name") or ("ToolName", "tool_name", "name")), "Arguments": _norm_args(ia, pm) if isinstance(ia, Mapping) else ia}
+  elif isinstance(ta, Mapping): ta = _norm_args(ta, pm)
+  return _fs(pay, sk), _fs(pay, rk), bool(pay.get("is_coordinator")), tn, ta
+def _mdec(a: str, ph: str, rm: Mapping[str, Any]) -> str:
+  if not rm: return ("force_ask" if a == "ask" else a) if ph == "check" else ("continue" if a == "deny" else "allow")
+  s = rm.get("check") or rm.get("pre_tool") if ph == "check" else rm.get("stop")
+  return str((s if isinstance(s, Mapping) else ({k: v for k, v in rm.items() if isinstance(v, str) and not k.startswith("stop_")} if ph == "check" else {k[5:]: v for k, v in rm.items() if k.startswith("stop_") and isinstance(v, str)})).get(a, a))
+def _ask_rules(rules: Sequence[tuple[str, Mapping[str, Any]]]) -> list[CGR]:
+  out = []
+  for i, (an, rl) in enumerate(rules):
+    rn = str(rl.get("id") or rl.get("name") or f"{an}:ask:{i}"); act, rsn = str(rl.get("action") or "ask").strip(), str(rl.get("reason") or rn)
+    tools = {*_ssq(rl.get("tool") or rl.get("tool_name")), *_ssq(rl.get("tools"))}
+    rp = rl.get("command_prefix") or rl.get("tokens_prefix") or rl.get("prefix")
+    pfx = [x.lower() for x in (rp.split() if isinstance(rp, str) else _ssq(rp))]
+    pat = rl.get("pattern") or rl.get("regex") or rl.get("command_regex")
+    rx = re.compile(str(pat), re.I if rl.get("ignore_case") else 0) if isinstance(pat, str) and pat else None
+    cont = _ssq(rl.get("tokens_contains") or rl.get("contains")); hc = bool(pfx or rx or cont)
+    def _m(ts, tk, _c=None, *, _t=tools, _p=pfx, _r=rx, _k=cont, _a=act, _s=rsn, _hc=hc):
+      if (_t and ts not in _t) or (not _hc and not _t): return None
+      if not _hc: return GD(_a, _s)
+      j = " ".join(tk)
+      return GD(_a, _s) if (not _p or [t.lower() for t in tk[:len(_p)]] == _p) and (not _r or _r.search(j)) and (not _k or all(c in tk or c in j for c in _k)) else None
+    out.append(CGR(rn, matcher=_m, mcp_matcher=(lambda ts, _a, _c=None, _t=tools, _ac=act, _s=rsn: GD(_ac, _s) if ts in _t else None) if (tools and not hc) else None))
+  return out
 def _run_guard(rem):
-    ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
-    if not isinstance(pay, dict): raise ValueError("object required")
-    env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
-    sid, rsid, ic = str(g("session_id") or g("conversationId") or g("sessionId") or "").strip(), str(g("root_session_id") or "").strip(), bool(g("is_coordinator"))
-    rt, ldr = _find_root(pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
-    lc = cfg_mod.load_config(rt, preset_loader=ldr) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
-    pts = cli_env.build_runtime_adapters(lc, env) if lc else None
-    try:
-        if ns.action == "check":
-            tn, ta = (str(tc.get("name") or "").strip(), tc.get("args") or {}) if isinstance(tc := g("toolCall"), dict) else (str(g("tool_name") or "").strip(), g("args") or {})
-            if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
-            gp = lc.forge.options.get("guard_protected_paths") if lc else ()
-            raw_prot = (*(pts.protected_path_globs if pts else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str)))
-            prot, stg = tuple(dict.fromkeys(raw_prot)), ((lc.forge.default_branch,) if lc and lc.forge.default_branch else ())
-            rls = [*(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
-            d = g_e.evaluate_pre_tool(tn, ta, g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir, root_session_id=rsid), adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
-            return {"ok": True, "action": d.action, "decision": ("force_ask" if d.action == "ask" else d.action), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
-        eff, sha = rsid or sid, str(g("head_sha") or "")
-        evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state in ("active", "creating") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
-        st = StateStore(env.state_dir); rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
-        cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
-        d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
-        if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
-        ds = "continue" if d.action == "deny" else "allow"; return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
-    finally: _cp(pts)
+  ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
+  if not isinstance(pay, dict): raise ValueError("object required")
+  env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
+  gm = _load_gm(env.home_dir); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
+  rt, ldr = _find_root(pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
+  lc = cfg_mod.load_config(rt, preset_loader=ldr) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
+  pts, st = (cli_env.build_runtime_adapters(lc, env) if lc else None), StateStore(env.state_dir)
+  def _rhead(gd: Path | None) -> str:
+    if gd is None: return ""
+    with contextlib.suppress(Exception):
+      if pts and pts.workspace and rt:
+        gr = gd.resolve(strict=False)
+        for ls in pts.workspace.status(rt):
+          if ls.worktree_path and ls.branch and (gr == (wr := ls.worktree_path.resolve(strict=False)) or wr in gr.parents): return ls.branch.strip()
+    with contextlib.suppress(Exception):
+      if (p := subprocess.run(["git", "-C", str(gd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0: return "" if (s := p.stdout.strip()) == "HEAD" else s
+    return ""
+  try:
+    if ns.action == "check":
+      if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
+      gp = lc.forge.options.get("guard_protected_paths") if lc else ()
+      prot = tuple(dict.fromkeys((*gm["protected_paths"], *(pts.protected_path_globs if pts else ()), *(getattr(lc.gates, "protected_path_globs", ()) if lc else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str)))))
+      stgs = [lc.forge.default_branch] if lc and lc.forge.default_branch else []
+      for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
+        with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
+          if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
+      rls = [_cli_guard_rule(), *_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=(str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+      d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
+      return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
+    eff, sha = rsid or sid, str(g("head_sha") or "")
+    evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state in ("active", "creating") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
+    rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
+    cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
+    d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
+    if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
+    ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
+  finally: _cp(pts)
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
@@ -263,6 +359,7 @@ def _handle_diff_check(args: argparse.Namespace) -> int:
         summary = evaluate_diff_budget(parse_unified_diff(diff_text), policy)
         tw = None
         if args.check_test_writer:
+            print("warning: --check-test-writer is deprecated and will be removed in a future release", file=sys.stderr)
             if not args.range or ".." not in args.range:
                 raise ValueError("--check-test-writer requires --range <base>..<head> or <base>...<head>")
             sep = "..." if "..." in args.range else ".."
