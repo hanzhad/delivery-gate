@@ -9,17 +9,15 @@ from pathlib import Path
 
 from core.hook_engine import HookOutcome, StageHookEvent, dispatch_hooks
 from core.models import (
-    ForgeConfig,
+    AppBinding,
     GatePolicy,
     GateVerdict,
     HookSpec,
     PRSnapshot,
     ProjectConfig,
     ReviewEvalContext,
-    ReviewerConfig,
     TaskNode,
     TaskRef,
-    WorkspaceConfig,
 )
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
 from runtime import app_host, trust
@@ -53,7 +51,9 @@ while True:
             "version": "1.2.3",
             "provides": ["workspace", "forge", "tracker", "reviewer", "hooks", "guard", "harness"],
             "protected_path_globs": [".github/workflows/**"],
+            "priority": 25,
             "run_last": True,
+            "evaluates_on_findings": True,
             "counts_toward_breaker": True,
             "actions": {"scan": {"read_only": True, "mutating": False, "description": "ro scan"}},
         })
@@ -62,6 +62,8 @@ while True:
         break
     elif m == "workspace.resolve_project_root":
         ok({"project_root": p["raw_path"]})
+    elif m == "workspace.writable_roots":
+        ok({"writable_roots": [p["project_root"] + "/sandboxes"]})
     elif m == "workspace.acquire":
         ok({
             "workspace_id": "slot-1", "project_root": p["project_root"], "holder": p["holder"],
@@ -119,10 +121,17 @@ while True:
     elif m == "tracker.ensure_plan_tickets":
         ok({"parent_id": "ENG-1", "slice_tickets": {"t1": "ENG-2"}, "mode": "sub_issues"})
     elif m == "reviewer.evaluate":
-        ws = p["context"]["workspace"]
-        ok({"status": "CLEAN", "reason": f"ws={ws['kind']}:{ws['options'].get('transport')}"})
+        c = p["context"]
+        ok({
+            "status": "NEEDS_OWNER",
+            "reason": f"fc={','.join(c['finding_commits'])} apps={','.join(c['active_apps'])} opt={c['options'].get('harness')}",
+            "verdict_status": "CUSTOM_STATUS",
+            "owner_causes": ["protected_paths"],
+            "receipt_eligible": False,
+            "details": {"evaluated": True},
+        })
     elif m == "reviewer.health":
-        ok({"demo": {"ok": True, "ws": p["workspace"]["kind"], "allow_cs": p["gates"]["allow_commit_status"]}})
+        ok({"demo": {"ok": True, "repo": p["repo"], "pr_gate": p["pr_gate_required"], "apps": p["active_apps"]}})
     elif m == "reviewer.format_rollup_bypass_marker":
         ok({"marker": f"marker:{p['head_sha']}:{p['slice_count']}"})
     elif m == "guard.eval":
@@ -135,6 +144,8 @@ while True:
             ok({"decision": "tighten", "verdict": {"exit_code": 3, "status": "FIX_FINDINGS", "allow_admin": False, "reason": "debug leftover"}, "reason": "debug leftover"})
         else:
             ok({"decision": "continue", "reason": "ok"})
+    elif m == "harness.sync_rules":
+        ok({"op": m, "project_root": p.get("project_root"), "active_apps": p.get("active_apps")})
     elif m.startswith("harness."):
         ok({"op": m, "target_dir": p.get("target_dir"), "os_name": p.get("os_name")})
     else:
@@ -142,10 +153,10 @@ while True:
 """
 
 
-def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = FAKE_APP_SCRIPT) -> Path:
+def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = FAKE_APP_SCRIPT, priority: int | None = 25) -> Path:
     app_dir = home / "apps" / app_name
     app_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {
+    manifest: dict[str, object] = {
         "schema": 1,
         "name": app_name,
         "version": "1.2.3",
@@ -155,6 +166,8 @@ def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = F
         "env_allowlist": ["GH_TOKEN", "LINEAR_API_KEY"],
         "env_prefixes": ["AGENT_DEVCONTAINERS_"],
     }
+    if priority is not None:
+        manifest["priority"] = priority
     (app_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
     (app_dir / "server.py").write_text(script, encoding="utf-8")
     files = {
@@ -200,19 +213,24 @@ class AppHostTests(unittest.TestCase):
                 "UNRELATED_SECRET": "must-not-leak",
             }
             cfg = ProjectConfig(
-                version=2,
+                version=3,
                 kind="repo",
                 project_root=repo_dir,
-                workspace=WorkspaceConfig("demo-app", {"transport": "docker"}),
-                forge=ForgeConfig("demo-app", "acme/example", "main"),
-                gates=GatePolicy(allow_commit_status=True, reviewers=(ReviewerConfig("demo-app"),)),
+                repo="acme/example",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(
+                    AppBinding("ws", "demo-app", provides=("workspace",), options={"transport": "docker"}),
+                    AppBinding("fg", "demo-app", provides=("forge",)),
+                    AppBinding("rev", "demo-app", provides=("reviewer", "guard")),
+                ),
             )
 
             with app_host.AppHost(home, project_root=repo_dir, repo="acme/example", environ=env, timeout=5.0) as host:
                 ws = host.workspace_adapter("demo-app", {"transport": "docker"})
                 fg = host.forge_adapter("demo-app")
                 tr = host.tracker_adapter("demo-app")
-                rv = host.reviewer_adapter("demo-app", {"harness": "codex"})
+                rv = host.reviewer_adapter("demo-app", {"harness": "codex"}, binding_id="rev")
 
                 self.assertIsInstance(ws, WorkspacePort)
                 self.assertIsInstance(fg, ForgePort)
@@ -231,8 +249,9 @@ class AppHostTests(unittest.TestCase):
                 self.assertNotIn("UNRELATED_SECRET", acq_raw["env_seen"])
                 self.assertFalse((app_dir / "__pycache__").exists())
 
-                # WorkspacePort operations
+                # WorkspacePort operations + writable_roots
                 self.assertEqual(ws.resolve_project_root(str(repo_dir)), repo_dir)
+                self.assertEqual(ws.writable_roots(repo_dir), (Path(str(repo_dir) + "/sandboxes"),))
                 lease = ws.acquire(repo_dir, "alice")
                 self.assertEqual(lease.workspace_id, "slot-1")
                 self.assertEqual(lease.workspace_path, Path(str(repo_dir) + "/wt-1"))
@@ -253,6 +272,7 @@ class AppHostTests(unittest.TestCase):
                 self.assertEqual(ws_rules[0].matcher("run_command", ("gh", "pr", "merge")).action, "deny")
                 self.assertIsNone(ws_rules[0].matcher("run_command", ("ls",)))
                 self.assertEqual(ws_rules[0].mcp_matcher("slot_exec", {"bad": True}).action, "deny")
+                self.assertEqual(len(host.collect_guard_rules(cfg.apps)), 1)
 
                 # ForgePort operations
                 self.assertEqual(fg.protected_path_globs, (".github/workflows/**",))
@@ -274,14 +294,26 @@ class AppHostTests(unittest.TestCase):
                 self.assertTrue(tr.validate_open(refs[0]).valid)
                 self.assertEqual(tr.ensure_plan_tickets((TaskNode("t1", "t", "feat/1"),), "feat/stg").parent_id, "ENG-1")
 
-                # ReviewerPort operations + serialized workspace/gates
-                rv_res = rv.evaluate(snap, ReviewEvalContext("acme/example", 7, "a" * 40, False, False, cfg))
-                self.assertEqual(rv_res.status, "CLEAN")
-                self.assertIn("ws=demo-app:docker", rv_res.reason)
-                self.assertEqual(rv.health(cfg)["demo"]["ws"], "demo-app")
-                self.assertTrue(rv.health(cfg)["demo"]["allow_cs"])
+                # ReviewerPort v3 operations: finding_commits, active_apps, verdict_status, owner_causes, receipt_eligible, details
+                rv_ctx = ReviewEvalContext("acme/example", 7, "a" * 40, False, False, cfg, finding_commits=("b" * 40,), active_apps=("demo-app",))
+                rv_res = rv.evaluate(snap, rv_ctx)
+                self.assertEqual(rv_res.status, "NEEDS_OWNER")
+                self.assertEqual(rv_res.verdict_status, "CUSTOM_STATUS")
+                self.assertEqual(rv_res.owner_causes, ("protected_paths",))
+                self.assertFalse(rv_res.receipt_eligible)
+                self.assertEqual(rv_res.details, {"evaluated": True})
+                self.assertIn(f"fc={'b' * 40}", rv_res.reason)
+                self.assertIn("apps=demo-app", rv_res.reason)
+                self.assertIn("opt=codex", rv_res.reason)
+                hl = rv.health(cfg)["demo"]
+                self.assertEqual(hl["repo"], "acme/example")
+                self.assertTrue(hl["pr_gate"])
+                self.assertEqual(hl["apps"], ["demo-app", "demo-app", "demo-app"])
                 self.assertEqual(rv.format_rollup_bypass_marker("a" * 40, 2), f"marker:{'a' * 40}:2")
+                self.assertEqual(rv.id, "rev")
+                self.assertEqual(rv.priority, 25)
                 self.assertTrue(rv.run_last)
+                self.assertTrue(rv.evaluates_on_findings)
                 self.assertFalse(host.reviewer_adapter("demo-app", {"run_last": False}).run_last)
                 self.assertTrue(rv.counts_toward_breaker)
                 self.assertFalse(host.reviewer_adapter("demo-app", {"counts_toward_breaker": False}).counts_toward_breaker)
@@ -300,17 +332,20 @@ class AppHostTests(unittest.TestCase):
                 assert dr.outcome.verdict is not None
                 self.assertEqual((dr.outcome.verdict.exit_code, dr.outcome.verdict.status), (3, "FIX_FINDINGS"))
 
-                # Harness calls
+                # Harness calls including sync_rules
                 for op in ("install", "check", "uninstall"):
                     hres = host.harness_call("demo-app", op, target_dir=home / "target", os_name="linux")
                     self.assertEqual(hres["op"], f"harness.{op}")
+                sres = host.harness_sync_rules("demo-app", project_root=repo_dir, active_apps=("demo-app",))
+                self.assertEqual(sres["op"], "harness.sync_rules")
+                self.assertEqual(sres["active_apps"], ["demo-app"])
 
     def test_tamper_timeout_protocol_errors_and_app_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg-home"
             app_dir = _install_fake_app(home)
 
-            # Tampered file blocks spawning
+            # Tampered file blocks spawning with actionable recovery hint
             srv_py = app_dir / "server.py"
             trust.clear_readonly(srv_py)
             srv_py.write_text("print('tampered')\n", encoding="utf-8")
@@ -319,6 +354,11 @@ class AppHostTests(unittest.TestCase):
                 with self.assertRaises(app_host.AppHostError) as ctx_t:
                     host_bad.process("demo-app")
                 self.assertEqual(ctx_t.exception.code, "TAMPER_DETECTED")
+                self.assertIn("delivery-gate app update demo-app", str(ctx_t.exception))
+                with self.assertRaises(app_host.AppHostError) as ctx_u:
+                    host_bad.process("missing-app")
+                self.assertEqual(ctx_u.exception.code, "BLOCKED_INFRA")
+                self.assertIn("delivery-gate setup", str(ctx_u.exception))
 
             # Reinstall clean app for runtime protocol failure tests
             trust.clear_readonly_tree(app_dir)
@@ -331,10 +371,11 @@ class AppHostTests(unittest.TestCase):
                 self.assertEqual(ctx_app.exception.code, "CUSTOM_APP_ERR")
                 self.assertEqual(ws.exec(Path(tmp), "slot-1", ["ok"]).stdout, "ran:None")
 
-                # Timeout kills child process
+                # Timeout kills child process with actionable recovery hint
                 proc = host.process("demo-app")
-                with self.assertRaises(app_host.AppHostError):
+                with self.assertRaises(app_host.AppHostError) as ctx_to:
                     ws.exec(Path(tmp), "slot-1", ["sleep"])
+                self.assertIn("delivery-gate app update demo-app", str(ctx_to.exception))
                 self.assertIsNone(proc._proc)
 
                 # Bad JSON and wrong api_version kill child process
@@ -540,7 +581,7 @@ while True:
         payload = "feat/a \u2192 main — caf\u00e9 \u65e5\u672c\u8a9e"
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg-home"
-            _install_fake_app(home, "utf8-app", script=utf8_script)
+            _install_fake_app(home, "utf8-app", script=utf8_script, priority=None)
             with app_host.AppHost(home, timeout=2.0) as host:
                 proc = host.process("utf8-app")
                 res = proc.call("echo", {"text": payload})
@@ -549,6 +590,35 @@ while True:
                 self.assertEqual(res["pythonioencoding"], "utf-8")
                 self.assertFalse(host.reviewer_adapter("utf8-app").counts_toward_breaker)
                 self.assertFalse(host.reviewer_adapter("utf8-app").run_last)
+                self.assertFalse(host.reviewer_adapter("utf8-app").evaluates_on_findings)
+                self.assertEqual(host.reviewer_adapter("utf8-app").priority, 100)
+
+    def test_legacy_workspace_writable_roots_defaults_to_empty(self) -> None:
+        legacy_script = r"""import json, sys
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    req = json.loads(line)
+    rid, m = req["id"], req["method"]
+    if m == "initialize":
+        resp = {"api_version": 1, "id": rid, "ok": True, "result": {"name": "legacy-ws", "version": "1.0.0", "provides": ["workspace"]}}
+    elif m == "shutdown":
+        resp = {"api_version": 1, "id": rid, "ok": True, "result": {"bye": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        break
+    else:
+        resp = {"api_version": 1, "id": rid, "ok": False, "error": {"code": "UNKNOWN_METHOD", "message": f"unknown {m}"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            _install_fake_app(home, "legacy-ws", script=legacy_script)
+            with app_host.AppHost(home, timeout=2.0) as host:
+                ws = host.workspace_adapter("legacy-ws")
+                self.assertEqual(ws.writable_roots(Path(tmp)), ())
 
 
 if __name__ == "__main__":
