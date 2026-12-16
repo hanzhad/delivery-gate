@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from adapters import cli_env
+from runtime import cli_env, trust
 from core import config as cfg_mod, mcp_engine
 from runtime import cli
 
@@ -721,27 +721,26 @@ class CliEnvAndWiringTests(unittest.TestCase):
             root = Path(tmp) / "repo"
             root.mkdir()
             cfg = cfg_mod.write_config(root, _sample_repo_config(), now=NOW)
-            reg_default = cli_env.build_adapters(cfg, cli_env.CliEnv(Path(tmp), Path(tmp)))
+            reg_default = cli_env.RuntimeAdapters(reviewers=())
             self.assertEqual(
                 reg_default.collect_reviewer_health(cfg)["auto_review"],
                 {"registered": False, "enabled": False, "paused": False},
             )
-            with mock.patch.dict(
-                cli_env.REVIEWER_FACTORIES,
-                {"auto-review": lambda _rc, _env: _FakeReviewer({"auto_review": {"registered": True, "enabled": True, "paused": False}})},
-            ):
-                reg_custom = cli_env.build_adapters(cfg, cli_env.CliEnv(Path(tmp), Path(tmp)))
-                self.assertEqual(
-                    reg_custom.collect_reviewer_health(cfg)["auto_review"],
-                    {"registered": True, "enabled": True, "paused": False},
-                )
+            reg_custom = cli_env.RuntimeAdapters(reviewers=(_FakeReviewer({"auto_review": {"registered": True, "enabled": True, "paused": False}}),))
+            self.assertEqual(
+                reg_custom.collect_reviewer_health(cfg)["auto_review"],
+                {"registered": True, "enabled": True, "paused": False},
+            )
 
     def test_cli_config_and_override_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             projs = Path(tmp) / "Projects"
             root = projs / "example"
             root.mkdir(parents=True)
-            env_patch = {"PR_GATE_PROJECTS_ROOT": str(projs), "PR_GATE_STATE_DIR": str(Path(tmp) / "state")}
+            env_patch = {"PR_GATE_PROJECTS_ROOT": str(projs), "PR_GATE_STATE_DIR": str(Path(tmp) / "state"), "DELIVERY_GATE_HOME": str(Path(tmp) / "dg_home")}
+            _p_ba = mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: cli_env.RuntimeAdapters())
+            _p_ba.start()
+            self.addCleanup(_p_ba.stop)
 
             # config set
             rc, out, err = _run_cli(
@@ -994,18 +993,31 @@ class V2PresetsAndLayerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             (home / "presets" / "team").mkdir(parents=True)
-            (home / "presets" / "team" / "base.json").write_text(json.dumps({
+            (home / "presets" / "local").mkdir(parents=True)
+            p_team = home / "presets" / "team" / "base.json"
+            p_loc = home / "presets" / "local" / "local-patch.json"
+            b_team = json.dumps({
                 "workspace": {"kind": "local-worktree"},
                 "forge": {"kind": "git-forge", "default_branch": "main"},
                 "gates": {"task_required": True},
                 "hooks": [{"id": "h1", "stage": "implement", "when": "before", "mode": "sync", "app": "linear", "action": "start"}],
-            }), encoding="utf-8")
-            (home / "presets" / "local-patch.json").write_text(json.dumps({
-                "hooks": [{"id": "h1", "enabled": False}],
-            }), encoding="utf-8")
+            }).encode("utf-8")
+            b_loc = json.dumps({"hooks": [{"id": "h1", "enabled": False}]}).encode("utf-8")
+            p_team.write_bytes(b_team)
+            p_loc.write_bytes(b_loc)
+            trust.set_readonly(p_team)
+            trust.set_readonly(p_loc)
+            trust.save_sources(home, [{"name": "team", "url": "https://github.com/acme/presets", "repo": "acme/presets", "ref": "main", "auth": "auto"}])
+            trust.update_apps_lock(home, lambda d: d["presets"].update({
+                "team/base": {"path": "presets/team/base.json", "sha256": trust.sha256_file(p_team), "source": "team", "installed_at": "2026-01-01T00:00:00Z"},
+                "local/local-patch": {"path": "presets/local/local-patch.json", "sha256": trust.sha256_file(p_loc), "source": "local", "installed_at": "2026-01-01T00:00:00Z"},
+            }))
             repo = Path(tmp) / "repo"
             repo.mkdir()
             env_patch = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(Path(tmp) / "state")}
+            _p_ba2 = mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: cli_env.RuntimeAdapters())
+            _p_ba2.start()
+            self.addCleanup(_p_ba2.stop)
             raw = {
                 "version": 2,
                 "kind": "repo",
@@ -1022,9 +1034,8 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             self.assertEqual(data["config"]["presets"], [{"app": "team", "name": "base"}, {"app": "local", "name": "local-patch"}])
             self.assertFalse(data["config"]["hooks"][0]["enabled"])
 
-            from adapters.registry import ExtensionRegistry
-            reg = ExtensionRegistry.from_env(cli_env.resolve_cli_env(env_patch), project_root=repo)
-            srv = mcp_engine.McpServer(mode="ro", project_root=repo, preset_loader=reg.load_preset)
+            ce = cli_env.resolve_cli_env(env_patch)
+            srv = mcp_engine.McpServer(mode="ro", project_root=repo, preset_loader=lambda a, n: cli_env.load_preset(ce, a, n))
             res = srv.call_tool("gate_config_get", {"project_root": str(repo)})
             self.assertTrue(res["ok"])
             self.assertTrue(res["resolved"])

@@ -18,6 +18,7 @@ from runtime import cli
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "core"
+RUNTIME_DIR = REPO_ROOT / "runtime"
 
 FORBIDDEN_SUBSTRINGS = (
     "dev-container",
@@ -130,12 +131,43 @@ class CliSmokeTests(unittest.TestCase):
             for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
                 self.assertIn(sub, proc.stdout)
 
+    def test_adapters_removed_and_runtime_decoupled(self) -> None:
+        self.assertFalse((REPO_ROOT / "adapters").exists())
+        for py_path in sorted(RUNTIME_DIR.rglob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name.split(".")[0], "adapters", f"{py_path} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotEqual(node.module.split(".")[0], "adapters", f"{py_path} imports {node.module}")
+
+    def test_installer_and_docs_v2_contract(self) -> None:
+        ps1_cmd = "irm https://github.com/hanzhad/delivery-gate/releases/latest/download/install.ps1 | iex"
+        sh_cmd = "curl -fsSL https://github.com/hanzhad/delivery-gate/releases/latest/download/install.sh | sh"
+        for doc_name in ("README.md", "llms.txt"):
+            top15 = "\n".join((REPO_ROOT / doc_name).read_text(encoding="utf-8").splitlines()[:15])
+            self.assertIn(ps1_cmd, top15, doc_name)
+            self.assertIn(sh_cmd, top15, doc_name)
+            self.assertIn("delivery-gate doctor --json", top15, doc_name)
+        ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
+        sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        for token in ("DELIVERY_GATE_HOME", "SHA256SUMS.txt", ".old", "doctor --json"):
+            self.assertIn(token, ps1)
+        self.assertTrue(sh.startswith("#!/bin/sh\n"))
+        for token in ("DELIVERY_GATE_HOME", "SHA256SUMS.txt", "doctor --json"):
+            self.assertIn(token, sh)
+
     def test_format_flag_works_before_and_after_subcommand(self) -> None:
         import os, tempfile
         from unittest import mock
+        from tests.test_cli_v2 import _install_fake_app
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
+            home = Path(tmp) / "dg_home"
+            _install_fake_app(home, "local-worktree", ["workspace"])
+            _install_fake_app(home, "github", ["forge"])
             (root / ".delivery-gate").mkdir(parents=True)
             (root / ".delivery-gate" / "config.json").write_text(json.dumps({
                 "version": 1, "kind": "repo",
@@ -148,7 +180,8 @@ class CliSmokeTests(unittest.TestCase):
                 ["workspace", "status", "--format", "json", "--project-root", str(root)],
                 ["workspace", "status", "--project-root", str(root), "--format=json"],
             )
-            with mock.patch.dict(os.environ, {"PR_GATE_STATE_DIR": str(Path(tmp) / "state")}, clear=False):
+            env_patch = {"PR_GATE_STATE_DIR": str(Path(tmp) / "state"), "DELIVERY_GATE_HOME": str(home)}
+            with mock.patch.dict(os.environ, env_patch, clear=False):
                 for argv in cases:
                     with self.subTest(argv=argv):
                         out, err = io.StringIO(), io.StringIO()
@@ -158,7 +191,7 @@ class CliSmokeTests(unittest.TestCase):
                         self.assertEqual(err.getvalue(), "")
                         payload = json.loads(out.getvalue())
                         self.assertTrue(payload["ok"])
-                        self.assertEqual(payload["workspaces"], [])
+                        self.assertEqual(len(payload["workspaces"]), 1)
 
     def test_invalid_format_flag_is_rejected_after_subcommand(self) -> None:
         err = io.StringIO()

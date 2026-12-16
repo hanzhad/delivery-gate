@@ -39,17 +39,9 @@ def _norm(raw):
         i += 1
     if sj and any(f != "json" for f in fs): return [], True, "--json conflicts with --format"
     return (["--format", "json", *out] if sj and not fs else out) + af, (sj or "json" in fs), None
-def _leg(hd):
-    if (hd / "apps.lock.json").is_file():
-        try:
-            if (d := trust.read_apps_lock(hd))["apps"] or d["presets"]: return False
-        except trust.TrustError: return False
-    try: import adapters.cli_env; return True  # noqa: F401
-    except ImportError: return False
-_imp = lambda m, n: getattr(__import__(m, fromlist=[n]), n)
-resolve_cli_env = lambda: _imp("adapters.cli_env", "resolve_cli_env")() if _leg(cli_env.resolve_cli_env().home_dir) else cli_env.resolve_cli_env()
-_reg_for = lambda e, pr=None: _imp("adapters.registry", "ExtensionRegistry").from_env(e, project_root=pr) if _leg(e.home_dir) else type("_R", (), {"load_preset": staticmethod(lambda a, n: cli_env.load_preset(e, a, n))})()
-build_adapters = lambda c, e, *, registry=None: _imp("adapters.cli_env", "build_adapters")(c, e, registry=registry) if _leg(e.home_dir) else cli_env.build_runtime_adapters(c, e)
+resolve_cli_env = cli_env.resolve_cli_env
+_reg_for = lambda e, pr=None: type("_R", (), {"load_preset": staticmethod(lambda a, n: cli_env.load_preset(e, a, n))})()
+build_adapters = lambda c, e, *, registry=None: cli_env.build_runtime_adapters(c, e)
 _cp = lambda p: p.close() if callable(getattr(p, "close", None)) else None
 
 
@@ -119,10 +111,6 @@ def _run_app(rem):
         mf = json.loads(mp.read_text("utf-8")) if (mp := e.home_dir / "apps" / nm / "app.json").is_file() else {}
         bn[nm] = {"name": nm, "source": m.get("source", "official"), "version": m.get("version", ""), "roles": list(mf.get("provides") or ()), "actions": sorted(mf.get("actions") or ()) if isinstance(mf.get("actions"), dict) else [], "description": str(mf.get("summary") or "")}
     pr, hn = sorted({k.split("/", 1)[0] for k in lk["presets"]}), [x["name"] for x in bn.values() if "harness" in x["roles"]]
-    if _leg(e.home_dir):
-        reg = _reg_for(e, n.project_root)
-        for x in reg.list_apps(): bn.setdefault(x.name, {"name": x.name, "source": x.source, "roles": list(x.roles), "actions": sorted(x.actions), "description": x.description})
-        pr, hn = pr or reg.list_preset_providers(), hn or reg.list_harnesses()
     apps = [bn[k] for k in sorted(bn)]; return {"ok": True, "apps": apps, "preset_providers": pr, "harnesses": hn}, "ok"
 def _run_preset(rem):
     p = _mkp("delivery-gate preset", (("list", ()), ("export", ("ref",)), ("import", ("file^", "--name"))))
@@ -415,7 +403,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = _AP(
         prog="pr-gate",
-        description="Ports-and-adapters pull request merge gate and workspace delivery CLI.",
+        description="Pull request merge gate and isolated workspace delivery CLI.",
     )
     parser.add_argument(
         "--version",
