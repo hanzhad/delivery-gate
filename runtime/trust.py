@@ -120,6 +120,8 @@ def validate_mcp_input_schema(schema: Any, *, label: str = "inputSchema") -> dic
   return dict(schema)
 def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict[str, Any]:
   l = f"{app_name}:" if app_name else ""; _req(isinstance(manifest, Mapping), f"{l}bad manifest")
+  for k in ("extends", "dependencies", "requires_apps"):
+    _req(k not in manifest, f"{l}app inheritance forbidden:{k}", code="CONFIG_ERROR")
   for k in ("env_allowlist", "env_prefixes"):
     if k in manifest:
       _req(_is_seq(sq := manifest[k]), f"{l}bad {k}")

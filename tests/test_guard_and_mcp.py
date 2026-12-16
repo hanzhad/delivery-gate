@@ -872,12 +872,12 @@ for line in sys.stdin:
                 "delivery-gate setup --source=org/apps",
                 "delivery-gate app source add https://github.com/org/apps --name priv",
                 "delivery-gate app source remove priv",
-                "delivery-gate app install dev-slots",
+                "delivery-gate app install agent-devcontainers-orchestrator",
                 "delivery-gate app update",
-                "delivery-gate app remove dev-slots",
+                "delivery-gate app remove agent-devcontainers-orchestrator",
                 "delivery-gate preset import custom.json --name custom",
                 "delivery-gate upgrade",
-                "python3 -m runtime.cli app install dev-slots",
+                "python3 -m runtime.cli app install agent-devcontainers-orchestrator",
             ):
                 with self.subTest(trust_ask=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "ask")
@@ -907,7 +907,7 @@ for line in sys.stdin:
                 "delivery-gate app register ./my-hook --name custom --force --confirm-owner",
                 "pr-gate app register ./my-hook --confirm-owner",
                 "delivery-gate app update",
-                "delivery-gate app update dev-slots",
+                "delivery-gate app update agent-devcontainers-orchestrator",
                 "delivery-gate app remove my-hook",
                 "delivery-gate app remove my-hook --confirm-owner",
                 "delivery-gate preset update",

@@ -280,6 +280,14 @@ class LockfileAndIntegrityTests(unittest.TestCase):
                 trust.verify_installed_preset(home, "local", "custom")
             self.assertEqual(ctx_p.exception.code, "TAMPER_DETECTED")
 
+    def test_validate_app_manifest_rejects_app_inheritance(self) -> None:
+        for key, val in (("extends", "base-app"), ("dependencies", ["base-app"]), ("requires_apps", ["base-app"])):
+            with self.subTest(key=key):
+                mf = {"schema": 1, "api_version": 1, "name": "child", "provides": ["action"], key: val}
+                with self.assertRaises(trust.TrustError) as ctx:
+                    trust.validate_app_manifest(mf, app_name="child")
+                self.assertEqual(ctx.exception.code, "CONFIG_ERROR")
+
 
 class SafeArchiveExtractionTests(unittest.TestCase):
     def test_zip_extraction_and_malicious_member_rejection(self) -> None:
