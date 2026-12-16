@@ -358,7 +358,7 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
   aname = next((n for n in assets if plat in n and n.endswith((".zip", ".tar.gz", ".tgz"))), None)
   if check_only: return {"ok": True, "current_version": __version__, "latest_version": latest, "update_available": bool(latest and latest != __version__), "platform": plat}
   if not aname: raise _E(f"no archive:{plat}", code=_BI)
-  sname = next((n for n in assets if n in (f"{aname}.sha256", "SHA256SUMS", "checksums.txt")), None)
+  sname = next((n for n in assets if n in (f"{aname}.sha256", "SHA256SUMS.txt", "SHA256SUMS", "checksums.txt")), None)
   if not sname: raise _E("missing sha256 asset", code=_TD)
   stxt = _ht(str(assets[sname]["browser_download_url"]), net).decode("utf-8")
   exp = _parse_checksum(stxt, aname)

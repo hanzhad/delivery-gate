@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/v2]
   pull_request:
 
 permissions:
@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,14 +24,20 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
-      - name: Lint
+      - name: Lint and security scan
+        shell: bash
         run: |
-          python3 scripts/scan.py --tree .
-          python3 scripts/scan.py --history
-          python3 -m compileall -q core scripts tests
-          shellcheck bin/pr-gate
+          python scripts/scan.py --tree .
+          python scripts/scan.py --history
+          python -m compileall -q core runtime scripts tests
+
+      - name: Shellcheck
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck bin/pr-gate bin/delivery-gate install.sh
 
       - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          python -m unittest discover -s tests -v
+          python -m unittest tests/test_core_purity.py -v
