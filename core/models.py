@@ -45,6 +45,10 @@ class GatePolicy:
     docs_only: bool = False
     reviewers: tuple[ReviewerConfig, ...] = ()
     size: SizePolicy = field(default_factory=SizePolicy)
+    protected_path_globs: tuple[str, ...] = ()
+    protected_branch_globs: tuple[str, ...] = ()
+    require_owner_labels: tuple[str, ...] = ()
+    manual_merge_labels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -228,6 +232,8 @@ class ReviewEvalContext:
     docs_only: bool
     is_rollup: bool
     config: ProjectConfig
+    base_sha: str = ""
+    effective_size: SizePolicy | None = None
 
 
 @dataclass(frozen=True)

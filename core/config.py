@@ -17,7 +17,8 @@ BOOL_PROTECT = ("pr_gate_required", "ci_required", "linter_required", "task_requ
 BOOL_INVERT = ("allow_commit_status", "docs_only")
 SIZE_INTS = ("max_prod_lines", "max_prod_bytes", "max_test_lines", "max_test_bytes", "max_zero_bucket_bytes")
 SIZE_GLOBS = ("test_globs", "generated_globs", "fixture_globs")
-GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | {"lint_check", "merge_policy", "reviewers", "size"}
+GATE_STR_LISTS = ("protected_path_globs", "protected_branch_globs", "require_owner_labels", "manual_merge_labels")
+GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | set(GATE_STR_LISTS) | {"lint_check", "merge_policy", "reviewers", "size"}
 SCOPE_KEYS = {"repo", "pr", "task", "session", "session_sha256"}
 TOP_KEYS = {"version", "kind", "inherit", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "overrides", "repos"}
 PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit", "apps"), {"version", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "tags"}
@@ -76,6 +77,10 @@ def _validate_gates_raw(raw_g: Any, code: str) -> None:
             if gk in sm:
                 _req(isinstance(sm[gk], list), f"bad {gk}", code)
                 for g in sm[gk]: _rel_slash(g, f"size.{gk}", code)
+    for k in ("protected_path_globs", "protected_branch_globs", "require_owner_labels", "manual_merge_labels"):
+        if k in gm:
+            _req(isinstance(gm[k], list), f"bad {k}", code)
+            for x in gm[k]: _str(x, f"gates.{k}", code) if "labels" in k else _rel_slash(x, f"gates.{k}", code)
 def _validate_tags(raw: Any, code: str = "CONFIG_ERROR") -> None:
     _req(isinstance(raw, list), "bad tags", code)
     for item in raw:
@@ -236,7 +241,12 @@ def _parse_gates(raw: Any, base: GatePolicy | None = None) -> GatePolicy:
             if k in SIZE_INTS: _req(type(v) is int and v >= 0, f"bad {k}"); su[k] = v
             else: _req(isinstance(v, list) and all(isinstance(x, str) and x for x in v), f"bad {k}"); su[k] = tuple(v)
         upd["size"] = replace(cur.size, **su)
+    for k in GATE_STR_LISTS:
+        if k in m:
+            _req(isinstance(m[k], list) and all(isinstance(x, str) and x.strip() for x in m[k]), f"bad {k}")
+            upd[k] = tuple(x.strip() for x in m[k])
     return replace(cur, **upd)
+_GATE_LIST_DEFAULTS = {"protected_branch_globs": ("main", "master", "release/**"), "require_owner_labels": ("no-review",), "manual_merge_labels": ("hold", "manual-merge")}
 def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePolicy | None = None) -> bool:
     base = base_gates or GatePolicy()
     for k, v in override_gates.items():
@@ -244,6 +254,10 @@ def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePol
         if k == "merge_policy" and (v == "auto" or MERGE_RANK[v] < MERGE_RANK[base.merge_policy]): return True
         if (k == "lint_check" and v is None) or (k == "reviewers" and (not v or not {r.kind for r in base.reviewers}.issubset({r["kind"].strip() for r in v}))): return True
         if k == "size" and (any(v[s] > getattr(base.size, s) for s in SIZE_INTS if s in v) or any(v.get(s) for s in SIZE_GLOBS)): return True
+        if k in GATE_STR_LISTS:
+            ci = k in ("require_owner_labels", "manual_merge_labels")
+            fn = (lambda x: str(x).strip().lower()) if ci else (lambda x: str(x).strip())
+            if not {fn(x) for x in (getattr(base, k) or _GATE_LIST_DEFAULTS.get(k, ()))}.issubset({fn(x) for x in v}): return True
     return False
 def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_unexpired: bool) -> tuple[GateOverride, dict[str, Any]]:
     m = _map(raw, "override"); oid, reason = _str(m.get("id"), "id"), _str(m.get("reason"), "reason")
@@ -355,8 +369,9 @@ def load_config(project_root: Path, *, now: datetime | None = None, preset_loade
 def _glob_match(path: str, pattern: str) -> bool:
     norm, pat = re.sub(r"^(?:\./)+", "", path.replace("\\", "/")), re.sub(r"^(?:\./)+", "", pattern.replace("\\", "/"))
     return re.match("^" + _GLOB_RE.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), pat) + "$", norm) is not None
-def extract_pr_strengthen_directives(body: str, labels: Sequence[str] = ()) -> dict[str, Any]:
-    return {"merge_policy": "manual"} if (PR_MANUAL_RE.search(body or "") or {x.strip().lower() for x in labels} & {"hold", "manual-merge"}) else {}
+def extract_pr_strengthen_directives(body: str, labels: Sequence[str] = (), *, manual_merge_labels: Sequence[str] = ()) -> dict[str, Any]:
+    mml = {str(x).strip().lower() for x in manual_merge_labels if str(x).strip()} or {"hold", "manual-merge"}
+    return {"merge_policy": "manual"} if (PR_MANUAL_RE.search(body or "") or {x.strip().lower() for x in labels} & mml) else {}
 def resolve_effective_gates(config: ProjectConfig, *, changed_files: Sequence[str] | None = None, pr_number: int | None = None, task_id: str | None = None, session_id: str | None = None, head_ref: str | None = None, workspace: WorkspacePort | None = None, now: datetime | None = None) -> tuple[GatePolicy, dict[str, Any]]:
     ts, eff, matched, applied, rejected = now or datetime.now(timezone.utc), config.gates, [], [], []
     for rule in (config.path_rules if changed_files else ()):
@@ -418,6 +433,7 @@ def override_to_dict(ovr: GateOverride) -> dict[str, Any]:
     return {"id": ovr.id, "scope": sc, "gates": dict(ovr.gates), "reason": ovr.reason, "expires_at": ovr.expires_at, **({"session_sha256": ovr.session_sha256} if ovr.session_sha256 else {})}
 def gate_policy_to_dict(policy: GatePolicy) -> dict[str, Any]:
     d = asdict(policy); d["reviewers"] = [_flat(r) for r in policy.reviewers]
+    for k in GATE_STR_LISTS: d[k] = list(d[k])
     d["size"] = {**d["size"], **{k: list(d["size"][k]) for k in SIZE_GLOBS}}; return d
 def config_to_dict(cfg: ProjectConfig) -> dict[str, Any]:
     return {"version": cfg.version, "kind": cfg.kind, "presets": [asdict(p) for p in cfg.presets], "workspace": _flat(cfg.workspace), "forge": {"kind": cfg.forge.kind, "repo": cfg.forge.repo, "default_branch": cfg.forge.default_branch, **dict(cfg.forge.options)}, "trackers": [_flat(t) for t in cfg.trackers], "gates": gate_policy_to_dict(cfg.gates), "path_rules": [{"name": r.name, "when_all_files_match": list(r.when_all_files_match), "gates": dict(r.gates)} for r in cfg.path_rules], "hooks": [asdict(h) for h in cfg.hooks], "overrides": [override_to_dict(o) for o in cfg.overrides]}
