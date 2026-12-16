@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, time, urllib.parse as up, urllib.request as ur, uuid
 from pathlib import Path
-from typing import Any, Mapping as Map
+from typing import Any, Mapping as Map, Sequence
 from core import __version__, config as C
 from core.state_store import is_path_link
 from runtime import app_host, trust as T
 
 CORE_RELEASE_API = "https://api.github.com/repos/hanzhad/delivery-gate/releases/latest"
+GATE_KEY_ALIASES: dict[str, str] = {"max_auto_review_rejections": "max_review_rejections"}
 _BI, _TD, _UA, _NF, _CE = "BLOCKED_INFRA", "TAMPER_DETECTED", "UNTRUSTED_APP", "NOT_FOUND", "CONFIG_ERROR"
 
 
@@ -319,9 +320,10 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
     try: T.validate_app_manifest(mf, app_name=cn)
     except T.TrustError as err: raise _E(str(err), code=err.code) from err
   plat, arts, sfiles = current_platform(), mf.get("artifacts") or im.get("artifacts") or {}, mf.get("files") or {}
+  art_ready = _im(arts) and plat in arts and _im(arts[plat]) and bool(str(arts[plat].get("sha256") or "").strip())
   with tfm.TemporaryDirectory() as tmp:
     stg, dl, kind, ep = Path(tmp) / "s", Path(tmp) / "d", "presets", ""; stg.mkdir(); dl.mkdir()
-    if _im(arts) and plat in arts:
+    if art_ready:
       kind, am = "artifact", arts[plat]; aurl = str(am["url"])
       ap = _dl(aurl, dl / Path(up.urlparse(aurl).path).name, so, net)
       _vsha(ap.read_bytes(), am.get("sha256"), f"{cn}:{plat}"); T.safe_extract_archive(ap, stg)
@@ -334,6 +336,8 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
         fb = _fr(so, up.urljoin(mbase, rel), net); _vsha(fb, rs, f"{cn}/{rel}")
         tp = stg / rel; tp.parent.mkdir(parents=True, exist_ok=True); tp.write_bytes(fb)
       ep = str(mf.get("entrypoint") or next(iter(sfiles)))
+    elif _im(arts) and plat in arts:
+      raise _E(f"sha256 mismatch:{cn}:{plat}", code=_TD)
     elif _im(arts) and arts:
       raise _E(f"unsupported platform:{cn}:{plat}", code=_NF)
     if not (stg / "app.json").exists(): (stg / "app.json").write_bytes(mb)
@@ -408,6 +412,9 @@ def register_local_app(
   cn = req_name or mf_name
   if cn is None:
     raise _E("bad app.json: missing name", code=_CE)
+  for inh_k in ("extends", "dependencies", "requires_apps"):
+    if inh_k in mf:
+      raise _E(f"{cn}:app inheritance forbidden:{inh_k}", code=_CE)
 
   if "version" in mf and mf["version"] is not None:
     if not isinstance(mf["version"], str) or not mf["version"].strip():
@@ -576,9 +583,8 @@ def _needed(raw, src_names=()):
   for pr in g(raw, "presets") or ():
     if pn := g(pr, "name"):
       canon = str(g(pr, "app") or "local")
-      if canon != "local":
-        if canon != "official" and canon not in src_names: apps.append(canon)
-        prs.append((canon, str(pn)))
+      if canon not in ("local", "official") and canon not in src_names: apps.append(canon)
+      prs.append((canon, str(pn)))
   return list(dict.fromkeys(apps)), list(dict.fromkeys(prs))
 
 
@@ -593,22 +599,77 @@ def _alias_map(home: Path, lock) -> dict:
   return am
 
 
+def _resolve_presets(
+    home: Path,
+    seed_presets: Sequence[tuple[str, str]],
+    sm: Map[str, Any],
+    net: _N,
+    *,
+    lock: dict[str, Any],
+    idx_cache: dict[str, dict[str, Any]] | None = None,
+    refresh: set[tuple[str, str]] | None = None,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+  ic = idx_cache if idx_cache is not None else {}
+  def _idx(prov: str) -> dict[str, Any]:
+    if prov not in ic: ic[prov] = _li(None if prov == "official" else sm[prov], net)
+    return ic[prov]
+  apps: list[str] = []
+  installed_presets: list[str] = []
+  memo: dict[tuple[str, str], int] = {}
+  refreshed: set[tuple[str, str]] = set()
+
+  def _visit(prov: str, pn: str, depth: int, stack: tuple[tuple[str, str], ...]) -> None:
+    nonlocal lock
+    if (prov, pn) in stack:
+      raise _E(f"preset cycle:{prov}/{pn}", code=_CE)
+    if depth > C.MAX_PRESET_DEPTH:
+      raise _E(f"preset depth > {C.MAX_PRESET_DEPTH}:{prov}/{pn}", code=_CE)
+    if memo.get((prov, pn), 0) >= depth:
+      return
+    pdata = None
+    if prov == "local":
+      if f"local/{pn}" in lock["presets"]:
+        pdata = _jl(_vp(home, "local", pn, lock_data=lock).read_bytes(), f"preset:local/{pn}")
+    elif prov in ("official", *sm):
+      key = f"{prov}/{pn}"
+      need_refresh = bool(refresh and (prov, pn) in refresh and (prov, pn) not in refreshed)
+      if key in lock["presets"] and not need_refresh:
+        pdata = _jl(_vp(home, prov, pn, lock_data=lock).read_bytes(), f"preset:{key}")
+      else:
+        src = None if prov == "official" else sm[prov]
+        pm = (_idx(prov).get("presets") or {}).get(pn)
+        if not _im(pm): raise _E(f"unknown preset:{key}", code=_UA)
+        for rq in pm.get("requires_apps") or ():
+          if (s := str(rq)) and s not in apps: apps.append(s)
+        _ip(home, prov, pn, pm, src, net)
+        lock = _rl(home)
+        if key not in installed_presets: installed_presets.append(key)
+        refreshed.add((prov, pn))
+        pdata = _jl(_vp(home, prov, pn, lock_data=lock).read_bytes(), f"preset:{key}")
+    if _im(pdata):
+      n_apps, n_prs = _needed(pdata, sm)
+      for a in n_apps:
+        if a not in apps: apps.append(a)
+      nxt_stack = (*stack, (prov, pn))
+      for cp, cn in n_prs:
+        _visit(cp, cn, depth + 1, nxt_stack)
+    memo[(prov, pn)] = max(memo.get((prov, pn), 0), depth)
+
+  for prov, pn in seed_presets:
+    _visit(prov, pn, 1, ())
+  return apps, installed_presets, lock
+
+
 def ensure_apps_for_config(env, raw_or_cfg, *, offline=False, official_index_url=None, http_get=None, runner=None) -> list:
   home, net, inst = _home(env), _N(offline, official_index_url, http_get, runner), []
-  sm = {s["name"]: s for s in _ls(home)}; lock = _rl(home); apps, prs = _needed(raw_or_cfg, sm); off = None
+  sm = {s["name"]: s for s in _ls(home)}; lock = _rl(home); apps, prs = _needed(raw_or_cfg, sm)
+  ic: dict[str, dict[str, Any]] = {}
   def _off():
-    nonlocal off
-    if off is None: off = _li(None, net)
-    return off
-  for prov, pn in prs:
-    if f"{prov}/{pn}" in lock["presets"]:
-      _vp(home, prov, pn, lock_data=lock)
-    elif prov in ("official", *sm):
-      src = None if prov == "official" else sm[prov]
-      pm = ((_off() if src is None else _li(src, net)).get("presets") or {}).get(pn)
-      if not _im(pm): raise _E(f"unknown preset:{prov}/{pn}", code=_UA)
-      apps.extend(str(q) for q in (pm.get("requires_apps") or ()) if str(q) not in apps)
-      _ip(home, prov, pn, pm, src, net); lock = _rl(home)
+    if "official" not in ic: ic["official"] = _li(None, net)
+    return ic["official"]
+  p_apps, _, lock = _resolve_presets(home, prs, sm, net, lock=lock, idx_cache=ic)
+  for a in p_apps:
+    if a not in apps: apps.append(a)
   am = _alias_map(home, lock)
   for nm in apps:
     if cn := am.get(nm): _va(home, cn, lock_data=lock); continue
@@ -617,7 +678,7 @@ def ensure_apps_for_config(env, raw_or_cfg, *, offline=False, official_index_url
       if cn in lock["apps"]: _va(home, cn, lock_data=lock); continue
       _install(home, cn, net); inst.append(cn)
     else:
-      fsrc = next((s for s in sm.values() if _ri(_li(s, net), nm) is not None), None)
+      fsrc = next((s for s in sm.values() if _ri(ic.get(s["name"]) or _li(s, net), nm) is not None), None)
       if fsrc is None: raise _E(f"untrusted app:{nm}", code=_UA)
       inst.append(_install(home, nm, net, source_name=fsrc["name"])["name"])
     lock = _rl(home); am = _alias_map(home, lock)
@@ -883,16 +944,25 @@ def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, del
   home, net = _home(env), _N(offline, official_index_url, http_get, runner)
   off_idx = _li(None, net); base_apps = [str(a).strip() for a in (off_idx.get("default_apps") or ()) if str(a).strip()]
   want = list(apps) if apps else [a for a in base_apps if _ri(off_idx, a) is not None]
-  ia = [_install(home, a, net)["name"] for a in want]; ip = []
-  for pn in off_idx.get("default_presets") or ():
-    if _im(pm := (off_idx.get("presets") or {}).get(pn)): _ip(home, "official", str(pn), pm, None, net); ip.append(f"official/{pn}")
+  ia = [_install(home, a, net)["name"] for a in want]
+  sm = {s["name"]: s for s in _ls(home)}
+  ic: dict[str, dict[str, Any]] = {"official": off_idx}
+  seeds = [("official", str(pn)) for pn in (off_idx.get("default_presets") or ()) if _im((off_idx.get("presets") or {}).get(pn))]
   if source_url:
     spec = source_add(home, source_url); s_idx = _li(spec, net)
-    for pn in s_idx.get("default_presets") or list((s_idx.get("presets") or {}).keys()):
-      if _im(pm := (s_idx.get("presets") or {}).get(pn)):
-        for req in pm.get("requires_apps") or ():
-          if str(req) not in _alias_map(home, _rl(home)): ia.append(_install(home, str(req), net)["name"])
-        _ip(home, spec["name"], str(pn), pm, spec, net); ip.append(f"{spec['name']}/{pn}")
+    sm[spec["name"]] = spec; ic[spec["name"]] = s_idx
+    seeds.extend((spec["name"], str(pn)) for pn in (s_idx.get("default_presets") or list((s_idx.get("presets") or {}).keys())) if _im((s_idx.get("presets") or {}).get(pn)))
+  p_apps, ip, lock = _resolve_presets(home, seeds, sm, net, lock=_rl(home), idx_cache=ic, refresh=set(seeds))
+  am = _alias_map(home, lock)
+  for req in p_apps:
+    if req in am: continue
+    if _ri(off_idx, req) is not None:
+      ia.append(_install(home, req, net)["name"])
+    else:
+      fsrc = next((s for s in sm.values() if _ri(ic.get(s["name"]) or _li(s, net), req) is not None), None)
+      if fsrc is None: raise _E(f"untrusted app:{req}", code=_UA)
+      ia.append(_install(home, req, net, source_name=fsrc["name"])["name"])
+    lock = _rl(home); am = _alias_map(home, lock)
   dh = off_idx.get("default_harness"); eh = (str(dh).strip() if isinstance(dh, str) and dh.strip() else None) if harness is None else harness
   hr = None
   if eh and eh != "none":
@@ -925,7 +995,7 @@ def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_
       except Exception as e: _add(f"harness:{an}", False, str(e), cmd=f"delivery-gate setup --harness {an}")
   if project_root and (project_root / ".delivery-gate" / "config.json").exists():
     try:
-      cfg = C.load_config(project_root, preset_loader=lambda p, n: _rj(_vp(home, p, n)))
+      cfg = C.load_config(project_root, preset_loader=lambda p, n: _rj(_vp(home, p, n)), gate_key_aliases=GATE_KEY_ALIASES)
       missing = [a for a in _needed(cfg, [s["name"] for s in _ls(home)])[0] if a not in _alias_map(home, lock)]
       _add("repo_config", not missing, "repo config ok" if not missing else f"missing:{','.join(missing)}", cmd=f"delivery-gate app install {missing[0]}" if missing else "")
     except Exception as e: _add("repo_config", False, str(e), cmd="delivery-gate init --json")

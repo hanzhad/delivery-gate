@@ -6,7 +6,7 @@ Merge gate and policy engine for pull requests in isolated workspaces.
 
 Keep the repository separated into two layers plus external stdio apps:
 
-- `core/`: Pure stdlib domain logic (`models.py`, `ports.py`, `config.py`, `reviewers.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
+- `core/`: Pure stdlib domain logic (`models.py`, `ports.py`, `config.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
   - Never import `runtime`, `tests`, `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, or vendor tokens into `core/`.
   - Verify boundaries with `tests/test_core_purity.py`.
 - `runtime/`: Stdlib host layer (`trust.py`, `marketplace.py`, `app_host.py`, `cli_env.py`, `local_sync.py`, `cli.py`).
@@ -15,6 +15,17 @@ Keep the repository separated into two layers plus external stdio apps:
   - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`).
 - External apps & presets (`hanzhad/delivery-gate-apps`, owner `sources.json`, and `local` disk snapshots):
   - Never ship built-in adapters or built-in presets in `hanzhad/delivery-gate`.
+
+## App Isolation and Preset Composition
+
+- **App isolation:** Each app owns only its own domain.
+  - Never reference other apps, foreign kinds, or external domains inside an app.
+- **Preset-only composition:** Combine workspace, forge, tracker, reviewer, and hook apps only through `presets[]` and `.delivery-gate/config.json`.
+- **Preset inheritance:** Presets can inherit other presets through `presets[]` up to depth `3`.
+  - Keep reusable base blocks in `delivery-gate-apps`.
+  - Keep personal compositions in `delivery-gate-personal-presets`.
+- **App-inheritance ban:** Never add `extends`, `dependencies`, or `requires_apps` in `app.json`.
+  - Install and run each app standalone under `$DELIVERY_GATE_HOME/apps/<name>/` and `apps.lock.json`.
 
 ## App and Preset Sources
 
