@@ -20,7 +20,7 @@ SIZE_GLOBS = ("test_globs", "generated_globs", "fixture_globs")
 GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | {"lint_check", "merge_policy", "reviewers", "size"}
 SCOPE_KEYS = {"repo", "pr", "task", "session", "session_sha256"}
 TOP_KEYS = {"version", "kind", "inherit", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "overrides", "repos"}
-PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit", "apps"), {"version", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks"}
+PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit", "apps"), {"version", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "tags"}
 FORBIDDEN_CONFIG_KEYS = frozenset({"apps", "sources", "command", "artifacts", "source_url", "download_url", "url"})
 IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URL_SCHEME_RE = re.compile(r"(?:https?|ssh|git|file)://", re.IGNORECASE)
@@ -76,7 +76,12 @@ def _validate_gates_raw(raw_g: Any, code: str) -> None:
             if gk in sm:
                 _req(isinstance(sm[gk], list), f"bad {gk}", code)
                 for g in sm[gk]: _rel_slash(g, f"size.{gk}", code)
+def _validate_tags(raw: Any, code: str = "CONFIG_ERROR") -> None:
+    _req(isinstance(raw, list), "bad tags", code)
+    for item in raw:
+        _str(item, "tags", code)
 def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
+    if "tags" in m: _validate_tags(m["tags"], code)
     if "presets" in m:
         _req(isinstance(m["presets"], list), "bad presets", code)
         for it in m["presets"]:
@@ -199,8 +204,9 @@ def _expand_presets(raw_p: Any, ldr: PresetLoader | None, *, d: int = 1, stk: tu
         pd = ldr(ap, nm)
         _req(isinstance(pd, Mapping) and all(k not in pd for k in PRESET_FORBIDDEN) and not (set(pd) - PRESET_KEYS), f"bad preset {ap}/{nm}")
         if "version" in pd: _req(type(pd["version"]) is int and pd["version"] in SUPPORTED_VERSIONS and (("presets" not in pd and "hooks" not in pd) or pd["version"] == 2), "bad ver")
+        if "tags" in pd: _validate_tags(pd["tags"])
         if "presets" in pd: sl, sr = _expand_presets(pd["presets"], ldr, d=d + 1, stk=(*stk, (ap, nm))); lys.extend(sl); refs.extend(sr)
-        lys.append({k: v for k, v in pd.items() if k not in ("version", "presets")}); refs.append(PresetRef(ap, nm))
+        lys.append({k: v for k, v in pd.items() if k not in ("version", "presets", "tags")}); refs.append(PresetRef(ap, nm))
     return lys, refs
 def _parse_hooks(raw: Any) -> tuple[HookSpec, ...]:
     _req(isinstance(raw, list), "bad hooks"); out: list[HookSpec] = []
