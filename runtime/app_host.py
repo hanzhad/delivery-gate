@@ -62,10 +62,11 @@ class AppProcess:
     self.init_params, self.timeout = dict(init_params), float(timeout)
     self._lock, self._proc, self._q, self._nid, self.metadata = threading.Lock(), None, queue.Queue(), 1, {}
 
-  def _reader(self, pipe: Any) -> None:
+  @staticmethod
+  def _reader(pipe: Any, q: queue.Queue[str | None]) -> None:
     try:
-      while line := pipe.readline(): self._q.put(line)
-    finally: self._q.put(None)
+      while line := pipe.readline(): q.put(line)
+    finally: q.put(None)
 
   def _kill(self) -> None:
     proc, self._proc = self._proc, None
@@ -105,12 +106,13 @@ class AppProcess:
   def _ensure(self) -> dict:
     if self._proc is not None and self._proc.poll() is None: return self.metadata
     self._kill()
-    self._q, self._nid, self.metadata = queue.Queue(), 1, {}
+    q: queue.Queue[str | None] = queue.Queue()
+    self._q, self._nid, self.metadata = q, 1, {}
     try:
       self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
     except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}") from err
     try:
-      threading.Thread(target=self._reader, args=(self._proc.stdout,), daemon=True).start()
+      threading.Thread(target=self._reader, args=(self._proc.stdout, q), daemon=True).start()
       res = self._rpc("initialize", self.init_params)
       if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}")
     except BaseException:

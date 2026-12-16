@@ -407,6 +407,54 @@ while True:
                 self.assertIsNotNone(proc._proc)
                 self.assertIsNone(proc._proc.poll())
 
+    def test_old_reader_eof_does_not_poison_respawned_queue(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            _install_fake_app(home)
+            with app_host.AppHost(home, timeout=2.0) as host:
+                proc = host.process("demo-app")
+                self.assertEqual(proc.start()["name"], "demo-app")
+                old_q = proc._q
+                proc._kill()
+                while not old_q.empty():
+                    old_q.get_nowait()
+
+                entered = threading.Event()
+                release = threading.Event()
+
+                class _SlowPipe:
+                    def readline(self) -> str:
+                        entered.set()
+                        release.wait(timeout=2.0)
+                        return ""
+
+                old_thread = threading.Thread(target=proc._reader, args=(_SlowPipe(), old_q), daemon=True)
+                old_thread.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                orig_rpc = proc._rpc
+
+                def _release_before_init(method: str, params: dict, *, timeout: float | None = None):
+                    if method == "initialize":
+                        release.set()
+                        old_thread.join(timeout=2.0)
+                        self.assertFalse(old_thread.is_alive())
+                    return orig_rpc(method, params, timeout=timeout)
+
+                proc._rpc = _release_before_init  # type: ignore[method-assign]
+                try:
+                    meta = proc.start()
+                finally:
+                    proc._rpc = orig_rpc  # type: ignore[method-assign]
+
+                self.assertEqual(meta["name"], "demo-app")
+                self.assertIsNot(proc._q, old_q)
+                self.assertIsNone(old_q.get_nowait())
+                self.assertTrue(proc._q.empty())
+                self.assertEqual(proc.call("forge.current_actor", {}), {"actor": "alice"})
+
 
 if __name__ == "__main__":
     unittest.main()
