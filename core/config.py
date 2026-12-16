@@ -246,7 +246,7 @@ def _parse_gates(raw: Any, base: GatePolicy | None = None) -> GatePolicy:
             _req(isinstance(m[k], list) and all(isinstance(x, str) and x.strip() for x in m[k]), f"bad {k}")
             upd[k] = tuple(x.strip() for x in m[k])
     return replace(cur, **upd)
-_GATE_LIST_DEFAULTS = {"protected_branch_globs": ("main", "master", "release/*"), "require_owner_labels": ("no-review",), "manual_merge_labels": ("hold", "manual-merge")}
+_GATE_LIST_DEFAULTS = {"protected_branch_globs": ("main", "master", "release/**"), "require_owner_labels": ("no-review",), "manual_merge_labels": ("hold", "manual-merge")}
 def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePolicy | None = None) -> bool:
     base = base_gates or GatePolicy()
     for k, v in override_gates.items():

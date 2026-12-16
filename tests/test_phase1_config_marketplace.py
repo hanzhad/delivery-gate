@@ -16,7 +16,7 @@ from core.models import (
     WorkspaceConfig,
 )
 from core.state_store import StateStore
-from runtime import marketplace as mkt
+from runtime import cli, marketplace as mkt
 
 SHA_A, SHA_BASE = "a" * 40, "0" * 40
 EXEC_BODY = "Summary\n<!-- EXECUTORS:START -->\n- agent-1\n<!-- EXECUTORS:END -->\n"
@@ -103,12 +103,14 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
         self.assertFalse(cfg_mod.is_weakening_override({"require_owner_labels": ["OWNER-GATE", "SEC-REVIEW"]}, cfg.gates))
         self.assertFalse(cfg_mod.is_weakening_override({"manual_merge_labels": ["FREEZE", "DO-NOT-MERGE"]}, cfg.gates))
 
-        # is_weakening_override against Phase 1 legacy defaults (no-review, hold/manual-merge, main/master/release/*)
+        # is_weakening_override against Phase 1 legacy defaults (no-review, hold/manual-merge, main/master/release/**)
         legacy_base = GatePolicy()
         for ovr, expected_weak in (
             ({"protected_branch_globs": ["main", "master"]}, True),
             ({"protected_branch_globs": ["prod/*"]}, True),
-            ({"protected_branch_globs": ["main", "master", "release/*", "prod/*"]}, False),
+            ({"protected_branch_globs": ["main", "master", "release/*"]}, True),
+            ({"protected_branch_globs": ["main", "master", "release/**"]}, False),
+            ({"protected_branch_globs": ["main", "master", "release/**", "prod/*"]}, False),
             ({"require_owner_labels": ["custom-only"]}, True),
             ({"require_owner_labels": ["NO-REVIEW"]}, False),
             ({"require_owner_labels": ["no-review", "custom"]}, False),
@@ -316,6 +318,20 @@ class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):
                 http_get=lambda req, timeout=30.0: _FakeResp(routes_fb[req.full_url]),
             )
             self.assertEqual(out2["apps"], ["local-worktree", "antigravity"])
+
+    def test_cli_run_setup_omits_harness_by_default(self) -> None:
+        calls: list[dict[str, object]] = []
+
+        def _fake_setup(env, **kw):
+            calls.append(dict(kw))
+            return {"ok": True}
+
+        with mock.patch("runtime.cli.mkt.run_setup", side_effect=_fake_setup):
+            cli._run_setup([])
+            cli._run_setup(["--harness", "custom-harness"])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0].get("harness"))
+        self.assertEqual(calls[1].get("harness"), "custom-harness")
 
 
 if __name__ == "__main__":
