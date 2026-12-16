@@ -252,61 +252,23 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.write_config(repo_gi, _sample_repo_config(), now=NOW)
 
-    def test_repo_discovery_depth_1_2_workspace_symlink_and_collision(self) -> None:
+    def test_find_project_root_walks_up_from_subdirs_and_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            projs = Path(tmp) / "Projects"
-            projs.mkdir()
-
-            # Depth 1 repo
-            d1 = projs / "alpha"
-            d1.mkdir()
-            cfg_mod.write_config(d1, _sample_repo_config("acme/alpha"), now=NOW)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/alpha"), d1)
-
-            # Depth 2 standalone repo
-            d2 = projs / "group" / "beta"
-            d2.mkdir(parents=True)
-            cfg_mod.write_config(d2, _sample_repo_config("acme/beta"), now=NOW)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/beta"), d2)
-
-            # Depth 2 inherited workspace child (no false collision)
-            ws = projs / "umbrella"
-            ws_child = ws / "gamma"
-            ws_child.mkdir(parents=True)
-            cfg_mod.write_config(
-                ws,
-                {
-                    "version": 1,
-                    "kind": "workspace",
-                    "workspace": {"kind": "local-worktree"},
-                    "repos": {"gamma": {"forge": {"kind": "git-forge", "repo": "acme/gamma"}}},
-                },
-                now=NOW,
-            )
-            cfg_mod.write_config(ws_child, {"version": 1, "inherit": True}, now=NOW)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/gamma"), ws_child)
-
-            # Missing -> NEEDS_OWNER
-            with self.assertRaises(cfg_mod.ConfigError) as ctx_missing:
-                cfg_mod.discover_project_root_by_repo(projs, "acme/missing")
-            self.assertEqual(ctx_missing.exception.code, "NEEDS_OWNER")
-
-            # Collision -> NEEDS_OWNER
-            dup = projs / "alpha-copy"
-            dup.mkdir()
-            cfg_mod.write_config(dup, _sample_repo_config("acme/alpha"), now=NOW)
-            with self.assertRaises(cfg_mod.ConfigError) as ctx_dup:
-                cfg_mod.discover_project_root_by_repo(projs, "acme/alpha")
-            self.assertEqual(ctx_dup.exception.code, "NEEDS_OWNER")
-
-            # Symlink -> NEEDS_OWNER
-            outside = Path(tmp) / "outside-delta"
+            base = Path(tmp)
+            repo = base / "nested" / "anywhere" / "alpha"
+            sub = repo / "src" / "pkg"
+            sub.mkdir(parents=True)
+            f = sub / "mod.py"
+            f.write_text("# mod\n", encoding="utf-8")
+            outside = base / "outside"
             outside.mkdir()
-            cfg_mod.write_config(outside, _sample_repo_config("acme/delta"), now=NOW)
-            (projs / "delta-link").symlink_to(outside)
-            with self.assertRaises(cfg_mod.ConfigError) as ctx_sym:
-                cfg_mod.discover_project_root_by_repo(projs, "acme/delta")
-            self.assertEqual(ctx_sym.exception.code, "NEEDS_OWNER")
+
+            self.assertIsNone(cfg_mod.find_project_root(sub))
+            cfg_mod.write_config(repo, _sample_repo_config("acme/alpha"), now=NOW)
+            self.assertEqual(cfg_mod.find_project_root(repo), repo)
+            self.assertEqual(cfg_mod.find_project_root(sub), repo)
+            self.assertEqual(cfg_mod.find_project_root(f), repo)
+            self.assertIsNone(cfg_mod.find_project_root(outside))
 
     def test_multi_level_relative_inherit_and_repo_lookup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,111 +419,6 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             with self.assertRaises(cfg_mod.ConfigError):
                 cfg_mod.load_config(ws_link / "platform" / "crm", now=NOW)
 
-    def test_discover_project_root_by_repo_nested_workspace_and_inherit_paths(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            projs = Path(tmp) / "Projects"
-            ws = projs / "acme"
-            crm_nested = ws / "platform" / "crm"
-            web_exact = ws / "apps" / "web"
-            deep_exact = ws / "x" / "y" / "deep"
-            for d in (crm_nested, web_exact, deep_exact):
-                d.mkdir(parents=True)
-
-            cfg_mod.write_config(
-                ws,
-                {
-                    "version": 1,
-                    "kind": "workspace",
-                    "workspace": {"kind": "local-worktree"},
-                    "repos": {
-                        "crm": {"forge": {"kind": "git-forge", "repo": "acme/crm"}},
-                        "apps/web": {"forge": {"kind": "git-forge", "repo": "acme/web"}},
-                        "x/y/deep": {"forge": {"kind": "git-forge", "repo": "acme/deep"}},
-                    },
-                },
-                now=NOW,
-            )
-            cfg_mod.write_config(crm_nested, {"version": 1, "inherit": "../.."}, now=NOW)
-            cfg_mod.write_config(web_exact, {"version": 1, "inherit": "../.."}, now=NOW)
-            cfg_mod.write_config(deep_exact, {"version": 1, "inherit": "../../.."}, now=NOW)
-
-            # Depth 3 child using "../.."+fallback key "crm" (acme/crm does not exist)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/crm"), crm_nested)
-            # Multi-segment key "apps/web" + child "../..": no false collision
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/web"), web_exact)
-            # Multi-segment key "x/y/deep" at depth 4 under projects_root
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "acme/deep"), deep_exact)
-
-            # Disambiguation between root.name and nested subpath
-            dis = projs / "dis"
-            dis_top = dis / "svc"
-            dis_nested = dis / "team" / "svc"
-            dis_top.mkdir(parents=True)
-            dis_nested.mkdir(parents=True)
-            cfg_mod.write_config(
-                dis,
-                {
-                    "version": 1,
-                    "kind": "workspace",
-                    "workspace": {"kind": "local-worktree"},
-                    "repos": {
-                        "svc": {"forge": {"kind": "git-forge", "repo": "org/svc"}},
-                        "team/svc": {"forge": {"kind": "git-forge", "repo": "org/team-svc"}},
-                    },
-                },
-                now=NOW,
-            )
-            cfg_mod.write_config(dis_top, {"version": 1, "inherit": ".."}, now=NOW)
-            cfg_mod.write_config(dis_nested, {"version": 1, "inherit": "../.."}, now=NOW)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "org/svc"), dis_top)
-            self.assertEqual(cfg_mod.discover_project_root_by_repo(projs, "org/team-svc"), dis_nested)
-
-            # Reject bad workspace repos keys (traversal, absolute, empty segment, backslash, dot)
-            for idx, bad_key in enumerate(("../escape", "/abs/crm", "a//b", "", "a\\b", "./sub")):
-                with self.subTest(bad_key=bad_key):
-                    bad_projs = Path(tmp) / f"bad-key-{idx}"
-                    bad_ws = bad_projs / "ws"
-                    (bad_ws / ".delivery-gate").mkdir(parents=True)
-                    (bad_ws / ".delivery-gate" / "config.json").write_text(
-                        json.dumps({
-                            "version": 1,
-                            "kind": "workspace",
-                            "workspace": {"kind": "local-worktree"},
-                            "repos": {bad_key: {"forge": {"kind": "git-forge", "repo": "org/bad"}}},
-                        }),
-                        encoding="utf-8",
-                    )
-                    with self.assertRaises(cfg_mod.ConfigError) as ctx_bad:
-                        cfg_mod.discover_project_root_by_repo(bad_projs, "org/bad")
-                    self.assertEqual(ctx_bad.exception.code, "NEEDS_OWNER")
-
-            # Reject symlinked intermediate directory referenced by workspace repos key
-            sym_projs = Path(tmp) / "sym-projs"
-            sym_ws = sym_projs / "ws"
-            sym_ws.mkdir(parents=True)
-            ext_mid = Path(tmp) / "ext-mid"
-            ext_repo = ext_mid / "crm"
-            (ext_repo / ".delivery-gate").mkdir(parents=True)
-            (ext_repo / ".delivery-gate" / "config.json").write_text(
-                json.dumps({"version": 1, "inherit": "../.."}), encoding="utf-8"
-            )
-            (sym_ws / "link-mid").symlink_to(ext_mid)
-            cfg_mod.write_config(
-                sym_ws,
-                {
-                    "version": 1,
-                    "kind": "workspace",
-                    "workspace": {"kind": "local-worktree"},
-                    "repos": {"link-mid/crm": {"forge": {"kind": "git-forge", "repo": "org/sym-crm"}}},
-                },
-                now=NOW,
-            )
-            with self.assertRaises(cfg_mod.ConfigError) as ctx_sym_mid:
-                cfg_mod.discover_project_root_by_repo(sym_projs, "org/sym-crm")
-            self.assertEqual(ctx_sym_mid.exception.code, "NEEDS_OWNER")
-
-
-class AsymmetricOverridesAndSecurityScarTests(unittest.TestCase):
     def test_asymmetric_overrides_and_session_ownership(self) -> None:
         """Security scar #6: deny weaken on repo='*', PR text/label weaken, and foreign session."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -707,15 +564,6 @@ class CliEnvAndWiringTests(unittest.TestCase):
         self.assertEqual(cli_env.resolve_state_dir({}), Path.home() / ".delivery-gate" / "state")
         eo = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": "/tmp/dg-h"})
         self.assertEqual((eo.home_dir, eo.state_dir, eo.apps_dir, eo.presets_dir), (Path("/tmp/dg-h"), Path("/tmp/dg-h/state"), Path("/tmp/dg-h/apps"), Path("/tmp/dg-h/presets")))
-        self.assertEqual(
-            cli_env.resolve_projects_root({"PR_GATE_PROJECTS_ROOT": "/tmp/p1", "DEV_CONTAINER_PROJECTS_ROOT": "/tmp/p2"}),
-            Path("/tmp/p1"),
-        )
-        self.assertEqual(
-            cli_env.resolve_projects_root({"DEV_CONTAINER_PROJECTS_ROOT": "/tmp/p2"}),
-            Path("/tmp/p2"),
-        )
-        self.assertEqual(cli_env.resolve_projects_root({}), Path.home() / "Projects")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
@@ -737,7 +585,7 @@ class CliEnvAndWiringTests(unittest.TestCase):
             projs = Path(tmp) / "Projects"
             root = projs / "example"
             root.mkdir(parents=True)
-            env_patch = {"PR_GATE_PROJECTS_ROOT": str(projs), "PR_GATE_STATE_DIR": str(Path(tmp) / "state"), "DELIVERY_GATE_HOME": str(Path(tmp) / "dg_home")}
+            env_patch = {"PR_GATE_STATE_DIR": str(Path(tmp) / "state"), "DELIVERY_GATE_HOME": str(Path(tmp) / "dg_home")}
             _p_ba = mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: cli_env.RuntimeAdapters())
             _p_ba.start()
             self.addCleanup(_p_ba.stop)
@@ -751,12 +599,12 @@ class CliEnvAndWiringTests(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertTrue(json.loads(out)["ok"])
 
-            # config get with --format before/after and --repo discovery + --files-stdin
+            # config get with --format before/after and --project-root + --repo + --files-stdin
             for argv in (
-                ["--format", "json", "config", "get", "--repo", "acme/example", "--files-stdin"],
-                ["config", "--format", "json", "get", "--repo", "acme/example", "--files-stdin"],
-                ["config", "get", "--repo", "acme/example", "--files-stdin", "--format", "json"],
-                ["config", "get", "--repo", "acme/example", "--files-stdin", "--format=json"],
+                ["--format", "json", "config", "get", "--project-root", str(root), "--repo", "acme/example", "--files-stdin"],
+                ["config", "--format", "json", "get", "--project-root", str(root), "--repo", "acme/example", "--files-stdin"],
+                ["config", "get", "--project-root", str(root), "--repo", "acme/example", "--files-stdin", "--format", "json"],
+                ["config", "get", "--project-root", str(root), "--repo", "acme/example", "--files-stdin", "--format=json"],
             ):
                 with self.subTest(argv=argv):
                     rc, out, err = _run_cli(argv, stdin_text="README.md\ndocs/a.md\n", env_patch=env_patch)
@@ -770,11 +618,11 @@ class CliEnvAndWiringTests(unittest.TestCase):
             future = (datetime.now(timezone.utc) + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
             raw_sess = "cli-session-xyz"
             rc, out, err = _run_cli(
-                ["config", "get", "--repo", "acme/missing", "--format", "json"],
+                ["config", "get", "--project-root", str(root), "--repo", "acme/missing", "--format", "json"],
                 env_patch=env_patch,
             )
             self.assertEqual(rc, 1)
-            self.assertEqual(json.loads(out)["code"], "NEEDS_OWNER")
+            self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
 
             rc, out, err = _run_cli(
                 ["override", "add", "--project-root", str(root), "--session", raw_sess, "--stdin-json", "--format", "json"],

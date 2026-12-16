@@ -175,7 +175,7 @@ for line in sys.stdin:
             self.assertEqual(apps["self-review"]["actions"], ["run"])
             self.assertEqual(apps["self-review"]["roles"], ["hooks"])
             cfg_obj = mock.MagicMock(project_root=home, workspace=mock.MagicMock(kind="local-worktree", options={}), forge=mock.MagicMock(kind="github", repo="a/b", default_branch="main", options={}), trackers=(), hooks=(), presets=(), gates=mock.MagicMock(reviewers=()))
-            reg = cli_env.build_runtime_adapters(cfg_obj, cli_env.CliEnv(home / "st", home / "pr", home, home / "apps", home / "presets"))
+            reg = cli_env.build_runtime_adapters(cfg_obj, cli_env.CliEnv(home / "st", home, home / "apps", home / "presets"))
             try:
                 assert reg.action_resolver is not None
                 sr_fn = reg.action_resolver("self-review", "run")

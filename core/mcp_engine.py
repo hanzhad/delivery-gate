@@ -18,13 +18,14 @@ _H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _LT = re.compile(r'(["\']?lease_token["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I)
 _S, _I, _B, _O = ({"type": x} for x in ("string", "integer", "boolean", "object"))
 _A = lambda i: {"type": "array", "items": i}
+_PR_PROP = {**_S, "description": "Absolute path to the repository root containing .delivery-gate/config.json"}
 _t = lambda n, p, r=(): {
     "name": n,
     "description": n,
     "inputSchema": {
         **_O,
-        "properties": {**p, "project_root": _S},
-        "required": list(r),
+        "properties": {**p, "project_root": _PR_PROP},
+        "required": ["project_root", *r],
         "additionalProperties": False,
     },
 }
@@ -77,7 +78,6 @@ class McpServer:
         state: StateStore | None = None,
         config_loader: Callable[[Path], ProjectConfig] | None = None,
         adapter_factory: Callable[[ProjectConfig], Any] | None = None,
-        projects_root: Path | None = None,
         session_id: str | None = None,
         preset_loader: Callable[[str, str], Mapping[str, Any]] | None = None,
         action_resolver: Callable[[str, str], Any] | None = None,
@@ -88,24 +88,29 @@ class McpServer:
         self.mode, self._cfg, self._ws, self._fg, self._st, self._pl = mode, config, workspace, forge, state, preset_loader
         self._root = Path(project_root) if project_root else (config and config.project_root)
         self._ldr = config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader)))
-        self._fac, self._proot, self.session_id, self._ar = adapter_factory, projects_root, session_id, action_resolver
+        self._fac, self.session_id, self._ar = adapter_factory, session_id, action_resolver
         self._sync = post_merge_sync
 
     def list_tools(self) -> list[dict[str, Any]]:
         return [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
 
+    def _req_root(self, a: Mapping[str, Any]) -> Path:
+        if pr := str(a.get("project_root") or "").strip():
+            return Path(pr).expanduser()
+        if self._root is not None:
+            return self._root
+        raise _cg.ConfigError("project_root is required", code="CONFIG_ERROR")
+
     def _ctx(self, a: Mapping[str, Any], rw: bool = False) -> tuple[Path, ProjectConfig | None, Any]:
-        rt = (
-            Path(a["project_root"])
-            if a.get("project_root")
-            else (_cg.discover_project_root_by_repo(self._proot, str(a["repo"])) if a.get("repo") and self._proot else self._root)
-        ) or Path.cwd()
+        rt = self._req_root(a)
         if (c := self._cfg if self._cfg and self._cfg.project_root == rt else None) is None:
             try:
                 c = self._ldr(rt)
             except _cg.ConfigError:
                 if not rw:
                     raise
+        if c is not None and (rp := str(a.get("repo") or "").strip()) and c.forge.repo != rp:
+            raise _cg.ConfigError(f"repo mismatch: requested '{a['repo']}' but project_root '{rt}' is '{c.forge.repo}'", code="CONFIG_ERROR")
         return rt, c, (self._fac(c) if (c and self._fac) else None)
 
     def _resolve_sync(self) -> Callable[[Path, str], str | None] | None:
@@ -216,7 +221,7 @@ class McpServer:
                 finally:
                     if callable(_ga(rg, "close")):
                         rg.close()
-            rt = Path(a["project_root"]) if g("project_root") else (self._root or Path.cwd())
+            rt = self._req_root(a)
             if name == "gate_config_set":
                 return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
             return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}

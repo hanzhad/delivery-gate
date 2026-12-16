@@ -533,8 +533,7 @@ class GateEngineElevenStepsTests(unittest.TestCase):
 class WatchMergeReceiptAndCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
-        self.projects_root = Path(self._tmp.name) / "projects"
-        self.repo_root = self.projects_root / "example"
+        self.repo_root = Path(self._tmp.name) / "example"
         self.repo_root.mkdir(parents=True)
         self.state_dir = Path(self._tmp.name) / "state"
         self.state = StateStore(self.state_dir)
@@ -645,7 +644,7 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
             "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
             "gates": {"pr_gate_required": True, "ci_required": True, "linter_required": True},
         })
-        env_vars = {"PR_GATE_STATE_DIR": str(self.state_dir), "PR_GATE_PROJECTS_ROOT": str(self.projects_root)}
+        env_vars = {"PR_GATE_STATE_DIR": str(self.state_dir)}
         forge = FakeForge({42: _make_pr(head_sha=SHA_A)}, merge_outcome=MergeOutcome(True, SHA_MERGE))
 
         def run_cli(*argv: str) -> tuple[int, str]:
@@ -657,25 +656,25 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
             return rc, out.getvalue().strip()
 
         # staging init & check via CLI.
-        rc, txt = run_cli("staging", "init", "feat/wave", "--repo", "acme/example", "--format", "json")
+        rc, txt = run_cli("staging", "init", "feat/wave", "--project-root", str(self.repo_root), "--repo", "acme/example", "--format", "json")
         self.assertEqual(rc, 0, txt)
         self.assertTrue(json.loads(txt)["ok"])
-        rc, txt = run_cli("staging", "check", "feat/wave", "--repo", "acme/example", "--format", "json")
+        rc, txt = run_cli("staging", "check", "feat/wave", "--project-root", str(self.repo_root), "--repo", "acme/example", "--format", "json")
         self.assertEqual(rc, 0, txt)
 
         # receipt verify on staging branch matches latest_verified_tip, rejects drifted SHA.
-        rc, txt = run_cli("receipt", "verify", "--repo", "acme/example", "--branch", "feat/wave", "--head-sha", SHA_BASE, "--format", "json")
+        rc, txt = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--branch", "feat/wave", "--head-sha", SHA_BASE, "--format", "json")
         self.assertEqual(rc, 0, txt)
-        rc, _ = run_cli("receipt", "verify", "--repo", "acme/example", "--branch", "feat/wave", "--head-sha", SHA_D, "--format", "json")
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--branch", "feat/wave", "--head-sha", SHA_D, "--format", "json")
         self.assertEqual(rc, 3)
 
         # Read-only pr-gate <PR> and --merge via CLI.
-        rc, txt = run_cli("42", "--repo", "acme/example")
+        rc, txt = run_cli("42", "--project-root", str(self.repo_root), "--repo", "acme/example")
         self.assertEqual(rc, 0)
         self.assertTrue(txt.startswith("0|OK|0|"))
         self.assertIsNone(self.state.read_receipt("acme/example", SHA_A))
 
-        rc, txt = run_cli("--pr", "42", "--repo", "acme/example", "--merge", "--format", "json")
+        rc, txt = run_cli("--pr", "42", "--project-root", str(self.repo_root), "--repo", "acme/example", "--merge", "--format", "json")
         self.assertEqual(rc, 0, txt)
         self.assertEqual(json.loads(txt)["status"], "MERGED")
         rc, txt = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--branch", "feat/demo", "--head-sha", SHA_A, "--format", "json")
@@ -684,19 +683,19 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         # override_session_sha256 mismatch rejected with exit 3.
         sess_sha = cfg_mod.hash_session_id("holder-1")
         self.state.save_receipt(GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_B, "main", SHA_MERGE, "ovr-1", sess_sha, "2026-12-13T00:00:00Z"))
-        rc, _ = run_cli("receipt", "verify", "--repo", "acme/example", "--branch", "feat/demo", "--head-sha", SHA_B)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--branch", "feat/demo", "--head-sha", SHA_B)
         self.assertEqual(rc, 3)
-        rc, _ = run_cli("receipt", "verify", "--repo", "acme/example", "--branch", "feat/demo", "--head-sha", SHA_B, "--holder-session-sha256", sess_sha)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--branch", "feat/demo", "--head-sha", SHA_B, "--holder-session-sha256", sess_sha)
         self.assertEqual(rc, 0)
 
         # Active circuit breaker blocks receipt verify with exit 5, cleared by breaker clear.
         self.state.save_circuit_breaker(CircuitBreakerRecord(1, "acme/example", 42, "feat/demo", "slot-1", "ENG-1", "", 3, "2026-12-13T00:00:00Z"))
-        rc, _ = run_cli("receipt", "verify", "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
         self.assertEqual(rc, 5)
         rc, txt = run_cli("breaker", "clear", "--repo", "acme/example", "--slot", "slot-1", "--format", "json")
         self.assertEqual(rc, 0, txt)
         self.assertEqual(json.loads(txt)["cleared_count"], 1)
-        rc, _ = run_cli("receipt", "verify", "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
+        rc, _ = run_cli("receipt", "verify", "--project-root", str(self.repo_root), "--repo", "acme/example", "--slot", "slot-1", "--branch", "feat/demo", "--head-sha", SHA_A)
         self.assertEqual(rc, 0)
 
         # pr_gate_required=False -> NOT_REQUIRED (exit 0).
@@ -1009,7 +1008,7 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         _install_fake_app(dg_home, "github", ["forge"])
         from dataclasses import replace as _replace
         cfg_nowf = _replace(_make_config(self.root, forge_options={"protect_workflows": False}), trackers=())
-        reg_nowf = cli_env.build_runtime_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", self.root / "pr", dg_home, dg_home / "apps", dg_home / "presets"))
+        reg_nowf = cli_env.build_runtime_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", dg_home, dg_home / "apps", dg_home / "presets"))
         try:
             self.assertEqual(reg_nowf.protected_path_globs, ())
             pr_wf_ok = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
