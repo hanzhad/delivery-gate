@@ -671,7 +671,7 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             base_repo = {
                 "version": 2,
                 "kind": "repo",
-                "presets": [{"app": "core-presets", "name": "p1"}],
+                "presets": [{"app": "official", "name": "p1"}],
                 "forge": {"repo": "acme/app"},
             }
             for bad_key in ("overrides", "kind", "repos", "inherit", "apps"):
@@ -686,22 +686,22 @@ class V2PresetsAndLayerTests(unittest.TestCase):
 
             # Direct cycle and 2-hop cycle rejected; diamond DAG allowed
             cyc_map = {
-                ("core-presets", "self"): {"presets": [{"app": "core-presets", "name": "self"}]},
-                ("core-presets", "a"): {"presets": [{"app": "core-presets", "name": "b"}]},
-                ("core-presets", "b"): {"presets": [{"app": "core-presets", "name": "a"}]},
-                ("core-presets", "base"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "git-forge"}},
-                ("core-presets", "left"): {"presets": [{"app": "core-presets", "name": "base"}], "gates": {"ci_required": True}},
-                ("core-presets", "right"): {"presets": [{"app": "core-presets", "name": "base"}], "gates": {"linter_required": True}},
+                ("official", "self"): {"presets": [{"app": "official", "name": "self"}]},
+                ("official", "a"): {"presets": [{"app": "official", "name": "b"}]},
+                ("official", "b"): {"presets": [{"app": "official", "name": "a"}]},
+                ("official", "base"): {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "git-forge"}},
+                ("official", "left"): {"presets": [{"app": "official", "name": "base"}], "gates": {"ci_required": True}},
+                ("official", "right"): {"presets": [{"app": "official", "name": "base"}], "gates": {"linter_required": True}},
             }
             for cname in ("self", "a"):
                 with self.assertRaises(cfg_mod.ConfigError):
                     cfg_mod.parse_config(
-                        {"version": 2, "kind": "repo", "presets": [{"app": "core-presets", "name": cname}], "forge": {"repo": "acme/app"}},
+                        {"version": 2, "kind": "repo", "presets": [{"app": "official", "name": cname}], "forge": {"repo": "acme/app"}},
                         root,
                         preset_loader=lambda a, n: cyc_map[(a, n)],
                     )
             diamond = cfg_mod.parse_config(
-                {"version": 2, "kind": "repo", "presets": [{"app": "core-presets", "name": "left"}, {"app": "core-presets", "name": "right"}], "forge": {"repo": "acme/app"}},
+                {"version": 2, "kind": "repo", "presets": [{"app": "official", "name": "left"}, {"app": "official", "name": "right"}], "forge": {"repo": "acme/app"}},
                 root,
                 preset_loader=lambda a, n: cyc_map[(a, n)],
             )

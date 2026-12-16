@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -87,6 +88,8 @@ def _official_routes() -> dict[str, bytes]:
               "requires_apps": ["dev-slots", "github"],
           }
       },
+      "default_apps": ["dev-slots", "github", "antigravity"],
+      "default_harness": "antigravity",
       "default_presets": ["python-std"],
   })
   return routes
@@ -249,7 +252,7 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(json.loads(exp_file.read_text("utf-8")), {"gates": {"task_required": True}})
 
       # Sources add / list / remove
-      rc, out, _ = _run_cli(["app", "source", "add", "acme/private-apps", "--name", "priv", "--json"], env=env)
+      rc, out, _ = _run_cli(["app", "source", "add", "https://git.example.com/acme/private-apps", "--name", "priv", "--json"], env=env)
       self.assertEqual(rc, 0, out)
       rc, out, _ = _run_cli(["app", "source", "list", "--json"], env=env)
       self.assertEqual(json.loads(out)["sources"][0]["name"], "priv")
@@ -259,17 +262,16 @@ class CliV2Tests(unittest.TestCase):
       # Doctor pass then fail after tamper
       (home / "bin").mkdir(parents=True, exist_ok=True)
       (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
-      with mock.patch("runtime.marketplace._gh_ok", return_value=True):
-        rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(json.loads(out)["ok"])
+      rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertTrue(json.loads(out)["ok"])
 
-        tampered = home / "apps" / "dev-slots" / "main.py"
-        trust.clear_readonly(tampered)
-        tampered.write_text("tampered\n", encoding="utf-8")
-        rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
-        self.assertEqual(rc, 1)
-        self.assertFalse(json.loads(out)["ok"])
+      tampered = home / "apps" / "dev-slots" / "main.py"
+      trust.clear_readonly(tampered)
+      tampered.write_text("tampered\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertFalse(json.loads(out)["ok"])
 
   def test_guard_check_and_stop_stdin_json(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -565,19 +567,29 @@ class CliV2Tests(unittest.TestCase):
     priv_state = {"preset": priv_preset_v1, "ver": "1.0.0"}
 
     def _priv_runner(cmd, **_kw):
-      if cmd[:3] == ["gh", "auth", "status"]:
-        return subprocess.CompletedProcess(cmd, 0, "ok", "")
-      if cmd[:2] == ["gh", "api"]:
-        ep = cmd[2]
-        if "contents/index.json" in ep:
-          idx = _jb({
-              "schema": 1,
-              "apps": {},
-              "presets": {"team": {"version": priv_state["ver"], "url": "presets/team.json", "sha256": _sha(priv_state["preset"])}},
-          })
-          return subprocess.CompletedProcess(cmd, 0, idx.decode("utf-8"), "")
-        if "contents/presets/team.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, priv_state["preset"].decode("utf-8"), "")
+      idx = _jb({
+          "schema": 1,
+          "apps": {},
+          "presets": {"team": {"version": priv_state["ver"], "url": "presets/team.json", "sha256": _sha(priv_state["preset"])}},
+      })
+      files = {"index.json": idx, "presets/team.json": priv_state["preset"]}
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        if rel not in files:
+          return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+          ti = tarfile.TarInfo(rel)
+          ti.size = len(files[rel])
+          tf.addfile(ti, io.BytesIO(files[rel]))
+        return subprocess.CompletedProcess(cmd, 0, buf.getvalue().decode("latin-1"), "")
+      if cmd[:2] == ["git", "clone"]:
+        dest = Path(cmd[-1])
+        for rel, data in files.items():
+          fp = dest / rel
+          fp.parent.mkdir(parents=True, exist_ok=True)
+          fp.write_bytes(data)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
       return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
 
     def _urlopen(req, timeout=30.0):
@@ -680,9 +692,9 @@ class CliV2Tests(unittest.TestCase):
       rc, out, _ = _run_cli(["app", "remove", "github", "--json"], env=env)
       self.assertEqual(rc, 0, out)
 
-      # preset update (official, core-presets, private, offline, local/* rejection) without touching running apps.
+      # preset update (official, private, offline, local/* rejection) without touching running apps.
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
-      mkt.source_add(home, "https://github.com/acme/priv-apps", name="corp-src")
+      mkt.source_add(home, "https://git.example.com/acme/priv-apps", name="corp-src")
       local_p = root / "loc.json"
       local_p.write_text('{"gates": {"ci_required": false}}', encoding="utf-8")
       mkt.preset_import(home, local_p, name="mine")
@@ -709,7 +721,7 @@ class CliV2Tests(unittest.TestCase):
       priv_state["preset"], priv_state["ver"] = priv_preset_v2, "2.0.0"
 
       with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen), mock.patch("runtime.marketplace.sp.run", side_effect=_priv_runner):
-        rc, out, _ = _run_cli(["preset", "update", "python-std", "--source", "core-presets", "--json"], env=env)
+        rc, out, _ = _run_cli(["preset", "update", "python-std", "--source", "official", "--json"], env=env)
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)["updated"][0]["ref"], "official/python-std")
 

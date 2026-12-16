@@ -9,8 +9,6 @@ from core.state_store import is_path_link
 from runtime import app_host, trust as T
 
 CORE_RELEASE_API = "https://api.github.com/repos/hanzhad/delivery-gate/releases/latest"
-DEFAULT_BASE_APPS = ("local-worktree", "dev-slots", "github", "self-review", "auto-review", "antigravity")
-_GH_RE = re.compile(r"^(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?$")
 _BI, _TD, _UA, _NF, _CE = "BLOCKED_INFRA", "TAMPER_DETECTED", "UNTRUSTED_APP", "NOT_FOUND", "CONFIG_ERROR"
 
 
@@ -56,23 +54,30 @@ def _run(cmd, net: _N, timeout: float = 30.0) -> Any:
   except Exception as e: raise _E(f"cmd failed:{cmd[0]}:{e}", code=_BI) from e
 
 
-def _gh_ok(net: _N) -> bool:
-  if net.runner is None and sh.which("gh") is None: return False
-  try: return _run(["gh", "auth", "status"], net, timeout=10.0).returncode == 0
-  except _E: return False
+def _git_src_url(url: str, ref: str) -> tuple[str, str]:
+  u, rf = url.strip(), ref.strip()
+  if not u or u.startswith("-"): raise _E(f"bad source url:{url!r}", code=_BI)
+  if not rf or rf.startswith(("-", "/")) or "\\" in rf or ".." in rf or any(c.isspace() for c in rf): raise _E(f"bad ref:{ref!r}", code=_BI)
+  if m := T._SSH_RE.fullmatch(u):
+    if m.group(1).startswith("-") or m.group(2).startswith("-"): raise _E(f"bad source url:{url!r}", code=_BI)
+    return u, rf
+  p = up.urlparse(u); sc = p.scheme.lower()
+  if sc not in ("https", "ssh") or not p.hostname or p.hostname.startswith("-") or (p.username and p.username.startswith("-")):
+    raise _E(f"bad source url:{url!r}", code=_BI)
+  return (u if (sc == "ssh" or u.endswith(".git")) else f"{u.rstrip('/')}.git"), rf
 
 
 def _sb(src, rel: str, net: _N) -> bytes:
   if _is_off(net.offline): raise _E("offline", code=_BI)
-  repo, url, ref, r = src.get("repo"), str(src.get("url") or ""), str(src.get("ref") or "main"), rel.lstrip("/")
-  if not repo:
+  r = _trel(rel.lstrip("/"), "path")
+  if r.startswith("-"): raise _E(f"bad path:{r!r}", code=_TD)
+  repo, url, ref = src.get("repo"), str(src.get("url") or "").strip(), str(src.get("ref") or "main").strip()
+  is_ssh = url.startswith("ssh://") or bool(T._SSH_RE.fullmatch(url))
+  if not repo and not is_ssh:
     tgt = url if r == "index.json" and url.endswith("/index.json") else up.urljoin(url if url.endswith("/") else url.rsplit("/", 1)[0] + "/", r)
     return _ht(tgt, net)
-  if _gh_ok(net):
-    res = _run(["gh", "api", f"repos/{repo}/contents/{up.quote(r)}?ref={up.quote(ref)}", "-H", "Accept: application/vnd.github.raw"], net)
-    if res.returncode == 0: return res.stdout.encode("utf-8")
-  gu = url if (url.startswith(("ssh://", "git@")) or url.endswith(".git")) else f"https://github.com/{repo}.git"
-  if net.runner is not None and (res := _run(["git", "archive", f"--remote={gu}", ref, r], net)).returncode == 0:
+  gu, rf = _git_src_url(url, ref)
+  if net.runner is not None and (res := _run(["git", "archive", f"--remote={gu}", rf, "--", r], net)).returncode == 0:
     raw = res.stdout.encode("latin-1", errors="ignore") if isinstance(res.stdout, str) else res.stdout
     try:
       with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
@@ -80,20 +85,15 @@ def _sb(src, rel: str, net: _N) -> bytes:
           if m.isreg() and (f := tf.extractfile(m)) is not None: return f.read()
     except tarfile.TarError: return raw
   with tfm.TemporaryDirectory() as tmp:
-    if _run(["git", "clone", "--depth", "1", "--branch", ref, gu, tmp], net).returncode != 0: raise _E(f"git fetch failed:{repo}/{r}", code=_BI)
-    fp = Path(tmp) / r
-    if not fp.is_file() or is_path_link(fp): raise _E(f"missing {r}", code=_BI)
+    if _run(["git", "clone", "--depth", "1", "--branch", rf, "--", gu, tmp], net).returncode != 0: raise _E(f"git fetch failed:{repo or gu}/{r}", code=_BI)
+    base, raw_fp = Path(tmp).resolve(strict=False), Path(tmp) / r
+    fp = raw_fp.resolve(strict=False)
+    if not fp.is_relative_to(base) or is_path_link(raw_fp) or not fp.is_file() or is_path_link(fp): raise _E(f"missing {r}", code=_BI)
     return fp.read_bytes()
 
 
 def _dl(url: str, dest: Path, src, net: _N) -> Path:
-  if src is None or not src.get("repo"): dest.write_bytes(_fr(src, url, net)); return dest
-  if _is_off(net.offline): raise _E("offline", code=_BI)
-  segs = [s for s in up.urlparse(url).path.split("/") if s]
-  if "releases" in segs and "download" in segs and _gh_ok(net):
-    i = segs.index("download")
-    if i + 2 < len(segs) and _run(["gh", "release", "download", segs[i + 1], "-R", str(src["repo"]), "-p", segs[-1], "-O", str(dest)], net).returncode == 0 and dest.is_file():
-      return dest
+  if str(url).strip().startswith("-"): raise _E(f"bad URL:{url!r}", code=_BI)
   dest.write_bytes(_fr(src, url, net)); return dest
 
 
@@ -287,7 +287,7 @@ def _wb(p: Path, b: bytes, m: int = 0o444) -> Path:
 
 
 def _ip(home: Path, prov: str, pn: str, meta, src, net: _N) -> dict:
-  canon, url = ("official" if prov == "core-presets" else prov), str(meta.get("url") or f"presets/{pn}.json")
+  canon, url = prov, str(meta.get("url") or f"presets/{pn}.json")
   raw = _fr(src, url, net); sh_v = _vsha(raw, meta.get("sha256"), f"{canon}/{pn}"); _jl(raw, "preset")
   rel = f"presets/{canon}/{pn}.json"; _wb(home / rel, raw, 0o444)
   ent = {"version": str(meta.get("version") or ""), "source": canon, "path": rel, "sha256": sh_v, "installed_at": T._now()}
@@ -572,7 +572,7 @@ def _needed(raw, src_names=()):
   apps.extend(str(a) for h in g(raw, "hooks") or () if g(h, "enabled", True) and (a := g(h, "app")))
   for pr in g(raw, "presets") or ():
     if pn := g(pr, "name"):
-      pa = str(g(pr, "app") or "local"); canon = "official" if pa in ("official", "core-presets") else pa
+      canon = str(g(pr, "app") or "local")
       if canon != "local":
         if canon != "official" and canon not in src_names: apps.append(canon)
         prs.append((canon, str(pn)))
@@ -684,7 +684,7 @@ def update_presets(
   sm = {s["name"]: s for s in _ls(home)}
   sn: str | None = None
   if source_name is not None:
-    norm_sn = "official" if source_name in ("official", "core-presets") else source_name
+    norm_sn = source_name
     if norm_sn == "local":
       raise _E("local presets must be updated via 'delivery-gate preset import'", code=_CE)
     if norm_sn != "official" and norm_sn not in sm:
@@ -705,8 +705,6 @@ def update_presets(
     if "/" in ref:
       raw_prov, raw_pn = ref.split("/", 1)
       prov = _tid(raw_prov, "provider", code=_CE)
-      if prov == "core-presets":
-        prov = "official"
       pn = _tid(raw_pn, "preset", code=_CE)
       if sn is not None and prov != sn:
         raise _E(f"source mismatch:{prov} != {sn}", code=_CE)
@@ -849,21 +847,38 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
   return {"ok": True, "current_version": __version__, "latest_version": latest, "upgraded_apps": up_apps}
 
 
-def init_project_config(project_root: Path, *, repo=None, workspace="local-worktree", forge="github", default_branch="main", presets=(), force=False, runner=None) -> dict:
+def _infer_repo_slug(remote_url: str) -> str | None:
+  s = remote_url.strip()
+  if not s: return None
+  if m := T._SSH_RE.fullmatch(s):
+    segs = [x for x in m.group(3).lstrip("/").split("/") if x]
+  else:
+    p = up.urlparse(s)
+    if p.scheme.lower() not in ("https", "http", "ssh") or not p.hostname: return None
+    segs = [x for x in p.path.split("/") if x]
+  if len(segs) != 2: return None
+  cand = f"{segs[0]}/{segs[1].removesuffix('.git')}"
+  return cand if T._OR_RE.fullmatch(cand) else None
+
+
+def init_project_config(project_root: Path, *, repo=None, workspace=None, forge=None, default_branch="main", presets=(), force=False, runner=None) -> dict:
   cp, r = project_root / ".delivery-gate" / "config.json", repo
+  ws, fg = str(workspace or "").strip(), str(forge or "").strip()
+  if not ws: raise _E("missing --workspace", code=_CE)
+  if not fg: raise _E("missing --forge", code=_CE)
   if cp.exists() and not force: raise _E(f"config exists:{cp}", code="EXISTS")
   if not r:
     out = _run(["git", "-C", str(project_root), "remote", "get-url", "origin"], _N(runner=runner))
-    if out.returncode == 0 and (m := _GH_RE.match(out.stdout.strip())): r = m.group(1)
+    if out.returncode == 0: r = _infer_repo_slug(out.stdout)
   if not r: raise _E("cannot infer --repo", code=_CE)
-  raw: dict = {"version": 2 if presets else 1, "kind": "repo", "workspace": {"kind": workspace}, "forge": {"kind": forge, "repo": r, "default_branch": default_branch}}
+  raw: dict = {"version": 2 if presets else 1, "kind": "repo", "workspace": {"kind": ws}, "forge": {"kind": fg, "repo": r, "default_branch": default_branch}}
   if presets: raw["presets"] = [{"app": (p.split("/", 1)[0] if "/" in p else "official"), "name": (p.split("/", 1)[1] if "/" in p else p)} for p in presets]
   C._validate_untrusted_raw(raw, _CE); C._save_config(project_root, raw); return {"ok": True, "path": str(cp), "config": raw}
 
 
 def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, delivery_gate_bin="delivery-gate", os_name=None, official_index_url=None, http_get=None, runner=None) -> dict:
   home, net = _home(env), _N(offline, official_index_url, http_get, runner)
-  off_idx = _li(None, net); base_apps = [str(a).strip() for a in (off_idx.get("default_apps") or ()) if str(a).strip()] or DEFAULT_BASE_APPS
+  off_idx = _li(None, net); base_apps = [str(a).strip() for a in (off_idx.get("default_apps") or ()) if str(a).strip()]
   want = list(apps) if apps else [a for a in base_apps if _ri(off_idx, a) is not None]
   ia = [_install(home, a, net)["name"] for a in want]; ip = []
   for pn in off_idx.get("default_presets") or ():
@@ -875,7 +890,7 @@ def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, del
         for req in pm.get("requires_apps") or ():
           if str(req) not in _alias_map(home, _rl(home)): ia.append(_install(home, str(req), net)["name"])
         _ip(home, spec["name"], str(pn), pm, spec, net); ip.append(f"{spec['name']}/{pn}")
-  dh = off_idx.get("default_harness"); eh = (str(dh).strip() if isinstance(dh, str) and dh.strip() else "antigravity") if harness is None else harness
+  dh = off_idx.get("default_harness"); eh = (str(dh).strip() if isinstance(dh, str) and dh.strip() else None) if harness is None else harness
   hr = None
   if eh and eh != "none":
     if eh not in ia and _ri(off_idx, eh) is not None: ia.append(_install(home, eh, net)["name"])
@@ -884,6 +899,7 @@ def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, del
 
 
 def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_name=None, runner=None) -> dict:
+  del runner
   home, chks, acts = _home(env), [], []
   def _add(cid, ok, msg, *, sev="error", cmd=""):
     chks.append({"id": cid, "ok": ok, "message": msg})
@@ -897,7 +913,6 @@ def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_
     _add("lockfile", True, f"{len(lock['apps'])} apps, {len(lock['presets'])} presets verified")
   except T.TrustError as e:
     lock = {"schema": 1, "apps": {}, "presets": {}}; _add("lockfile", False, str(e), cmd="delivery-gate setup --json")
-  gh_ok = _gh_ok(_N(runner=runner)); _add("gh_auth", gh_ok, "gh ok" if gh_ok else "gh not authenticated", sev="warn", cmd="gh auth login")
   for an in sorted(lock.get("apps", {})):
     mp = _mp(home, an)
     if mp.is_file() and "harness" in (_rj(mp).get("provides") or ()):

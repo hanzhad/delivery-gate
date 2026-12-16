@@ -90,10 +90,10 @@ Re-register the app with `--confirm-owner` to accept valid changes and restore e
 
 All commands support non-interactive `--json` output and emit structured errors (`INVALID_ARGS`, exit `2`).
 
-- `delivery-gate setup [--source <url>] [--harness antigravity|none] --json`
+- `delivery-gate setup [--source <url>] [--harness <name>|none] --json`
 - `delivery-gate doctor [--project-root <dir>] --json`
 - `delivery-gate upgrade [--check] --json`
-- `delivery-gate init --repo <owner/repo> --json`
+- `delivery-gate init --workspace <name> --forge <name> --repo <owner/repo> --json`
 - `delivery-gate app search|info|install|register|update|remove|list --json`
 - `delivery-gate app source add|list|remove --json`
 - `delivery-gate preset list|import|export|update --json`

@@ -183,6 +183,7 @@ def _build_official_site() -> tuple[dict[str, bytes], list[str]]:
               "requires_apps": ["dev-slots"],
           }
       },
+      "default_apps": ["dev-slots", "github"],
       "default_presets": ["python-std"],
   })
 
@@ -242,6 +243,14 @@ class MarketplaceTest(unittest.TestCase):
       }
       installed = mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get)
       self.assertEqual(installed, ["dev-slots", "github", "check-run"])
+      with self.assertRaises(mkt.MarketplaceError) as rev_err:
+        mkt.ensure_apps_for_config(
+            home,
+            {**cfg, "gates": {"reviewers": [{"kind": "human-approval"}]}},
+            official_index_url=idx_url,
+            http_get=http_get,
+        )
+      self.assertEqual(rev_err.exception.code, "UNTRUSTED_APP")
       self.assertTrue((home / "apps" / "dev-slots" / "main.py").is_file())
       self.assertTrue((home / "presets" / "official" / "python-std.json").is_file())
 
@@ -300,14 +309,16 @@ class MarketplaceTest(unittest.TestCase):
         self.assertEqual(env_ctx.exception.code, "BLOCKED_INFRA")
       self.assertEqual(requested, [])
 
-  def test_private_source_gh_and_git_archive_fallback(self) -> None:
+  def test_private_source_git_archive_and_clone_fallback(self) -> None:
     routes, requested = _build_official_site()
-    http_get = _http_for(routes, requested)
     idx_url = "https://example.test/official/index.json"
     plat = mkt.current_platform()
 
     priv_script = b"print('private-corp')\n"
     priv_tgz = _make_tar_gz({"run.py": priv_script})
+    art_url = f"https://artifacts.example.com/acme/private-apps/corp-guard-{plat}.tar.gz"
+    routes[art_url] = priv_tgz
+    http_get = _http_for(routes, requested)
     priv_manifest = _json_bytes({
         "schema": 1,
         "api_version": 1,
@@ -316,7 +327,7 @@ class MarketplaceTest(unittest.TestCase):
         "provides": ["action"],
         "artifacts": {
             plat: {
-                "url": f"https://github.com/acme/private-apps/releases/download/v0.5.0/corp-guard-{plat}.tar.gz",
+                "url": art_url,
                 "sha256": _sha(priv_tgz),
                 "entrypoint": "run.py",
             }
@@ -343,34 +354,32 @@ class MarketplaceTest(unittest.TestCase):
         },
         "default_presets": ["team"],
     })
+    priv_files = {
+        "index.json": priv_index,
+        "apps/corp-guard/app.json": priv_manifest,
+        "presets/team.json": team_preset,
+    }
 
-    def _make_runner(gh_auth_ok: bool):
+    def _make_runner(use_archive: bool):
       def _runner(cmd, **_kwargs):
-        if cmd[:3] == ["gh", "auth", "status"]:
-          return subprocess.CompletedProcess(cmd, 0 if gh_auth_ok else 1, "", "")
-        if cmd[:2] == ["gh", "api"]:
-          ep = cmd[2]
-          if "contents/index.json" in ep:
-            return subprocess.CompletedProcess(cmd, 0, priv_index.decode("utf-8"), "")
-          if "contents/apps/corp-guard/app.json" in ep:
-            return subprocess.CompletedProcess(cmd, 0, priv_manifest.decode("utf-8"), "")
-          if "contents/presets/team.json" in ep:
-            return subprocess.CompletedProcess(cmd, 0, team_preset.decode("utf-8"), "")
-        if cmd[:3] == ["gh", "release", "download"]:
-          out_path = Path(cmd[cmd.index("-O") + 1])
-          out_path.write_bytes(priv_tgz)
-          return subprocess.CompletedProcess(cmd, 0, "", "")
-        if cmd[:2] == ["git", "archive"]:
+        if use_archive and cmd[:2] == ["git", "archive"]:
           rel_path = cmd[-1]
-          payload = {"index.json": priv_index, "apps/corp-guard/app.json": priv_manifest}[rel_path]
-          tar_bytes = _make_tar_gz({rel_path: payload})
-          return subprocess.CompletedProcess(cmd, 0, tar_bytes.decode("latin-1"), "")
+          if rel_path in priv_files:
+            tar_bytes = _make_tar_gz({rel_path: priv_files[rel_path]})
+            return subprocess.CompletedProcess(cmd, 0, tar_bytes.decode("latin-1"), "")
+        if cmd[:2] == ["git", "clone"]:
+          dest = Path(cmd[-1])
+          for rel, raw in priv_files.items():
+            fp = dest / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(raw)
+          return subprocess.CompletedProcess(cmd, 0, "", "")
         return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
       return _runner
 
     with tempfile.TemporaryDirectory() as tmp:
       home = Path(tmp) / "home"
-      added = mkt.source_add(home, "https://github.com/acme/private-apps", name="corp-src")
+      added = mkt.source_add(home, "https://git.example.com/acme/private-apps", name="corp-src")
       self.assertEqual(added["name"], "corp-src")
       self.assertEqual([s["name"] for s in mkt.source_list(home)], ["corp-src"])
 
@@ -385,17 +394,64 @@ class MarketplaceTest(unittest.TestCase):
           cfg,
           official_index_url=idx_url,
           http_get=http_get,
-          runner=_make_runner(gh_auth_ok=True),
+          runner=_make_runner(use_archive=True),
       )
       self.assertEqual(inst, ["dev-slots", "github", "corp-guard"])
       trust.verify_installed_app(home, "corp-guard")
       trust.verify_installed_preset(home, "corp-src", "team")
 
-      # When gh is unauthenticated, git archive fallback still serves manifest/index
-      info = mkt.app_info(home, "corp-guard", source_name="corp-src", runner=_make_runner(gh_auth_ok=False))
+      # When git archive is unavailable, git clone fallback still serves manifest/index
+      info = mkt.app_info(home, "corp-guard", source_name="corp-src", runner=_make_runner(use_archive=False))
       self.assertEqual(info["name"], "corp-guard")
       self.assertEqual(mkt.source_remove(home, "corp-src"), "corp-src")
       self.assertEqual(mkt.source_list(home), [])
+
+  def test_sb_and_dl_reject_injection_traversal_and_support_multisegment_ssh(self) -> None:
+    seen_cmds: list[list[str]] = []
+
+    def _ssh_runner(cmd, **_kwargs):
+      seen_cmds.append(list(cmd))
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        if rel == "index.json":
+          idx = _json_bytes({"schema": 1, "apps": {}, "presets": {}})
+          return subprocess.CompletedProcess(cmd, 0, _make_tar_gz({rel: idx}).decode("latin-1"), "")
+      if cmd[:2] == ["git", "clone"]:
+        dest = Path(cmd[-1])
+        if os.name != "nt":
+          (dest / "apps").symlink_to(dest.parent)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+      return subprocess.CompletedProcess(cmd, 1, "", "fail")
+
+    net = mkt._N(runner=_ssh_runner)
+    for ssh_url in ("ssh://git@example.com/org/sub/repo.git", "deploy@example.org:org/sub/repo.git"):
+      spec = trust.normalize_source_url(ssh_url).to_dict()
+      self.assertIsNone(spec["repo"])
+      raw = mkt._sb(spec, "index.json", net)
+      self.assertEqual(json.loads(raw.decode("utf-8"))["schema"], 1)
+      self.assertEqual(seen_cmds[-1][-2:], ["--", "index.json"])
+
+    # Leading '-' argument injection and '../' path traversal fail closed before git execution
+    seen_cmds.clear()
+    with tempfile.TemporaryDirectory() as tmp:
+      dest_file = Path(tmp) / "out.tgz"
+      for bad_src, bad_rel in (
+          ({"url": "-oProxyCommand=evil@example.com:o/r", "repo": "o/r", "ref": "main"}, "index.json"),
+          ({"url": "ssh://-oProxyCommand=evil@example.com/o/r", "repo": "o/r", "ref": "main"}, "index.json"),
+          ({"url": "https://git.example.com/o/r", "repo": "o/r", "ref": "--upload-pack=evil"}, "index.json"),
+          ({"url": "https://git.example.com/o/r", "repo": "o/r", "ref": "main"}, "-evil.json"),
+          ({"url": "https://git.example.com/o/r", "repo": "o/r", "ref": "main"}, "../../secret"),
+      ):
+        with self.assertRaises(mkt.MarketplaceError):
+          mkt._sb(bad_src, bad_rel, net)
+      with self.assertRaises(mkt.MarketplaceError):
+        mkt._dl("--output=evil", dest_file, {"url": "https://git.example.com/o/r", "repo": "o/r", "ref": "main"}, net)
+    self.assertEqual(seen_cmds, [])
+
+    # Symlink escape in git clone fallback is also blocked
+    if os.name != "nt":
+      with self.assertRaises(mkt.MarketplaceError):
+        mkt._sb({"url": "https://git.example.com/o/r", "repo": "o/r", "ref": "main"}, "apps/outside", net)
 
   def test_preset_import_portability_and_export(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -601,10 +657,8 @@ class MarketplaceTest(unittest.TestCase):
     idx_url = "https://example.test/official/index.json"
 
     def _git_runner(cmd, **_kwargs):
-      if cmd[:3] == ["gh", "auth", "status"]:
-        return subprocess.CompletedProcess(cmd, 0, "logged in", "")
       if "remote" in cmd and "get-url" in cmd:
-        return subprocess.CompletedProcess(cmd, 0, "git@github.com:acme/demo.git\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "https://git.example.com/acme/demo.git\n", "")
       return subprocess.CompletedProcess(cmd, 1, "", "")
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -613,16 +667,24 @@ class MarketplaceTest(unittest.TestCase):
       repo_dir = root / "repo"
       repo_dir.mkdir()
 
+      with self.assertRaises(mkt.MarketplaceError) as miss_ws:
+        mkt.init_project_config(repo_dir, repo="acme/demo", forge="github")
+      self.assertEqual(miss_ws.exception.code, "CONFIG_ERROR")
+      with self.assertRaises(mkt.MarketplaceError) as miss_fg:
+        mkt.init_project_config(repo_dir, repo="acme/demo", workspace="dev-slots")
+      self.assertEqual(miss_fg.exception.code, "CONFIG_ERROR")
+
       init_res = mkt.init_project_config(
           repo_dir,
           workspace="dev-slots",
+          forge="github",
           presets=("official/python-std",),
           runner=_git_runner,
       )
       self.assertTrue(init_res["ok"])
       self.assertEqual(init_res["config"]["forge"]["repo"], "acme/demo")
       with self.assertRaises(mkt.MarketplaceError) as ex:
-        mkt.init_project_config(repo_dir, repo="acme/other")
+        mkt.init_project_config(repo_dir, repo="acme/other", workspace="dev-slots", forge="github")
       self.assertEqual(ex.exception.code, "EXISTS")
 
       setup_res = mkt.run_setup(
@@ -637,7 +699,7 @@ class MarketplaceTest(unittest.TestCase):
       self.assertIn("official/python-std", setup_res["presets"])
       self.assertTrue(setup_res["harness"]["ok"])
 
-      # Create binary placeholder and verify doctor reports healthy
+      # Create binary placeholder and verify doctor reports healthy without gh_auth
       bin_dir = home / "bin"
       bin_dir.mkdir(parents=True, exist_ok=True)
       bin_name = "delivery-gate.exe" if os.name == "nt" else "delivery-gate"
@@ -646,6 +708,7 @@ class MarketplaceTest(unittest.TestCase):
       doc_ok = mkt.run_doctor(home, project_root=repo_dir, runner=_git_runner)
       self.assertTrue(doc_ok["ok"])
       self.assertEqual(doc_ok["actions"], [])
+      self.assertFalse(any(c["id"] == "gh_auth" for c in doc_ok["checks"]))
 
       # Verify load_config works cleanly with installed presets
       loaded = cfg_mod.load_config(
@@ -687,20 +750,20 @@ class MarketplaceTest(unittest.TestCase):
         },
     })
 
+    app_files = {
+        "index.json": app_index,
+        "apps/my-app/app.json": app_manifest,
+        "apps/my-app/main.py": app_main,
+    }
+
     def _runner(cmd, **_kwargs):
-      if cmd[:3] == ["gh", "auth", "status"]:
-        return subprocess.CompletedProcess(cmd, 0, "logged in", "")
-      if cmd[:2] == ["gh", "api"]:
-        ep = cmd[2]
-        if "contents/index.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_index.decode("utf-8"), "")
-        if "contents/apps/my-app/app.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_manifest.decode("utf-8"), "")
-        if "contents/apps/my-app/main.py" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_main.decode("utf-8"), "")
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        if rel in app_files:
+          return subprocess.CompletedProcess(cmd, 0, _make_tar_gz({rel: app_files[rel]}).decode("latin-1"), "")
       return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
 
-    for target in ("https://github.com/acme/my-app", "acme/my-app"):
+    for target in ("https://git.example.com/acme/my-app", "ssh://git@example.org/acme/my-app.git"):
       with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp) / "home"
         ent = mkt.install_app(home, target, runner=_runner)
@@ -830,28 +893,28 @@ class MarketplaceTest(unittest.TestCase):
     })
     fetched: list[str] = []
 
+    root_files = {
+        "index.json": app_index,
+        "app.json": app_manifest,
+        "main.py": app_main,
+    }
+
     def _runner(cmd, **_kwargs):
-      if cmd[:3] == ["gh", "auth", "status"]:
-        return subprocess.CompletedProcess(cmd, 0, "logged in", "")
-      if cmd[:2] == ["gh", "api"]:
-        ep = cmd[2]
-        fetched.append(ep)
-        if "contents/index.json?" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_index.decode("utf-8"), "")
-        if "contents/app.json?" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_manifest.decode("utf-8"), "")
-        if "contents/main.py?" in ep:
-          return subprocess.CompletedProcess(cmd, 0, app_main.decode("utf-8"), "")
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        fetched.append(rel)
+        if rel in root_files:
+          return subprocess.CompletedProcess(cmd, 0, _make_tar_gz({rel: root_files[rel]}).decode("latin-1"), "")
       return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
 
     with tempfile.TemporaryDirectory() as tmp:
       home = Path(tmp) / "home"
-      mkt.source_add(home, "https://github.com/acme/root-app", name="root-src")
+      mkt.source_add(home, "https://git.example.com/acme/root-app", name="root-src")
       ent = mkt.install_app(home, "root-app", source_name="root-src", runner=_runner)
       self.assertEqual(ent["name"], "root-app")
       self.assertEqual(ent["kind"], "script")
       self.assertTrue((home / "apps" / "root-app" / "main.py").is_file())
-      self.assertFalse(any("app.json/" in ep for ep in fetched))
+      self.assertFalse(any(p.startswith("app.json/") for p in fetched))
       trust.verify_installed_app(home, "root-app")
 
 
@@ -1228,23 +1291,22 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
     priv_state = {"idx": priv_idx_v1, "team": team_v1}
 
     def _priv_runner(cmd, **_kw):
-      if cmd[:3] == ["gh", "auth", "status"]:
-        return subprocess.CompletedProcess(cmd, 0, "ok", "")
-      if cmd[:2] == ["gh", "api"]:
-        ep = cmd[2]
-        if "contents/index.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, priv_state["idx"].decode("utf-8"), "")
-        if "contents/presets/team.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, priv_state["team"].decode("utf-8"), "")
-        if "contents/presets/shared.json" in ep:
-          return subprocess.CompletedProcess(cmd, 0, shared_v1.decode("utf-8"), "")
+      if cmd[:2] == ["git", "archive"]:
+        rel = cmd[-1]
+        data = {
+            "index.json": priv_state["idx"],
+            "presets/team.json": priv_state["team"],
+            "presets/shared.json": shared_v1,
+        }.get(rel)
+        if data is not None:
+          return subprocess.CompletedProcess(cmd, 0, _make_tar_gz({rel: data}).decode("latin-1"), "")
       return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
 
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
       http_get = _http_for(routes, requested)
-      mkt.source_add(home, "https://github.com/acme/priv-presets", name="corp-src")
+      mkt.source_add(home, "https://git.example.com/acme/priv-presets", name="corp-src")
       local_src = root / "local-hook"
       self._write_local_hook_app(local_src, name="local-hook")
       mkt.register_local_app(home, local_src, confirm_owner=True)
@@ -1277,8 +1339,11 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       priv_state["idx"], priv_state["team"] = priv_idx_v2, team_v2
 
       requested.clear()
-      # Update single official preset via core-presets alias without touching apps.
-      u_one = mkt.update_presets(home, "python-std", source_name="core-presets", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      # Update single official preset without touching apps; core-presets alias is rejected.
+      u_one = mkt.update_presets(home, "python-std", source_name="official", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      with self.assertRaises(mkt.MarketplaceError) as cp_err:
+        mkt.update_presets(home, "python-std", source_name="core-presets", official_index_url=idx_url, http_get=http_get, runner=_priv_runner)
+      self.assertEqual(cp_err.exception.code, "NOT_FOUND")
       self.assertEqual([u["ref"] for u in u_one], ["official/python-std"])
       self.assertEqual(u_one[0]["version"], "2.0.0")
       self.assertEqual(requested, [idx_url, base + "presets/python-std.json"])

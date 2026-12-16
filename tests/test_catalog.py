@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import contextlib
 import io
+import io
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,6 +104,15 @@ def _http_for(routes: dict[str, bytes], requested: list[str]):
     return _get
 
 
+def _tar_bytes(rel: str, content: bytes) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        ti = tarfile.TarInfo(rel)
+        ti.size = len(content)
+        tf.addfile(ti, io.BytesIO(content))
+    return buf.getvalue()
+
+
 def _build_private_runner() -> tuple[object, list[str]]:
     fetched: list[str] = []
     priv_index = _jb({
@@ -125,20 +136,17 @@ def _build_private_runner() -> tuple[object, list[str]]:
         },
     })
     files = {
-        "index.json": priv_index.decode("utf-8"),
-        "apps/corp-guard/README.md": "# Corp Guard\n\nPrivate app docs.\n",
-        "presets/corp-python/README.md": "# Corp Python\n\nPrivate preset docs.\n",
+        "index.json": priv_index,
+        "apps/corp-guard/README.md": b"# Corp Guard\n\nPrivate app docs.\n",
+        "presets/corp-python/README.md": b"# Corp Python\n\nPrivate preset docs.\n",
     }
 
     def _runner(cmd, **_kwargs):
-        if cmd[:3] == ["gh", "auth", "status"]:
-            return subprocess.CompletedProcess(cmd, 0, "logged in", "")
-        if cmd[:2] == ["gh", "api"]:
-            ep = cmd[2]
-            fetched.append(ep)
-            for rel, content in files.items():
-                if f"contents/{rel}?" in ep:
-                    return subprocess.CompletedProcess(cmd, 0, content, "")
+        if cmd[:2] == ["git", "archive"]:
+            rel = cmd[-1]
+            fetched.append(rel)
+            if rel in files:
+                return subprocess.CompletedProcess(cmd, 0, _tar_bytes(rel, files[rel]).decode("latin-1"), "")
         return subprocess.CompletedProcess(cmd, 1, "", "not found")
 
     return _runner, fetched
@@ -217,10 +225,10 @@ class PresetTagsConfigTests(unittest.TestCase):
 class CatalogSearchAndShowTests(unittest.TestCase):
     def test_search_across_official_and_private_sources_uses_thin_index_only(self) -> None:
         routes, requested, idx_url = _build_official_catalog()
-        runner, gh_fetched = _build_private_runner()
+        runner, git_fetched = _build_private_runner()
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            mkt.source_add(home, "https://github.com/acme/corp-apps", name="corp-src")
+            mkt.source_add(home, "https://git.example.com/acme/corp-apps", name="corp-src")
 
             items = catalog.search_catalog(
                 home,
@@ -230,7 +238,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             )
             self.assertEqual(len(items), 7)
             self.assertEqual(requested, [idx_url])
-            self.assertTrue(all("contents/index.json?" in ep for ep in gh_fetched))
+            self.assertEqual(git_fetched, ["index.json"])
 
             dev_slots = next(it for it in items if it["name"] == "dev-slots")
             self.assertEqual(dev_slots["item_type"], "app")
@@ -262,7 +270,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
         runner, _ = _build_private_runner()
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            mkt.source_add(home, "https://github.com/acme/corp-apps", name="corp-src")
+            mkt.source_add(home, "https://git.example.com/acme/corp-apps", name="corp-src")
             http_get = _http_for(routes, requested)
 
             by_tag = catalog.search_catalog(home, tag="python", official_index_url=idx_url, http_get=http_get, runner=runner)
@@ -285,7 +293,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
         runner, _ = _build_private_runner()
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
-            mkt.source_add(home, "https://github.com/acme/corp-apps", name="corp-src")
+            mkt.source_add(home, "https://git.example.com/acme/corp-apps", name="corp-src")
             http_get = _http_for(routes, requested)
 
             # Alias resolution with custom readme path
