@@ -10,27 +10,47 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from adapters.cli_env import build_adapters, resolve_cli_env
-from adapters.registry import ExtensionRegistry
-from core import __version__, config as cfg_mod, gate_engine as ge
+from core import __version__, config as cfg_mod, delivery_engine as de, gate_engine as ge, guard_engine as g_e
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
-from core.models import CommitInfo, GateVerdict, SizePolicy
-from core.state_store import StateStore, StateStoreError
+from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy, TaskNode
+from core.state_store import StateStore, StateStoreError, _slug, is_path_link
+from runtime import app_host, cli_env, local_sync, marketplace as mkt, trust
+import contextlib, functools, hashlib, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
-
-FORMAT_CHOICES = ("text", "json", "ndjson")
-SUBCOMMANDS = (
-    "app",
-    "config",
-    "diff-check",
-    "mcp",
-    "override",
-    "breaker",
-    "staging",
-    "receipt",
-    "workspace",
-)
+FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
+SUBCOMMANDS = ("app", "breaker", "config", "deliver", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
+class _CliErr(Exception): pass
+class _JAP(argparse.ArgumentParser):
+    def __init__(self, *a, jm=None, **kw): self._jm = _JM if jm is None else jm; super().__init__(*a, **kw)
+    def add_subparsers(self, **kw): kw.setdefault("parser_class", functools.partial(_JAP, jm=self._jm)); return super().add_subparsers(**kw)
+    def error(self, m):
+        if self._jm: raise _CliErr(m)
+        super().error(m)
+def _norm(raw):
+    it = list(raw); k = it.index("--") if "--" in it else len(it); bf, af, sj, fs, out, i = it[:k], it[k:], False, [], [], 0
+    while i < len(bf):
+        t = bf[i]
+        if t == "--json": sj = True
+        elif t == "--format" and i + 1 < len(bf): fs.append(bf[i + 1]); out += [t, bf[i + 1]]; i += 1
+        else:
+            if t.startswith("--format="): fs.append(t.split("=", 1)[1])
+            out.append(t)
+        i += 1
+    if sj and any(f != "json" for f in fs): return [], True, "--json conflicts with --format"
+    return (["--format", "json", *out] if sj and not fs else out) + af, (sj or "json" in fs), None
+def _leg(hd):
+    if (hd / "apps.lock.json").is_file():
+        try:
+            if (d := trust.read_apps_lock(hd))["apps"] or d["presets"]: return False
+        except trust.TrustError: return False
+    try: import adapters.cli_env; return True  # noqa: F401
+    except ImportError: return False
+_imp = lambda m, n: getattr(__import__(m, fromlist=[n]), n)
+resolve_cli_env = lambda: _imp("adapters.cli_env", "resolve_cli_env")() if _leg(cli_env.resolve_cli_env().home_dir) else cli_env.resolve_cli_env()
+_reg_for = lambda e, pr=None: _imp("adapters.registry", "ExtensionRegistry").from_env(e, project_root=pr) if _leg(e.home_dir) else type("_R", (), {"load_preset": staticmethod(lambda a, n: cli_env.load_preset(e, a, n))})()
+build_adapters = lambda c, e, *, registry=None: _imp("adapters.cli_env", "build_adapters")(c, e, registry=registry) if _leg(e.home_dir) else cli_env.build_runtime_adapters(c, e)
+_cp = lambda p: p.close() if callable(getattr(p, "close", None)) else None
 
 
 def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tuple[str, list[str]]:
@@ -42,7 +62,7 @@ def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tupl
         after_sep = before_sep[idx:]
         before_sep = before_sep[:idx]
 
-    fmt_parser = argparse.ArgumentParser(prog="pr-gate", add_help=False)
+    fmt_parser = _JAP(prog="pr-gate", add_help=False)
     fmt_parser.add_argument("--format", choices=FORMAT_CHOICES, default=None)
     parsed, remaining = fmt_parser.parse_known_args(before_sep)
     resolved = parsed.format or inherited or "text"
@@ -65,18 +85,143 @@ def _not_wired(name: str) -> SubcommandHandler:
     return _handler
 
 
-def _dispatch(args: argparse.Namespace, fn: Callable[[list[str]], tuple[dict[str, Any], str]]) -> int:
-    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
-    try: payload, text = fn(rem); return _emit(fmt, payload, 0, text)
-    except (cfg_mod.ConfigError, json.JSONDecodeError) as err:
-        return _emit(fmt, {"ok": False, "code": err.code if isinstance(err, cfg_mod.ConfigError) else "INVALID_JSON", "error": str(err)}, 1)
-
-def _run_app(rem: list[str]) -> tuple[dict[str, Any], str]:
-    p = argparse.ArgumentParser(prog="pr-gate app"); p.add_subparsers(dest="action", required=True).add_parser("list").add_argument("--project-root", type=Path)
-    reg = ExtensionRegistry.from_env(resolve_cli_env(), project_root=p.parse_args(rem).project_root)
-    apps = [{"name": a.name, "source": a.source, "roles": list(a.roles), "actions": sorted(a.actions), "description": a.description} for a in reg.list_apps()]
-    txt = "\n".join(a["name"] + "\t" + a["source"] + "\t" + (",".join(a["roles"]) or "-") for a in apps) or "no apps"
-    return {"ok": True, "apps": apps, "preset_providers": list(reg.list_preset_providers()), "harnesses": list(reg.list_harnesses())}, txt
+def _dispatch(args, fn):
+    global _JM
+    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); prev, _JM = _JM, (_JM or fmt == "json")
+    try: pay, txt = fn(rem); rc = 0 if pay.get("ok", True) else int(pay.pop("_rc", 1)); pay.pop("_rc", None); return _emit(fmt, pay, rc, txt)
+    except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, json.JSONDecodeError, ValueError, OSError) as e:
+        c = getattr(e, "code", None) or ("INVALID_JSON" if isinstance(e, json.JSONDecodeError) else "ERROR")
+        return _emit(fmt, {"ok": False, "code": c, "error": str(e)}, 7 if c == "BLOCKED_INFRA" else 1)
+    finally: _JM = prev
+def _ao(p, opts):
+    for o in opts:
+        if o[0] == "?": p.add_argument(o[1:], nargs="?", default="")
+        elif o[-1] == "!": p.add_argument(o[:-1], action="store_true")
+        elif o[-1] == "*": p.add_argument(o[:-1], action="append", default=[])
+        elif o[-1] == "^": p.add_argument(o[:-1], type=Path)
+        elif "=" in o: k, v = o.split("=", 1); p.add_argument(k, default=v)
+        else: p.add_argument(o)
+    return p
+def _mkp(prog, specs):
+    p = _AP(prog=prog); sp = p.add_subparsers(dest="action", required=True)
+    for nm, opts in specs: _ao(sp.add_parser(nm), opts)
+    return p
+def _run_app(rem):
+    p = _mkp("delivery-gate app", (("search", ("?query", "--source", "--offline!")), ("install", ("target", "--source", "--version", "--offline!")), ("update", ("?name", "--offline!")), ("remove", ("name",)), ("list", ("--project-root^",)), ("info", ("name", "--source", "--offline!"))))
+    ss = p._subparsers._group_actions[0].add_parser("source").add_subparsers(dest="sa", required=True)
+    for nm, opts in (("add", ("url", "--name", "--ref=main")), ("list", ()), ("remove", ("name",))): _ao(ss.add_parser(nm), opts)
+    n, e = p.parse_args(rem), resolve_cli_env(); a = n.action
+    if a == "source": return {"ok": True, **{"add": lambda: {"source": mkt.source_add(e, n.url, name=n.name, ref=n.ref)}, "list": lambda: {"sources": mkt.source_list(e)}, "remove": lambda: {"removed": mkt.source_remove(e, n.name)}}[n.sa]()}, "ok"
+    if a == "update": lk = trust.read_apps_lock(e.home_dir); return {"ok": True, "updated": [mkt.install_app(e, nm, source_name=(None if (s := (lk["apps"].get(nm) or {}).get("source")) in (None, "official") else str(s)), offline=n.offline) for nm in ([n.name] if n.name else sorted(lk["apps"]))]}, "ok"
+    if a != "list": return {"ok": True, **{"search": lambda: {"apps": mkt.search_apps(e, n.query, source_name=n.source, offline=n.offline)}, "install": lambda: {"app": mkt.install_app(e, n.target, source_name=n.source, version=n.version, offline=n.offline)}, "remove": lambda: {"removed": mkt.remove_app(e, n.name)}, "info": lambda: {"app": mkt.app_info(e, n.name, source_name=n.source, offline=n.offline)}}[a]()}, "ok"
+    lk, bn = trust.read_apps_lock(e.home_dir), {}
+    for nm, m in sorted(lk["apps"].items()):
+        mf = json.loads(mp.read_text("utf-8")) if (mp := e.home_dir / "apps" / nm / "app.json").is_file() else {}
+        bn[nm] = {"name": nm, "source": m.get("source", "official"), "version": m.get("version", ""), "roles": list(mf.get("provides") or ()), "actions": sorted(mf.get("actions") or ()) if isinstance(mf.get("actions"), dict) else [], "description": str(mf.get("summary") or "")}
+    pr, hn = sorted({k.split("/", 1)[0] for k in lk["presets"]}), [x["name"] for x in bn.values() if "harness" in x["roles"]]
+    if _leg(e.home_dir):
+        reg = _reg_for(e, n.project_root)
+        for x in reg.list_apps(): bn.setdefault(x.name, {"name": x.name, "source": x.source, "roles": list(x.roles), "actions": sorted(x.actions), "description": x.description})
+        pr, hn = pr or reg.list_preset_providers(), hn or reg.list_harnesses()
+    apps = [bn[k] for k in sorted(bn)]; return {"ok": True, "apps": apps, "preset_providers": pr, "harnesses": hn}, "ok"
+def _run_preset(rem):
+    p = _mkp("delivery-gate preset", (("list", ()), ("export", ("ref",)), ("import", ("file^", "--name"))))
+    p._subparsers._group_actions[0].choices["export"].add_argument("-o", "--output", type=Path, required=True)
+    n, e = p.parse_args(rem), resolve_cli_env()
+    return ({"ok": True, "presets": mkt.preset_list(e)} if n.action == "list" else {"ok": True, "path": str(mkt.preset_export(e, n.ref, n.output))} if n.action == "export" else {"ok": True, "preset": mkt.preset_import(e, Path(n.file), name=n.name)}), "ok"
+_ns = lambda nm, opts, rem: _ao(_AP(prog=f"delivery-gate {nm}"), opts).parse_args(rem)
+_run_setup = lambda r: (mkt.run_setup(resolve_cli_env(), source_url=(n := _ns("setup", ("--source", "--harness=antigravity", "--apps=", "--offline!"), r)).source, harness=n.harness, apps=tuple(x.strip() for x in n.apps.split(",") if x.strip()), offline=n.offline), "ok")
+def _run_doctor(rem):
+    n = _ns("doctor", ("--project-root^", "--offline!"), rem)
+    r = mkt.run_doctor(resolve_cli_env(), project_root=n.project_root or (Path.cwd() if (Path.cwd() / ".delivery-gate" / "config.json").exists() else None))
+    return ({**r, "_rc": 1} if not r["ok"] else r), "ok"
+_run_upgrade = lambda r: (mkt.upgrade_core_and_apps(resolve_cli_env(), check_only=(n := _ns("upgrade", ("--check!", "--offline!"), r)).check, offline=n.offline), "ok")
+_run_init = lambda r: (mkt.init_project_config(((n := _ns("init", ("--project-root^", "--repo", "--workspace=local-worktree", "--forge=github", "--default-branch=main", "--preset*", "--force!"), r)).project_root or Path(".")).resolve(), repo=n.repo, workspace=n.workspace, forge=n.forge, default_branch=n.default_branch, presets=tuple(n.preset), force=n.force), "ok")
+class _StdioRunner:
+    def __init__(self, i, o): self._i, self._o, self._l, self._n = i, o, threading.Lock(), 1
+    def run_agent(self, role, prompt, *, read_only=False, context=None):
+        with self._l:
+            rid = self._n; self._n += 1
+            self._o.write(json.dumps({"api_version": 1, "id": rid, "method": "subagent.run", "params": {"role": role, "prompt": prompt, "read_only": bool(read_only), "context": dict(context or {})}}, separators=(",", ":")) + "\n"); self._o.flush()
+            while (raw := self._i.readline()):
+                if not (s := raw.strip()): continue
+                r = json.loads(s)
+                if not isinstance(r, dict) or r.get("api_version") != 1 or r.get("id") != rid: raise de.DeliveryError("bad id")
+                if not r.get("ok"): raise de.DeliveryError(str((r.get("error") or {}).get("message") or "subagent failed"))
+                return str((r.get("result") or {}).get("output") or "")
+            raise de.DeliveryError("EOF")
+def _read_j1(inp):
+    b = []
+    while (ln := inp.readline()):
+        if b or ln.strip():
+            b.append(ln)
+            with contextlib.suppress(json.JSONDecodeError):
+                if isinstance(o := json.loads("".join(b)), dict): return o
+                raise ValueError("object required")
+    raise ValueError("bad stdin")
+def _find_root(env, req, cwd=None):
+    if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
+    if rp := str(req.get("repo") or "").strip():
+        with contextlib.suppress(cfg_mod.ConfigError): return cfg_mod.discover_project_root_by_repo(env.projects_root, rp)
+    if cwd is None: return None
+    d = cwd if cwd.is_dir() else cwd.parent
+    while not (is_path_link(d / ".delivery-gate") or (d / ".delivery-gate" / "config.json").exists()):
+        if d.parent == d: return None
+        d = d.parent
+    return d
+def _handle_deliver(args):
+    _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); pts = None
+    _w = lambda d: (sys.stdout.write(json.dumps({"api_version": 1, "type": "result", **d}, sort_keys=True) + "\n"), sys.stdout.flush())
+    try:
+        req, env = _read_j1(sys.stdin), cli_env.resolve_cli_env()
+        cfg = cfg_mod.load_config(_find_root(env, req) or Path.cwd(), preset_loader=lambda a, n: cli_env.load_preset(env, a, n))
+        pts = cli_env.build_runtime_adapters(cfg, env)
+        if not pts.workspace or not pts.forge: raise app_host.AppHostError("missing adapters", code="BLOCKED_INFRA")
+        sw = {"v": None}; _sy = lambda r, b: (sw.__setitem__("v", w) if (w := local_sync.sync_local_checkout(r, b)) else None) or sw["v"]
+        tsks = [TaskNode(t["task_id"], t.get("title") or t["task_id"], t["branch"], tuple(t.get("depends_on", ())), t.get("problem", ""), tuple(t.get("boundaries", ())), tuple(t.get("acceptance_criteria", ())), t.get("test_command", ""), bool(t.get("skip_test_writer", False))) for t in (req["tasks"] if isinstance(req.get("tasks"), list) else [req.get("task") if isinstance(req.get("task"), dict) else req])]
+        ek = {k: req[k] for k in ("session_id", "watch_poll_interval", "watch_max_polls", "max_fix_rounds") if k in req}
+        rep = de.DeliveryEngine(cfg, workspace=pts.workspace, forge=pts.forge, state=StateStore(env.state_dir), runner=_StdioRunner(sys.stdin, sys.stdout), trackers=pts.trackers, reviewers=pts.reviewers, holder=req.get("holder") or "delivery-engine", action_resolver=pts.action_resolver, post_merge_sync=_sy, **ek).deliver_plan(tsks, base_branch=req.get("base_branch"), staging_merge=bool(req.get("staging_merge")), max_parallel=int(req.get("max_parallel", 1)))
+        _w({"ok": rep.ok, "result": {"waves": [list(w) for w in rep.waves], "results": [{k: v for k, v in asdict(r).items() if k != "triage"} for r in rep.results], "sync_warning": sw["v"]}}); return 0 if rep.ok else 1
+    except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, de.DeliveryError, ValueError, KeyError, OSError, json.JSONDecodeError) as e:
+        c = getattr(e, "code", None) or "ERROR"; _w({"ok": False, "code": c, "error": str(e)}); return 7 if c == "BLOCKED_INFRA" else 1
+    finally: _cp(pts)
+def _lb_gm(cfg, sd):
+    def _gm(t, a, ctx):
+        if t != "gate_merge": return None
+        if type(co := a.get("confirm_owner", False)) is not bool and co is not None: return GD("deny", "bad confirm_owner")
+        if co is True: return GD("ask", f"NEEDS_OWNER #{a.get('pr', '')}".strip()) if ctx.is_coordinator else GD("deny", "need coord")
+        if cfg.gates.merge_policy != "auto": return GD("ask", cfg.gates.merge_policy)
+        rp, pn, sha = str(a.get("repo") or cfg.forge.repo).strip(), a.get("pr"), str(a.get("expected_head_sha") or "").strip()
+        if not rp or not sha or pn is None or isinstance(pn, bool): return GD("ask", "missing receipt")
+        try: r = StateStore(sd).read_receipt(rp, sha)
+        except Exception: r = None
+        return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == int(pn) and r.head_sha.lower() == sha.lower()) else GD("ask", "no receipt")
+    return CGR("b-gm", mcp_matcher=_gm)
+def _run_guard(rem):
+    ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
+    if not isinstance(pay, dict): raise ValueError("object required")
+    env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
+    sid, rsid, ic = str(g("session_id") or g("conversationId") or g("sessionId") or "").strip(), str(g("root_session_id") or "").strip(), bool(g("is_coordinator"))
+    rt, ldr = _find_root(env, pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
+    lc = cfg_mod.load_config(rt, preset_loader=ldr) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
+    pts = cli_env.build_runtime_adapters(lc, env) if lc else None
+    try:
+        if ns.action == "check":
+            tn, ta = (str(tc.get("name") or "").strip(), tc.get("args") or {}) if isinstance(tc := g("toolCall"), dict) else (str(g("tool_name") or "").strip(), g("args") or {})
+            if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
+            gp = lc.forge.options.get("guard_protected_paths") if lc else ()
+            prot, stg = (tuple(x for x in gp if isinstance(x, str)) if isinstance(gp, (list, tuple)) else ()), ((lc.forge.default_branch,) if lc and lc.forge.default_branch else ())
+            rls = [*(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
+            d = g_e.evaluate_pre_tool(tn, ta, g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir, root_session_id=rsid), adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
+            return {"ok": True, "action": d.action, "decision": ("force_ask" if d.action == "ask" else d.action), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
+        eff, sha = rsid or sid, str(g("head_sha") or "")
+        evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state in ("active", "creating") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
+        st = StateStore(env.state_dir); rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
+        cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
+        d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
+        if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
+        ds = "continue" if d.action == "deny" else "allow"; return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
+    finally: _cp(pts)
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = argparse.ArgumentParser(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
@@ -87,12 +232,12 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     if ns.action == "get":
         env = resolve_cli_env()
         rt = cfg_mod.discover_project_root_by_repo(env.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd())
-        reg = ExtensionRegistry.from_env(env, project_root=rt); cfg = cfg_mod.load_config(rt, preset_loader=reg.load_preset)
+        reg = _reg_for(env, rt); cfg = cfg_mod.load_config(rt, preset_loader=reg.load_preset)
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
         eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
-        h = build_adapters(cfg, env, registry=reg).collect_reviewer_health(cfg)
+        pts = build_adapters(cfg, env, registry=reg); h = pts.collect_reviewer_health(cfg); _cp(pts)
         return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
-    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=ns.project_root).load_preset)
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
@@ -102,7 +247,7 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
     ns = p.parse_args(rem)
     if ns.action == "add":
-        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=ExtensionRegistry.from_env(resolve_cli_env(), project_root=ns.project_root).load_preset)
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset)
         return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
     return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
@@ -160,12 +305,12 @@ def _handle_diff_check(args: argparse.Namespace) -> int:
     return code
 
 
-_AP, _GERR = argparse.ArgumentParser, (cfg_mod.ConfigError, StateStoreError, ValueError, RuntimeError, OSError)
+_AP, _GERR = _JAP, (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, StateStoreError, ValueError, RuntimeError, OSError)
 def _emit_v(f, v):
   print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
   return v.exit_code
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
-_lcfg = lambda e, ns: (rt := cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()), cfg_mod.load_config(rt, preset_loader=ExtensionRegistry.from_env(e, project_root=rt).load_preset))[1]
+_lcfg = lambda e, ns: (rt := cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()), cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset))[1]
 def _lw(p, loc=None, ws=0, opts=()):
   mx = p.add_mutually_exclusive_group
   if loc is not None: g = mx(required=loc); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
@@ -195,19 +340,20 @@ def _dispatch_rc(cmd):
   return _h
 def _run_pr_gate(argv):
   p = _AP(prog="pr-gate"); pa = p.add_argument; pa("pr_pos", nargs="?", type=int); pa("--pr", type=int); _lw(p, 0, 1, ("--staging-base", "--session"))
-  pa("--watch", action="store_true"); pa("--merge", action="store_true"); pa("--format", choices=FORMAT_CHOICES, default="text")
+  pa("--watch", action="store_true"); pa("--merge", action="store_true"); pa("--confirm-owner", action="store_true"); pa("--format", choices=FORMAT_CHOICES, default="text")
   ns = p.parse_args(argv); fmt, n = ns.format, ns.pr if ns.pr is not None else ns.pr_pos
   if (ns.pr_pos and ns.pr and ns.pr_pos != ns.pr) or not n or n <= 0: return _ev(fmt, "PR required")
   try:
     env = resolve_cli_env(); cfg = _lcfg(env, ns); reg = build_adapters(cfg, env)
     if not reg.forge: return _ev(fmt, "no forge")
-    kw, rp = {**vars(reg), "state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
+    kw, rp = {k: v for k, v in vars(reg).items() if k != "app_host"} | {"state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
     if ns.watch:
       v = ge.watch_pr(rp, n, cfg, on_tick=(lambda t: _emit_v("ndjson", t)) if fmt == "ndjson" else None, **kw)
-      if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, _run_eval_hooks=False, **kw)
-    else: v = ge.merge_pr(rp, n, cfg, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
+      if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, confirm_owner=ns.confirm_owner, post_merge_sync=local_sync.sync_local_checkout, _run_eval_hooks=False, **kw)
+    else: v = ge.merge_pr(rp, n, cfg, confirm_owner=ns.confirm_owner, post_merge_sync=local_sync.sync_local_checkout, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
     return _emit_v(fmt, v)
   except _GERR as e: return _ev(fmt, str(e))
+  finally: _cp(locals().get('reg'))
 def _is_pr_gate(argv):
   i = 0
   while i < len(argv):
@@ -248,11 +394,8 @@ def _run_workspace(args):
 
 
 def _handle_mcp(args: argparse.Namespace) -> int:
-    from adapters.local_sync import sync_local_checkout
     from core.mcp_engine import McpServer, serve_stdio
-
-    env = resolve_cli_env()
-    reg = ExtensionRegistry.from_env(env)
+    env = resolve_cli_env(); reg = _reg_for(env); sync_local_checkout = local_sync.sync_local_checkout
     server = McpServer(
         mode=args.mode,
         projects_root=env.projects_root,
@@ -265,7 +408,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _AP(
         prog="pr-gate",
         description="Ports-and-adapters pull request merge gate and workspace delivery CLI.",
     )
@@ -280,8 +423,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output format (default: text).",
     )
+    parser.add_argument("--json", action="store_true", default=False)
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {"app": lambda a: _dispatch(a, _run_app), "config": lambda a: _dispatch(a, _run_config), "override": lambda a: _dispatch(a, _run_override), "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "deliver": _handle_deliver, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
@@ -303,20 +447,23 @@ def build_parser() -> argparse.ArgumentParser:
             sub.set_defaults(handler=_handle_mcp)
         else:
             sub.add_argument("rest", nargs=argparse.REMAINDER)
-            sub.set_defaults(handler=handlers.get(name, _not_wired(name)))
+            sub.set_defaults(handler=handlers[name])
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    raw = list(sys.argv[1:] if argv is None else argv)
-    if _is_pr_gate(raw): return _run_pr_gate(raw)
-    parser = build_parser()
-    args = parser.parse_args(raw)
-    handler: SubcommandHandler | None = getattr(args, "handler", None)
-    if handler is None:
-        parser.print_help()
-        return 0
-    return handler(args)
+    global _JM
+    raw, wj, c = _norm(sys.argv[1:] if argv is None else argv)
+    if c: print(json.dumps({"ok": False, "code": "INVALID_ARGS", "error": c}, sort_keys=True)); return 2
+    prev, _JM = _JM, wj
+    try:
+        if _is_pr_gate(raw): return _run_pr_gate(raw)
+        p = build_parser(); args, unk = p.parse_known_args(raw)
+        if hasattr(args, "rest"): args.rest = [*unk, *args.rest]
+        elif unk: p.error(f"unrecognized arguments: {' '.join(unk)}")
+        return h(args) if (h := getattr(args, "handler", None)) else (p.print_help(), 0)[1]
+    except _CliErr as e: print(json.dumps({"ok": False, "code": "INVALID_ARGS", "error": str(e)}, sort_keys=True)); return 2
+    finally: _JM = prev
 
 
 if __name__ == "__main__":
