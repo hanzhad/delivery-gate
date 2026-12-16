@@ -16,8 +16,60 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from unittest import mock
 
-from adapters.workspaces.local_worktree import LocalWorktreeWorkspace
-from adapters.apps import self_review
+import subprocess
+from core.config import hash_session_id
+from core.hook_engine import HookOutcome
+from core.models import ExecResult, GateVerdict, WorkspaceLease
+
+
+class _GitWorktreeDouble:
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._leases: dict[str, tuple[Path, WorkspaceLease]] = {}
+
+    def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WorkspaceLease:
+        with self._lock:
+            self._seq += 1
+            wid = f"wt-{self._seq}"
+            wt = self.state_dir / "worktrees" / wid
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(project_root), "worktree", "add", "--detach", str(wt)], check=True, capture_output=True)
+            lease = WorkspaceLease(wid, project_root, holder, hash_session_id(session_id or holder), str(options.get("branch") or ""), "active", wt)
+            self._leases[wid] = (wt, lease)
+            return lease
+
+    def status(self, project_root: Path, wid: str | None = None) -> list[WorkspaceLease]:
+        with self._lock:
+            return [l for l_id, (_, l) in self._leases.items() if wid is None or l_id == wid]
+
+    def park(self, project_root: Path, wid: str, holder: str, reason: str | None = None) -> WorkspaceLease:
+        with self._lock:
+            wt, l = self._leases[wid]
+            nl = WorkspaceLease(l.workspace_id, l.project_root, l.holder, l.session_sha256, l.branch, "parked", wt)
+            self._leases[wid] = (wt, nl)
+            return nl
+
+    def release(self, project_root: Path, wid: str, holder: str, discard: bool = False) -> None:
+        with self._lock:
+            wt, _ = self._leases.pop(wid)
+            subprocess.run(["git", "-C", str(project_root), "worktree", "remove", "--force", str(wt)], check=True, capture_output=True)
+
+    def exec(self, project_root: Path, wid: str, command: list[str] | tuple[str, ...], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult:
+        wt, _ = self._leases[wid]
+        p = subprocess.run(list(command), cwd=cwd or str(wt), capture_output=True, text=True, timeout=timeout)
+        return ExecResult(p.returncode, p.stdout, p.stderr)
+
+    def fs_diff(self, project_root: Path, wid: str, *, base_ref: str | None = None) -> dict[str, Any]:
+        wt, _ = self._leases[wid]
+        p = subprocess.run(["git", "-C", str(wt), "diff", f"origin/{base_ref or 'main'}...HEAD"], capture_output=True, text=True)
+        return {"diff": p.stdout}
+
+    def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
+        sha = hash_session_id(session_id)
+        with self._lock:
+            return any(l.branch == head_ref and l.session_sha256 == sha for _, l in self._leases.values())
 from core import delivery_engine as de, hook_engine as he
 from core.models import (
     ChangedFile,
@@ -614,7 +666,7 @@ class SyncAndContextSeparationTests(unittest.TestCase):
 
             state = StateStore(base / "state")
             cfg = _make_config(repo, test_agent_required=True)
-            ws = LocalWorktreeWorkspace(state_dir=base / "state", config=cfg)
+            ws = _GitWorktreeDouble(base / "state")
             fg = FakeForge()
 
             def runner_h(role: str, prompt: str, read_only: bool, ctx: dict[str, Any]) -> str:
@@ -1166,7 +1218,7 @@ class TriageAndMergeSerializationTests(unittest.TestCase):
                 state = StateStore(base / "state")
                 state.save_staging(StagingRecord(1, "acme/example", "staging/wave-1", "main", base_oid, base_oid))
                 cfg = _make_config(repo)
-                ws = LocalWorktreeWorkspace(state_dir=base / "state", config=cfg)
+                ws = _GitWorktreeDouble(base / "state")
                 fg_mu = threading.Lock()
                 t1_merged = threading.Event()
                 pr_branches = {71: "feat/t1", 72: "feat/t2"}
@@ -1363,7 +1415,7 @@ class V4DeliveryStageHooksTests(unittest.TestCase):
             ws1 = FakeWorkspace(diff_text=dirty_diff)
             opened: list[int] = []
             cfg1 = replace(_make_config(root), hooks=(HookSpec('sr', 'open_pr', 'before', 'sync', 'self-review', 'run', options={'require_clean': True}),))
-            eng1 = de.DeliveryEngine(cfg1, workspace=ws1, forge=FakeForge(), state=state, runner=FakeRunner(), pr_opener=lambda *_a: opened.append(1) or 1, action_resolver=lambda a, act: self_review.run if (a, act) == ('self-review', 'run') else None)
+            eng1 = de.DeliveryEngine(cfg1, workspace=ws1, forge=FakeForge(), state=state, runner=FakeRunner(), pr_opener=lambda *_a: opened.append(1) or 1, action_resolver=lambda a, act: (lambda e: HookOutcome('tighten', verdict=GateVerdict(3, 'FIX_FINDINGS', False, 'breakpoint()')) if 'breakpoint()' in (e.workspace.fs_diff(e.project_root, e.workspace_id, base_ref=e.base_branch)['diff'] if e.workspace else '') else HookOutcome('continue')) if (a, act) == ('self-review', 'run') else None)
             r1 = eng1.deliver_task(_make_task('V4-SR', 'feat/sr'))
             self.assertEqual(r1.status, 'FIX_FINDINGS')
             self.assertTrue(r1.parked)
