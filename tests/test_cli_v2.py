@@ -523,6 +523,35 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(res["decision"], "deny")
       self.assertIn(".github/workflows", res["reason"])
 
+  def test_guard_stdin_json_defaults_to_json_and_respects_format(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "deny")
+
+      rc, out, _ = _run_cli(["guard", "stop", "--stdin-json"], env=env, stdin_text=json.dumps({"session_id": "sess-1", "head_sha": "sha1", "events": []}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "allow")
+
+      rc, out, err = _run_cli(["guard", "check", "--stdin-json"], env=env, stdin_text="{bad")
+      self.assertEqual(rc, 1, out)
+      self.assertEqual(err, "")
+      err_pay = json.loads(out)
+      self.assertFalse(err_pay["ok"])
+      self.assertEqual(err_pay["code"], "INVALID_JSON")
+
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--format", "text"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(out.strip(), "deny")
+
+      rc, out, _ = _run_cli(["--format", "text", "guard", "stop", "--stdin-json"], env=env, stdin_text=json.dumps({"session_id": "sess-1", "head_sha": "sha1", "events": []}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(out.strip(), "allow")
+
   def test_workspace_and_staging_close_app_host(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
