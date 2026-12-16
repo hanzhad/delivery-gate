@@ -84,6 +84,53 @@ class TrustAnchorAndSourcesTests(unittest.TestCase):
                 with self.assertRaises(trust.TrustError):
                     trust.load_sources(home)
 
+    def test_custom_home_under_parent_with_non_project_delivery_gate_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "user-home"
+            default_dg = fake_home / ".delivery-gate"
+            (default_dg / "presets").mkdir(parents=True)
+            (default_dg / "state").mkdir(parents=True)
+
+            custom_home = fake_home / "AppData" / "Local" / "Temp" / "custom-dg-home"
+            spec = trust.normalize_source_url("acme/team-apps", name="team-apps", added_at="2026-12-15T00:00:00Z")
+            trust.save_sources(custom_home, [spec.to_dict()])
+            trust.write_apps_lock(custom_home, {"schema": 1, "apps": {}, "presets": {}})
+
+            trust.assert_trusted_path(custom_home, home_dir=custom_home)
+            self.assertEqual(trust.load_sources(custom_home), [spec.to_dict()])
+            self.assertEqual(trust.read_apps_lock(custom_home)["schema"], 1)
+
+            # A parent containing .delivery-gate/config.json is still rejected.
+            proj_root = Path(tmp) / "project"
+            proj_dg = proj_root / ".delivery-gate"
+            proj_dg.mkdir(parents=True)
+            (proj_dg / "config.json").write_text('{"version": 2}\n', encoding="utf-8")
+            nested_home = proj_root / "nested-dg-home"
+            nested_home.mkdir()
+            with self.assertRaises(trust.TrustError) as ctx_proj:
+                trust.assert_trusted_path(nested_home, home_dir=nested_home)
+            self.assertEqual(ctx_proj.exception.code, "TAMPER_DETECTED")
+
+            # A parent containing .git is still rejected.
+            repo_root = Path(tmp) / "checkout"
+            (repo_root / ".git").mkdir(parents=True)
+            repo_nested = repo_root / "nested-dg-home"
+            repo_nested.mkdir()
+            with self.assertRaises(trust.TrustError) as ctx_git:
+                trust.assert_trusted_path(repo_nested, home_dir=repo_nested)
+            self.assertEqual(ctx_git.exception.code, "TAMPER_DETECTED")
+
+            # A symlink ancestor .delivery-gate is still rejected.
+            if os.name != "nt":
+                sym_parent = Path(tmp) / "sym-parent"
+                sym_parent.mkdir()
+                (sym_parent / ".delivery-gate").symlink_to(default_dg)
+                sym_nested = sym_parent / "nested-dg-home"
+                sym_nested.mkdir()
+                with self.assertRaises(trust.TrustError) as ctx_sym:
+                    trust.assert_trusted_path(sym_nested, home_dir=sym_nested)
+                self.assertEqual(ctx_sym.exception.code, "TAMPER_DETECTED")
+
 
 class LockfileAndIntegrityTests(unittest.TestCase):
     def _write_locked_app(self, home: Path, app_name: str, files: dict[str, bytes]) -> dict[str, str]:
