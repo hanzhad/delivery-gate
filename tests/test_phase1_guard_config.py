@@ -426,8 +426,23 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             self.assertEqual(d_sens.action, "deny")
 
             # guard check CLI with lc present also loads staging_branches from StateStore
+            adapter_code = (
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "  if not line.strip(): continue\n"
+                "  req = json.loads(line)\n"
+                "  m = req['method']\n"
+                "  if m == 'initialize': res = {'name': 'stub', 'version': '1.0.0', 'provides': ['workspace', 'forge'], 'protected_path_globs': []}\n"
+                "  elif m == 'workspace.status': res = {'workspaces': []}\n"
+                "  elif m == 'guard.eval': res = {'decision': None}\n"
+                "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': req['id'], 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+                "  else: res = {'ok': True}\n"
+                "  print(json.dumps({'api_version': 1, 'id': req['id'], 'ok': True, 'result': res}), flush=True)\n"
+            ).encode("utf-8")
             _install_locked_guard_app(home, "custom-harness", provides=["harness"], guard={})
-            env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(state_dir)}
+            _install_locked_guard_app(home, "local-worktree", provides=["workspace"], code=adapter_code)
+            _install_locked_guard_app(home, "github", provides=["forge"], code=adapter_code)
+            env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(state_dir), "DELIVERY_GATE_OFFLINE": "1"}
             rc, out, _ = _run_cli(
                 ["guard", "check", "--stdin-json"],
                 env=env,
