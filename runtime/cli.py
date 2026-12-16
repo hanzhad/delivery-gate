@@ -11,15 +11,16 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
-from core.diff_policy import evaluate_diff_budget, parse_unified_diff
-from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD, SizePolicy
+from core.config_migrate import migrate_config_dict, migrate_preset_dict
+from core.diff_policy import match_glob, parse_unified_diff
+from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
-import contextlib, functools, hashlib, re, shlex, threading
+import contextlib, functools, hashlib, inspect, re, shlex, tempfile, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
-SUBCOMMANDS = ("app", "breaker", "catalog", "config", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
+SUBCOMMANDS = ("app", "breaker", "catalog", "config", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "rules", "setup", "staging", "upgrade", "workspace")
 class _CliErr(Exception): pass
 class _JAP(argparse.ArgumentParser):
     def __init__(self, *a, jm=None, **kw): self._jm = _JM if jm is None else jm; super().__init__(*a, **kw)
@@ -77,6 +78,14 @@ def _not_wired(name: str) -> SubcommandHandler:
     return _handler
 
 
+def _format_cli_error(err: BaseException) -> str:
+    msg, code = str(err), getattr(err, "code", None)
+    if code in ("TAMPER_DETECTED", "BLOCKED_INFRA") and "delivery-gate " not in msg:
+        hint = "Run 'delivery-gate doctor --json' or 'delivery-gate setup'." if code == "BLOCKED_INFRA" else "Run 'delivery-gate app update' or 'delivery-gate setup'."
+        return f"{msg}. {hint}"
+    return msg
+
+
 def _dispatch(args, fn):
     global _JM
     rest = getattr(args, "rest", ())
@@ -86,7 +95,7 @@ def _dispatch(args, fn):
     try: pay, txt = fn(rem, fmt) if fn is _run_app else fn(rem); rc = 0 if pay.get("ok", True) else int(pay.pop("_rc", 1)); pay.pop("_rc", None); return _emit(fmt, pay, rc, txt)
     except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, json.JSONDecodeError, ValueError, OSError) as e:
         c = getattr(e, "code", None) or ("INVALID_JSON" if isinstance(e, json.JSONDecodeError) else "ERROR")
-        return _emit(fmt, {"ok": False, "code": c, "error": str(e)}, 7 if c == "BLOCKED_INFRA" else 1)
+        return _emit(fmt, {"ok": False, "code": c, "error": _format_cli_error(e)}, 7 if c == "BLOCKED_INFRA" else 1)
     finally: _JM = prev
 def _ao(p, opts):
     for o in opts:
@@ -246,21 +255,56 @@ def _run_doctor(rem):
     r = mkt.run_doctor(resolve_cli_env(), project_root=n.project_root or (Path.cwd() if (Path.cwd() / ".delivery-gate" / "config.json").exists() else None))
     return ({**r, "_rc": 1} if not r["ok"] else r), "ok"
 _run_upgrade = lambda r: (mkt.upgrade_core_and_apps(resolve_cli_env(), check_only=(n := _ns("upgrade", ("--check!", "--offline!"), r)).check, offline=n.offline), "ok")
+def _call_rules_sync(env: cli_env.CliEnv, project_root: Path) -> Any:
+    from runtime import rules_sync
+    fn = rules_sync.sync_project_rules
+    params = list(inspect.signature(fn).parameters)
+    if params and params[0] in ("project_root", "root", "repo_root"):
+        return fn(project_root, env=env) if "env" in params else fn(project_root)
+    return fn(env, project_root)
+def _maybe_sync_rules(env: cli_env.CliEnv, project_root: Path) -> dict[str, Any] | None:
+    try:
+        res = _call_rules_sync(env, project_root)
+        return dict(res) if isinstance(res, Mapping) else {"ok": True}
+    except ImportError:
+        return None
+def _run_rules(rem: list[str]) -> tuple[dict[str, Any], str]:
+    p = _AP(prog="delivery-gate rules"); sp = p.add_subparsers(dest="action", required=True)
+    ps = sp.add_parser("sync"); ps.add_argument("--project-root", type=Path)
+    ns, env = p.parse_args(rem), resolve_cli_env()
+    rt = Path(ns.project_root).expanduser() if ns.project_root else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
+    try:
+        res = _call_rules_sync(env, rt)
+    except ImportError:
+        return {"ok": False, "code": "NOT_IMPLEMENTED", "command": "rules sync", "error": "Command 'rules sync' requires runtime.rules_sync (not yet available in this build).", "_rc": 1}, "rules sync unavailable"
+    pay = dict(res) if isinstance(res, Mapping) else {"ok": True}; pay.setdefault("ok", True)
+    return pay, f"synced rules for {rt}"
 def _run_init(rem):
     n = _ns("init", ("--project-root^", "--repo", "--workspace", "--forge", "--default-branch=main", "--preset*", "--force!"), rem)
     if not (n.workspace and n.workspace.strip()) or not (n.forge and n.forge.strip()):
         raise ValueError("--workspace and --forge are required")
-    return mkt.init_project_config((n.project_root or Path(".")).resolve(), repo=n.repo, workspace=n.workspace.strip(), forge=n.forge.strip(), default_branch=n.default_branch, presets=tuple(n.preset), force=n.force), "ok"
+    root = (n.project_root or Path(".")).resolve()
+    res = mkt.init_project_config(root, repo=n.repo, workspace=n.workspace.strip(), forge=n.forge.strip(), default_branch=n.default_branch, presets=tuple(n.preset), force=n.force)
+    _maybe_sync_rules(resolve_cli_env(), root)
+    return res, "ok"
 def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
     return cfg_mod.find_project_root(cwd) if cwd is not None else None
+def _resolve_merge_policy(cfg: Any) -> str:
+    apps = getattr(cfg, "apps", ()) or ()
+    pb = next((b for b in apps if getattr(b, "enabled", True) and (getattr(b, "app", "") == "pr-policy" or getattr(b, "id", "") == "pr-policy")), None)
+    if pb is None:
+        pb = next((b for b in apps if getattr(b, "enabled", True) and isinstance(getattr(b, "options", None), Mapping) and "merge_policy" in b.options), None)
+    if pb is not None and (val := str(pb.options.get("merge_policy") or "auto").strip()):
+        return val
+    return "auto"
 def _lb_gm(cfg, sd):
     def _gm(t, a, ctx):
         if t != "gate_merge": return None
         if type(co := a.get("confirm_owner", False)) is not bool and co is not None: return GD("deny", "bad confirm_owner")
         if co is True: return GD("ask", f"NEEDS_OWNER #{a.get('pr', '')}".strip()) if ctx.is_coordinator else GD("deny", "need coord")
-        if cfg.gates.merge_policy != "auto": return GD("ask", cfg.gates.merge_policy)
-        rp, pn, sha = str(a.get("repo") or cfg.forge.repo).strip(), a.get("pr"), str(a.get("expected_head_sha") or "").strip()
+        if (mp := _resolve_merge_policy(cfg)) != "auto": return GD("ask", mp)
+        rp, pn, sha = str(a.get("repo") or cfg.repo).strip(), a.get("pr"), str(a.get("expected_head_sha") or "").strip()
         if not rp or not sha or pn is None or isinstance(pn, bool): return GD("ask", "missing receipt")
         try: r = StateStore(sd).read_receipt(rp, sha)
         except Exception: r = None
@@ -304,7 +348,7 @@ def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
   if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
   if pk and (ep := [str(o[k]) for k in pk if isinstance(o.get(k), str) and o[k].strip()]): o["paths"] = [*(list(o["paths"]) if isinstance(o.get("paths"), list) else []), *ep]
   return o
-_CLI_VF = frozenset("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config".split())
+_CLI_VF = frozenset("--format --source --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config".split())
 _CLI_SS = frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
 def _cli_cmd(t: str) -> str:
   b = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -312,10 +356,11 @@ def _cli_cmd(t: str) -> str:
 def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: g_e.GuardAction = "ask", extra_rules: Sequence[CGR] = ()) -> CGR:
   def _ev(_ts: str, tk: Sequence[str], ctx: Any = None) -> GD | None:
     if not tk or _cli_cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None
-    r, pos, sess, has_src, i = list(tk[1:]), [], None, False, 0
+    r, pos, sess, has_src, has_write, i = list(tk[1:]), [], None, False, False, 0
     while i < len(r) and (t := r[i]) != "--":
       if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
       if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
+      if t == "--write": has_write = True; i += 1; continue
       if t in _CLI_VF and i + 1 < len(r): i += 2; continue
       if t[:10] == "--session=": sess = t[10:]
       elif t[:9] == "--source=": has_src = True
@@ -325,7 +370,7 @@ def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = T
     if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
     sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
     trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
-    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
+    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or (f"{sub}:{act}" == "config:migrate" and has_write) or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
     if (sub, act) == ("workspace", "run") and "--" in tk and (inner := list(tk[tk.index("--") + 1:])) and ctx is not None:
       if enforce_layer_b and ctx.is_coordinator and g_e._mut(g_e._uk(inner, cli_module_aliases=ctx.cli_module_aliases), has_redirect=g_e._has_redir(g_e._uk_pairs(inner, cli_module_aliases=ctx.cli_module_aliases))) and g_e._cblk(ctx, g_e._lcfg(ctx, config_loader)):
         return GD("deny", "coordinator barrier")
@@ -374,13 +419,46 @@ def _ask_rules(rules: Sequence[tuple[str, Mapping[str, Any]]]) -> list[CGR]:
       return GD(_a, _s) if (not _p or [t.lower() for t in tk[:len(_p)]] == _p) and (not _r or _r.search(j)) and (not _k or all(c in tk or c in j for c in _k)) else None
     out.append(CGR(rn, matcher=_m, mcp_matcher=(lambda ts, _a, _c=None, _t=tools, _ac=act, _s=rsn: GD(_ac, _s) if ts in _t else None) if (tools and not hc) else None))
   return out
+def _is_safe_regular_file(path: Path) -> bool:
+  if is_path_link(path): return False
+  if path.parent != path and is_path_link(path.parent): return False
+  return path.is_file()
+def _rule_hint_path(app_name: str, project_root: Path | None, home_dir: Path | None) -> str | None:
+  if not (an := str(app_name or "").strip()): return None
+  if project_root is not None:
+    for rel in (Path(".agents") / "rules" / f"dg-{an}.md", Path(".claude") / "rules" / f"dg-{an}.md", Path(".cursor") / "rules" / f"dg-{an}.mdc"):
+      if _is_safe_regular_file(project_root / rel): return rel.as_posix()
+  if home_dir is not None and _is_safe_regular_file(cand := home_dir / "apps" / an / "AGENTS.md"):
+    return str(cand)
+  return None
+def _wrap_guard_rule_with_hint(rule: CGR, project_root: Path | None, home_dir: Path | None) -> CGR:
+  if not rule.name.endswith(":guard"): return rule
+  an = rule.name[:-6]
+  def _add(dec: GD | None) -> GD | None:
+    if dec is None or dec.action not in ("deny", "ask"): return dec
+    if not (hint := _rule_hint_path(an, project_root, home_dir)) or hint in dec.reason: return dec
+    return GD(dec.action, f"{dec.reason} ({hint})" if dec.reason else hint, dec.rewritten_command, dec.rewritten_args)
+  mo, mmo = rule.matcher, rule.mcp_matcher
+  return CGR(
+    rule.name,
+    matcher=(lambda ts, vs, ctx=None: _add(mo(ts, vs, ctx) if g_e._takes_ctx(mo) else mo(ts, vs))) if mo is not None else None,
+    mcp_matcher=(lambda ts, a, ctx=None: _add(mmo(ts, a, ctx) if g_e._takes_ctx(mmo) else mmo(ts, a))) if mmo is not None else None,
+  )
+def _home_rules_dir(home_dir: Path) -> str | None:
+  hc = home_dir / "config.json"
+  if is_path_link(home_dir) or is_path_link(hc) or not hc.is_file(): return None
+  with contextlib.suppress(OSError, json.JSONDecodeError):
+    if isinstance(raw := json.loads(hc.read_text(encoding="utf-8")), Mapping) and isinstance(rd := raw.get("rules_dir"), str) and rd.strip():
+      return str(Path(rd.strip()).expanduser())
+  return None
 def _run_guard(rem):
   ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
   if not isinstance(pay, dict): raise ValueError("object required")
   env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
   gm = _load_gm(env.home_dir); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
-  rt, ldr = _find_root(pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
-  lc = cfg_mod.load_config(rt, preset_loader=ldr, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
+  rt = _find_root(pay, cwd)
+  has_cfg = bool(rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()))
+  lc = cli_env.load_project_config(rt, env) if has_cfg and rt is not None else None
   pts, st = (cli_env.build_runtime_adapters(lc, env) if lc else None), StateStore(env.state_dir)
   def _rhead(gd: Path | None) -> str:
     if gd is None: return ""
@@ -395,19 +473,23 @@ def _run_guard(rem):
   try:
     if ns.action == "check":
       if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
-      gp = lc.forge.options.get("guard_protected_paths") if lc else ()
-      prot = tuple(dict.fromkeys((*gm["protected_paths"], *(getattr(lc.gates, "protected_path_globs", ()) if lc else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str) and x))))
-      stgs = [lc.forge.default_branch] if lc and lc.forge.default_branch else []
+      cfg_gp = [x for b in (lc.apps if lc else ()) if b.enabled and isinstance(rgp := b.options.get("guard_protected_paths"), (list, tuple)) for x in rgp if isinstance(x, str) and x]
+      t2_rules = _home_rules_dir(env.home_dir)
+      prot = tuple(dict.fromkeys((*gm["protected_paths"], *([t2_rules] if t2_rules else ()), *cfg_gp)))
+      stgs = [lc.default_branch] if lc and lc.default_branch else []
       for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
         with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
           if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
-      ldr_fn = (lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)) if lc else None
-      extra = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
+      ldr_fn = (lambda x: lc if x == rt else cli_env.load_project_config(x, env)) if lc else None
+      app_guards = pts.guard_rules if (pts and pts.guard_rules) else ((*(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ())) if (pts and pts.app_host is None) else ())
+      wrapped_guards = [_wrap_guard_rule_with_hint(r, rt or cwd, env.home_dir) for r in app_guards]
+      extra = [*_ask_rules(gm["ask_rules"]), *wrapped_guards, *([_lb_gm(lc, env.state_dir)] if lc else ())]
       rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
-      wrs = [str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")]
+      wrs: list[str] = []
       if pts and pts.workspace and rt:
         with contextlib.suppress(Exception):
-          wrs.extend(str(ls.workspace_path) for ls in pts.workspace.status(rt) if ls.workspace_path)
+          if isinstance(roots := pts.workspace.writable_roots(rt), (list, tuple)):
+            wrs.extend(str(p) for p in roots if str(p).strip())
       ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=tuple(dict.fromkeys(wrs)), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
       d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
@@ -419,23 +501,57 @@ def _run_guard(rem):
     if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
     ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
   finally: _cp(pts)
+_ZERO_LOCKFILES = frozenset("package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml Cargo.lock poetry.lock Pipfile.lock uv.lock pdm.lock go.sum Gemfile.lock composer.lock flake.lock bun.lock bun.lockb mix.lock pubspec.lock Podfile.lock packages.lock.json gradle.lockfile".split())
+_DEFAULT_ZERO_GLOBS = tuple("docs/** **/*.md **/*.mdx LICENSE* CHANGELOG* **/fixtures/** **/testdata/** **/__fixtures__/** **/__snapshots__/** **/*.snap **/*.golden".split())
+_DEFAULT_TEST_GLOBS = tuple("**/test/** **/tests/** **/__tests__/** **/__mocks__/** **/spec/** **/specs/** **/e2e/** test_* test-* *_test.* *.test.* *.spec.* *_spec.*".split())
+def _atomic_write_json_file(path: Path, data: Mapping[str, Any]) -> None:
+    if is_path_link(path): raise cfg_mod.ConfigError(f"symlink: {path}", code="CONFIG_ERROR")
+    path.parent.mkdir(parents=True, exist_ok=True); tmp: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), prefix=".tmp-", delete=False) as fh:
+            tmp = fh.name; fh.write(json.dumps(data, indent=2) + "\n"); fh.flush()
+        Path(tmp).replace(path); tmp = None
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError): Path(tmp).unlink(missing_ok=True)
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
-    pg, ps = sp.add_parser("get"), sp.add_parser("set")
+    pg, ps, pm = sp.add_parser("get"), sp.add_parser("set"), sp.add_parser("migrate")
     pg.add_argument("--project-root", type=Path); pg.add_argument("--repo")
     for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--resolved", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
     ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
-    ns = p.parse_args(rem)
+    pm.add_argument("--project-root", type=Path); pm.add_argument("--preset-file", type=Path); pm.add_argument("--write", action="store_true")
+    ns, env = p.parse_args(rem), resolve_cli_env()
     if ns.action == "get":
-        env = resolve_cli_env()
         cfg = _lcfg(env, ns); reg = _reg_for(env, cfg.project_root)
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
-        eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
+        eff, meta = cfg_mod.resolve_effective_config(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
         pts = build_adapters(cfg, env, registry=reg)
-        try: h = pts.collect_reviewer_health(cfg)
+        try: h = pts.collect_reviewer_health(eff)
         finally: _cp(pts)
-        return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
-    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+        return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_apps": [cfg_mod.app_binding_to_dict(b) for b in eff.apps], "effective_roles": cfg_mod.effective_roles_dict(eff), "pr_gate_required": eff.gates.pr_gate_required, **meta, "reviewer_health": h, **h}, f"repo={cfg.repo} pr_gate_required={eff.gates.pr_gate_required}"
+    if ns.action == "migrate":
+        ms = cli_env.build_migration_spec(env.home_dir)
+        if ns.preset_file is not None:
+            if ns.project_root is not None: raise ValueError("--preset-file cannot be combined with --project-root")
+            pf = Path(ns.preset_file).expanduser()
+            if is_path_link(pf): raise cfg_mod.ConfigError(f"symlink: {pf}", code="CONFIG_ERROR")
+            raw_p = cfg_mod._read_json(pf)
+            if "version" not in raw_p: raw_p = {"version": 3 if any(k in raw_p for k in ("apps", "roles")) else 2, **raw_p}
+            migrated_p = migrate_preset_dict(raw_p, spec=ms)
+            cfg_mod._walk_untrusted(migrated_p, "preset", "CONFIG_ERROR"); cfg_mod._validate_untrusted_fields(migrated_p, "CONFIG_ERROR", lv=3)
+            if any(k in migrated_p for k in cfg_mod.PRESET_FORBIDDEN) or (set(migrated_p) - cfg_mod.PRESET_KEYS): raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
+            if ns.write: _atomic_write_json_file(pf, migrated_p)
+            return {"ok": True, "kind": "preset", "path": str(pf), "written": bool(ns.write), "config": migrated_p}, json.dumps(migrated_p, indent=2, sort_keys=True)
+        rt = Path(ns.project_root).expanduser() if ns.project_root else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
+        cfg_path = cfg_mod._check_symlinks(rt); raw_c = cfg_mod._read_json(cfg_path)
+        migrated_c = migrate_config_dict(raw_c, spec=ms, is_preset=False)
+        cfg = cfg_mod._resolve_raw(rt, migrated_c, preset_loader=_reg_for(env, rt).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), require_unexpired=False)
+        rs = None
+        if ns.write: cfg_mod._save_config(rt, migrated_c); rs = _maybe_sync_rules(env, rt)
+        return {"ok": True, "kind": cfg.kind, "project_root": str(rt), "path": str(cfg_path), "written": bool(ns.write), **({"rules_sync": rs} if rs is not None else {}), "config": migrated_c}, json.dumps(migrated_c, indent=2, sort_keys=True)
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), migration_spec=cli_env.build_migration_spec(env.home_dir))
+    _maybe_sync_rules(env, cfg.project_root)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
@@ -445,7 +561,8 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
     ns = p.parse_args(rem)
     if ns.action == "add":
-        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+        env = resolve_cli_env()
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), migration_spec=cli_env.build_migration_spec(env.home_dir))
         return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
     return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
@@ -456,36 +573,84 @@ def _git_out(cwd: str, *git_args: str) -> str:
         raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or f"git {git_args[0]} failed")
     return proc.stdout.decode("utf-8", errors="replace")
 
-def _load_size_policy(args: argparse.Namespace) -> SizePolicy:
-    base, raw = SizePolicy(), {}
+def _extract_diff_budget_raw(loaded: Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(apps := loaded.get("apps"), Mapping):
+        entry = apps.get("diff-budget")
+        if not isinstance(entry, Mapping): entry = next((v for v in apps.values() if isinstance(v, Mapping) and v.get("app") == "diff-budget"), None)
+        if not isinstance(entry, Mapping): return {}
+        opts = {k: v for k, v in entry.items() if k not in ("app", "enabled", "hooks", "options")}
+        if isinstance(entry.get("options"), Mapping): opts.update(entry["options"])
+        return opts
+    if isinstance(gates := loaded.get("gates"), Mapping) and isinstance(gates.get("size"), Mapping): return dict(gates["size"])
+    return dict(loaded)
+
+def _load_diff_budget_options(args: argparse.Namespace) -> dict[str, Any]:
+    defaults = {"max_prod_lines": 600, "max_prod_bytes": 24576, "max_test_lines": 1500, "max_test_bytes": 61440, "max_zero_bucket_bytes": 2097152}
+    raw: dict[str, Any] = {}
     if args.config:
         loaded = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        raw = loaded["gates"].get("size", loaded) if isinstance(loaded, dict) and isinstance(loaded.get("gates"), dict) else loaded
-        if not isinstance(raw, dict):
-            raise ValueError("size policy config must be a JSON object")
-    ints = {k: getattr(args, k) if getattr(args, k) is not None else int(raw.get(k, getattr(base, k))) for k in ("max_prod_lines", "max_prod_bytes", "max_test_lines", "max_test_bytes", "max_zero_bucket_bytes")}
-    if any(v < 0 for v in ints.values()):
-        raise ValueError("size limits must be >= 0")
-    globs: dict[str, tuple[str, ...]] = {}
+        if not isinstance(loaded, dict): raise ValueError("size policy config must be a JSON object")
+        raw = _extract_diff_budget_raw(loaded)
+    out: dict[str, Any] = {}
+    for k, df in defaults.items():
+        v = getattr(args, k) if getattr(args, k) is not None else int(raw.get(k, df))
+        if v < 0: raise ValueError("size limits must be >= 0")
+        out[k] = v
     for k in ("test_globs", "generated_globs", "fixture_globs"):
         vals = raw.get(k, [])
-        if not isinstance(vals, list) or not all(isinstance(x, str) for x in vals):
-            raise ValueError(f"config field '{k}' must be a list of strings")
-        globs[k] = tuple(vals) + tuple(getattr(args, k))
-    return SizePolicy(**ints, **globs)
+        if not isinstance(vals, list) or not all(isinstance(x, str) for x in vals): raise ValueError(f"config field '{k}' must be a list of strings")
+        out[k] = [*vals, *list(getattr(args, k))]
+    return out
+
+def _norm_diff_path(path: str) -> str:
+    return re.sub(r"^(?:\./)+", "", path.replace("\\", "/").strip()).lstrip("/")
+
+def _evaluate_diff_budget_fallback(diff_text: str, opts: Mapping[str, Any]) -> dict[str, Any]:
+    totals, entries = {"zero": [0, 0], "test": [0, 0], "prod": [0, 0]}, []
+    for cf in parse_unified_diff(diff_text):
+        norm = _norm_diff_path(cf.path)
+        bucket = "zero" if (norm.rsplit("/", 1)[-1] in _ZERO_LOCKFILES or any(match_glob(norm, p) for p in (*_DEFAULT_ZERO_GLOBS, *opts["fixture_globs"], *opts["generated_globs"]))) else ("test" if any(match_glob(norm, p) for p in (*_DEFAULT_TEST_GLOBS, *opts["test_globs"])) else "prod")
+        add_l, add_b = max(0, cf.additions), max(0, cf.added_bytes)
+        if add_b == 0 and add_l > 0 and "@@ " in cf.patch:
+            ht = ("\n" + cf.patch).split("\n@@ ", 1)[1]
+            add_b = sum(len(ln[1:].encode("utf-8")) for ln in (ht[:-1] if ht.endswith("\n") else ht).split("\n") if ln.startswith("+"))
+        totals[bucket][0] += add_l; totals[bucket][1] += add_b
+        if add_l > 0 or add_b > 0: entries.append({"path": norm, "bucket": bucket, "additions": add_l, "deletions": max(0, cf.deletions), "added_bytes": add_b})
+    ex = "prod" if (totals["prod"][0] > opts["max_prod_lines"] or totals["prod"][1] > opts["max_prod_bytes"]) else ("test" if (totals["test"][0] > opts["max_test_lines"] or totals["test"][1] > opts["max_test_bytes"]) else ("zero" if totals["zero"][1] > opts["max_zero_bucket_bytes"] else None))
+    entries.sort(key=lambda e: (0 if e["bucket"] == ex else 1, -e["added_bytes"] if ex == "zero" else -e["additions"], -e["added_bytes"], e["path"]))
+    code, status = (5 if ex else 0), ("PR_TOO_LARGE" if ex else "OK")
+    rsn = f"bucket '{ex}' exceeded limit" if ex else f"prod={totals['prod'][0]}L/{totals['prod'][1]}B test={totals['test'][0]}L/{totals['test'][1]}B zero={totals['zero'][1]}B"
+    return {"ok": code == 0, "code": code, "status": status, "reason": rsn, "exceeded_bucket": ex, "buckets": {k: {"lines": totals[k][0], "bytes": totals[k][1]} for k in ("zero", "test", "prod")}, "top_files": entries[:10]}
+
+def _delegate_diff_budget(env: cli_env.CliEnv, cwd: Path, diff_text: str, opts: Mapping[str, Any]) -> dict[str, Any] | None:
+    lock = trust.read_apps_lock(env.home_dir)
+    if "diff-budget" not in lock.get("apps", {}): return None
+    with app_host.AppHost(env.home_dir, project_root=cwd, state_dir=env.state_dir) as host:
+        res = host.process("diff-budget", opts).call("action.run", {"action": "check", "event": {"stage": "diff_check", "when": "before", "repo": "", "project_root": str(cwd), "options": dict(opts)}, "diff_text": diff_text})
+    rm = res if isinstance(res, Mapping) else {}
+    vd = rm.get("verdict") if isinstance(rm.get("verdict"), Mapping) else {}
+    code = int(vd.get("exit_code", 5 if str(rm.get("decision") or "continue") == "tighten" else 0))
+    status = str(vd.get("status") or rm.get("status") or ("PR_TOO_LARGE" if code == 5 else "OK"))
+    rsn = str(vd.get("reason") or rm.get("reason") or "")
+    dt = vd.get("details") if isinstance(vd.get("details"), Mapping) else {}
+    ex = rm.get("exceeded_bucket") if "exceeded_bucket" in rm else dt.get("exceeded_bucket")
+    out: dict[str, Any] = {"ok": code == 0, "code": code, "status": status, "reason": rsn, "exceeded_bucket": ex}
+    if isinstance(bk := (rm.get("buckets") if isinstance(rm.get("buckets"), Mapping) else dt.get("buckets")), Mapping): out["buckets"] = dict(bk)
+    if isinstance(tf := (rm.get("top_files") if isinstance(rm.get("top_files"), list) else dt.get("top_files")), list): out["top_files"] = list(tf)
+    return out
 
 def _handle_diff_check(args: argparse.Namespace) -> int:
     fmt = getattr(args, "format", None) or "text"
     try:
-        policy = _load_size_policy(args)
+        opts = _load_diff_budget_options(args)
         diff_text = _git_out(args.cwd, "diff", "-M", args.range) if args.range else (sys.stdin.buffer.read().decode("utf-8", errors="replace") if hasattr(sys.stdin, "buffer") else sys.stdin.read())
-        summary = evaluate_diff_budget(parse_unified_diff(diff_text), policy)
-    except (OSError, ValueError, TypeError, RuntimeError) as err:
-        print(json.dumps({"ok": False, "code": "ERROR", "error": str(err)}, sort_keys=True) if fmt in ("json", "ndjson") else f"1|ERROR|0|{err}", file=sys.stdout if fmt in ("json", "ndjson") else sys.stderr)
-        return 1
-    code, status, reason = (5, "PR_TOO_LARGE", f"bucket '{summary.exceeded_bucket}' exceeded limit") if summary.exceeded_bucket else (0, "OK", f"prod={summary.prod_lines}L/{summary.prod_bytes}B test={summary.test_lines}L/{summary.test_bytes}B zero={summary.zero_bytes}B")
-    payload: dict[str, object] = {"ok": code == 0, "status": status, "reason": reason, "exceeded_bucket": summary.exceeded_bucket, "buckets": {"zero": {"lines": summary.zero_lines, "bytes": summary.zero_bytes}, "test": {"lines": summary.test_lines, "bytes": summary.test_bytes}, "prod": {"lines": summary.prod_lines, "bytes": summary.prod_bytes}}, "top_files": list(summary.top_files)}
-    print(json.dumps(payload, sort_keys=True) if fmt in ("json", "ndjson") else f"{code}|{status}|0|{reason}")
+        res = _delegate_diff_budget(resolve_cli_env(), Path(args.cwd).resolve(), diff_text, opts) or _evaluate_diff_budget_fallback(diff_text, opts)
+    except (trust.TrustError, app_host.AppHostError, OSError, ValueError, TypeError, RuntimeError) as err:
+        cs, msg = (getattr(err, "code", None) or "ERROR"), _format_cli_error(err)
+        print(json.dumps({"ok": False, "code": cs, "error": msg}, sort_keys=True) if fmt in ("json", "ndjson") else f"1|ERROR|0|{msg}", file=sys.stdout if fmt in ("json", "ndjson") else sys.stderr)
+        return 7 if cs == "BLOCKED_INFRA" else 1
+    code = int(res.pop("code", 0)); status, reason = str(res.get("status") or ("OK" if code == 0 else "PR_TOO_LARGE")), str(res.get("reason") or "")
+    print(json.dumps(res, sort_keys=True) if fmt in ("json", "ndjson") else f"{code}|{status}|0|{reason}")
     return code
 
 
@@ -494,12 +659,12 @@ def _emit_v(f, v):
   print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
   return v.exit_code
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None))
-_eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, str(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, str(e))
+_eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, _format_cli_error(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, _format_cli_error(e))
 def _lcfg(e, ns):
   rt = Path(ns.project_root).expanduser() if getattr(ns, "project_root", None) else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
-  cfg = cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
-  if (rp := str(getattr(ns, "repo", None) or "").strip()) and cfg.forge.repo != rp:
-    raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.forge.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
+  cfg = cli_env.load_project_config(rt, e)
+  if (rp := str(getattr(ns, "repo", None) or "").strip()) and cfg.repo != rp:
+    raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
   return cfg
 def _lw(p, loc=None, ws=0, opts=()):
   if loc is not None: p.add_argument("--project-root", type=Path); p.add_argument("--repo")
@@ -518,15 +683,15 @@ def _dispatch_rc(cmd):
       else: _lw(sp.add_parser("verify"), 1, 1, ("--branch", "--head-sha", "--holder-session-sha256"))
       ns, env = p.parse_args(rem), resolve_cli_env(); st, ws = StateStore(env.state_dir), _ws(ns)
       if cmd == "breaker":
-        rp = ns.repo or _lcfg(env, ns).forge.repo; cl = st.clear_circuit_breakers(repo=rp, pr=ns.pr, workspace_id=ws, task_id=ns.task)
+        rp = ns.repo or _lcfg(env, ns).repo; cl = st.clear_circuit_breakers(repo=rp, pr=ns.pr, workspace_id=ws, task_id=ns.task)
         return _emit(fmt, {"ok": True, "repo": rp, "cleared_count": len(cl), "cleared": [asdict(r) for r in cl]}, 0, f"cleared {len(cl)}")
       cfg = _lcfg(env, ns)
       if cmd == "receipt": return _emit_v(fmt, ge.verify_receipt(cfg, state=st, workspace_id=ws, branch=ns.branch, head_sha=ns.head_sha, holder_session_sha256=ns.holder_session_sha256))
-      reg, rp = build_adapters(cfg, env), ns.repo or cfg.forge.repo
-      if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(r := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{r.staging_branch}")
-      return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge))
+      reg, rp = build_adapters(cfg, env), ns.repo or cfg.repo
+      if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(r := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st, branch_validator=reg.branch_validator))}, 0, f"0|OK|0|{r.staging_branch}")
+      return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge, branch_validator=reg.branch_validator))
     except _GERR as e:
-      c = getattr(e, "code", "ERROR"); return _emit(fmt, {"ok": False, "code": c, "error": str(e)}, 7 if c == "BLOCKED_INFRA" else 1)
+      c = getattr(e, "code", "ERROR"); return _emit(fmt, {"ok": False, "code": c, "error": _format_cli_error(e)}, 7 if c == "BLOCKED_INFRA" else 1)
     finally: _cp(reg)
   return _h
 def _run_pr_gate(argv):
@@ -537,7 +702,8 @@ def _run_pr_gate(argv):
   try:
     env = resolve_cli_env(); cfg = _lcfg(env, ns); reg = build_adapters(cfg, env)
     if not reg.forge: return _ev(fmt, "no forge")
-    kw, rp = {k: v for k, v in vars(reg).items() if k != "app_host"} | {"state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}, ns.repo or cfg.forge.repo
+    kw = {"workspace": reg.workspace, "forge": reg.forge, "trackers": reg.trackers, "reviewers": reg.reviewers, "action_resolver": reg.action_resolver, "branch_validator": reg.branch_validator, "state": StateStore(env.state_dir), "staging_base": ns.staging_base, "session_id": ns.session, "workspace_id": _ws(ns) or ""}
+    rp = ns.repo or cfg.repo
     if ns.watch:
       v = ge.watch_pr(rp, n, cfg, on_tick=(lambda t: _emit_v("ndjson", t)) if fmt == "ndjson" else None, **kw)
       if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, confirm_owner=ns.confirm_owner, post_merge_sync=local_sync.sync_local_checkout, _run_eval_hooks=False, **kw)
@@ -566,7 +732,7 @@ def _run_workspace(args):
    for f in fs.split():s.add_argument(f.rstrip("!?#"),**({"required":True} if f[-1]=="!" else {"action":"store_true"} if f[-1]=="?" else {"type":int} if f[-1]=="#" else {}))
   ps["run"].add_argument("cmd",nargs=argparse.REMAINDER)
   ns,env=p.parse_args(rem),resolve_cli_env();cfg=_lcfg(env,ns);pts=build_adapters(cfg,env);ws=pts.workspace
-  if not ws:return _ev(fmt,f"no adapter for {cfg.workspace.kind}")
+  if not ws:return _ev(fmt,"no workspace adapter")
   wid,act,pr=_ws(ns),ns.action,cfg.project_root
   if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id required")
   if act=="acquire":return okw(ws.acquire(pr,ns.holder,session_id=ns.session,ephemeral=ns.ephemeral,wait=ns.wait,timeout=ns.timeout))
@@ -582,26 +748,28 @@ def _run_workspace(args):
   if act=="release":ws.release(pr,wid,ns.holder,discard=ns.discard);return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard},0,f"released {wid}")
   ls=ws.status(pr,wid);return _emit(fmt,{"ok":True,"workspaces":[_ld(x) for x in ls]},0,"\n".join(f"{x.workspace_id}\t{x.state}\t{x.holder}" for x in ls) or "no workspaces")
  except (*_GERR,PermissionError,json.JSONDecodeError) as e:
-  c=getattr(e,"code","ERROR");return _emit(fmt,{"ok":False,"code":c,"error":str(e)},7 if c=="BLOCKED_INFRA" else 1)
+  c=getattr(e,"code","ERROR");return _emit(fmt,{"ok":False,"code":c,"error":_format_cli_error(e)},7 if c=="BLOCKED_INFRA" else 1)
  finally:_cp(pts)
 
 
 def _handle_mcp(args: argparse.Namespace) -> int:
     from core.mcp_engine import McpServer, serve_stdio
     env = resolve_cli_env(); reg = _reg_for(env); sync_local_checkout = local_sync.sync_local_checkout
+    mf_ldr = cli_env.build_manifest_loader(env.home_dir)
+    mspec = cli_env.build_migration_spec(env.home_dir)
     try:
         gm, tools = _load_gm(env.home_dir), _load_mcp_tools(env.home_dir)
     except trust.TrustError as err:
-        sys.stderr.write(f"{err.code}: {err}\n")
+        sys.stderr.write(f"{err.code}: {_format_cli_error(err)}\n")
         return 1
     def _run_adapter_tool(tool: AdapterMcpTool, tool_args: Mapping[str, Any], sess: str | None) -> Mapping[str, Any]:
         prp = Path(pr_raw).expanduser() if (pr_raw := str(tool_args.get("project_root") or "").strip()) else None
-        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
+        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset, app_manifest_loader=mf_ldr, migration_spec=mspec) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
         with app_host.AppHost(
             env.home_dir,
             project_root=cfg.project_root if cfg else prp,
-            repo=cfg.forge.repo if cfg else "",
-            default_branch=cfg.forge.default_branch if cfg else "main",
+            repo=cfg.repo if cfg else "",
+            default_branch=cfg.default_branch if cfg else "main",
             state_dir=env.state_dir,
         ) as host:
             return host.run_mcp_action(tool.app, tool.action, tool_args, mode=tool.mode, session_id=sess, tool_name=tool.name)
@@ -615,6 +783,8 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         adapter_tools=tools,
         adapter_tool_runner=_run_adapter_tool,
         gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+        app_manifest_loader=mf_ldr,
+        migration_spec=mspec,
     )
     return serve_stdio(args.mode, server=server)
 
@@ -637,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", default=False)
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("rules", _run_rules), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(

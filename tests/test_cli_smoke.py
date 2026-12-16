@@ -39,7 +39,7 @@ class CliSmokeTests(unittest.TestCase):
         for exe in ("pr-gate", "delivery-gate"):
             proc = subprocess.run([*self._cli_cmd(exe), "--help"], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
+            for sub in ("config", "diff-check", "override", "breaker", "rules", "staging", "receipt", "workspace"):
                 self.assertIn(sub, proc.stdout)
 
     def test_adapters_removed_and_runtime_decoupled(self) -> None:
@@ -77,9 +77,8 @@ class CliSmokeTests(unittest.TestCase):
             install_fake_app(home, "github", ["forge"])
             (root / ".delivery-gate").mkdir(parents=True)
             (root / ".delivery-gate" / "config.json").write_text(json.dumps({
-                "version": 1, "kind": "repo",
-                "workspace": {"kind": "local-worktree"},
-                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+                "version": 3, "kind": "repo", "repo": "acme/example", "default_branch": "main",
+                "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
             }), encoding="utf-8")
             cases = (
                 ["--format", "json", "workspace", "status", "--project-root", str(root)],

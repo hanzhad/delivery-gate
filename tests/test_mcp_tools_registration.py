@@ -336,9 +336,9 @@ class Phase5McpToolsTests(unittest.TestCase):
             repo.mkdir()
             (repo / ".delivery-gate").mkdir()
             (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-                "version": 1, "kind": "repo",
-                "workspace": {"kind": "notes-ws"},
-                "forge": {"kind": "notes-fg", "repo": "acme/demo", "default_branch": "main"},
+                "version": 3, "kind": "repo",
+                "repo": "acme/demo", "default_branch": "main",
+                "apps": {"ws": {"app": "notes-ws"}, "forge": {"app": "notes-fg"}},
             }), encoding="utf-8")
 
             notes_tools = [

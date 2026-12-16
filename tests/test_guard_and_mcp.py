@@ -14,11 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from core.config_migrate import MigrationSpec
-from runtime import app_host, marketplace as mkt, trust
-try:
-    from runtime import cli as _cli
-except ImportError:
-    _cli = None
+from runtime import app_host, cli as _cli, marketplace as mkt, trust
 from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
     AppBinding,
@@ -1059,9 +1055,7 @@ for line in sys.stdin:
                     with self.subTest(trust_allow=cmd):
                         self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
 
-    @unittest.skipIf(_cli is None, "requires M2b runtime.cli")
     def test_local_app_and_preset_update_require_owner_approval(self) -> None:
-        assert _cli is not None
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -1536,6 +1530,9 @@ class McpEngineTests(unittest.TestCase):
                 from tests._helpers import install_fake_app as _install_fake_app
                 _install_fake_app(Path(tmp) / "dg_home", "local-worktree", ["workspace"])
                 _install_fake_app(Path(tmp) / "dg_home", "github", ["forge"])
+                _install_fake_app(Path(tmp) / "dg_home", "budget-app", ["reviewer", "hooks"])
+                _install_fake_app(Path(tmp) / "dg_home", "check-app", ["reviewer"])
+                _install_fake_app(Path(tmp) / "dg_home", "policy-app", ["reviewer", "hooks"])
                 env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
                 env["PR_GATE_STATE_DIR"] = str(Path(tmp) / "state")
                 if os.name == "nt":

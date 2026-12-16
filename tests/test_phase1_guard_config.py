@@ -350,9 +350,9 @@ class GuardManifestAndCliRuleTests(unittest.TestCase):
             proj.mkdir()
             (proj / ".delivery-gate").mkdir()
             (proj / ".delivery-gate" / "config.json").write_text(json.dumps({
-                "version": 1, "kind": "repo",
-                "workspace": {"kind": "local-worktree"},
-                "forge": {"kind": "github", "repo": "acme/repo", "default_branch": "main"},
+                "version": 3, "kind": "repo",
+                "repo": "acme/repo", "default_branch": "main",
+                "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
             }), encoding="utf-8")
             StateStore(state_dir).save_staging(StagingRecord(1, "acme/repo", "staging/s1", "main", SHA_BASE, SHA_BASE))
 
