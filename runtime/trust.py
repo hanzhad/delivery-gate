@@ -51,13 +51,14 @@ def _no_sym(p: Path) -> None:
 
 
 def assert_trusted_path(path: Path, *, home_dir: Path | None = None, check_parents: bool = True) -> None:
+  del home_dir
   if check_parents: _no_sym(path)
   else: _tamper(not is_path_link(path), f"symlink:{path}")
-  res, rh = path.resolve(strict=False), home_dir.resolve(strict=False) if home_dir is not None else None
+  res = path.resolve(strict=False)
   for anc in (res, *res.parents):
     _tamper(not (anc / ".git").exists() and not is_path_link(anc / ".git"), f"in checkout:{path}")
     dg = anc / ".delivery-gate"
-    if (dg.exists() or is_path_link(dg)) and ((dg / "config.json").exists() or is_path_link(dg / "config.json") or rh is None or dg.resolve(strict=False) != rh):
+    if is_path_link(dg) or (dg.exists() and ((dg / "config.json").exists() or is_path_link(dg / "config.json"))):
       raise TrustError(f"in project config:{path}", code="TAMPER_DETECTED")
   if path.exists():
     st = os.lstat(path); _tamper(not stat.S_ISLNK(st.st_mode), f"symlink:{path}")
