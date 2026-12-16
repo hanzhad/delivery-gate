@@ -118,11 +118,13 @@ class FakeReviewer:
         *,
         kind: str = "bot",
         run_last: bool = False,
+        counts_toward_breaker: bool = True,
         rollup_marker: str | None = None,
         call_log: list[str] | None = None,
     ) -> None:
         self.kind = kind
         self.run_last = run_last
+        self.counts_toward_breaker = counts_toward_breaker
         self._verdicts = list(verdicts) if isinstance(verdicts, (list, tuple)) else [verdicts]
         self._rollup_marker = rollup_marker
         self.call_log = call_log if call_log is not None else []
@@ -138,11 +140,18 @@ class FakeReviewer:
 
 
 class FakeWorkspace:
-    def __init__(self, valid_leases: set[tuple[str, str]] | None = None) -> None:
+    def __init__(self, valid_leases: set[tuple[str, str]] | None = None, *, park_error: Exception | None = None) -> None:
         self.valid_leases = valid_leases or set()
+        self.park_error = park_error
+        self.park_calls: list[tuple[Path, str, str, str | None]] = []
 
     def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
         return (head_ref, session_id) in self.valid_leases
+
+    def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> None:
+        self.park_calls.append((project_root, workspace_id, holder, reason))
+        if self.park_error is not None:
+            raise self.park_error
 
 
 def _make_config(
@@ -476,21 +485,43 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
 
     def test_sticky_circuit_breaker_survives_fourth_commit(self) -> None:
-        """Security scar #5: 3 finding commits trip sticky breaker surviving 4th commit and reopened PR."""
+        """Security scar #5: >3 finding commits trip sticky breaker surviving 4th commit and reopened PR."""
         cfg = _make_config(self.root)
         forge = FakeForge()
         tracker = FakeTracker({"ENG-77"})
-        bot_trip = FakeReviewer(ReviewerVerdict("FINDINGS", "still broken", frozenset({SHA_A, SHA_B, SHA_C})))
+        ws = FakeWorkspace()
+
+        # 3 distinct finding commits return 3|FIX_FINDINGS without tripping or parking.
+        bot_three = FakeReviewer(ReviewerVerdict("FINDINGS", "fix 3", frozenset({SHA_A, SHA_B, SHA_C})))
         pr3 = _make_pr(number=42, title="ENG-77 fix", head_sha=SHA_C)
+        v3 = ge.decide_pr_gate(pr3, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_three,), workspace=ws, workspace_id="slot-1", session_id="sess-1", read_only=False)
+        self.assertEqual((v3.exit_code, v3.status), (3, "FIX_FINDINGS"))
+        self.assertEqual(ws.park_calls, [])
+        self.assertIsNone(self.state.find_circuit_breaker(repo="acme/example", pr=42))
 
-        v3 = ge.decide_pr_gate(pr3, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_trip,), workspace_id="slot-1", read_only=False)
-        self.assertEqual((v3.exit_code, v3.status), (5, "CIRCUIT_BREAKER"))
-
-        # 4th commit with CLEAN reviewer still hits step-2 sticky circuit breaker.
-        bot_clean = FakeReviewer(ReviewerVerdict("CLEAN", "clean"))
+        # Reviewer with counts_toward_breaker=False never trips even with 4+ commits.
+        bot_non_breaker = FakeReviewer(ReviewerVerdict("FINDINGS", "advisory", frozenset({SHA_A, SHA_B, SHA_C, SHA_D})), counts_toward_breaker=False)
         pr4 = _make_pr(number=42, title="ENG-77 fix", head_sha=SHA_D)
+        v_nb = ge.decide_pr_gate(pr4, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_non_breaker,), workspace=ws, workspace_id="slot-1", read_only=False)
+        self.assertEqual((v_nb.exit_code, v_nb.status), (3, "FIX_FINDINGS"))
+        self.assertEqual(ws.park_calls, [])
+
+        # 4th distinct finding commit trips sticky breaker, parks workspace, and attaches classification payload.
+        bot_trip = FakeReviewer(ReviewerVerdict("FINDINGS", "still broken", frozenset({SHA_A, SHA_B, SHA_C})))
+        v4_trip = ge.decide_pr_gate(pr4, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_trip,), workspace=ws, workspace_id="slot-1", session_id="sess-1", read_only=False)
+        self.assertEqual((v4_trip.exit_code, v4_trip.status), (5, "CIRCUIT_BREAKER"))
+        self.assertTrue(v4_trip.details["workspace_parked"])
+        self.assertEqual(v4_trip.details["classification_required"], ["implementation_bug", "requirements_gap"])
+        self.assertEqual(len(v4_trip.details["next_actions"]), 3)
+        self.assertEqual(len(ws.park_calls), 1)
+        self.assertIn("CIRCUIT_BREAKER: pr=42 (4 finding commits)", ws.park_calls[0][3] or "")
+
+        # Subsequent evaluation with CLEAN reviewer hits step-2 sticky circuit breaker with classification payload.
+        bot_clean = FakeReviewer(ReviewerVerdict("CLEAN", "clean"))
         v4 = ge.decide_pr_gate(pr4, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_clean,), read_only=False)
         self.assertEqual((v4.exit_code, v4.status), (5, "CIRCUIT_BREAKER"))
+        self.assertEqual(v4.details["classification_required"], ["implementation_bug", "requirements_gap"])
+        self.assertEqual(v4.details["next_actions"], v4_trip.details["next_actions"])
 
         # Reopened PR on a new branch from same workspace_id or same task_id is still blocked.
         pr_ws = _make_pr(number=43, head_ref="feat/reopened-1", head_sha=SHA_D)
@@ -498,10 +529,31 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         pr_task = _make_pr(number=44, title="ENG-77 retry", head_ref="feat/reopened-2", head_sha=SHA_D)
         self.assertEqual(ge.decide_pr_gate(pr_task, cfg, forge=forge, state=self.state, trackers=(tracker,), reviewers=(bot_clean,)).status, "CIRCUIT_BREAKER")
 
+        # verify_receipt also returns CIRCUIT_BREAKER with classification payload.
+        vr = ge.verify_receipt(cfg, state=self.state, workspace_id="slot-1", branch="feat/demo", head_sha=SHA_D)
+        self.assertEqual((vr.exit_code, vr.status), (5, "CIRCUIT_BREAKER"))
+        self.assertEqual(vr.details["classification_required"], ["implementation_bug", "requirements_gap"])
+        self.assertEqual(vr.details["next_actions"], v4_trip.details["next_actions"])
+
         # Clearing breaker restores green path.
         cleared = self.state.clear_circuit_breakers(repo="acme/example", workspace_id="slot-1")
         self.assertEqual(len(cleared), 1)
         self.assertEqual(ge.decide_pr_gate(pr4, cfg, forge=forge, state=self.state, reviewers=(bot_clean,)).status, "OK")
+
+        # Custom max_review_rejections override + workspace.park exception resilience + reviewer_owner cause.
+        cfg_ovr = _make_config(self.root, gates=GatePolicy(max_review_rejections=1))
+        ws_fail = FakeWorkspace(park_error=RuntimeError("daemon offline"))
+        v_one = ge.decide_pr_gate(_make_pr(number=50, head_sha=SHA_A), cfg_ovr, forge=forge, state=self.state, reviewers=(FakeReviewer(ReviewerVerdict("FINDINGS", "one")),), workspace=ws_fail, workspace_id="slot-2", read_only=False)
+        self.assertEqual((v_one.exit_code, v_one.status), (3, "FIX_FINDINGS"))
+        v_two = ge.decide_pr_gate(_make_pr(number=50, head_sha=SHA_B), cfg_ovr, forge=forge, state=self.state, reviewers=(FakeReviewer(ReviewerVerdict("FINDINGS", "two", frozenset({SHA_A}))),), workspace=ws_fail, workspace_id="slot-2", read_only=False)
+        self.assertEqual((v_two.exit_code, v_two.status), (5, "CIRCUIT_BREAKER"))
+        self.assertFalse(v_two.details["workspace_parked"])
+        self.assertIsNotNone(self.state.find_circuit_breaker(repo="acme/example", pr=50))
+        self.state.clear_circuit_breakers(repo="acme/example", pr=50)
+
+        v_own = ge.decide_pr_gate(_make_pr(number=51, head_sha=SHA_A), cfg, forge=forge, state=self.state, reviewers=(FakeReviewer(ReviewerVerdict("NEEDS_OWNER", "needs owner"), run_last=True),))
+        self.assertEqual((v_own.exit_code, v_own.status), (5, "NEEDS_OWNER"))
+        self.assertEqual(v_own.details["owner_causes"], ["reviewer_owner"])
 
     def test_protected_workflows_and_no_self_approve(self) -> None:
         """Security scar #3: protected workflow paths enforce NEEDS_OWNER even with APPROVED review."""
@@ -589,8 +641,12 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
 
     def test_read_only_writes_zero_state_files(self) -> None:
         cfg = _make_config(self.repo_root, gates=GatePolicy(merge_policy="manual"))
-        bot = FakeReviewer(ReviewerVerdict("FINDINGS", "bad", frozenset({SHA_A, SHA_B, SHA_C})))
-        ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(), state=self.state, reviewers=(bot,), read_only=True)
+        ws = FakeWorkspace()
+        bot = FakeReviewer(ReviewerVerdict("FINDINGS", "bad", frozenset({SHA_A, SHA_B, SHA_C, SHA_D})))
+        v = ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(), state=self.state, reviewers=(bot,), workspace=ws, workspace_id="slot-1", read_only=True)
+        self.assertEqual((v.exit_code, v.status), (5, "CIRCUIT_BREAKER"))
+        self.assertFalse(v.details["workspace_parked"])
+        self.assertEqual(ws.park_calls, [])
         ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(), state=self.state, read_only=True)
         self.assertFalse(self.state_dir.exists())
 

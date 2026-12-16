@@ -1503,5 +1503,75 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(bad_res["code"], "CONFIG_ERROR")
             self.assertIn("repo mismatch", bad_res["error"])
 
+    def test_mcp_gate_key_aliases_and_circuit_breaker_payload(self) -> None:
+        from core.models import CircuitBreakerRecord
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            st = StateStore(Path(tmp) / "state")
+            snap = PRSnapshot(
+                repo="acme/example", number=9, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+                head_ref="feat/cb", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
+                title="cb", body="summary", author="alice",
+                changed_files=(ChangedFile("src/app.py", 1, 0, 8),),
+                checks=(CheckResult("unit", "completed", "success"),),
+            )
+            fg = _FakeForge(snap)
+            rw = mcp.McpServer(
+                mode="rw",
+                project_root=root,
+                forge=fg,
+                state=st,
+                session_id="sess-cb",
+                gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+            )
+            ro = mcp.McpServer(
+                mode="ro",
+                project_root=root,
+                forge=fg,
+                state=st,
+                session_id="sess-cb",
+                gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+            )
+
+            set_res = rw.call_tool(
+                "gate_config_set",
+                {
+                    "config": {
+                        "version": 2,
+                        "kind": "repo",
+                        "workspace": {"kind": "local-worktree"},
+                        "forge": {"kind": "github", "repo": "acme/example"},
+                        "gates": {"ci_required": False, "linter_required": False, "max_auto_review_rejections": 4},
+                    }
+                },
+            )
+            self.assertTrue(set_res["ok"], set_res)
+            self.assertEqual(set_res["config"]["gates"]["max_review_rejections"], 4)
+
+            get_res = ro.call_tool("gate_config_get", {})
+            self.assertTrue(get_res["ok"], get_res)
+            self.assertEqual(get_res["effective_gates"]["max_review_rejections"], 4)
+
+            ovr_res = rw.call_tool(
+                "gate_override_set",
+                {"override": {"id": "ovr-cb", "scope": {"pr": 9}, "expires_at": _future_iso(), "gates": {"max_auto_review_rejections": 5}, "reason": "more rounds"}},
+            )
+            self.assertTrue(ovr_res["ok"], ovr_res)
+            self.assertEqual(ovr_res["override"]["gates"], {"max_review_rejections": 5})
+
+            st.save_circuit_breaker(CircuitBreakerRecord(1, "acme/example", 9, "feat/cb", "slot-1", "", "", 5, "2026-12-16T00:00:00Z"))
+            st_cb = ro.call_tool("pr_gate_status", {"pr": 9, "workspace_id": "slot-1"})
+            self.assertEqual((st_cb["exit_code"], st_cb["status"]), (5, "CIRCUIT_BREAKER"))
+            self.assertEqual(st_cb["details"]["classification_required"], ["implementation_bug", "requirements_gap"])
+            self.assertEqual(len(st_cb["details"]["next_actions"]), 3)
+
+            mg_cb = rw.call_tool("gate_merge", {"pr": 9, "expected_head_sha": SHA_40, "workspace_id": "slot-1", "confirm_owner": True})
+            self.assertFalse(mg_cb["ok"])
+            self.assertEqual((mg_cb["exit_code"], mg_cb["status"]), (5, "CIRCUIT_BREAKER"))
+            self.assertEqual(mg_cb["details"]["classification_required"], ["implementation_bug", "requirements_gap"])
+            self.assertEqual(fg.merge_calls, [])
+
 if __name__ == "__main__":
     unittest.main()

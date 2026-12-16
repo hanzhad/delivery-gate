@@ -984,6 +984,112 @@ class V2PresetsAndLayerTests(unittest.TestCase):
                 with self.assertRaises(cfg_mod.ConfigError):
                     cfg_mod.parse_config(bad, root)
 
+    def test_max_review_rejections_and_gate_key_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            # Default is 3; 0 and positive ints are accepted; bool/negative/str rejected.
+            self.assertEqual(cfg_mod.parse_config(_sample_repo_config(), root, now=NOW).gates.max_review_rejections, 3)
+            for valid_val in (0, 5):
+                cfg_v = cfg_mod.parse_config({**_sample_repo_config(), "gates": {"max_review_rejections": valid_val}}, root, now=NOW)
+                self.assertEqual(cfg_v.gates.max_review_rejections, valid_val)
+            for bad_val in (True, False, -1, "3"):
+                with self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config({**_sample_repo_config(), "gates": {"max_review_rejections": bad_val}}, root, now=NOW)
+
+            # is_weakening_override detects higher max_review_rejections as weakening; lower/equal is not weakening.
+            self.assertTrue(cfg_mod.is_weakening_override({"max_review_rejections": 4}))
+            self.assertFalse(cfg_mod.is_weakening_override({"max_review_rejections": 3}))
+            self.assertFalse(cfg_mod.is_weakening_override({"max_review_rejections": 2}))
+
+            # Pure gate_key_aliases normalizes gates, path_rules[*].gates, overrides[*].gates, and presets.
+            aliases = {"alias_reject_cap": "max_review_rejections"}
+            presets = {
+                ("p", "base"): {
+                    "workspace": {"kind": "local-worktree"},
+                    "forge": {"kind": "git-forge"},
+                    "gates": {"alias_reject_cap": 2},
+                    "path_rules": [{"name": "r1", "when_all_files_match": ["docs/**"], "gates": {"alias_reject_cap": 0}}],
+                },
+                ("p", "over"): {"gates": {"max_review_rejections": 4}},
+            }
+            raw = {
+                "version": 2,
+                "kind": "repo",
+                "presets": [{"app": "p", "name": "base"}, {"app": "p", "name": "over"}],
+                "forge": {"repo": "acme/example"},
+                "path_rules": [{"name": "docs2", "when_all_files_match": ["*.md"], "gates": {"alias_reject_cap": 1}}],
+                "overrides": [
+                    {
+                        "id": "ovr-lim",
+                        "scope": {"pr": 10},
+                        "gates": {"alias_reject_cap": 6},
+                        "reason": "extend",
+                    }
+                ],
+            }
+            parsed = cfg_mod.write_config(
+                root, raw, now=NOW, preset_loader=lambda a, n: presets[(a, n)], gate_key_aliases=aliases
+            )
+            self.assertEqual(parsed.gates.max_review_rejections, 4)
+            self.assertEqual(parsed.path_rules[0].gates["max_review_rejections"], 0)
+            self.assertEqual(parsed.path_rules[1].gates["max_review_rejections"], 1)
+            self.assertEqual(parsed.overrides[0].gates["max_review_rejections"], 6)
+            reloaded = cfg_mod.load_config(root, now=NOW, preset_loader=lambda a, n: presets[(a, n)], gate_key_aliases=aliases)
+            self.assertEqual(reloaded.gates.max_review_rejections, 4)
+
+            # add_override normalizes alias and enforces weakening rule on wildcard repo.
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.add_override(
+                    root,
+                    {"id": "bad-w", "scope": {"repo": "*"}, "expires_at": _iso(timedelta(days=1)), "gates": {"alias_reject_cap": 9}, "reason": "weaken"},
+                    now=NOW, preset_loader=lambda a, n: presets[(a, n)], gate_key_aliases=aliases,
+                )
+            ovr_ok = cfg_mod.add_override(
+                root,
+                {"id": "ok-pr", "scope": {"pr": 11}, "gates": {"alias_reject_cap": 7}, "reason": "ok"},
+                now=NOW, preset_loader=lambda a, n: presets[(a, n)], gate_key_aliases=aliases,
+            )
+            self.assertEqual(ovr_ok.gates, {"max_review_rejections": 7})
+
+            # Collision in same gates dict (alias + canonical) is rejected across config, path_rules, overrides, presets.
+            for bad_cfg in (
+                {**_sample_repo_config(), "gates": {"alias_reject_cap": 2, "max_review_rejections": 2}},
+                {**_sample_repo_config(), "path_rules": [{"name": "c", "when_all_files_match": ["a/**"], "gates": {"alias_reject_cap": 1, "max_review_rejections": 2}}]},
+                {**_sample_repo_config(), "overrides": [{"id": "c", "scope": {"pr": 1}, "gates": {"alias_reject_cap": 1, "max_review_rejections": 2}, "reason": "x"}]},
+            ):
+                with self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config(bad_cfg, root, now=NOW, gate_key_aliases=aliases)
+            with self.assertRaises(cfg_mod.ConfigError):
+                cfg_mod.parse_config(
+                    {"version": 2, "kind": "repo", "presets": [{"app": "p", "name": "bad"}], "forge": {"repo": "acme/example"}},
+                    root,
+                    now=NOW,
+                    preset_loader=lambda _a, _n: {"workspace": {"kind": "local-worktree"}, "forge": {"kind": "git-forge"}, "gates": {"alias_reject_cap": 1, "max_review_rejections": 2}},
+                    gate_key_aliases=aliases,
+                )
+
+            # Runtime alias max_auto_review_rejections works via CLI config set/get and override add.
+            env_patch = {"DELIVERY_GATE_HOME": str(Path(tmp) / "dg_home"), "PR_GATE_STATE_DIR": str(Path(tmp) / "state")}
+            _p_ba = mock.patch.object(cli, "build_adapters", lambda _c, _e, **_k: cli_env.RuntimeAdapters())
+            _p_ba.start()
+            self.addCleanup(_p_ba.stop)
+            cli_raw = _sample_repo_config()
+            cli_raw["gates"] = {"max_auto_review_rejections": 5}
+            rc, out, err = _run_cli(["config", "set", "--project-root", str(root), "--stdin-json", "--format", "json"], stdin_text=json.dumps(cli_raw), env_patch=env_patch)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["config"]["gates"]["max_review_rejections"], 5)
+            rc, out, err = _run_cli(["config", "get", "--project-root", str(root), "--format", "json"], env_patch=env_patch)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["effective_gates"]["max_review_rejections"], 5)
+            rc, out, err = _run_cli(
+                ["override", "add", "--project-root", str(root), "--stdin-json", "--format", "json"],
+                stdin_text=json.dumps({"id": "ovr-ar", "scope": {"pr": 99}, "gates": {"max_auto_review_rejections": 6}, "reason": "runtime alias"}),
+                env_patch=env_patch,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["override"]["gates"], {"max_review_rejections": 6})
+
 
 if __name__ == "__main__":
     unittest.main()

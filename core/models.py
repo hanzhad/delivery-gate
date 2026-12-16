@@ -48,6 +48,7 @@ class GatePolicy:
     protected_branch_globs: tuple[str, ...] = ()
     require_owner_labels: tuple[str, ...] = ()
     manual_merge_labels: tuple[str, ...] = ()
+    max_review_rejections: int = 3
 
 
 @dataclass(frozen=True)

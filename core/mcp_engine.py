@@ -135,12 +135,14 @@ class McpServer:
         adapter_tools: Sequence[AdapterMcpTool] = (),
         adapter_tool_runner: Callable[[AdapterMcpTool, Mapping[str, Any], str | None], Mapping[str, Any]] | None = None,
         adapter_caller: Callable[[str, str, Mapping[str, Any], str], Any] | None = None,
+        gate_key_aliases: Mapping[str, str] | None = None,
     ) -> None:
         if mode not in _MAPS:
             raise ValueError(mode)
         self.mode, self._cfg, self._ws, self._fg, self._st, self._pl = mode, config, workspace, forge, state, preset_loader
+        self._gka = dict(gate_key_aliases) if gate_key_aliases else None
         self._root = Path(project_root) if project_root else (config and config.project_root)
-        self._ldr = config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader)))
+        self._ldr = config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader, gate_key_aliases=self._gka)))
         self._fac, self.session_id, self._ar = adapter_factory, session_id, action_resolver
         self._sync = post_merge_sync
         self._sk = {str(k).strip().lower() for k in sensitive_keys if str(k).strip()}
@@ -320,12 +322,12 @@ class McpServer:
             rt = self._req_root(a)
             if name == "gate_config_set":
                 raw_cfg = a["config"]
-                cfg = _cg.write_config(rt, raw_cfg, preset_loader=self._pl)
+                cfg = _cg.write_config(rt, raw_cfg, preset_loader=self._pl, gate_key_aliases=self._gka)
                 out = _cout(cfg)
                 if cfg.kind == "workspace" and isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("repos"), Mapping):
                     out["config"]["repos"] = copy.deepcopy(dict(raw_cfg["repos"]))
                 return out
-            return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}
+            return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl, gate_key_aliases=self._gka))}
         except Exception as err:
             return _er(getattr(err, "code", "ERROR"), _red(str(err), self._skr))
 

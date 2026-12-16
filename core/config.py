@@ -18,7 +18,7 @@ BOOL_INVERT = ("allow_commit_status", "docs_only")
 SIZE_INTS = ("max_prod_lines", "max_prod_bytes", "max_test_lines", "max_test_bytes", "max_zero_bucket_bytes")
 SIZE_GLOBS = ("test_globs", "generated_globs", "fixture_globs")
 GATE_STR_LISTS = ("protected_path_globs", "protected_branch_globs", "require_owner_labels", "manual_merge_labels")
-GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | set(GATE_STR_LISTS) | {"lint_check", "merge_policy", "reviewers", "size"}
+GATE_KEYS = set(BOOL_PROTECT) | set(BOOL_INVERT) | set(GATE_STR_LISTS) | {"lint_check", "merge_policy", "reviewers", "size", "max_review_rejections"}
 SCOPE_KEYS = {"repo", "pr", "task", "session", "session_sha256"}
 TOP_KEYS = {"version", "kind", "inherit", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "overrides", "repos"}
 PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit", "apps"), {"version", "presets", "workspace", "forge", "trackers", "gates", "path_rules", "hooks", "tags"}
@@ -70,8 +70,28 @@ def _walk_untrusted(val: Any, path: str, code: str, *, allow_repo_keys: bool = F
     if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
         for idx, item in enumerate(val):
             _walk_untrusted(item, f"{path}[{idx}]", code)
-def _validate_gates_raw(raw_g: Any, code: str) -> None:
-    gm = _map(raw_g, "gates", code)
+def _norm_gates(raw_g: Any, aliases: Mapping[str, str] | None, code: str = "CONFIG_ERROR") -> Any:
+    if not aliases or not isinstance(raw_g, Mapping): return raw_g
+    out: dict[str, Any] = {}
+    for k, v in raw_g.items():
+        nk = aliases.get(k, k)
+        _req(nk not in out, f"conflicting gate key: {k}", code)
+        out[nk] = v
+    return out
+def _norm_layer(raw_m: Mapping[str, Any], aliases: Mapping[str, str] | None, code: str = "CONFIG_ERROR") -> dict[str, Any]:
+    out = dict(raw_m)
+    if not aliases: return out
+    if "gates" in out and isinstance(out["gates"], Mapping):
+        out["gates"] = _norm_gates(out["gates"], aliases, code)
+    if "path_rules" in out and isinstance(out["path_rules"], list):
+        out["path_rules"] = [{**r, "gates": _norm_gates(r["gates"], aliases, code)} if isinstance(r, Mapping) and isinstance(r.get("gates"), Mapping) else r for r in out["path_rules"]]
+    if "overrides" in out and isinstance(out["overrides"], list):
+        out["overrides"] = [{**o, "gates": _norm_gates(o["gates"], aliases, code)} if isinstance(o, Mapping) and isinstance(o.get("gates"), Mapping) else o for o in out["overrides"]]
+    if "repos" in out and isinstance(out["repos"], Mapping):
+        out["repos"] = {rk: (_norm_layer(rv, aliases, code) if isinstance(rv, Mapping) else rv) for rk, rv in out["repos"].items()}
+    return out
+def _validate_gates_raw(raw_g: Any, code: str, *, gate_key_aliases: Mapping[str, str] | None = None) -> None:
+    gm = _norm_gates(_map(raw_g, "gates", code), gate_key_aliases, code)
     if "reviewers" in gm:
         _req(isinstance(gm["reviewers"], list), "bad reviewers", code)
         for rv in gm["reviewers"]: _ident(_map(rv, "reviewers", code).get("kind"), "reviewers.kind", code)
@@ -89,7 +109,7 @@ def _validate_tags(raw: Any, code: str = "CONFIG_ERROR") -> None:
     _req(isinstance(raw, list), "bad tags", code)
     for item in raw:
         _str(item, "tags", code)
-def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
+def _validate_untrusted_fields(m: Mapping[str, Any], code: str, *, gate_key_aliases: Mapping[str, str] | None = None) -> None:
     if "tags" in m: _validate_tags(m["tags"], code)
     if "presets" in m:
         _req(isinstance(m["presets"], list), "bad presets", code)
@@ -114,7 +134,7 @@ def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
     if "trackers" in m:
         _req(isinstance(m["trackers"], list), "bad trackers", code)
         for t in m["trackers"]: _ident(_map(t, "trackers", code).get("kind"), "trackers.kind", code)
-    if "gates" in m: _validate_gates_raw(m["gates"], code)
+    if "gates" in m: _validate_gates_raw(m["gates"], code, gate_key_aliases=gate_key_aliases)
     if "path_rules" in m:
         _req(isinstance(m["path_rules"], list), "bad path_rules", code)
         for pr in m["path_rules"]:
@@ -122,7 +142,7 @@ def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
             if "when_all_files_match" in pm:
                 _req(isinstance(pm["when_all_files_match"], list), "bad path_rule", code)
                 for g in pm["when_all_files_match"]: _rel_slash(g, "path_rule.when_all_files_match", code)
-            if "gates" in pm: _validate_gates_raw(pm["gates"], code)
+            if "gates" in pm: _validate_gates_raw(pm["gates"], code, gate_key_aliases=gate_key_aliases)
     if "hooks" in m:
         _req(isinstance(m["hooks"], list), "bad hooks", code)
         for hk in m["hooks"]:
@@ -133,15 +153,15 @@ def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
         _req(isinstance(m["overrides"], list), "bad overrides", code)
         for ov in m["overrides"]:
             om = _map(ov, "override", code)
-            if "gates" in om: _validate_gates_raw(om["gates"], code)
+            if "gates" in om: _validate_gates_raw(om["gates"], code, gate_key_aliases=gate_key_aliases)
     if "repos" in m and isinstance(m["repos"], Mapping):
         for rk, rv in m["repos"].items():
             _repo_key(rk, "repos.key", code)
-            if isinstance(rv, Mapping): _validate_untrusted_fields(rv, code)
-def _validate_untrusted_raw(raw: Any, code: str = "CONFIG_ERROR") -> Mapping[str, Any]:
+            if isinstance(rv, Mapping): _validate_untrusted_fields(rv, code, gate_key_aliases=gate_key_aliases)
+def _validate_untrusted_raw(raw: Any, code: str = "CONFIG_ERROR", *, gate_key_aliases: Mapping[str, str] | None = None) -> Mapping[str, Any]:
     m = _map(raw, "config", code)
     _walk_untrusted(m, "config", code)
-    _validate_untrusted_fields(m, code)
+    _validate_untrusted_fields(m, code, gate_key_aliases=gate_key_aliases)
     return m
 def hash_session_id(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
@@ -202,7 +222,7 @@ def _mlayer(base: Mapping[str, Any], over: Mapping[str, Any], *, p: bool = False
         elif k == "overrides": _req(isinstance(v, list), "bad overrides"); out[k] = [*(out.get(k) or []), *v]
         else: out[k] = v
     return out
-def _expand_presets(raw_p: Any, ldr: PresetLoader | None, *, d: int = 1, stk: tuple[tuple[str, str], ...] = ()) -> tuple[list[dict[str, Any]], list[PresetRef]]:
+def _expand_presets(raw_p: Any, ldr: PresetLoader | None, *, d: int = 1, stk: tuple[tuple[str, str], ...] = (), gate_key_aliases: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], list[PresetRef]]:
     _req(isinstance(raw_p, list), "bad presets")
     if raw_p and ldr is None: raise ConfigError("no preset_loader")
     lys: list[dict[str, Any]] = []; refs: list[PresetRef] = []
@@ -214,8 +234,8 @@ def _expand_presets(raw_p: Any, ldr: PresetLoader | None, *, d: int = 1, stk: tu
         _req(isinstance(pd, Mapping) and all(k not in pd for k in PRESET_FORBIDDEN) and not (set(pd) - PRESET_KEYS), f"bad preset {ap}/{nm}")
         if "version" in pd: _req(type(pd["version"]) is int and pd["version"] in SUPPORTED_VERSIONS and (("presets" not in pd and "hooks" not in pd) or pd["version"] == 2), "bad ver")
         if "tags" in pd: _validate_tags(pd["tags"])
-        if "presets" in pd: sl, sr = _expand_presets(pd["presets"], ldr, d=d + 1, stk=(*stk, (ap, nm))); lys.extend(sl); refs.extend(sr)
-        lys.append({k: v for k, v in pd.items() if k not in ("version", "presets", "tags")}); refs.append(PresetRef(ap, nm))
+        if "presets" in pd: sl, sr = _expand_presets(pd["presets"], ldr, d=d + 1, stk=(*stk, (ap, nm)), gate_key_aliases=gate_key_aliases); lys.extend(sl); refs.extend(sr)
+        lys.append(_norm_layer({k: v for k, v in pd.items() if k not in ("version", "presets", "tags")}, gate_key_aliases)); refs.append(PresetRef(ap, nm))
     return lys, refs
 def _parse_hooks(raw: Any) -> tuple[HookSpec, ...]:
     _req(isinstance(raw, list), "bad hooks"); out: list[HookSpec] = []
@@ -231,13 +251,16 @@ def _parse_hooks(raw: Any) -> tuple[HookSpec, ...]:
 def _kind_list(raw: Any, cls: type[_T], name: str) -> tuple[_T, ...]:
     _req(isinstance(raw, list), f"bad {name}")
     return tuple(cls(kind=_ident(_map(e, name).get("kind"), f"{name}.kind"), options={k: v for k, v in e.items() if k != "kind"}) for e in raw)
-def _parse_gates(raw: Any, base: GatePolicy | None = None) -> GatePolicy:
-    m = _map(raw, "gates"); _req(not (set(m) - GATE_KEYS), "bad gates")
+def _parse_gates(raw: Any, base: GatePolicy | None = None, *, gate_key_aliases: Mapping[str, str] | None = None) -> GatePolicy:
+    m = _norm_gates(_map(raw, "gates"), gate_key_aliases); _req(not (set(m) - GATE_KEYS), "bad gates")
     cur, upd = base or GatePolicy(), {}
     for k in BOOL_PROTECT + BOOL_INVERT:
         if k in m: _req(type(m[k]) is bool, f"bad {k}"); upd[k] = m[k]
     if "lint_check" in m: upd["lint_check"] = None if m["lint_check"] is None else _str(m["lint_check"], "lint_check")
     if "merge_policy" in m: _req(m["merge_policy"] in MERGE_RANK, "bad merge_policy"); upd["merge_policy"] = m["merge_policy"]
+    if "max_review_rejections" in m:
+        _req(type(m["max_review_rejections"]) is int and m["max_review_rejections"] >= 0, "bad max_review_rejections")
+        upd["max_review_rejections"] = m["max_review_rejections"]
     if "reviewers" in m: upd["reviewers"] = _kind_list(m["reviewers"], ReviewerConfig, "reviewers")
     if "size" in m:
         sm, su = _map(m["size"], "size"), {}; _req(not (set(sm) - set(SIZE_INTS) - set(SIZE_GLOBS)), "bad size")
@@ -255,6 +278,7 @@ def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePol
     for k, v in override_gates.items():
         if (k in BOOL_PROTECT and v is False) or (k in BOOL_INVERT and v is True): return True
         if k == "merge_policy" and (v == "auto" or MERGE_RANK[v] < MERGE_RANK[base.merge_policy]): return True
+        if k == "max_review_rejections" and type(v) is int and v > base.max_review_rejections: return True
         if (k == "lint_check" and v is None) or (k == "reviewers" and (not v or not {r.kind for r in base.reviewers}.issubset({r["kind"].strip() for r in v}))): return True
         if k == "size" and (any(v[s] > getattr(base.size, s) for s in SIZE_INTS if s in v) or any(v.get(s) for s in SIZE_GLOBS)): return True
         if k in GATE_STR_LISTS:
@@ -262,9 +286,9 @@ def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePol
             fn = (lambda x: str(x).strip().lower()) if ci else (lambda x: str(x).strip())
             if not {fn(x) for x in (getattr(base, k) or ())}.issubset({fn(x) for x in v}): return True
     return False
-def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_unexpired: bool) -> tuple[GateOverride, dict[str, Any]]:
+def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_unexpired: bool, gate_key_aliases: Mapping[str, str] | None = None) -> tuple[GateOverride, dict[str, Any]]:
     m = _map(raw, "override"); oid, reason = _str(m.get("id"), "id"), _str(m.get("reason"), "reason")
-    sc, gt = _map(m.get("scope"), "scope"), _map(m.get("gates"), "gates")
+    sc, gt = _map(m.get("scope"), "scope"), _norm_gates(_map(m.get("gates"), "gates"), gate_key_aliases)
     _req(bool(sc) and not (set(sc) - SCOPE_KEYS) and bool(gt), f"bad override '{oid}'"); _parse_gates(gt, base)
     ns: dict[str, Any] = {k: _str(sc[k], f"scope.{k}") for k in ("repo", "task") if k in sc}
     if "pr" in sc: _req(type(sc["pr"]) is int and sc["pr"] > 0, "bad pr"); ns["pr"] = sc["pr"]
@@ -295,15 +319,16 @@ def _validate_workspace_repos(
     now: datetime | None,
     require_unexpired: bool,
     preset_loader: PresetLoader | None,
+    gate_key_aliases: Mapping[str, str] | None = None,
 ) -> None:
     repos = _map(parent.get("repos"), "repos")
     parent_own = {k: v for k, v in parent.items() if k not in ("kind", "repos", "inherit", "presets")}
     for rk, raw_entry in repos.items():
         _repo_key(rk, "repos.key")
-        entry = _map(raw_entry, f"repos.{rk}")
+        entry = _norm_layer(_map(raw_entry, f"repos.{rk}"), gate_key_aliases)
         _req("apps" not in entry and "repos" not in entry and "inherit" not in entry and "kind" not in entry, f"bad repos.{rk}")
         _v2(entry, ver)
-        e_pls, e_refs = _expand_presets(entry["presets"], preset_loader) if "presets" in entry else ([], [])
+        e_pls, e_refs = _expand_presets(entry["presets"], preset_loader, gate_key_aliases=gate_key_aliases) if "presets" in entry else ([], [])
         c_acc: dict[str, Any] = {}
         for pl in (*parent_pls, *e_pls):
             c_acc = _mlayer(c_acc, pl, p=True)
@@ -313,8 +338,8 @@ def _validate_workspace_repos(
         c_acc["kind"], c_acc["version"] = "repo", ver
         if c_refs:
             c_acc["presets"] = [{"app": r.app, "name": r.name} for r in c_refs]
-        _parse_merged(c_acc, project_root / rk, preset_refs=c_refs, now=now, require_unexpired=require_unexpired)
-def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tuple[PresetRef, ...] = (), now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, parent_raw: Mapping[str, Any] | None = None, parent_pls: Sequence[Mapping[str, Any]] = ()) -> ProjectConfig:
+        _parse_merged(c_acc, project_root / rk, preset_refs=c_refs, now=now, require_unexpired=require_unexpired, gate_key_aliases=gate_key_aliases)
+def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tuple[PresetRef, ...] = (), now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, parent_raw: Mapping[str, Any] | None = None, parent_pls: Sequence[Mapping[str, Any]] = (), gate_key_aliases: Mapping[str, str] | None = None) -> ProjectConfig:
     ts, kind, ver = now or datetime.now(timezone.utc), raw.get("kind", "repo"), raw.get("version")
     _req("apps" not in raw and not (set(raw) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "bad hdr")
     _v2(raw, ver)
@@ -326,20 +351,20 @@ def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tu
     else:
         _map(raw.get("repos"), "repos")
         fg = ForgeConfig(str(fg_in.get("kind", "")) if isinstance(fg_in, Mapping) else "", str(fg_in.get("repo", "")) if isinstance(fg_in, Mapping) else "")
-    trackers, gates = _kind_list(raw.get("trackers", []), TrackerConfig, "trackers"), _parse_gates(raw.get("gates", {}))
+    trackers, gates = _kind_list(raw.get("trackers", []), TrackerConfig, "trackers"), _parse_gates(raw.get("gates", {}), gate_key_aliases=gate_key_aliases)
     rules_in, ovrs_in, hooks = raw.get("path_rules", []), raw.get("overrides", []), _parse_hooks(raw.get("hooks", []))
     _req(isinstance(rules_in, list) and isinstance(ovrs_in, list), "bad lists")
     rules, ovrs, seen = [], [], set()
     for r in rules_in:
-        rm = _map(r, "path_rule"); rn, globs, rg = _str(rm.get("name"), "name"), rm.get("when_all_files_match"), _map(rm.get("gates"), "gates")
+        rm = _map(r, "path_rule"); rn, globs, rg = _str(rm.get("name"), "name"), rm.get("when_all_files_match"), _norm_gates(_map(rm.get("gates"), "gates"), gate_key_aliases)
         _req(isinstance(globs, list) and bool(globs) and all(isinstance(g, str) and g for g in globs) and bool(rg), f"bad path_rule '{rn}'")
         _parse_gates(rg, gates); rules.append(PathRule(rn, tuple(globs), dict(rg)))
     for o in ovrs_in:
-        ovr, _ = _validate_override(o, gates, now=ts, require_unexpired=require_unexpired)
+        ovr, _ = _validate_override(o, gates, now=ts, require_unexpired=require_unexpired, gate_key_aliases=gate_key_aliases)
         _req(ovr.id not in seen, f"duplicate: {ovr.id}"); seen.add(ovr.id); ovrs.append(ovr)
     cfg = ProjectConfig(ver, kind, project_root, ws, fg, trackers, gates, tuple(rules), tuple(ovrs), preset_refs, hooks)
     if kind == "workspace":
-        _validate_workspace_repos(parent_raw or raw, parent_pls, preset_refs, ver, project_root, now=ts, require_unexpired=require_unexpired, preset_loader=preset_loader)
+        _validate_workspace_repos(parent_raw or raw, parent_pls, preset_refs, ver, project_root, now=ts, require_unexpired=require_unexpired, preset_loader=preset_loader, gate_key_aliases=gate_key_aliases)
     return cfg
 def _parse_inherit_depth(raw: Any, code: str = "CONFIG_ERROR") -> int:
     if type(raw) is bool: return 1 if raw else 0
@@ -359,48 +384,49 @@ def _resolve_parent_root(root: Path, depth: int, code: str = "CONFIG_ERROR") -> 
 def _lookup_workspace_repo(repos: Mapping[str, Any], root: Path, parent_root: Path) -> tuple[str, Any]:
     rel = root.relative_to(parent_root).as_posix()
     return rel, (repos[rel] if rel in repos else repos.get(root.name))
-def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None) -> ProjectConfig:
-    m = _validate_untrusted_raw(raw); ver = m.get("version")
+def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, gate_key_aliases: Mapping[str, str] | None = None) -> ProjectConfig:
+    m = _norm_layer(_validate_untrusted_raw(raw, gate_key_aliases=gate_key_aliases), gate_key_aliases); ver = m.get("version")
     _req("apps" not in m and not (set(m) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS, "bad hdr")
     _v2(m, ver)
     if "inherit" in m:
         depth = _parse_inherit_depth(m["inherit"])
         if m.get("kind") == "workspace": _req(depth == 0, "workspace cannot inherit")
-    pls, refs = _expand_presets(m["presets"], preset_loader) if "presets" in m else ([], [])
+    pls, refs = _expand_presets(m["presets"], preset_loader, gate_key_aliases=gate_key_aliases) if "presets" in m else ([], [])
     acc: dict[str, Any] = {}
     for pl in pls: acc = _mlayer(acc, pl, p=True)
     acc = _mlayer(acc, {k: v for k, v in m.items() if k != "presets"})
     if "presets" in m: acc["presets"] = [{"app": r.app, "name": r.name} for r in refs]
-    return _parse_merged(acc, project_root, preset_refs=tuple(refs), now=now, require_unexpired=require_unexpired, preset_loader=preset_loader, parent_raw=m, parent_pls=pls)
-def _merge_parent(root: Path, raw: Mapping[str, Any], code: str = "CONFIG_ERROR", *, preset_loader=None, expand_presets: bool = False) -> tuple[dict[str, Any], tuple[PresetRef, ...]]:
-    m = _validate_untrusted_raw(raw, code); _req("apps" not in m, "apps forbidden", code)
+    return _parse_merged(acc, project_root, preset_refs=tuple(refs), now=now, require_unexpired=require_unexpired, preset_loader=preset_loader, parent_raw=m, parent_pls=pls, gate_key_aliases=gate_key_aliases)
+def _merge_parent(root: Path, raw: Mapping[str, Any], code: str = "CONFIG_ERROR", *, preset_loader=None, expand_presets: bool = False, gate_key_aliases: Mapping[str, str] | None = None) -> tuple[dict[str, Any], tuple[PresetRef, ...]]:
+    m = _validate_untrusted_raw(raw, code, gate_key_aliases=gate_key_aliases); _req("apps" not in m, "apps forbidden", code)
     depth = _parse_inherit_depth(m.get("inherit", False), code)
-    if not depth: return dict(m), ()
+    if not depth: return _norm_layer(m, gate_key_aliases, code), ()
     _req(m.get("kind") != "workspace", "workspace cannot inherit", code)
     parent_root = _resolve_parent_root(root, depth, code)
-    parent = _validate_untrusted_raw(_read_json(_check_symlinks(parent_root, code), code), code)
+    parent = _validate_untrusted_raw(_read_json(_check_symlinks(parent_root, code), code), code, gate_key_aliases=gate_key_aliases)
     _req("apps" not in parent and parent.get("inherit", False) is False and parent.get("kind") == "workspace", "bad inherit parent", code)
     pv = parent.get("version"); _req(type(pv) is int and pv in SUPPORTED_VERSIONS, "bad hdr", code)
     repos = _map(parent.get("repos"), "repos", code)
     rel, raw_entry = _lookup_workspace_repo(repos, root, parent_root)
-    entry = _map(raw_entry, f"repo {chr(39)}{rel}{chr(39)}", code); _validate_untrusted_fields(entry, code)
+    entry = _map(raw_entry, f"repo {chr(39)}{rel}{chr(39)}", code); _validate_untrusted_fields(entry, code, gate_key_aliases=gate_key_aliases)
     cv = m.get("version", pv); _req("apps" not in entry, "apps forbidden", code)
     _v2(parent, pv, code)
     _v2(entry, cv, code); _v2(m, cv, code)
     pls, refs, acc = [], [], {}
     for src in ((parent, entry, m) if expand_presets else ()):
-        if "presets" in src: sl, sr = _expand_presets(src["presets"], preset_loader); pls.extend(sl); refs.extend(sr)
+        if "presets" in src: sl, sr = _expand_presets(src["presets"], preset_loader, gate_key_aliases=gate_key_aliases); pls.extend(sl); refs.extend(sr)
     for pl in pls: acc = _mlayer(acc, pl, p=True)
-    for ly in ({k: v for k, v in parent.items() if k not in ("kind", "repos", "inherit", "presets")}, {k: v for k, v in entry.items() if k != "presets"}, {k: v for k, v in m.items() if k not in ("inherit", "presets")}): acc = _mlayer(acc, ly)
+    pn, en, mn = _norm_layer(parent, gate_key_aliases, code), _norm_layer(entry, gate_key_aliases, code), _norm_layer(m, gate_key_aliases, code)
+    for ly in ({k: v for k, v in pn.items() if k not in ("kind", "repos", "inherit", "presets")}, {k: v for k, v in en.items() if k != "presets"}, {k: v for k, v in mn.items() if k not in ("inherit", "presets")}): acc = _mlayer(acc, ly)
     acc["kind"], acc["version"] = "repo", cv
     if refs: acc["presets"] = [{"app": r.app, "name": r.name} for r in refs]
     return acc, tuple(refs)
-def _resolve_raw(root: Path, raw: Mapping[str, Any], *, now: datetime | None, require_unexpired: bool, preset_loader=None) -> ProjectConfig:
-    if raw.get("inherit", False) is False: return parse_config(raw, root, now=now, require_unexpired=require_unexpired, preset_loader=preset_loader)
-    merged, refs = _merge_parent(root, raw, preset_loader=preset_loader, expand_presets=True)
-    return _parse_merged(merged, root, preset_refs=refs, now=now, require_unexpired=require_unexpired)
-def load_config(project_root: Path, *, now: datetime | None = None, preset_loader=None) -> ProjectConfig:
-    return _resolve_raw(project_root, _read_json(_check_symlinks(project_root)), now=now, require_unexpired=False, preset_loader=preset_loader)
+def _resolve_raw(root: Path, raw: Mapping[str, Any], *, now: datetime | None, require_unexpired: bool, preset_loader=None, gate_key_aliases: Mapping[str, str] | None = None) -> ProjectConfig:
+    if raw.get("inherit", False) is False: return parse_config(raw, root, now=now, require_unexpired=require_unexpired, preset_loader=preset_loader, gate_key_aliases=gate_key_aliases)
+    merged, refs = _merge_parent(root, raw, preset_loader=preset_loader, expand_presets=True, gate_key_aliases=gate_key_aliases)
+    return _parse_merged(merged, root, preset_refs=refs, now=now, require_unexpired=require_unexpired, gate_key_aliases=gate_key_aliases)
+def load_config(project_root: Path, *, now: datetime | None = None, preset_loader=None, gate_key_aliases: Mapping[str, str] | None = None) -> ProjectConfig:
+    return _resolve_raw(project_root, _read_json(_check_symlinks(project_root)), now=now, require_unexpired=False, preset_loader=preset_loader, gate_key_aliases=gate_key_aliases)
 def _glob_match(path: str, pattern: str) -> bool:
     norm, pat = re.sub(r"^(?:\./)+", "", path.replace("\\", "/")), re.sub(r"^(?:\./)+", "", pattern.replace("\\", "/"))
     return re.match("^" + _GLOB_RE.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), pat) + "$", norm) is not None
@@ -431,22 +457,22 @@ def _save_config(root: Path, data: Mapping[str, Any]) -> None:
             os.replace(tmp, dg / name); tmp = None
         finally:
             if tmp and os.path.exists(tmp): os.unlink(tmp)
-def write_config(project_root: Path, raw: Mapping[str, Any], *, now: datetime | None = None, preset_loader=None) -> ProjectConfig:
+def write_config(project_root: Path, raw: Mapping[str, Any], *, now: datetime | None = None, preset_loader=None, gate_key_aliases: Mapping[str, str] | None = None) -> ProjectConfig:
     m, ts = _map(raw, "config"), now or datetime.now(timezone.utc)
     _check_symlinks(project_root); _req(project_root.is_dir(), f"missing: {project_root}")
-    cfg = _resolve_raw(project_root, m, now=ts, require_unexpired=True, preset_loader=preset_loader)
-    stored = {**m, **({"overrides": [_validate_override(o, cfg.gates, now=ts, require_unexpired=True)[1] for o in m["overrides"]]} if "overrides" in m else {})}
+    cfg = _resolve_raw(project_root, m, now=ts, require_unexpired=True, preset_loader=preset_loader, gate_key_aliases=gate_key_aliases)
+    stored = {**m, **({"overrides": [_validate_override(o, cfg.gates, now=ts, require_unexpired=True, gate_key_aliases=gate_key_aliases)[1] for o in m["overrides"]]} if "overrides" in m else {})}
     _save_config(project_root, stored); return cfg
-def add_override(project_root: Path, override_raw: Mapping[str, Any], *, session_id: str | None = None, now: datetime | None = None, preset_loader=None) -> GateOverride:
+def add_override(project_root: Path, override_raw: Mapping[str, Any], *, session_id: str | None = None, now: datetime | None = None, preset_loader=None, gate_key_aliases: Mapping[str, str] | None = None) -> GateOverride:
     cand, ts = dict(_map(override_raw, "override")), now or datetime.now(timezone.utc)
     _walk_untrusted(cand, "override", "CONFIG_ERROR")
-    if "gates" in cand: _validate_gates_raw(cand["gates"], "CONFIG_ERROR")
-    cfg, raw = load_config(project_root, now=ts, preset_loader=preset_loader), _read_json(_check_symlinks(project_root))
+    if "gates" in cand: _validate_gates_raw(cand["gates"], "CONFIG_ERROR", gate_key_aliases=gate_key_aliases)
+    cfg, raw = load_config(project_root, now=ts, preset_loader=preset_loader, gate_key_aliases=gate_key_aliases), _read_json(_check_symlinks(project_root))
     if session_id:
         raw_sc = cand.get("scope"); _req(raw_sc is None or isinstance(raw_sc, Mapping), "bad scope"); sc = dict(raw_sc or {})
         _req(("session" not in sc or sc["session"] == session_id) and ("session_sha256" not in sc or sc["session_sha256"] == hash_session_id(session_id)), "session mismatch")
         cand["scope"] = {**sc, "session": session_id}
-    ovr, stored = _validate_override(cand, cfg.gates, now=ts, require_unexpired=True)
+    ovr, stored = _validate_override(cand, cfg.gates, now=ts, require_unexpired=True, gate_key_aliases=gate_key_aliases)
     _req(all(e.id != ovr.id for e in cfg.overrides), f"duplicate: {ovr.id}")
     _save_config(project_root, {**raw, "overrides": [*raw.get("overrides", []), stored]}); return ovr
 def clear_override(project_root: Path, override_id: str) -> str:

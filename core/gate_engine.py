@@ -12,6 +12,14 @@ from core.state_store import StateStoreError
 LINT_RE, SHA40_RE, HEX64_RE = re.compile(r"\blint(?:er|ing)?\b", re.I), re.compile(r"^[0-9a-fA-F]{40}$"), re.compile(r"^[0-9a-f]{64}$")
 MAX_INFRA_FAILURES = 6
 _RV = {"ERROR": (1, "ERROR"), "BLOCKED_INFRA": (7, "BLOCKED_INFRA"), "REFUSED_SIZE": (5, "PR_TOO_LARGE"), "FINDINGS": (3, "FIX_FINDINGS"), "WAIT": (2, "WAIT_REVIEW")}
+_CB_DETAILS = {
+    "classification_required": ["implementation_bug", "requirements_gap"],
+    "next_actions": [
+        "Classify root cause: implementation_bug vs requirements_gap",
+        "Require owner confirmation on requirements_gap before updating spec/task",
+        "Clear breaker with delivery-gate breaker clear before resuming",
+    ],
+}
 _iso = lambda t=None: (t or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 format_verdict = lambda v: f"{v.exit_code}|{v.status}|{int(v.allow_admin)}|{v.reason}"
 _v = lambda c, s, r, **d: M.GateVerdict(c, s, False, r, d)
@@ -92,7 +100,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     if mg not in ("MERGEABLE", "CLEAN"): return _v(2, "WAIT_MERGEABLE", mg or "UNKNOWN")
     ext = [(tr, ref) for tr in trackers for ref in tr.extract_refs(f"{pr.title}\n{pr.body}")]
     tids = {ref.key for _, ref in ext} | ({task_id} if task_id else set())
-    if cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb))
+    if cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
     rollup, slices = False, 0
     if staging_base is None:
       if br != df: return _fc("base!=default")
@@ -118,13 +126,23 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if rollup and not _is_h(rev) and (mk := rev.format_rollup_bypass_marker(sha, slices)) is not None:
         if not read_only and not any(mk in c.body for c in pr.comments): forge.post_comment(r, n, mk)
         continue
-      rv = rev.evaluate(pr, ctx); fcs |= set(rv.finding_commits) | ({sha} if rv.status == "FINDINGS" else set())
-      if len(fcs) >= 3:
-        rec = M.CircuitBreakerRecord(1, r, n, hr, workspace_id, vtask, _hsid(session_id) if session_id else "", len(fcs), _iso(ts))
-        if not read_only: state.save_circuit_breaker(rec)
-        return ret(5, "CIRCUIT_BREAKER", f"{len(fcs)} commits", circuit_breaker=asdict(rec))
+      rv = rev.evaluate(pr, ctx)
+      if bool(getattr(rev, "counts_toward_breaker", True)):
+        fcs |= set(rv.finding_commits) | ({sha} if rv.status == "FINDINGS" else set())
+        if len(fcs) > eff.max_review_rejections:
+          rec = M.CircuitBreakerRecord(1, r, n, hr, workspace_id, vtask, _hsid(session_id) if session_id else "", len(fcs), _iso(ts))
+          parked = False
+          if not read_only:
+            state.save_circuit_breaker(rec)
+            if workspace is not None and workspace_id:
+              try:
+                workspace.park(config.project_root, workspace_id, session_id or "delivery-gate", reason=f"CIRCUIT_BREAKER: pr={n} ({len(fcs)} finding commits)")
+                parked = True
+              except Exception:  # noqa: BLE001
+                parked = False
+          return ret(5, "CIRCUIT_BREAKER", f"{len(fcs)} commits", circuit_breaker=asdict(rec), workspace_parked=parked, **_CB_DETAILS)
       if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
-      if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
+      if rv.status == "NEEDS_OWNER": causes.append(("reviewer_owner", rv.reason))
     if h := next((p for g in _pglobs(protected_path_globs, forge, config, eff) for p in paths if match_glob(p, g)), None): causes.append(("protected_paths", f"protected:{h}"))
     rol = {x.strip().lower() for x in getattr(eff, "require_owner_labels", ()) if str(x).strip()}
     if hits := sorted(rol & {l.strip().lower() for l in pr.labels}): causes.append(("no_review_label", ",".join(hits)))
@@ -256,7 +274,7 @@ def check_staging(repo, branch, config, *, state, forge=None):
 def verify_receipt(config, *, state, workspace_id=None, branch=None, head_sha=None, holder_session_sha256=None):
   rp, hs = config.forge.repo, holder_session_sha256
   try:
-    if cb := state.find_circuit_breaker(repo=rp, branch=branch, workspace_id=workspace_id): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb))
+    if cb := state.find_circuit_breaker(repo=rp, branch=branch, workspace_id=workspace_id): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
     if not config.gates.pr_gate_required: return _v(0, "NOT_REQUIRED", "not required")
     if bool(branch) != bool(head_sha) or (hs is not None and not HEX64_RE.fullmatch(hs)): return _er("bad args")
     if not (branch and head_sha): return _v(0, "OK", "ok")

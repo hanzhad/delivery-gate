@@ -231,10 +231,10 @@ for line in sys.stdin:
         for base in (v_causes, v_reason):
             with self.assertRaises(he.HookLatticeError):
                 he.enforce_monotonic_verdict(base, cand_err)
-        v_human = GateVerdict(5, 'NEEDS_OWNER', False, 'human_approval', {'owner_causes': ['human_approval'], 'receipt_eligible': True})
+        v_human = GateVerdict(5, 'NEEDS_OWNER', False, 'reviewer_owner', {'owner_causes': ['reviewer_owner'], 'receipt_eligible': True})
         tightened = he.enforce_monotonic_verdict(v_human, cand_err)
         self.assertEqual((tightened.exit_code, tightened.status), (1, 'ERROR'))
-        self.assertEqual(tightened.details['owner_causes'], ['human_approval'])
+        self.assertEqual(tightened.details['owner_causes'], ['reviewer_owner'])
 
 
 if __name__ == '__main__':

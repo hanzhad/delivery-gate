@@ -54,6 +54,7 @@ while True:
             "provides": ["workspace", "forge", "tracker", "reviewer", "hooks", "guard", "harness"],
             "protected_path_globs": [".github/workflows/**"],
             "run_last": True,
+            "counts_toward_breaker": True,
             "actions": {"scan": {"read_only": True, "mutating": False, "description": "ro scan"}},
         })
     elif m == "shutdown":
@@ -282,6 +283,8 @@ class AppHostTests(unittest.TestCase):
                 self.assertEqual(rv.format_rollup_bypass_marker("a" * 40, 2), f"marker:{'a' * 40}:2")
                 self.assertTrue(rv.run_last)
                 self.assertFalse(host.reviewer_adapter("demo-app", {"run_last": False}).run_last)
+                self.assertTrue(rv.counts_toward_breaker)
+                self.assertFalse(host.reviewer_adapter("demo-app", {"counts_toward_breaker": False}).counts_toward_breaker)
 
                 # Hook action_resolver + diff_text injection + dispatch_hooks
                 act_fn = host.action_resolver("demo-app", "scan")
@@ -544,6 +547,8 @@ while True:
                 self.assertEqual(res["echo"], payload)
                 self.assertEqual(res["pythonutf8"], "1")
                 self.assertEqual(res["pythonioencoding"], "utf-8")
+                self.assertFalse(host.reviewer_adapter("utf8-app").counts_toward_breaker)
+                self.assertFalse(host.reviewer_adapter("utf8-app").run_last)
 
 
 if __name__ == "__main__":
