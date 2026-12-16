@@ -14,12 +14,12 @@ from core import __version__, config as cfg_mod, delivery_engine as de, gate_eng
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
 from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy, TaskNode
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
-from runtime import app_host, cli_env, local_sync, marketplace as mkt, trust
+from runtime import app_host, catalog, cli_env, local_sync, marketplace as mkt, trust
 import contextlib, functools, hashlib, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
-SUBCOMMANDS = ("app", "breaker", "config", "deliver", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
+SUBCOMMANDS = ("app", "breaker", "catalog", "config", "deliver", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
 class _CliErr(Exception): pass
 class _JAP(argparse.ArgumentParser):
     def __init__(self, *a, jm=None, **kw): self._jm = _JM if jm is None else jm; super().__init__(*a, **kw)
@@ -115,6 +115,29 @@ def _run_app(rem):
         bn[nm] = {"name": nm, "source": m.get("source", "official"), "version": m.get("version", ""), "roles": list(mf.get("provides") or ()), "actions": sorted(mf.get("actions") or ()) if isinstance(mf.get("actions"), dict) else [], "description": str(mf.get("summary") or "")}
     pr, hn = sorted({k.split("/", 1)[0] for k in lk["presets"]}), [x["name"] for x in bn.values() if "harness" in x["roles"]]
     apps = [bn[k] for k in sorted(bn)]; return {"ok": True, "apps": apps, "preset_providers": pr, "harnesses": hn}, "ok"
+def _run_catalog(rem: list[str]) -> tuple[dict[str, Any], str]:
+    p = _AP(prog="delivery-gate catalog")
+    sp = p.add_subparsers(dest="action", required=True)
+    ps = sp.add_parser("search")
+    ps.add_argument("query", nargs="?", default="")
+    ps.add_argument("--kind", default=None)
+    ps.add_argument("--tag", action="append", default=[])
+    ps.add_argument("--source", default=None)
+    ps.add_argument("--offline", action="store_true")
+    pw = sp.add_parser("show")
+    pw.add_argument("name")
+    pw.add_argument("--source", default=None)
+    pw.add_argument("--kind", choices=("app", "preset"), default=None)
+    pw.add_argument("--offline", action="store_true")
+    n, e = p.parse_args(rem), resolve_cli_env()
+    if n.action == "search":
+        items = catalog.search_catalog(e, n.query, kind=n.kind, tag=n.tag or None, source_name=n.source, offline=n.offline)
+        txt = "\n".join(f"{it['item_type']}\t{it['source']}/{it['name']}\t{it['version']}\t{it['summary']}" for it in items) or "no catalog items found"
+        return {"ok": True, "items": items, "count": len(items)}, txt
+    item = catalog.show_catalog_item(e, n.name, source_name=n.source, kind=n.kind, offline=n.offline)
+    hdr = f"{item['source']}/{item['name']} ({item['item_type']}:{item['kind']} {item['version']})\ninstall: {item['install_command']}"
+    txt = f"{hdr}\n\n{item['readme_markdown']}" if item["readme_markdown"] else hdr
+    return {"ok": True, "item": item, "install_command": item["install_command"], "readme_markdown": item["readme_markdown"]}, txt
 def _run_preset(rem):
     p = _mkp("delivery-gate preset", (("list", ()), ("export", ("ref",)), ("import", ("file^", "--name"))))
     p._subparsers._group_actions[0].choices["export"].add_argument("-o", "--output", type=Path, required=True)
@@ -424,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", default=False)
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "deliver": _handle_deliver, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "deliver": _handle_deliver, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(
