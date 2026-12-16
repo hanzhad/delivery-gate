@@ -1216,6 +1216,227 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       self.assertEqual(off_err.exception.code, "BLOCKED_INFRA")
       self.assertEqual(trust.read_apps_lock(home), lock_before)
 
+  def _make_locked_app_routes(
+      self,
+      *,
+      version: str,
+      files: dict[str, bytes],
+  ) -> tuple[dict[str, bytes], str]:
+    base = "https://example.test/locked/"
+    idx_url = base + "index.json"
+    manifest = _json_bytes({
+        "schema": 1,
+        "api_version": 1,
+        "name": "github",
+        "version": version,
+        "provides": ["forge"],
+        "entrypoint": "github.exe",
+        "files": {rel: _sha(raw) for rel, raw in files.items()},
+    })
+    index = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "github": {
+                "version": version,
+                "provides": ["forge"],
+                "manifest_url": base + "apps/github/app.json",
+                "manifest_sha256": _sha(manifest),
+            }
+        },
+        "presets": {},
+    })
+    routes = {
+        idx_url: index,
+        base + "apps/github/app.json": manifest,
+        **{base + f"apps/github/{rel}": raw for rel, raw in files.items()},
+    }
+    return routes, idx_url
+
+  def test_replace_and_remove_app_with_locked_binary_moves_to_trash_and_prunes(self) -> None:
+    v1_routes, idx_url = self._make_locked_app_routes(
+        version="1.0.0",
+        files={"github.exe": b"EXE-V1", "obsolete.txt": b"OLD-EXTRA"},
+    )
+    v2_routes, _ = self._make_locked_app_routes(
+        version="2.0.0",
+        files={"github.exe": b"EXE-V2", "sub/helper.txt": b"NEW-HELPER"},
+    )
+    requested: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      app_dir = home / "apps" / "github"
+      trash_dir = home / "apps" / ".trash"
+      mkt.install_app(home, "github", official_index_url=idx_url, http_get=_http_for(v1_routes, requested))
+      trust.verify_installed_app(home, "github")
+
+      locked_exe = (app_dir / "github.exe").resolve()
+      orig_rmtree = mkt.sh.rmtree
+      orig_unlink = Path.unlink
+
+      def _locked_rmtree(path, *args, **kwargs):
+        if Path(path).resolve() == app_dir.resolve():
+          raise PermissionError(13, "Access is denied", str(locked_exe))
+        return orig_rmtree(path, *args, **kwargs)
+
+      def _locked_unlink(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == locked_exe:
+          raise PermissionError(13, "Access is denied", str(self_path))
+        return orig_unlink(self_path, *args, **kwargs)
+
+      with (
+          mock.patch.object(mkt.sh, "rmtree", side_effect=_locked_rmtree),
+          mock.patch.object(Path, "unlink", _locked_unlink),
+      ):
+        ent = mkt.install_app(home, "github", official_index_url=idx_url, http_get=_http_for(v2_routes, requested))
+
+      self.assertEqual(ent["version"], "2.0.0")
+      self.assertEqual((app_dir / "github.exe").read_bytes(), b"EXE-V2")
+      self.assertEqual((app_dir / "sub" / "helper.txt").read_bytes(), b"NEW-HELPER")
+      self.assertFalse((app_dir / "obsolete.txt").exists())
+      self.assertEqual(list(app_dir.rglob("*.old")), [])
+      self.assertFalse((app_dir / ".trash").exists())
+      if os.name != "nt":
+        self.assertEqual(stat.S_IMODE((app_dir / "github.exe").stat().st_mode) & 0o222, 0)
+      trust.verify_installed_app(home, "github")
+
+      trashed = list(trash_dir.iterdir())
+      self.assertEqual(len(trashed), 1)
+      self.assertTrue(trashed[0].name.endswith("-github.exe"))
+      self.assertEqual(trashed[0].read_bytes(), b"EXE-V1")
+
+      # Best-effort prune skips still-locked trash entries without failing.
+      locked_trash = trashed[0].resolve()
+      def _locked_trash_unlink(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == locked_trash:
+          raise PermissionError(13, "still locked", str(self_path))
+        return orig_unlink(self_path, *args, **kwargs)
+
+      with mock.patch.object(Path, "unlink", _locked_trash_unlink):
+        mkt._prune_trash(trash_dir)
+      self.assertTrue(locked_trash.exists())
+
+      # Subsequent remove_app prunes unlocked trash entries and handles a locked binary on removal.
+      with (
+          mock.patch.object(mkt.sh, "rmtree", side_effect=_locked_rmtree),
+          mock.patch.object(Path, "unlink", _locked_unlink),
+      ):
+        self.assertEqual(mkt.remove_app(home, "github"), "github")
+      self.assertFalse(app_dir.exists())
+      self.assertFalse(locked_trash.exists())
+      remaining_trash = list(trash_dir.iterdir())
+      self.assertEqual(len(remaining_trash), 1)
+      self.assertEqual(remaining_trash[0].read_bytes(), b"EXE-V2")
+
+      # Final prune removes unlocked trash files and empty .trash directory.
+      mkt._prune_trash(trash_dir)
+      self.assertFalse(trash_dir.exists())
+
+  def test_replace_app_in_place_when_app_dir_cannot_be_unlinked(self) -> None:
+    v1_routes, idx_url = self._make_locked_app_routes(
+        version="1.0.0",
+        files={
+            "github.exe": b"EXE-V1",
+            "stale.txt": b"STALE",
+            "old_dir/drop.txt": b"DROP",
+        },
+    )
+    v2_routes, _ = self._make_locked_app_routes(
+        version="2.0.0",
+        files={
+            "github.exe": b"EXE-V2",
+            "fresh/data.txt": b"FRESH",
+        },
+    )
+    requested: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      app_dir = home / "apps" / "github"
+      trash_dir = home / "apps" / ".trash"
+      mkt.install_app(home, "github", official_index_url=idx_url, http_get=_http_for(v1_routes, requested))
+      trust.verify_installed_app(home, "github")
+
+      locked_exe = (app_dir / "github.exe").resolve()
+      orig_rmtree = mkt.sh.rmtree
+      orig_unlink = Path.unlink
+      orig_rmdir = Path.rmdir
+
+      def _locked_rmtree(path, *args, **kwargs):
+        if Path(path).resolve() == app_dir.resolve():
+          raise PermissionError(13, "Access is denied", str(locked_exe))
+        return orig_rmtree(path, *args, **kwargs)
+
+      def _locked_unlink(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == locked_exe:
+          raise PermissionError(13, "Access is denied", str(self_path))
+        return orig_unlink(self_path, *args, **kwargs)
+
+      def _locked_rmdir(self_path: Path, *args, **kwargs):
+        if self_path.resolve() == app_dir.resolve():
+          raise PermissionError(13, "Directory in use", str(self_path))
+        return orig_rmdir(self_path, *args, **kwargs)
+
+      with (
+          mock.patch.object(mkt.sh, "rmtree", side_effect=_locked_rmtree),
+          mock.patch.object(Path, "unlink", _locked_unlink),
+          mock.patch.object(Path, "rmdir", _locked_rmdir),
+      ):
+        ent = mkt.install_app(home, "github", official_index_url=idx_url, http_get=_http_for(v2_routes, requested))
+
+      self.assertEqual(ent["version"], "2.0.0")
+      self.assertEqual((app_dir / "github.exe").read_bytes(), b"EXE-V2")
+      self.assertEqual((app_dir / "fresh" / "data.txt").read_bytes(), b"FRESH")
+      self.assertFalse((app_dir / "stale.txt").exists())
+      self.assertFalse((app_dir / "old_dir").exists())
+      self.assertEqual(list(app_dir.rglob("*.old")), [])
+      self.assertEqual([p for p in app_dir.rglob(".tmp-*")], [])
+      if os.name != "nt":
+        self.assertEqual(stat.S_IMODE((app_dir / "github.exe").stat().st_mode) & 0o222, 0)
+        self.assertEqual(stat.S_IMODE(app_dir.stat().st_mode) & 0o222, 0)
+      trust.verify_installed_app(home, "github")
+
+      trashed = list(trash_dir.iterdir())
+      self.assertEqual(len(trashed), 1)
+      self.assertEqual(trashed[0].read_bytes(), b"EXE-V1")
+
+  def test_sync_dir_in_place_moves_locked_target_on_replace_permission_error(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      src = root / "src"
+      dst = root / "apps" / "github"
+      trash = root / "apps" / ".trash"
+      src.mkdir(parents=True)
+      dst.mkdir(parents=True)
+      (dst / "github.exe").write_bytes(b"OLD-EXE")
+      (dst / "obsolete.txt").write_bytes(b"OBS")
+      (src / "github.exe").write_bytes(b"NEW-EXE")
+      if os.name != "nt":
+        os.chmod(src / "github.exe", 0o755)
+
+      real_replace = os.replace
+      blocked = {"hit": False}
+
+      def _replace_fn(s, d):
+        if Path(d) == dst / "github.exe" and not blocked["hit"]:
+          blocked["hit"] = True
+          raise PermissionError(13, "Access is denied", str(d))
+        return real_replace(s, d)
+
+      mkt._sync_dir_in_place(src, dst, trash, replace_fn=_replace_fn)
+      mkt._apply_readonly_tree(dst)
+
+      self.assertTrue(blocked["hit"])
+      self.assertEqual((dst / "github.exe").read_bytes(), b"NEW-EXE")
+      self.assertFalse((dst / "obsolete.txt").exists())
+      self.assertEqual(list(dst.rglob("*.old")), [])
+      self.assertEqual(list(dst.rglob(".tmp-*")), [])
+      if os.name != "nt":
+        mode = stat.S_IMODE((dst / "github.exe").stat().st_mode)
+        self.assertEqual(mode & 0o222, 0)
+        self.assertNotEqual(mode & 0o111, 0)
+      trashed = list(trash.iterdir())
+      self.assertEqual(len(trashed), 1)
+      self.assertEqual(trashed[0].read_bytes(), b"OLD-EXE")
+
 
 if __name__ == "__main__":
   unittest.main()
