@@ -78,12 +78,12 @@ def _rank(v: GateVerdict) -> int:
     if v.exit_code == 0: return 1 if v.status == 'READY_NO_MERGE' else 0
     if v.status == 'PR_TOO_LARGE': return 6
     if v.status == 'CIRCUIT_BREAKER': return 7
-    return {2: 2, 3: 3, 4: 4, 5: 5, 6: 8, 7: 9, 1: 10}.get(v.exit_code, 10)
+    return {2: 2, 3: 3, 5: 5, 6: 8, 7: 9, 1: 10}.get(v.exit_code, 10)
 
 
 def _is_protected_owner(v: GateVerdict) -> bool:
     causes = v.details.get('owner_causes', ()) if isinstance(v.details, Mapping) else ()
-    return v.status == 'NEEDS_OWNER' and ('workflows' in causes or 'protected:' in (v.reason or ''))
+    return v.status == 'NEEDS_OWNER' and ('protected_paths' in causes or 'protected:' in (v.reason or ''))
 
 
 def enforce_monotonic_verdict(base: GateVerdict, candidate: GateVerdict) -> GateVerdict:

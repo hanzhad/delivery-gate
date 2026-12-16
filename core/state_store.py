@@ -32,7 +32,7 @@ def _load(cls, raw, tups=()):
 class StateStore:
   def __init__(s, state_dir: Path) -> None:
     s.state_dir, s.receipts_dir, s.breakers_dir = state_dir, state_dir / "gate-receipts", state_dir / "circuit-breakers"
-    s.locks_dir, s.local_leases_dir, s.worktrees_dir = state_dir / "merge-locks", state_dir / "local-leases", state_dir / "worktrees"
+    s.locks_dir = state_dir / "merge-locks"
     s.session_roots_dir, s.owner_overrides_dir = state_dir / "session-roots", state_dir / "owner-overrides"
   def _prep(s, p): d = p.parent; _ns(s.state_dir, d, p); d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); _ns(d, p); return d
   def _w(s, p, data):
@@ -54,8 +54,6 @@ class StateStore:
   def receipt_path(s, r, h): return s.receipts_dir / f"{_sha(r, h)}.json"
   def staging_path(s, r, b): return s.receipts_dir / f"staging-{_sha(r, b)}.json"
   def breaker_path(s, r, n): return s.breakers_dir / f"{_slug(r)}--pr-{n}.json"
-  def local_lease_path(s, w): return s.local_leases_dir / f"{_slug(w)}.json"
-  def worktree_path(s, r, w): return s.worktrees_dir / _slug(r) / _slug(w)
   def save_receipt(s, r): return s._w(s.receipt_path(r.repo, r.head_sha), asdict(r))
   def read_receipt(s, r, h): return _load(M.GateReceipt, s._r(s.receipt_path(r, h)))
   def owner_override_path(s, r, n, h, ss): return s.owner_overrides_dir / f"{_sha(f'{r}#{n}#{ss}', h.lower())}.json"
@@ -68,8 +66,6 @@ class StateStore:
   def save_staging(s, r): return s._w(s.staging_path(r.repo, r.staging_branch), {**asdict(r), "verified_commits": list(r.verified_commits)})
   def read_staging(s, r, b): return _load(M.StagingRecord, s._r(s.staging_path(r, b)), ("verified_commits",))
   def save_circuit_breaker(s, r): return s._w(s.breaker_path(r.repo, r.pr), asdict(r))
-  def save_local_lease(s, w, d): return s._w(s.local_lease_path(w), d)
-  def read_local_lease(s, w): return s._r(s.local_lease_path(w))
   def session_root_path(s, session_id: str) -> Path:
     if not (sid := str(session_id or "").strip()): raise StateStoreError("empty session_id")
     return s.session_roots_dir / f"{hashlib.sha256(sid.encode('utf-8')).hexdigest()}.json"
@@ -80,10 +76,6 @@ class StateStore:
   def read_session_root(s, session_id: str) -> str | None:
     if not (raw := s._r(s.session_root_path(session_id))): return None
     return str(raw.get("root_session_id") or "").strip() or None
-  def delete_local_lease(s, w):
-    p = s.local_lease_path(w); _ns(s.state_dir, p.parent, p)
-    try: p.unlink(); return True
-    except FileNotFoundError: return False
   def _cbs(s, rp=None, pr=None, br=None, ws=None, ts=(), flt=0):
     d = s.breakers_dir; _ns(s.state_dir, d)
     res = [(p, r) for p in sorted(d.glob("*.json")) if (r := _load(M.CircuitBreakerRecord, s._r(p)))] if d.is_dir() else []

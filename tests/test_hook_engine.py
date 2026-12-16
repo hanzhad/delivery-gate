@@ -1,4 +1,4 @@
-# Tests for stage hook dispatcher, async reaping, and built-in self-review app.
+# Tests for stage hook dispatcher, async reaping, and hook action execution.
 from __future__ import annotations
 
 import contextlib
@@ -214,7 +214,7 @@ for line in sys.stdin:
                 gates=GatePolicy(ci_required=False, linter_required=False),
                 hooks=(HookSpec('sr', 'gate_evaluate', 'after', 'sync', 'self-review', 'run', options={'require_clean': True}),),
             )
-            pr = PRSnapshot('acme/api', 7, 'OPEN', False, 'MERGEABLE', 'feat/x', 'a' * 40, 'main', 'b' * 40, 't', '<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->', 'u', changed_files=(
+            pr = PRSnapshot('acme/api', 7, 'OPEN', False, 'MERGEABLE', 'feat/x', 'a' * 40, 'main', 'b' * 40, 't', '', 'u', changed_files=(
                 ChangedFile('core/x.py', 1, 0, patch='@@ -1 +1,2 @@\n x = 1\n+breakpoint()'),
             ), checks=(CheckResult('ci', 'completed', 'success'),))
             fake_fg = mock.MagicMock()
@@ -226,7 +226,7 @@ for line in sys.stdin:
 
     def test_enforce_monotonic_verdict_protects_protected_path_needs_owner(self) -> None:
         cand_err = GateVerdict(1, 'ERROR', False, 'hook error')
-        v_causes = GateVerdict(5, 'NEEDS_OWNER', False, 'workflows', {'owner_causes': ['workflows']})
+        v_causes = GateVerdict(5, 'NEEDS_OWNER', False, 'protected_paths', {'owner_causes': ['protected_paths']})
         v_reason = GateVerdict(5, 'NEEDS_OWNER', False, 'protected:.github/workflows/ci.yml')
         for base in (v_causes, v_reason):
             with self.assertRaises(he.HookLatticeError):

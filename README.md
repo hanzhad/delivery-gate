@@ -18,7 +18,7 @@ delivery-gate doctor --json
 
 ## Architecture
 
-- `core/` holds stdlib-only domain logic (`config`, `reviewers`, `gate_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
+- `core/` holds stdlib-only domain logic (`config`, `gate_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
 - `runtime/` holds host execution (`trust`, `marketplace`, `app_host`, `cli_env`, `local_sync`, `cli`).
 - External apps run as isolated JSON-over-stdio (`api_version: 1`) subprocesses.
 

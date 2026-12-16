@@ -103,26 +103,18 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
         self.assertFalse(cfg_mod.is_weakening_override({"require_owner_labels": ["OWNER-GATE", "SEC-REVIEW"]}, cfg.gates))
         self.assertFalse(cfg_mod.is_weakening_override({"manual_merge_labels": ["FREEZE", "DO-NOT-MERGE"]}, cfg.gates))
 
-        # is_weakening_override against Phase 1 legacy defaults (no-review, hold/manual-merge, main/master/release/**)
-        legacy_base = GatePolicy()
+        # is_weakening_override against unconfigured GatePolicy() (empty lists do not hardcode legacy defaults)
+        empty_base = GatePolicy()
         for ovr, expected_weak in (
-            ({"protected_branch_globs": ["main", "master"]}, True),
-            ({"protected_branch_globs": ["prod/*"]}, True),
-            ({"protected_branch_globs": ["main", "master", "release/*"]}, True),
-            ({"protected_branch_globs": ["main", "master", "release/**"]}, False),
-            ({"protected_branch_globs": ["main", "master", "release/**", "prod/*"]}, False),
-            ({"require_owner_labels": ["custom-only"]}, True),
-            ({"require_owner_labels": ["NO-REVIEW"]}, False),
-            ({"require_owner_labels": ["no-review", "custom"]}, False),
-            ({"manual_merge_labels": ["hold"]}, True),
-            ({"manual_merge_labels": ["freeze"]}, True),
-            ({"manual_merge_labels": ["Hold", "MANUAL-MERGE"]}, False),
-            ({"manual_merge_labels": ["hold", "manual-merge", "freeze"]}, False),
+            ({"protected_branch_globs": ["main", "master"]}, False),
+            ({"protected_branch_globs": ["prod/*"]}, False),
+            ({"require_owner_labels": ["custom-only"]}, False),
+            ({"manual_merge_labels": ["freeze"]}, False),
         ):
             with self.subTest(ovr=ovr):
-                self.assertEqual(cfg_mod.is_weakening_override(ovr, legacy_base), expected_weak)
+                self.assertEqual(cfg_mod.is_weakening_override(ovr, empty_base), expected_weak)
 
-        # extract_pr_strengthen_directives custom vs legacy fallback
+        # extract_pr_strengthen_directives explicit manual_merge_labels vs omitted
         self.assertEqual(
             cfg_mod.extract_pr_strengthen_directives("", ["Freeze"], manual_merge_labels=("freeze",)),
             {"merge_policy": "manual"},
@@ -131,7 +123,7 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
             cfg_mod.extract_pr_strengthen_directives("", ["hold"], manual_merge_labels=("freeze",)),
             {},
         )
-        self.assertEqual(cfg_mod.extract_pr_strengthen_directives("", ["manual-merge"]), {"merge_policy": "manual"})
+        self.assertEqual(cfg_mod.extract_pr_strengthen_directives("", ["manual-merge"]), {})
         self.assertEqual(cfg_mod.extract_pr_strengthen_directives("<!-- gate: merge = manual -->", []), {"merge_policy": "manual"})
 
     def test_gate_engine_uses_policy_lists_fallbacks_and_review_context(self) -> None:
@@ -182,39 +174,39 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
             pr_prot = PRSnapshot(**{**base_pr.__dict__, "changed_files": (ChangedFile("deploy/prod.yml", 1, 0, 10),)})
             v_prot = ge.decide_pr_gate(pr_prot, cfg, forge=forge, state=state)
             self.assertEqual(v_prot.status, "NEEDS_OWNER")
-            self.assertIn("workflows", v_prot.details["owner_causes"])
+            self.assertIn("protected_paths", v_prot.details["owner_causes"])
 
-            # 3. require_owner_labels triggers NEEDS_OWNER (custom vs legacy fallback)
+            # 3. require_owner_labels triggers NEEDS_OWNER (configured vs unconfigured empty)
             pr_lbl = PRSnapshot(**{**base_pr.__dict__, "labels": ("Owner-Gate",)})
             v_lbl = ge.decide_pr_gate(pr_lbl, cfg, forge=forge, state=state)
             self.assertEqual(v_lbl.status, "NEEDS_OWNER")
             self.assertFalse(v_lbl.details["receipt_eligible"])
             self.assertIn("no_review_label", v_lbl.details["owner_causes"])
 
-            cfg_legacy = ProjectConfig(
+            cfg_empty = ProjectConfig(
                 version=1, kind="repo", project_root=root,
                 workspace=WorkspaceConfig("local-worktree"),
                 forge=ForgeConfig("github", "acme/repo", "main"),
                 gates=GatePolicy(ci_required=False, linter_required=False),
             )
             pr_legacy_nr = PRSnapshot(**{**base_pr.__dict__, "labels": ("no-review",)})
-            self.assertEqual(ge.decide_pr_gate(pr_legacy_nr, cfg_legacy, forge=forge, state=state).status, "NEEDS_OWNER")
+            self.assertEqual(ge.decide_pr_gate(pr_legacy_nr, cfg_empty, forge=forge, state=state).status, "OK")
 
-            # 4. manual_merge_labels triggers READY_NO_MERGE (custom vs legacy fallback)
+            # 4. manual_merge_labels triggers READY_NO_MERGE (configured vs unconfigured empty)
             pr_man = PRSnapshot(**{**base_pr.__dict__, "labels": ("Freeze",)})
             self.assertEqual(ge.decide_pr_gate(pr_man, cfg, forge=forge, state=state).status, "READY_NO_MERGE")
             pr_hold = PRSnapshot(**{**base_pr.__dict__, "labels": ("hold",)})
             self.assertEqual(ge.decide_pr_gate(pr_hold, cfg, forge=forge, state=state).status, "OK")
-            self.assertEqual(ge.decide_pr_gate(pr_hold, cfg_legacy, forge=forge, state=state).status, "READY_NO_MERGE")
+            self.assertEqual(ge.decide_pr_gate(pr_hold, cfg_empty, forge=forge, state=state).status, "OK")
 
-            # 5. protected_branch_globs in init_staging / check_staging + legacy fallback
+            # 5. protected_branch_globs in init_staging / check_staging (unconfigured allows release/v1)
             with self.assertRaises(ValueError):
                 ge.init_staging("acme/repo", "prod/eu", cfg, forge=forge, state=state)
             rec = ge.init_staging("acme/repo", "staging/eu", cfg, forge=forge, state=state)
             self.assertEqual(rec.staging_branch, "staging/eu")
             self.assertEqual(ge.check_staging("acme/repo", "prod/eu", cfg, state=state, forge=forge).status, "FIX_CONTRACT")
-            with self.assertRaises(ValueError):
-                ge.init_staging("acme/repo", "release/v1", cfg_legacy, forge=forge, state=state)
+            rec_rel = ge.init_staging("acme/repo", "release/v1", cfg_empty, forge=forge, state=state)
+            self.assertEqual(rec_rel.staging_branch, "release/v1")
 
 
 class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):

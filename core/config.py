@@ -13,7 +13,7 @@ PresetLoader = Callable[[str, str], Mapping[str, Any]]
 SUPPORTED_VERSIONS, CONFIG_VERSION, MAX_OVERRIDE_TTL, MAX_PRESET_DEPTH, MAX_INHERIT_DEPTH = (1, 2), 1, timedelta(days=7), 3, 3
 HEX64_RE, PR_MANUAL_RE = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"<!--\s*gate:\s*merge\s*=\s*manual\s*-->", re.IGNORECASE)
 MERGE_RANK = {"auto": 0, "staging_only": 1, "manual": 2}
-BOOL_PROTECT = ("pr_gate_required", "ci_required", "linter_required", "task_required", "test_agent_required")
+BOOL_PROTECT = ("pr_gate_required", "ci_required", "linter_required", "task_required")
 BOOL_INVERT = ("allow_commit_status", "docs_only")
 SIZE_INTS = ("max_prod_lines", "max_prod_bytes", "max_test_lines", "max_test_bytes", "max_zero_bucket_bytes")
 SIZE_GLOBS = ("test_globs", "generated_globs", "fixture_globs")
@@ -27,7 +27,7 @@ IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URL_SCHEME_RE = re.compile(r"(?:https?|ssh|git|file)://", re.IGNORECASE)
 _HOME_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])/(?:home|Users)/[^/\s'\"]+")
 _WIN_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[A-Za-z]:[/\\]")
-HOOK_STAGES = ("acquire", "test_writer", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge")
+HOOK_STAGES = ("acquire", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge")
 HOOK_REQUIRED = {"stage", "when", "mode", "app", "action"}
 HOOK_KEYS = HOOK_REQUIRED | {"id", "timeout_sec", "enabled", "options"}
 _GLOB_RE, _GLOB_MAP = re.compile(r"\*\*/|/\*\*|\*\*|\*|\?|."), {"**/": "(?:.+/)?", "/**": "/.+", "**": ".*", "*": "[^/]*", "?": "[^/]"}
@@ -246,7 +246,6 @@ def _parse_gates(raw: Any, base: GatePolicy | None = None) -> GatePolicy:
             _req(isinstance(m[k], list) and all(isinstance(x, str) and x.strip() for x in m[k]), f"bad {k}")
             upd[k] = tuple(x.strip() for x in m[k])
     return replace(cur, **upd)
-_GATE_LIST_DEFAULTS = {"protected_branch_globs": ("main", "master", "release/**"), "require_owner_labels": ("no-review",), "manual_merge_labels": ("hold", "manual-merge")}
 def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePolicy | None = None) -> bool:
     base = base_gates or GatePolicy()
     for k, v in override_gates.items():
@@ -257,7 +256,7 @@ def is_weakening_override(override_gates: Mapping[str, Any], base_gates: GatePol
         if k in GATE_STR_LISTS:
             ci = k in ("require_owner_labels", "manual_merge_labels")
             fn = (lambda x: str(x).strip().lower()) if ci else (lambda x: str(x).strip())
-            if not {fn(x) for x in (getattr(base, k) or _GATE_LIST_DEFAULTS.get(k, ()))}.issubset({fn(x) for x in v}): return True
+            if not {fn(x) for x in (getattr(base, k) or ())}.issubset({fn(x) for x in v}): return True
     return False
 def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_unexpired: bool) -> tuple[GateOverride, dict[str, Any]]:
     m = _map(raw, "override"); oid, reason = _str(m.get("id"), "id"), _str(m.get("reason"), "reason")
@@ -370,8 +369,8 @@ def _glob_match(path: str, pattern: str) -> bool:
     norm, pat = re.sub(r"^(?:\./)+", "", path.replace("\\", "/")), re.sub(r"^(?:\./)+", "", pattern.replace("\\", "/"))
     return re.match("^" + _GLOB_RE.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), pat) + "$", norm) is not None
 def extract_pr_strengthen_directives(body: str, labels: Sequence[str] = (), *, manual_merge_labels: Sequence[str] = ()) -> dict[str, Any]:
-    mml = {str(x).strip().lower() for x in manual_merge_labels if str(x).strip()} or {"hold", "manual-merge"}
-    return {"merge_policy": "manual"} if (PR_MANUAL_RE.search(body or "") or {x.strip().lower() for x in labels} & mml) else {}
+    mml = {str(x).strip().lower() for x in manual_merge_labels if str(x).strip()}
+    return {"merge_policy": "manual"} if (PR_MANUAL_RE.search(body or "") or ({x.strip().lower() for x in labels} & mml)) else {}
 def resolve_effective_gates(config: ProjectConfig, *, changed_files: Sequence[str] | None = None, pr_number: int | None = None, task_id: str | None = None, session_id: str | None = None, head_ref: str | None = None, workspace: WorkspacePort | None = None, now: datetime | None = None) -> tuple[GatePolicy, dict[str, Any]]:
     ts, eff, matched, applied, rejected = now or datetime.now(timezone.utc), config.gates, [], [], []
     for rule in (config.path_rules if changed_files else ()):

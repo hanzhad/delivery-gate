@@ -142,6 +142,8 @@ class CliV2Tests(unittest.TestCase):
 
       _install_fake_app(home, "dev-slots", ["workspace", "guard"], aliases=["agent-devcontainers"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"], aliases=["github-issues"])
+      _install_fake_app(home, "check-run", ["reviewer"])
+      _install_fake_app(home, "human-approval", ["reviewer"])
       _install_fake_app(home, "ext-rev", ["reviewer"])
       _install_fake_app(home, "self-review", ["hooks"])
 
@@ -156,7 +158,7 @@ class CliV2Tests(unittest.TestCase):
           "version": 2,
           "kind": "repo",
           "workspace": {"kind": "agent-devcontainers"},
-          "forge": {"kind": "github", "repo": "acme/example", "protect_workflows": False},
+          "forge": {"kind": "github", "repo": "acme/example"},
           "trackers": [{"kind": "github-issues"}],
           "gates": {"reviewers": [{"kind": "check-run", "options": {"names": ["ci"]}}, {"kind": "human-approval"}, {"kind": "ext-rev"}]},
           "hooks": [{"app": "self-review", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
@@ -170,7 +172,7 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(len(adapters.trackers), 1)
         self.assertIsInstance(adapters.trackers[0], port_mod.TrackerPort)
         self.assertEqual(len(adapters.reviewers), 3)
-        self.assertEqual(adapters.protected_path_globs, ())
+        self.assertEqual(adapters.protected_path_globs, (".github/workflows/**",))
         health = adapters.collect_reviewer_health(cfg)
         self.assertTrue(health["ext_rev"]["registered"])
         hook_fn = adapters.action_resolver("self-review", "run")
@@ -766,7 +768,7 @@ class CliV2Tests(unittest.TestCase):
           "kind": "repo",
           "workspace": {"kind": "dev-slots"},
           "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "task_required": False, "test_agent_required": False, "reviewers": []},
+          "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "task_required": False, "reviewers": []},
           "hooks": [{"app": "local-hook", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
       }), encoding="utf-8")
       subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
