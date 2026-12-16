@@ -45,7 +45,7 @@ build_adapters = lambda c, e, *, registry=None: cli_env.build_runtime_adapters(c
 _cp = lambda p: p.close() if callable(getattr(p, "close", None)) else None
 
 
-def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tuple[str, list[str]]:
+def _extract_trailing_format(rest: Sequence[str], inherited: str | None, default: str = "text") -> tuple[str, list[str]]:
     """Parse --format anywhere before `--` in trailing subcommand arguments."""
     before_sep = list(rest)
     after_sep: list[str] = []
@@ -57,7 +57,7 @@ def _extract_trailing_format(rest: Sequence[str], inherited: str | None) -> tupl
     fmt_parser = _JAP(prog="pr-gate", add_help=False)
     fmt_parser.add_argument("--format", choices=FORMAT_CHOICES, default=None)
     parsed, remaining = fmt_parser.parse_known_args(before_sep)
-    resolved = parsed.format or inherited or "text"
+    resolved = parsed.format or inherited or default
     return resolved, remaining + after_sep
 
 
@@ -79,7 +79,10 @@ def _not_wired(name: str) -> SubcommandHandler:
 
 def _dispatch(args, fn):
     global _JM
-    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); prev, _JM = _JM, (_JM or fmt == "json")
+    rest = getattr(args, "rest", ())
+    pre = list(rest[:rest.index("--")] if "--" in rest else rest)
+    default_fmt = "json" if fn is _run_guard and "--stdin-json" in pre else "text"
+    fmt, rem = _extract_trailing_format(rest, getattr(args, "format", None), default=default_fmt); prev, _JM = _JM, (_JM or fmt == "json")
     try: pay, txt = fn(rem); rc = 0 if pay.get("ok", True) else int(pay.pop("_rc", 1)); pay.pop("_rc", None); return _emit(fmt, pay, rc, txt)
     except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, json.JSONDecodeError, ValueError, OSError) as e:
         c = getattr(e, "code", None) or ("INVALID_JSON" if isinstance(e, json.JSONDecodeError) else "ERROR")
