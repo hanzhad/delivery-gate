@@ -105,7 +105,19 @@ def resolve_official_index_url(official_index_url: str | None = None, *, environ
 
 
 _GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
+RESERVED_MCP_TOOLS = frozenset({"pr_gate_status", "gate_config_get", "gate_merge", "gate_config_set", "gate_override_set"})
+_MCP_KEYS = frozenset({"name", "mode", "description", "inputSchema", "action"})
 _is_seq = lambda v: isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray))
+def validate_mcp_input_schema(schema: Any, *, label: str = "inputSchema") -> dict[str, Any]:
+  _req(isinstance(schema, Mapping) and schema.get("type") == "object", f"{label} must be an object schema")
+  if "properties" in schema:
+    _req(isinstance(ps := schema["properties"], Mapping), f"{label}.properties must be an object")
+    for pk, pv in ps.items(): _req(isinstance(pk, str) and bool(pk.strip()) and isinstance(pv, Mapping), f"{label}.properties[{pk!r}] invalid")
+  if "required" in schema:
+    _req(_is_seq(rq := schema["required"]) and all(isinstance(x, str) and bool(x.strip()) for x in rq), f"{label}.required invalid")
+  if "additionalProperties" in schema:
+    ap = schema["additionalProperties"]; _req(type(ap) is bool or isinstance(ap, Mapping), f"{label}.additionalProperties invalid")
+  return dict(schema)
 def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict[str, Any]:
   l = f"{app_name}:" if app_name else ""; _req(isinstance(manifest, Mapping), f"{l}bad manifest")
   for k in ("env_allowlist", "env_prefixes"):
@@ -127,6 +139,18 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
             except re.error as e: raise TrustError(f"{l}bad {pk}:{e}") from e
     for mk in ("payload_mapping", "response_mapping"):
       if mk in gd: _req(isinstance(gd[mk], Mapping), f"{l}bad guard.{mk}")
+  if "mcp_tools" in manifest:
+    _req(_is_seq(ts := manifest["mcp_tools"]), f"{l}bad mcp_tools"); seen: set[str] = set()
+    for it in ts:
+      _req(isinstance(it, Mapping) and set(it) == _MCP_KEYS, f"{l}bad mcp_tools item")
+      _req(isinstance(md := it["mode"], str) and md in ("ro", "rw"), f"{l}bad mcp_tools.mode:{md!r}")
+      _req(isinstance(it["name"], str) and it["name"] == it["name"].strip(), f"{l}bad mcp_tools.name:{it['name']!r}")
+      tn = _id(it["name"], "mcp_tools.name"); tl = tn.lower()
+      _req(tl not in RESERVED_MCP_TOOLS, f"{l}reserved mcp_tools.name:{tn}")
+      _req(tl not in seen, f"{l}duplicate mcp_tools.name:{tn}"); seen.add(tl)
+      _req(isinstance(ds := it["description"], str) and bool(ds.strip()), f"{l}bad mcp_tools.description")
+      _id(it["action"], "mcp_tools.action")
+      validate_mcp_input_schema(it["inputSchema"], label=f"{l}mcp_tools[{tn}].inputSchema")
   return dict(manifest)
 def load_verified_app_manifest(home_dir: Path, app_name: str, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, Any]:
   an = _id(app_name, "app"); verify_installed_app(home_dir, an, lock_data=lock_data); mp = home_dir / "apps" / an / "app.json"

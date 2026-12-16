@@ -346,6 +346,20 @@ class CommandGuardRule:
 
 
 @dataclass(frozen=True)
+class AdapterMcpTool:
+    name: str
+    mode: Literal["ro", "rw"]
+    description: str
+    input_schema: Mapping[str, Any]
+    app: str
+    action: str
+
+    @property
+    def app_name(self) -> str:
+        return self.app
+
+
+@dataclass(frozen=True)
 class TaskNode:
     task_id: str
     title: str

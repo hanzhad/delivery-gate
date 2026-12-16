@@ -12,7 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
 from core.diff_policy import evaluate_diff_budget, parse_unified_diff
-from core.models import CommandGuardRule as CGR, GateVerdict, GuardDecision as GD, SizePolicy
+from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD, SizePolicy
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
 import contextlib, functools, hashlib, re, shlex, threading
@@ -278,12 +278,27 @@ def _mrg_v(c: Any, n: Any) -> Any:
 def _load_gm(hd: Path) -> dict[str, Any]:
   lk = trust.read_apps_lock(hd); m: dict[str, Any] = {**{k: [] for k in _GLKS}, "ask_rules": [], "payload_mapping": {}, "response_mapping": {}}
   for an in sorted(lk.get("apps") or {}):
-    if not isinstance(gd := trust.load_verified_app_manifest(hd, an, lock_data=lk).get("guard"), Mapping): continue
+    mf = trust.load_verified_app_manifest(hd, an, lock_data=lk)
+    for mt in mf.get("mcp_tools") or ():
+      if isinstance(mt, Mapping) and isinstance(tn := mt.get("name"), str) and tn not in m["mcp_tool_suffixes"]:
+        m["mcp_tool_suffixes"].append(tn)
+    if not isinstance(gd := mf.get("guard"), Mapping): continue
     for k in _GLKS: m[k].extend(x for x in (gd.get(k) or ()) if isinstance(x, str) and x not in m[k])
     m["ask_rules"].extend((an, dict(r)) for r in (gd.get("ask_rules") or ()) if isinstance(r, Mapping))
     for mk in ("payload_mapping", "response_mapping"):
       if isinstance(mv := gd.get(mk), Mapping): m[mk] = _mrg_v(m[mk], mv)
   return m
+def _load_mcp_tools(hd: Path) -> tuple[AdapterMcpTool, ...]:
+  lk, seen, out = trust.read_apps_lock(hd), {}, []
+  for an in sorted(lk.get("apps") or {}):
+    for rt in trust.load_verified_app_manifest(hd, an, lock_data=lk).get("mcp_tools") or ():
+      tn = str(rt["name"])
+      if not tn or tn != tn.strip(): raise trust.TrustError(f"bad mcp tool name: {tn!r}", code="TRUST_ERROR")
+      tl = tn.lower()
+      if tl in trust.RESERVED_MCP_TOOLS or tl in seen: raise trust.TrustError(f"mcp tool collision: {tn}", code="TRUST_ERROR")
+      seen[tl] = an
+      out.append(AdapterMcpTool(name=tn, mode=rt["mode"], description=str(rt["description"]).strip(), input_schema=dict(rt["inputSchema"]), app=an, action=str(rt["action"]).strip()))
+  return tuple(out)
 def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
   ck, pk, o = _ep_k(pm, "command"), _ep_k(pm, "path"), dict(d)
   if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
@@ -570,13 +585,31 @@ def _run_workspace(args):
 def _handle_mcp(args: argparse.Namespace) -> int:
     from core.mcp_engine import McpServer, serve_stdio
     env = resolve_cli_env(); reg = _reg_for(env); sync_local_checkout = local_sync.sync_local_checkout
+    try:
+        gm, tools = _load_gm(env.home_dir), _load_mcp_tools(env.home_dir)
+    except trust.TrustError as err:
+        sys.stderr.write(f"{err.code}: {err}\n")
+        return 1
+    def _run_adapter_tool(tool: AdapterMcpTool, tool_args: Mapping[str, Any], sess: str | None) -> Mapping[str, Any]:
+        prp = Path(pr_raw).expanduser() if (pr_raw := str(tool_args.get("project_root") or "").strip()) else None
+        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
+        with app_host.AppHost(
+            env.home_dir,
+            project_root=cfg.project_root if cfg else prp,
+            repo=cfg.forge.repo if cfg else "",
+            default_branch=cfg.forge.default_branch if cfg else "main",
+            state_dir=env.state_dir,
+        ) as host:
+            return host.run_mcp_action(tool.app, tool.action, tool_args, mode=tool.mode, session_id=sess, tool_name=tool.name)
     server = McpServer(
         mode=args.mode,
         state=StateStore(env.state_dir),
         preset_loader=reg.load_preset,
         adapter_factory=lambda c: build_adapters(c, env, registry=reg),
         post_merge_sync=sync_local_checkout,
-        sensitive_keys=tuple(_load_gm(env.home_dir)["sensitive_keys"]),
+        sensitive_keys=tuple(gm["sensitive_keys"]),
+        adapter_tools=tools,
+        adapter_tool_runner=_run_adapter_tool,
     )
     return serve_stdio(args.mode, server=server)
 

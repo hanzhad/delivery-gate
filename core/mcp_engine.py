@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Literal, Mapping, Sequence, TextIO
 
 from core import __version__, config as _cg, gate_engine as _ge
-from core.models import ProjectConfig
+from core.models import AdapterMcpTool, ProjectConfig
 from core.ports import ForgePort, WorkspacePort
 from core.state_store import StateStore
 
@@ -53,18 +53,30 @@ RW_TOOLS: tuple[dict[str, Any], ...] = (
 )
 
 _MAPS = {"ro": {t["name"]: t for t in RO_TOOLS}, "rw": {t["name"]: t for t in RW_TOOLS}}
+RESERVED_TOOLS = frozenset({*(_MAPS["ro"]), *(_MAPS["rw"])})
+_TYPE_CHECKS: dict[str, Any] = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, Mapping),
+}
 _red = lambda t, skr=None: _H64.sub("[REDACTED]", skr.sub(r"\1[REDACTED]\3", t) if skr else t)
 
 
-def _red_obj(v: Any, skr: Any = None) -> Any:
+def _red_obj(v: Any, skr: Any = None, sk: set[str] | frozenset[str] = frozenset()) -> Any:
     if isinstance(v, str):
         return _red(v, skr)
     if isinstance(v, Mapping):
-        return {k: _red_obj(val, skr) for k, val in v.items()}
+        return {
+            k: ("[REDACTED]" if sk and str(k).strip().lower() in sk else _red_obj(val, skr, sk))
+            for k, val in v.items()
+        }
     if isinstance(v, tuple):
-        return tuple(_red_obj(x, skr) for x in v)
+        return tuple(_red_obj(x, skr, sk) for x in v)
     if isinstance(v, list):
-        return [_red_obj(x, skr) for x in v]
+        return [_red_obj(x, skr, sk) for x in v]
     return v
 _ga = lambda o, k, d=None: getattr(o, k, d) if o else d
 _er = lambda c, m: {"ok": False, "code": c, "error": m}
@@ -87,6 +99,22 @@ def _has_sensitive(o: Any, ks: set[str]) -> str | None:
     return None
 
 
+def _validate_adapter_args(schema: Mapping[str, Any], a: Mapping[str, Any]) -> str | None:
+    for req_k in schema.get("required") or ():
+        if req_k not in a:
+            return f"missing required argument: {req_k}"
+    props = schema.get("properties") if isinstance(schema.get("properties"), Mapping) else {}
+    if schema.get("additionalProperties") is False:
+        for k in a:
+            if k not in props:
+                return f"unknown argument: {k}"
+    for k, v in a.items():
+        if isinstance(spec := props.get(k), Mapping) and isinstance(tp := spec.get("type"), str) and (chk := _TYPE_CHECKS.get(tp)):
+            if not chk(v):
+                return f"bad argument type: {k}"
+    return None
+
+
 class McpServer:
     def __init__(
         self,
@@ -104,6 +132,9 @@ class McpServer:
         action_resolver: Callable[[str, str], Any] | None = None,
         post_merge_sync: Callable[[Path, str], str | None] | None = None,
         sensitive_keys: Sequence[str] = (),
+        adapter_tools: Sequence[AdapterMcpTool] = (),
+        adapter_tool_runner: Callable[[AdapterMcpTool, Mapping[str, Any], str | None], Mapping[str, Any]] | None = None,
+        adapter_caller: Callable[[str, str, Mapping[str, Any], str], Any] | None = None,
     ) -> None:
         if mode not in _MAPS:
             raise ValueError(mode)
@@ -114,9 +145,33 @@ class McpServer:
         self._sync = post_merge_sync
         self._sk = {str(k).strip().lower() for k in sensitive_keys if str(k).strip()}
         self._skr = re.compile(r'(["\']?(?:' + "|".join(re.escape(k) for k in sorted(self._sk)) + r')["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I) if self._sk else None
+        seen_tools: set[str] = set()
+        by_mode: dict[str, AdapterMcpTool] = {}
+        for tool in adapter_tools:
+            if not isinstance(tool.name, str) or not tool.name or tool.name != tool.name.strip():
+                raise ValueError(f"bad tool name: {tool.name!r}")
+            tl = tool.name.lower()
+            if tl in RESERVED_TOOLS or tl in seen_tools:
+                raise ValueError(f"mcp tool collision: {tool.name}")
+            if tool.mode not in ("ro", "rw"):
+                raise ValueError(f"bad mode: {tool.mode}")
+            if not isinstance(tool.input_schema, Mapping) or tool.input_schema.get("type") != "object":
+                raise ValueError(f"bad input_schema: {tool.name}")
+            seen_tools.add(tl)
+            if tool.mode == self.mode:
+                by_mode[tool.name] = tool
+        self._adapter_tools = by_mode
+        self._adapter_runner = adapter_tool_runner or (
+            (lambda t, args, s: adapter_caller(t.app, t.action, args, s or "")) if adapter_caller is not None else None
+        )
 
     def list_tools(self) -> list[dict[str, Any]]:
-        return [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
+        built_in = [copy.deepcopy(t) for t in _MAPS[self.mode].values()]
+        ext = [
+            {"name": t.name, "description": t.description, "inputSchema": copy.deepcopy(dict(t.input_schema))}
+            for t in self._adapter_tools.values()
+        ]
+        return [*built_in, *ext]
 
     def _req_root(self, a: Mapping[str, Any]) -> Path:
         if pr := str(a.get("project_root") or "").strip():
@@ -141,14 +196,24 @@ class McpServer:
         return self._sync
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if arguments is not None and not isinstance(arguments, Mapping):
+            return _er("INVALID_ARGS", "arguments must be an object")
         a = dict(arguments or {})
         g = a.get
         if hit := _has_sensitive(a, self._sk):
-            return _er("FORBIDDEN_ARG", f"{hit} forbidden")
-        if name not in _MAPS[self.mode]:
+            return _er("FORBIDDEN_ARG", f"forbidden argument: {hit}")
+        if name not in _MAPS[self.mode] and name not in self._adapter_tools:
             return _er("UNKNOWN_TOOL", f"unknown tool '{name}'")
         sess = g("session") or self.session_id
         try:
+            if (tool := self._adapter_tools.get(name)) is not None:
+                if err_msg := _validate_adapter_args(tool.input_schema, a):
+                    return _er("INVALID_ARGS", err_msg)
+                if self._adapter_runner is None:
+                    return _er("BLOCKED_INFRA", "adapter tool runner unavailable")
+                res = _red_obj(dict(self._adapter_runner(tool, a, sess)), self._skr, self._sk)
+                res.setdefault("ok", True)
+                return res
             if name in ("gate_config_get", "pr_gate_status", "gate_merge"):
                 rg = None
                 try:
@@ -187,7 +252,7 @@ class McpServer:
                             "status": v.status,
                             "allow_admin": v.allow_admin,
                             "reason": _red(v.reason, self._skr),
-                            "details": _red_obj(dict(v.details), self._skr),
+                            "details": _red_obj(dict(v.details), self._skr, self._sk),
                         }
                     raw_confirm = g("confirm_owner", False)
                     if type(raw_confirm) is not bool:
@@ -234,7 +299,7 @@ class McpServer:
                         confirm_owner=confirm_owner,
                         post_merge_sync=self._resolve_sync(),
                     )
-                    details = _red_obj(dict(v.details), self._skr)
+                    details = _red_obj(dict(v.details), self._skr, self._sk)
                     resp: dict[str, Any] = {
                         "ok": v.exit_code == 0,
                         "exit_code": v.exit_code,
@@ -336,7 +401,7 @@ def serve_stdio(
         elif m == "tools/list":
             res = {"tools": server.list_tools()}
         elif m == "tools/call":
-            r = server.call_tool(str(p.get("name") or ""), p.get("arguments") or {})
+            r = server.call_tool(str(p.get("name") or ""), p.get("arguments"))
             res = {"content": [{"type": "text", "text": json.dumps(r, sort_keys=True)}], "structuredContent": r, "isError": not r.get("ok", True)}
         else:
             je(rid, fr, -32601, f"Method not found: {m}")
