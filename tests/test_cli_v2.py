@@ -1082,5 +1082,88 @@ for line in sys.stdin:
       finally:
         adapters.close()
 
+  def test_stdio_reviewer_counts_toward_breaker_and_max_auto_review_rejections_cli(self) -> None:
+    from core import gate_engine as ge
+    from core.models import PRSnapshot
+
+    rev_tpl = r"""import json, sys
+for line in sys.stdin:
+  line = line.strip()
+  if not line:
+    continue
+  req = json.loads(line)
+  rid, m = req["id"], req["method"]
+  if m == "initialize":
+    res = {"name": "__NAME__", "version": "1.0.0", "provides": ["reviewer"], "counts_toward_breaker": __CTB__}
+  elif m == "shutdown":
+    print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"ok": True}}), flush=True)
+    break
+  elif m == "reviewer.evaluate":
+    res = {"status": "FINDINGS", "reason": "__NAME__ finding", "finding_commits": ["1" * 40, "2" * 40]}
+  else:
+    res = {"ok": True}
+  print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "dev-slots", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      for name, ctb in (("rev-advisory", False), ("rev-breaker", True)):
+        _install_fake_app(home, name, ["reviewer"])
+        ad = home / "apps" / name
+        mp, jp = ad / "main.py", ad / "app.json"
+        trust.clear_readonly(mp); trust.clear_readonly(jp)
+        sc = rev_tpl.replace("__NAME__", name).replace("__CTB__", "True" if ctb else "False").encode("utf-8")
+        mp.write_bytes(sc)
+        man = json.loads(jp.read_text("utf-8"))
+        man["files"]["main.py"] = _sha(sc)
+        mb = _jb(man)
+        jp.write_bytes(mb)
+        trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
+        trust.update_apps_lock(home, lambda d, _n=name, _mb=mb, _sc=sc: d["apps"][_n].__setitem__("files", {"app.json": _sha(_mb), "main.py": _sha(_sc)}))
+
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      cfg_in = {
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "gates": {"ci_required": False, "linter_required": False, "max_auto_review_rejections": 2, "reviewers": [{"kind": "rev-advisory"}]},
+      }
+      rc, out, _ = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--json"], env=env, stdin_text=json.dumps(cfg_in))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["config"]["gates"]["max_review_rejections"], 2)
+
+      ce = cli_env.resolve_cli_env(env)
+      cfg = cfg_mod.load_config(repo, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+      adapters = cli_env.build_runtime_adapters(cfg, ce)
+      try:
+        self.assertFalse(adapters.reviewers[0].counts_toward_breaker)
+        pr = PRSnapshot(
+            repo="acme/example", number=42, state="OPEN", is_draft=False, mergeable="MERGEABLE",
+            head_ref="feat/t1", head_sha="3" * 40, base_ref="main", base_sha="b" * 40,
+            title="t", body="", author="worker",
+        )
+        v_adv = ge.decide_pr_gate(pr, cfg, forge=adapters.forge, state=StateStore(ce.state_dir), reviewers=adapters.reviewers)
+        self.assertEqual((v_adv.exit_code, v_adv.status), (3, "FIX_FINDINGS"))
+      finally:
+        adapters.close()
+
+      cfg_in["gates"]["reviewers"] = [{"kind": "rev-breaker"}]
+      rc, out, _ = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--json"], env=env, stdin_text=json.dumps(cfg_in))
+      self.assertEqual(rc, 0, out)
+      cfg2 = cfg_mod.load_config(repo, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+      adapters2 = cli_env.build_runtime_adapters(cfg2, ce)
+      try:
+        self.assertTrue(adapters2.reviewers[0].counts_toward_breaker)
+        v_trip = ge.decide_pr_gate(pr, cfg2, forge=adapters2.forge, state=StateStore(ce.state_dir), reviewers=adapters2.reviewers)
+        self.assertEqual((v_trip.exit_code, v_trip.status), (5, "CIRCUIT_BREAKER"))
+        self.assertEqual(v_trip.details["classification_required"], ["implementation_bug", "requirements_gap"])
+      finally:
+        adapters2.close()
+
 if __name__ == "__main__":
   unittest.main()

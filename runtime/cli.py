@@ -380,7 +380,7 @@ def _run_guard(rem):
   env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
   gm = _load_gm(env.home_dir); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
   rt, ldr = _find_root(pay, cwd), (lambda a, n: cli_env.load_preset(env, a, n))
-  lc = cfg_mod.load_config(rt, preset_loader=ldr) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
+  lc = cfg_mod.load_config(rt, preset_loader=ldr, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES) if rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()) else None
   pts, st = (cli_env.build_runtime_adapters(lc, env) if lc else None), StateStore(env.state_dir)
   def _rhead(gd: Path | None) -> str:
     if gd is None: return ""
@@ -401,7 +401,7 @@ def _run_guard(rem):
       for sp in (sorted(st.receipts_dir.glob("staging-*.json")) if st.receipts_dir.is_dir() else ()):
         with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
           if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
-      ldr_fn = (lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None
+      ldr_fn = (lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)) if lc else None
       extra = [*_ask_rules(gm["ask_rules"]), *(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
       rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
       wrs = [str(env.state_dir / "worktrees"), str(env.home_dir / "state" / "worktrees")]
@@ -435,7 +435,7 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
         try: h = pts.collect_reviewer_health(cfg)
         finally: _cp(pts)
         return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
-    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset)
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
@@ -445,7 +445,7 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
     ns = p.parse_args(rem)
     if ns.action == "add":
-        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset)
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
         return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
     return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
@@ -497,7 +497,7 @@ _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda
 _eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, str(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, str(e))
 def _lcfg(e, ns):
   rt = Path(ns.project_root).expanduser() if getattr(ns, "project_root", None) else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
-  cfg = cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset)
+  cfg = cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
   if (rp := str(getattr(ns, "repo", None) or "").strip()) and cfg.forge.repo != rp:
     raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.forge.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
   return cfg
@@ -596,7 +596,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         return 1
     def _run_adapter_tool(tool: AdapterMcpTool, tool_args: Mapping[str, Any], sess: str | None) -> Mapping[str, Any]:
         prp = Path(pr_raw).expanduser() if (pr_raw := str(tool_args.get("project_root") or "").strip()) else None
-        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
+        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
         with app_host.AppHost(
             env.home_dir,
             project_root=cfg.project_root if cfg else prp,
@@ -614,6 +614,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         sensitive_keys=tuple(gm["sensitive_keys"]),
         adapter_tools=tools,
         adapter_tool_runner=_run_adapter_tool,
+        gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
     )
     return serve_stdio(args.mode, server=server)
 

@@ -479,6 +479,11 @@ class SubprocessReviewerAdapter:
     if "run_last" in self.options: return bool(self.options["run_last"])
     meta = self._proc.start()
     return bool(meta.get("run_last", False)) if isinstance(meta, Map) else False
+  @property
+  def counts_toward_breaker(self) -> bool:
+    if "counts_toward_breaker" in self.options: return bool(self.options["counts_toward_breaker"])
+    meta = self._proc.start()
+    return bool(meta.get("counts_toward_breaker", False)) if isinstance(meta, Map) else False
   def evaluate(self, pr: PRSnapshot, context: ReviewEvalContext) -> ReviewerVerdict:
     base_sha = getattr(context, "base_sha", "") or pr.base_sha
     eff_size = getattr(context, "effective_size", None) or context.config.gates.size

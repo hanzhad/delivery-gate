@@ -67,6 +67,7 @@ FORBIDDEN_SUBSTRINGS = (
     "check-run",
     "check_run",
     "human-approval",
+    "human_approval",
     "pr-assignee",
     "pr-auto-assign",
 )

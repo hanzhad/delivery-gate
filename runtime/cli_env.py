@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from runtime import app_host as ah, marketplace as mkt, trust
 
 _D = Path.home() / ".delivery-gate"
+RUNTIME_GATE_KEY_ALIASES: dict[str, str] = {"max_auto_review_rejections": "max_review_rejections"}
 
 @dataclass(frozen=True)
 class CliEnv:
