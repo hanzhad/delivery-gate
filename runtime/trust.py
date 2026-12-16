@@ -98,10 +98,42 @@ def sha256_file(path: Path) -> str:
   return h.hexdigest()
 
 
-def resolve_official_index_url(official_index_url: str | None = None) -> str:
-  if official_index_url is None: return OFFICIAL_INDEX_URL
-  p = urllib.parse.urlparse(official_index_url)
-  _req(p.scheme in ("https", "http") and bool(p.netloc), f"bad index URL:{official_index_url!r}"); return official_index_url
+def resolve_official_index_url(official_index_url: str | None = None, *, environ: Mapping[str, str] | None = None) -> str:
+  raw = official_index_url
+  if raw is None and not (raw := str((os.environ if environ is None else environ).get("DELIVERY_GATE_INDEX_URL") or "").strip()): return OFFICIAL_INDEX_URL
+  p = urllib.parse.urlparse(raw); _req(p.scheme in ("https", "http") and bool(p.netloc), f"bad index URL:{raw!r}"); return raw
+
+
+_GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
+_is_seq = lambda v: isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray))
+def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict[str, Any]:
+  l = f"{app_name}:" if app_name else ""; _req(isinstance(manifest, Mapping), f"{l}bad manifest")
+  for k in ("env_allowlist", "env_prefixes"):
+    if k in manifest:
+      _req(_is_seq(sq := manifest[k]), f"{l}bad {k}")
+      for x in sq: _req(isinstance(x, str) and bool(x) and not any(c.isspace() for c in x) and "=" not in x and "\x00" not in x, f"{l}bad {k}:{x!r}")
+  if "guard" in manifest:
+    _req(isinstance(gd := manifest["guard"], Mapping), f"{l}bad guard")
+    for k in _GLK:
+      if k in gd: _req(_is_seq(v := gd[k]) and all(isinstance(x, str) and bool(x.strip()) for x in v), f"{l}bad guard.{k}")
+    if "ask_rules" in gd:
+      _req(_is_seq(rs := gd["ask_rules"]) and all(isinstance(r, Mapping) for r in rs), f"{l}bad guard.ask_rules")
+      for r in rs:
+        if "action" in r: _req(r["action"] in ("allow", "ask", "deny", "rewrite"), f"{l}bad action:{r['action']!r}")
+        for pk in ("pattern", "regex", "command_regex"):
+          if pk in r:
+            _req(isinstance(r[pk], str) and bool(r[pk]), f"{l}bad {pk}")
+            try: re.compile(r[pk])
+            except re.error as e: raise TrustError(f"{l}bad {pk}:{e}") from e
+    for mk in ("payload_mapping", "response_mapping"):
+      if mk in gd: _req(isinstance(gd[mk], Mapping), f"{l}bad guard.{mk}")
+  return dict(manifest)
+def load_verified_app_manifest(home_dir: Path, app_name: str, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, Any]:
+  an = _id(app_name, "app"); verify_installed_app(home_dir, an, lock_data=lock_data); mp = home_dir / "apps" / an / "app.json"
+  if not mp.is_file(): return {}
+  try: raw = json.loads(mp.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError) as e: raise TrustError(f"bad app.json:{an}:{e}", code="TAMPER_DETECTED") from e
+  return validate_app_manifest(raw, app_name=an)
 
 
 def normalize_source_url(raw_url: str, *, name: str | None = None, ref: str = "main", auth: str = "auto", added_at: str | None = None) -> SourceSpec:

@@ -435,7 +435,8 @@ class DiffCheckCliTests(unittest.TestCase):
             git("commit", "-m", "feat: implement demo")
 
             rc, out, err = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
-            self.assertEqual((rc, err), (0, ""))
+            self.assertEqual(rc, 0)
+            self.assertIn("deprecated", err.lower())
             payload = json.loads(out)
             self.assertTrue(payload["ok"])
             self.assertTrue(payload["test_writer"]["valid"])
@@ -446,8 +447,9 @@ class DiffCheckCliTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-m", "fix: silence test")
 
-            rc_bad, out_bad, _ = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
+            rc_bad, out_bad, err_bad = self._run_cli(["diff-check", "--cwd", str(repo), "--range", "main...HEAD", "--check-test-writer", "--format", "json"])
             self.assertEqual(rc_bad, 3)
+            self.assertIn("deprecated", err_bad.lower())
             bad_payload = json.loads(out_bad)
             self.assertEqual(bad_payload["status"], "FIX_CONTRACT")
             self.assertFalse(bad_payload["test_writer"]["valid"])
