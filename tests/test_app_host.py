@@ -456,5 +456,24 @@ while True:
                 self.assertEqual(proc.call("forge.current_actor", {}), {"actor": "alice"})
 
 
+    def test_frozen_binary_resolves_system_python_for_script_apps(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            ad = home / "apps" / "demo-app"
+            ad.mkdir(parents=True)
+            (ad / "main.py").write_text("print(1)\n", encoding="utf-8")
+            (ad / "app.json").write_text('{"name": "demo-app"}', encoding="utf-8")
+            le = {"kind": "script", "entrypoint": "main.py"}
+            with mock.patch("sys.executable", "/opt/delivery-gate"), mock.patch("shutil.which", return_value="/usr/bin/python3"):
+                cmd, _, is_py = app_host._build_command(home, "demo-app", le)
+            self.assertTrue(is_py)
+            self.assertEqual(cmd[:2], ["/usr/bin/python3", "-B"])
+            with mock.patch("sys.executable", "/opt/delivery-gate"), mock.patch("shutil.which", return_value=None):
+                with self.assertRaises(app_host.AppHostError) as ctx:
+                    app_host._build_command(home, "demo-app", le)
+            self.assertEqual(ctx.exception.code, "BLOCKED_INFRA")
+
+
 if __name__ == "__main__":
     unittest.main()

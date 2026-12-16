@@ -55,10 +55,10 @@ def unwrap_mcp_call(tool_name: str, args: Any) -> tuple[str, Any, str | None, Gu
   return normalize_mcp_tool_name(rn), dict(ra or {}), ak, None
 
 def _tokenize_shell(text: str, *, posix: bool = True) -> list[tuple[str, bool]]:
-  out, buf, q, i, n = [], [], False, 0, len(text)
+  out, buf, q, wp, i, n = [], [], False, False, 0, len(text)
   def flush():
-    nonlocal q
-    if buf or q: out.append(("".join(buf), q)); buf.clear(); q = False
+    nonlocal q, wp
+    if buf or q: out.append(("".join(buf), q)); buf.clear(); q = wp = False
   while i < n:
     ch = text[i]
     if ch in " \t\r": flush(); i += 1
@@ -68,7 +68,9 @@ def _tokenize_shell(text: str, *, posix: bool = True) -> list[tuple[str, bool]]:
         if qc == '"' and posix and text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\$`\n': buf.append(text[i + 1]); i += 2
         else: buf.append(text[i]); i += 1
       i += i < n
-    elif ch == "\\" and posix and i + 1 < n: q = True; buf.append(text[i + 1]); i += 2
+    elif ch == "\\" and posix and i + 1 < n:
+      if wp or (not q and len(buf) == 2 and buf[0].isalpha() and buf[1] == ":"): wp = True; buf.append(ch); i += 1
+      else: q = True; buf.append(text[i + 1]); i += 2
     elif ch in "\n;": flush(); out.append((ch, False)); i += 1
     elif ch in "&|":
       flush(); op = "&>" if ch == "&" and text[i + 1:i + 2] == ">" else (ch * 2 if text[i + 1:i + 2] == ch else ch)

@@ -231,7 +231,9 @@ class SafeArchiveExtractionTests(unittest.TestCase):
                 bad_zip = base / f"bad-{idx}.zip"
                 with zipfile.ZipFile(bad_zip, "w") as zf:
                     zf.writestr("ok.txt", b"ok")
-                    zf.writestr(bad_name, b"evil")
+                    zi = zipfile.ZipInfo("placeholder")
+                    zi.filename = bad_name
+                    zf.writestr(zi, b"evil")
                 dest = base / f"dest-bad-{idx}"
                 with self.assertRaises(trust.TrustError):
                     trust.safe_extract_archive(bad_zip, dest)

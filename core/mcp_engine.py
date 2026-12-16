@@ -121,96 +121,101 @@ class McpServer:
         sess = g("session") or self.session_id
         try:
             if name in ("gate_config_get", "pr_gate_status", "gate_merge"):
-                _, c, rg = self._ctx(a)
-                assert c is not None
-                if name == "gate_config_get":
-                    eff, meta = _cg.resolve_effective_gates(
-                        c, changed_files=g("files"), pr_number=g("pr"), task_id=g("task"), session_id=sess
+                rg = None
+                try:
+                    _, c, rg = self._ctx(a)
+                    assert c is not None
+                    if name == "gate_config_get":
+                        eff, meta = _cg.resolve_effective_gates(
+                            c, changed_files=g("files"), pr_number=g("pr"), task_id=g("task"), session_id=sess
+                        )
+                        h = rg.collect_reviewer_health(c) if callable(_ga(rg, "collect_reviewer_health")) else {}
+                        return {**_cout(c), "resolved": True, "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
+                    if (fg := self._fg or _ga(rg, "forge")) is None:
+                        raise RuntimeError("no forge")
+                    rp = str(g("repo") or c.forge.repo)
+                    pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
+                    ws, sb, slot = self._ws or _ga(rg, "workspace"), g("staging_base"), str(g("slot") or "")
+                    ar, tr, rv = self._ar or _ga(rg, "action_resolver"), _ga(rg, "trackers", ()), _ga(rg, "reviewers", ())
+                    if name == "pr_gate_status":
+                        v = _ge.decide_pr_gate(
+                            fg.fetch_pr_snapshot(rp, pn),
+                            c,
+                            forge=fg,
+                            trackers=tr,
+                            reviewers=rv,
+                            workspace=ws,
+                            state=self._st,
+                            read_only=True,
+                            staging_base=sb,
+                            session_id=sess,
+                            workspace_id=slot,
+                            action_resolver=ar,
+                        )
+                        return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
+                    raw_confirm = g("confirm_owner", False)
+                    if type(raw_confirm) is not bool:
+                        raise ValueError("confirm_owner must be boolean")
+                    confirm_owner = raw_confirm
+                    if confirm_owner and not (sess and str(sess).strip()):
+                        return _er("MISSING_SESSION", "confirm_owner requires session")
+                    if self._st is None:
+                        raise RuntimeError("no state")
+                    exp_sha = g("expected_head_sha")
+                    pr_snap = fg.fetch_pr_snapshot(rp, pn)
+                    eff, _ = _cg.resolve_effective_gates(
+                        c,
+                        changed_files=[f.path for f in pr_snap.changed_files],
+                        pr_number=pn,
+                        session_id=sess,
+                        head_ref=pr_snap.head_ref,
+                        workspace=ws,
                     )
-                    h = rg.collect_reviewer_health(c) if callable(_ga(rg, "collect_reviewer_health")) else {}
-                    return {**_cout(c), "resolved": True, "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
-                if (fg := self._fg or _ga(rg, "forge")) is None:
-                    raise RuntimeError("no forge")
-                rp = str(g("repo") or c.forge.repo)
-                pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
-                ws, sb, slot = self._ws or _ga(rg, "workspace"), g("staging_base"), str(g("slot") or "")
-                ar, tr, rv = self._ar or _ga(rg, "action_resolver"), _ga(rg, "trackers", ()), _ga(rg, "reviewers", ())
-                if name == "pr_gate_status":
-                    v = _ge.decide_pr_gate(
-                        fg.fetch_pr_snapshot(rp, pn),
+                    if exp_sha is not None and pr_snap.head_sha.lower() != str(exp_sha).strip().lower():
+                        return {
+                            "ok": False,
+                            "exit_code": 6,
+                            "status": "HEAD_DRIFTED",
+                            "merge_policy": eff.merge_policy,
+                            "allow_admin": False,
+                            "reason": f"{exp_sha}->{pr_snap.head_sha}",
+                            "details": {"expected_head_sha": str(exp_sha), "actual_head_sha": pr_snap.head_sha},
+                        }
+                    v = _ge.merge_pr(
+                        rp,
+                        pn,
                         c,
                         forge=fg,
+                        state=self._st,
                         trackers=tr,
                         reviewers=rv,
                         workspace=ws,
-                        state=self._st,
-                        read_only=True,
-                        staging_base=sb,
                         session_id=sess,
                         workspace_id=slot,
+                        staging_base=sb,
                         action_resolver=ar,
+                        expected_head_sha=str(exp_sha) if exp_sha is not None else pr_snap.head_sha,
+                        confirm_owner=confirm_owner,
+                        post_merge_sync=self._resolve_sync(),
                     )
-                    return {"ok": not v.exit_code, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}
-                raw_confirm = g("confirm_owner", False)
-                if type(raw_confirm) is not bool:
-                    raise ValueError("confirm_owner must be boolean")
-                confirm_owner = raw_confirm
-                if confirm_owner and not (sess and str(sess).strip()):
-                    return _er("MISSING_SESSION", "confirm_owner requires session")
-                if self._st is None:
-                    raise RuntimeError("no state")
-                exp_sha = g("expected_head_sha")
-                pr_snap = fg.fetch_pr_snapshot(rp, pn)
-                eff, _ = _cg.resolve_effective_gates(
-                    c,
-                    changed_files=[f.path for f in pr_snap.changed_files],
-                    pr_number=pn,
-                    session_id=sess,
-                    head_ref=pr_snap.head_ref,
-                    workspace=ws,
-                )
-                if exp_sha is not None and pr_snap.head_sha.lower() != str(exp_sha).strip().lower():
-                    return {
-                        "ok": False,
-                        "exit_code": 6,
-                        "status": "HEAD_DRIFTED",
+                    details = dict(v.details)
+                    resp: dict[str, Any] = {
+                        "ok": v.exit_code == 0,
+                        "exit_code": v.exit_code,
+                        "status": v.status,
                         "merge_policy": eff.merge_policy,
-                        "allow_admin": False,
-                        "reason": f"{exp_sha}->{pr_snap.head_sha}",
-                        "details": {"expected_head_sha": str(exp_sha), "actual_head_sha": pr_snap.head_sha},
+                        "allow_admin": v.allow_admin,
+                        "reason": _red(v.reason),
+                        "details": details,
                     }
-                v = _ge.merge_pr(
-                    rp,
-                    pn,
-                    c,
-                    forge=fg,
-                    state=self._st,
-                    trackers=tr,
-                    reviewers=rv,
-                    workspace=ws,
-                    session_id=sess,
-                    workspace_id=slot,
-                    staging_base=sb,
-                    action_resolver=ar,
-                    expected_head_sha=str(exp_sha) if exp_sha is not None else pr_snap.head_sha,
-                    confirm_owner=confirm_owner,
-                    post_merge_sync=self._resolve_sync(),
-                )
-                details = dict(v.details)
-                resp: dict[str, Any] = {
-                    "ok": v.exit_code == 0,
-                    "exit_code": v.exit_code,
-                    "status": v.status,
-                    "merge_policy": eff.merge_policy,
-                    "allow_admin": v.allow_admin,
-                    "reason": _red(v.reason),
-                    "details": details,
-                }
-                if warn := details.get("sync_warning"):
-                    safe_warn = _red(str(warn))
-                    details["sync_warning"] = safe_warn
-                    resp["sync_warning"] = safe_warn
-                return resp
+                    if warn := details.get("sync_warning"):
+                        safe_warn = _red(str(warn))
+                        details["sync_warning"] = safe_warn
+                        resp["sync_warning"] = safe_warn
+                    return resp
+                finally:
+                    if callable(_ga(rg, "close")):
+                        rg.close()
             rt = Path(a["project_root"]) if g("project_root") else (self._root or Path.cwd())
             if name == "gate_config_set":
                 return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -242,9 +243,9 @@ for line in sys.stdin:
     pr = c.get("project_root")
     st = c.get("state_dir")
     if isinstance(fp, str) and pr:
-      fp_r = str(pathlib.Path(fp).resolve(strict=False))
-      pr_r = str(pathlib.Path(pr).resolve(strict=False))
-      wt_r = str((pathlib.Path(st) / "worktrees").resolve(strict=False)) if st else ""
+      fp_r = pathlib.Path(fp).resolve(strict=False).as_posix()
+      pr_r = pathlib.Path(pr).resolve(strict=False).as_posix()
+      wt_r = (pathlib.Path(st) / "worktrees").resolve(strict=False).as_posix() if st else ""
       if (fp_r == pr_r or fp_r.startswith(pr_r + "/")) and not (wt_r and (fp_r == wt_r or fp_r.startswith(wt_r + "/"))):
         res = {"decision": {"action": "deny", "reason": "edit inside worktree only"}}
       else:
@@ -447,6 +448,10 @@ for line in sys.stdin:
             for cmd in ("git push", "git push origin"):
                 with self.subTest(no_cwd_ask=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_no_cwd).action, "ask")
+            self.assertEqual(
+                ge.unwrap_command_tokens(r"git -C D:\work\tmp\repo push origin"),
+                ("git", "-C", r"D:\work\tmp\repo", "push", "origin"),
+            )
 
     def test_coordinator_barrier_and_15s_config_cache_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -649,7 +654,8 @@ for line in sys.stdin:
             store = StateStore(state_dir)
             saved = store.save_session_root("worker-1", "root-1")
             self.assertEqual(saved.name, f"{_sha256('worker-1')}.json")
-            self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(os.stat(saved).st_mode & 0o777, 0o600)
             self.assertEqual(store.read_session_root("worker-1"), "root-1")
             with self.assertRaises(StateStoreError):
                 store.save_session_root("", "root-1")
@@ -1197,8 +1203,13 @@ class McpEngineTests(unittest.TestCase):
             _install_fake_app(Path(tmp) / "dg_home", "github", ["forge"])
             env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
             env["PR_GATE_STATE_DIR"] = str(Path(tmp) / "state")
+            if os.name == "nt":
+                env["PYTHONPATH"] = str(repo_root)
+                dg_cmd = [sys.executable, "-m", "runtime.cli"]
+            else:
+                dg_cmd = [str(repo_root / "bin" / "delivery-gate")]
             proc = subprocess.run(
-                [str(repo_root / "bin" / "delivery-gate"), "mcp", "--mode", "ro"],
+                [*dg_cmd, "mcp", "--mode", "ro"],
                 input=self._frame(cli_reqs),
                 capture_output=True,
                 cwd=str(root),
@@ -1213,7 +1224,7 @@ class McpEngineTests(unittest.TestCase):
 
             # CLI `delivery-gate app list` and `delivery-gate diff-check` remain intact.
             app_proc = subprocess.run(
-                [str(repo_root / "bin" / "delivery-gate"), "app", "list", "--format", "json"],
+                [*dg_cmd, "app", "list", "--format", "json"],
                 capture_output=True,
                 text=True,
                 cwd=str(root),
@@ -1223,7 +1234,7 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(app_proc.returncode, 0, app_proc.stderr)
             self.assertTrue(json.loads(app_proc.stdout)["ok"])
             dc_proc = subprocess.run(
-                [str(repo_root / "bin" / "delivery-gate"), "diff-check", "--format", "json"],
+                [*dg_cmd, "diff-check", "--format", "json"],
                 input="",
                 capture_output=True,
                 text=True,
@@ -1255,6 +1266,42 @@ class McpEngineTests(unittest.TestCase):
     def test_serve_stdio_requires_injected_server(self) -> None:
         with self.assertRaises(ValueError):
             mcp.serve_stdio("ro")
+
+    def test_mcp_call_tool_closes_adapter_bundle_on_success_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            from core.models import ForgeConfig, GatePolicy, ProjectConfig, WorkspaceConfig
+            cfg = ProjectConfig(version=2, kind="repo", project_root=root, workspace=WorkspaceConfig("local-worktree"), forge=ForgeConfig("github", "acme/example", "main"), gates=GatePolicy(ci_required=False, linter_required=False, task_required=False))
+            closed: list[str] = []
+
+            class _ClosableBundle:
+                workspace = None
+                trackers = ()
+                reviewers = ()
+                action_resolver = None
+
+                def __init__(self, fail_forge: bool = False) -> None:
+                    self.forge = mock.MagicMock()
+                    self.forge.protected_path_globs = ()
+                    if fail_forge:
+                        self.forge.fetch_pr_snapshot.side_effect = RuntimeError("boom")
+                    else:
+                        from core.models import PRSnapshot
+                        self.forge.fetch_pr_snapshot.return_value = PRSnapshot("acme/example", 42, "OPEN", False, "MERGEABLE", "feat/x", "a" * 40, "main", "b" * 40, "t", "<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->", "u")
+
+                def collect_reviewer_health(self, _c: object) -> dict[str, object]:
+                    return {}
+
+                def close(self) -> None:
+                    closed.append("closed")
+
+            bundles = [_ClosableBundle(False), _ClosableBundle(False), _ClosableBundle(True)]
+            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, state=StateStore(Path(tmp) / "st"), adapter_factory=lambda _c: bundles.pop(0))
+            self.assertTrue(srv.call_tool("gate_config_get", {})["ok"])
+            self.assertTrue(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
+            self.assertFalse(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
+            self.assertEqual(len(closed), 3)
 
 
 if __name__ == "__main__":

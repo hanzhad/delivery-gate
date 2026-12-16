@@ -1124,5 +1124,20 @@ class V2PresetsAndLayerTests(unittest.TestCase):
                             cfg_mod.parse_config(raw, root)
 
 
+    def test_nested_options_repos_cannot_bypass_forbidden_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            for fk in ("url", "command", "source_url"):
+                bad = {
+                    "version": 2,
+                    "kind": "repo",
+                    "workspace": {"kind": "local-worktree", "options": {"repos": {"acme/x": {fk: "bad"}}}},
+                    "forge": {"kind": "github", "repo": "acme/x", "default_branch": "main"},
+                }
+                with self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config(bad, root)
+
+
 if __name__ == "__main__":
     unittest.main()

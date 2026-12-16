@@ -1,7 +1,7 @@
 """JSON-over-stdio (api_version: 1) subprocess app host and port adapters."""
 from __future__ import annotations
 
-import json, os, queue, re, subprocess, sys, threading
+import json, os, queue, re, shutil, subprocess, sys, threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Mapping as Map, Sequence as Seq
@@ -34,6 +34,14 @@ def scrub_app_env(environ: Map[str, str] | None = None, *, is_python: bool = Fal
   return out
 
 
+def _python_exe() -> str:
+  if not getattr(sys, "frozen", False) and Path(sys.executable).stem.lower().startswith("python"):
+    return sys.executable
+  if py := (shutil.which("python3") or shutil.which("python")):
+    return py
+  raise AppHostError("python interpreter not found for script app", code="BLOCKED_INFRA")
+
+
 def _build_command(home_dir: Path, app_name: str, le: Map[str, Any]) -> tuple[list[str], Path, bool]:
   app_dir, mp, mf = home_dir / "apps" / app_name, home_dir / "apps" / app_name / "app.json", {}
   if mp.is_file():
@@ -48,10 +56,10 @@ def _build_command(home_dir: Path, app_name: str, le: Map[str, Any]) -> tuple[li
     tgt = (app_dir / ep).resolve(strict=False)
     if not tgt.is_file() or app_dir.resolve(strict=False) not in tgt.parents:
       raise AppHostError(f"bad entrypoint:{app_name}:{ep}", code="TAMPER_DETECTED")
-    cmd = [sys.executable, str(tgt)] if tgt.suffix == ".py" else [str(tgt)]
+    cmd = [_python_exe(), str(tgt)] if tgt.suffix == ".py" else [str(tgt)]
   is_py = bool(cmd and _PY_RE.match(Path(cmd[0]).name))
   if is_py:
-    cmd[0] = sys.executable
+    cmd[0] = _python_exe()
     if "-B" not in cmd[1:]: cmd.insert(1, "-B")
   return cmd, app_dir, is_py
 

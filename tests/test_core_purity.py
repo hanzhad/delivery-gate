@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -118,15 +119,21 @@ class CorePurityTests(unittest.TestCase):
 
 
 class CliSmokeTests(unittest.TestCase):
+    @staticmethod
+    def _cli_cmd(exe: str) -> list[str]:
+        if os.name == "nt":
+            return [sys.executable, "-m", "runtime.cli"]
+        return [str(REPO_ROOT / "bin" / exe)]
+
     def test_bin_pr_gate_reports_version(self) -> None:
         for exe in ("pr-gate", "delivery-gate"):
-            proc = subprocess.run([str(REPO_ROOT / "bin" / exe), "--version"], capture_output=True, text=True, check=False)
+            proc = subprocess.run([*self._cli_cmd(exe), "--version"], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout.strip(), f"pr-gate {__version__}")
 
     def test_bin_pr_gate_help_lists_subcommands(self) -> None:
         for exe in ("pr-gate", "delivery-gate"):
-            proc = subprocess.run([str(REPO_ROOT / "bin" / exe), "--help"], capture_output=True, text=True, check=False)
+            proc = subprocess.run([*self._cli_cmd(exe), "--help"], capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             for sub in ("config", "diff-check", "override", "breaker", "staging", "receipt", "workspace"):
                 self.assertIn(sub, proc.stdout)
