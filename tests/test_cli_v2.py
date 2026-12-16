@@ -1,4 +1,4 @@
-"""Tests for runtime.cli_env and runtime.cli v2 commands, --json, deliver, and guard."""
+"""Tests for runtime.cli_env and runtime.cli v2 commands, --json, and guard."""
 from __future__ import annotations
 
 import contextlib
@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -375,71 +374,6 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(json.loads(out)["ok"])
 
-  def test_deliver_ndjson_subagent_callback_loop(self) -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-      root = Path(tmp)
-      home = root / "home"
-      repo = root / "repo"
-      (repo / ".delivery-gate").mkdir(parents=True)
-      _install_fake_app(home, "dev-slots", ["workspace", "guard"])
-      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
-      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 1,
-          "kind": "repo",
-          "workspace": {"kind": "dev-slots"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "gates": {"merge_policy": "auto", "pr_gate_required": True, "ci_required": False, "linter_required": False, "task_required": False, "test_agent_required": False, "reviewers": []},
-      }), encoding="utf-8")
-
-      # Bidirectional pipes for deliver stdin/stdout
-      r_in, w_in = os.pipe()
-      r_out, w_out = os.pipe()
-      in_r = os.fdopen(r_in, "r", encoding="utf-8")
-      in_w = os.fdopen(w_in, "w", encoding="utf-8")
-      out_r = os.fdopen(r_out, "r", encoding="utf-8")
-      out_w = os.fdopen(w_out, "w", encoding="utf-8")
-
-      seen_reqs: list[dict] = []
-      final_frames: list[dict] = []
-
-      def _caller() -> None:
-        in_w.write(json.dumps({"project_root": str(repo), "task_id": "t1", "branch": "feat/t1", "title": "Task 1", "skip_test_writer": True, "watch_poll_interval": 0.0}) + "\n")
-        in_w.flush()
-        for line in out_r:
-          msg = json.loads(line)
-          if msg.get("method") == "subagent.run":
-            seen_reqs.append(msg)
-            in_w.write(json.dumps({"api_version": 1, "id": msg["id"], "ok": True, "result": {"output": "PR #42 ready"}}) + "\n")
-            in_w.flush()
-          elif msg.get("type") == "result":
-            final_frames.append(msg)
-            break
-        in_w.close()
-        out_r.close()
-
-      th = threading.Thread(target=_caller, daemon=True)
-      th.start()
-      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
-      old_in, old_out = sys.stdin, sys.stdout
-      try:
-        sys.stdin, sys.stdout = in_r, out_w
-        with mock.patch.dict(os.environ, env, clear=False):
-          rc = cli.main(["deliver", "--json"])
-      finally:
-        out_w.flush()
-        out_w.close()
-        in_r.close()
-        sys.stdin, sys.stdout = old_in, old_out
-      th.join(timeout=10)
-
-      self.assertEqual(rc, 0, final_frames)
-      self.assertGreaterEqual(len(seen_reqs), 1)
-      self.assertEqual(seen_reqs[0]["method"], "subagent.run")
-      self.assertEqual(len(final_frames), 1)
-      self.assertTrue(final_frames[0]["ok"])
-      self.assertEqual(final_frames[0]["result"]["waves"], [["t1"]])
-      self.assertEqual(final_frames[0]["result"]["results"][0]["status"], "MERGED")
-
   def test_guard_check_and_stop_stdin_json(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
@@ -599,9 +533,7 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(close_spy.call_count, 1)
 
 
-  def test_gate2_regressions_blocked_infra_invalid_args_and_triage(self) -> None:
-    from core.delivery_engine import DeliveryReport, TaskDeliveryResult, TriageOutcome
-    from core.models import TaskNode
+  def test_gate2_regressions_blocked_infra_and_invalid_args(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       root, home, st = Path(tmp) / "repo", Path(tmp) / "home", Path(tmp) / "state"
       (root / ".delivery-gate").mkdir(parents=True)
@@ -623,24 +555,6 @@ class CliV2Tests(unittest.TestCase):
         rc_bad, out_bad, err_bad = _run_cli(argv, env=env)
         self.assertEqual(rc_bad, 2, err_bad)
         self.assertEqual(json.loads(out_bad)["code"], "INVALID_ARGS")
-
-      _install_fake_app(home, "dev-slots", ["workspace"])
-      _install_fake_app(home, "github", ["forge"])
-      (root / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2, "kind": "repo",
-          "workspace": {"kind": "dev-slots"},
-          "forge": {"kind": "github", "repo": "acme/app", "default_branch": "main"},
-      }), encoding="utf-8")
-      triage_obj = TriageOutcome(decision="split", split_tasks=(TaskNode("T1a", "part a", "feat/a"),), justification="too big")
-      rep = DeliveryReport(ok=False, results=(TaskDeliveryResult("T1", "feat/t1", "SLICE_TOO_LARGE", triage=triage_obj),), waves=(("T1",),))
-      req = json.dumps({"api_version": 1, "project_root": str(root), "task": {"task_id": "T1", "branch": "feat/t1"}}) + "\n"
-      env.pop("DELIVERY_GATE_OFFLINE", None)
-      with mock.patch("core.delivery_engine.DeliveryEngine.deliver_plan", return_value=rep):
-        rc_del, out_del, err_del = _run_cli(["deliver", "--json"], env=env, stdin_text=req)
-      self.assertEqual(rc_del, 1, err_del)
-      res_row = json.loads(out_del)["result"]["results"][0]
-      self.assertEqual(res_row["triage"]["decision"], "split")
-      self.assertEqual(res_row["triage"]["split_tasks"][0]["task_id"], "T1a")
 
 
   def test_cli_cwd_walkup_combined_flags_and_repo_mismatch(self) -> None:

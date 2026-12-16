@@ -1,4 +1,4 @@
-"""Immutable domain models for the vendor-neutral gate and delivery core."""
+"""Immutable domain models for the vendor-neutral merge gate core."""
 
 from __future__ import annotations
 

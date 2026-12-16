@@ -10,16 +10,16 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from core import __version__, config as cfg_mod, delivery_engine as de, gate_engine as ge, guard_engine as g_e
+from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
 from core.diff_policy import evaluate_diff_budget, find_test_writer_commit, parse_unified_diff, validate_test_writer
-from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy, TaskNode
+from core.models import CommandGuardRule as CGR, CommitInfo, GateVerdict, GuardDecision as GD, SizePolicy
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
-import contextlib, functools, hashlib, threading
+import contextlib, functools, hashlib
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
-SUBCOMMANDS = ("app", "breaker", "catalog", "config", "deliver", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
+SUBCOMMANDS = ("app", "breaker", "catalog", "config", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "setup", "staging", "upgrade", "workspace")
 class _CliErr(Exception): pass
 class _JAP(argparse.ArgumentParser):
     def __init__(self, *a, jm=None, **kw): self._jm = _JM if jm is None else jm; super().__init__(*a, **kw)
@@ -159,49 +159,9 @@ def _run_doctor(rem):
     return ({**r, "_rc": 1} if not r["ok"] else r), "ok"
 _run_upgrade = lambda r: (mkt.upgrade_core_and_apps(resolve_cli_env(), check_only=(n := _ns("upgrade", ("--check!", "--offline!"), r)).check, offline=n.offline), "ok")
 _run_init = lambda r: (mkt.init_project_config(((n := _ns("init", ("--project-root^", "--repo", "--workspace=local-worktree", "--forge=github", "--default-branch=main", "--preset*", "--force!"), r)).project_root or Path(".")).resolve(), repo=n.repo, workspace=n.workspace, forge=n.forge, default_branch=n.default_branch, presets=tuple(n.preset), force=n.force), "ok")
-class _StdioRunner:
-    def __init__(self, i, o): self._i, self._o, self._l, self._n = i, o, threading.Lock(), 1
-    def run_agent(self, role, prompt, *, read_only=False, context=None):
-        with self._l:
-            rid = self._n; self._n += 1
-            self._o.write(json.dumps({"api_version": 1, "id": rid, "method": "subagent.run", "params": {"role": role, "prompt": prompt, "read_only": bool(read_only), "context": dict(context or {})}}, separators=(",", ":")) + "\n"); self._o.flush()
-            while (raw := self._i.readline()):
-                if not (s := raw.strip()): continue
-                r = json.loads(s)
-                if not isinstance(r, dict) or r.get("api_version") != 1 or r.get("id") != rid: raise de.DeliveryError("bad id")
-                if not r.get("ok"): raise de.DeliveryError(str((r.get("error") or {}).get("message") or "subagent failed"))
-                return str((r.get("result") or {}).get("output") or "")
-            raise de.DeliveryError("EOF")
-def _read_j1(inp):
-    b = []
-    while (ln := inp.readline()):
-        if b or ln.strip():
-            b.append(ln)
-            with contextlib.suppress(json.JSONDecodeError):
-                if isinstance(o := json.loads("".join(b)), dict): return o
-                raise ValueError("object required")
-    raise ValueError("bad stdin")
 def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
     return cfg_mod.find_project_root(cwd) if cwd is not None else None
-def _handle_deliver(args):
-    _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); pts = None
-    _w = lambda d: (sys.stdout.write(json.dumps({"api_version": 1, "type": "result", **d}, sort_keys=True) + "\n"), sys.stdout.flush())
-    try:
-        req, env = _read_j1(sys.stdin), cli_env.resolve_cli_env()
-        cfg = cfg_mod.load_config(_find_root(req, Path.cwd()) or Path.cwd(), preset_loader=lambda a, n: cli_env.load_preset(env, a, n))
-        if (rp := str(req.get("repo") or "").strip()) and cfg.forge.repo != rp:
-            raise cfg_mod.ConfigError(f"project_root required for repo '{rp}' (found '{cfg.forge.repo}' at '{cfg.project_root}')", code="CONFIG_ERROR")
-        pts = cli_env.build_runtime_adapters(cfg, env)
-        if not pts.workspace or not pts.forge: raise app_host.AppHostError("missing adapters", code="BLOCKED_INFRA")
-        sw = {"v": None}; _sy = lambda r, b: (sw.__setitem__("v", w) if (w := local_sync.sync_local_checkout(r, b)) else None) or sw["v"]
-        tsks = [TaskNode(t["task_id"], t.get("title") or t["task_id"], t["branch"], tuple(t.get("depends_on", ())), t.get("problem", ""), tuple(t.get("boundaries", ())), tuple(t.get("acceptance_criteria", ())), t.get("test_command", ""), bool(t.get("skip_test_writer", False))) for t in (req["tasks"] if isinstance(req.get("tasks"), list) else [req.get("task") if isinstance(req.get("task"), dict) else req])]
-        ek = {k: req[k] for k in ("session_id", "watch_poll_interval", "watch_max_polls", "max_fix_rounds") if k in req}
-        rep = de.DeliveryEngine(cfg, workspace=pts.workspace, forge=pts.forge, state=StateStore(env.state_dir), runner=_StdioRunner(sys.stdin, sys.stdout), trackers=pts.trackers, reviewers=pts.reviewers, holder=req.get("holder") or "delivery-engine", action_resolver=pts.action_resolver, post_merge_sync=_sy, **ek).deliver_plan(tsks, base_branch=req.get("base_branch"), staging_merge=bool(req.get("staging_merge")), max_parallel=int(req.get("max_parallel", 1)))
-        _w({"ok": rep.ok, "result": {"waves": [list(w) for w in rep.waves], "results": [asdict(r) for r in rep.results], "sync_warning": sw["v"]}}); return 0 if rep.ok else 1
-    except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, de.DeliveryError, ValueError, KeyError, OSError, json.JSONDecodeError) as e:
-        c = getattr(e, "code", None) or "ERROR"; _w({"ok": False, "code": c, "error": str(e)}); return 7 if c == "BLOCKED_INFRA" else 1
-    finally: _cp(pts)
 def _lb_gm(cfg, sd):
     def _gm(t, a, ctx):
         if t != "gate_merge": return None
@@ -437,7 +397,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = _AP(
         prog="pr-gate",
-        description="Pull request merge gate and isolated workspace delivery CLI.",
+        description="Pull request merge gate and policy CLI.",
     )
     parser.add_argument(
         "--version",
@@ -452,7 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", default=False)
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "deliver": _handle_deliver, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(

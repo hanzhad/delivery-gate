@@ -11,7 +11,11 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -290,6 +294,50 @@ class StateStoreTests(unittest.TestCase):
                 with self.assertRaises(StateStoreError):
                     with store.merge_lock("acme/example", "main"):
                         pass
+
+    def test_merge_lock_reentrant_thread_and_process_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            state = StateStore(state_dir)
+            events: list[str] = []
+            nested_ready = threading.Event()
+
+            def t1() -> None:
+                with state.merge_lock("acme/example", "feat/w1"):
+                    with state.merge_lock("acme/example", "feat/w1"):
+                        nested_ready.set()
+                        time.sleep(0.05)
+                    time.sleep(0.05)
+                    events.append("t1_outer_exit")
+
+            def t2() -> None:
+                nested_ready.wait(timeout=2.0)
+                with state.merge_lock("acme/example", "feat/w1"):
+                    events.append("t2_entered")
+
+            th1, th2 = threading.Thread(target=t1), threading.Thread(target=t2)
+            th1.start(); th2.start(); th1.join(timeout=5); th2.join(timeout=5)
+            self.assertEqual(events, ["t1_outer_exit", "t2_entered"])
+
+            marker = Path(tmp) / "proc_lock.txt"
+            child_code = (
+                "from pathlib import Path\nimport sys\n"
+                "from core.state_store import StateStore\n"
+                "st = StateStore(Path(sys.argv[1]))\n"
+                "with st.merge_lock('acme/example', 'feat/proc'):\n"
+                "    Path(sys.argv[2]).write_text('acquired', encoding='utf-8')\n"
+            )
+            with state.merge_lock("acme/example", "feat/proc"):
+                with state.merge_lock("acme/example", "feat/proc"):
+                    proc = subprocess.Popen([sys.executable, "-c", child_code, str(state_dir), str(marker)])
+                    time.sleep(0.1)
+                    self.assertFalse(marker.exists())
+                    self.assertIsNone(proc.poll())
+                time.sleep(0.08)
+                self.assertFalse(marker.exists())
+                self.assertIsNone(proc.poll())
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "acquired")
 
 
 class GateEngineElevenStepsTests(unittest.TestCase):

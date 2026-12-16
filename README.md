@@ -14,11 +14,11 @@ curl -fsSL https://github.com/hanzhad/delivery-gate/releases/latest/download/ins
 delivery-gate doctor --json
 ```
 
-`delivery-gate` is a pure merge-gate and isolated-workspace delivery engine.
+`delivery-gate` is a pure merge-gate and policy engine for isolated workspaces.
 
 ## Architecture
 
-- `core/` holds stdlib-only domain logic (`config`, `reviewers`, `gate_engine`, `delivery_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
+- `core/` holds stdlib-only domain logic (`config`, `reviewers`, `gate_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
 - `runtime/` holds host execution (`trust`, `marketplace`, `app_host`, `cli_env`, `local_sync`, `cli`).
 - External apps run as isolated JSON-over-stdio (`api_version: 1`) subprocesses from `hanzhad/delivery-gate-apps`.
 
@@ -38,7 +38,6 @@ All commands support non-interactive `--json` output and emit structured errors 
 - `delivery-gate init --repo <owner/repo> --json`
 - `delivery-gate app search|info|install|update|remove|list --json`
 - `delivery-gate preset list|import|export --json`
-- `delivery-gate deliver --json` (reads task JSON from `stdin` and exchanges `subagent.run` NDJSON frames)
 - `delivery-gate mcp --mode ro|rw` (exposes `pr_gate_status`, `gate_config_get`, `gate_merge`, `gate_config_set`, `gate_override_set`)
 
 ## Verification

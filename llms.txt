@@ -29,4 +29,3 @@ delivery-gate doctor --json
 - Check pull request gate: `delivery-gate <PR> --repo <owner/repo> --json`
 - Merge after `OK` (or owner confirmation on `NEEDS_OWNER`): use `gate_merge` MCP tool or `delivery-gate <PR> --merge --json`
 - Run MCP server: `delivery-gate mcp --mode ro` or `delivery-gate mcp --mode rw`
-- Deliver tasks via NDJSON: `delivery-gate deliver --json`

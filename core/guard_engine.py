@@ -14,7 +14,7 @@ _WT = _s("write_file edit_file write_to_file replace_file_content multi_replace_
 _MCP_SFX = tuple(sorted("gate_override_set gate_config_set gate_config_get pr_gate_status gate_app_list gate_merge diff_check slot_acquire slot_release slot_status slot_resume slot_write slot_edit slot_exec slot_read slot_grep slot_glob slot_diff slot_park slot_put acquire release resume park".split(), key=len, reverse=True))
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
-_PG, _SS = _s("config diff-check override breaker staging receipt workspace app setup doctor upgrade preset init deliver guard mcp"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
+_PG, _SS = _s("config diff-check override breaker staging receipt workspace app setup doctor upgrade preset init guard mcp"), {("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")}
 _VF = _s("--format --source --name --ref --version --project-root --repo -o --output --harness --apps --mode")
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE NEEDS_META BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
