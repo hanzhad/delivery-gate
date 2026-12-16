@@ -254,7 +254,12 @@ class McpServer:
                         rg.close()
             rt = self._req_root(a)
             if name == "gate_config_set":
-                return _cout(_cg.write_config(rt, a["config"], preset_loader=self._pl))
+                raw_cfg = a["config"]
+                cfg = _cg.write_config(rt, raw_cfg, preset_loader=self._pl)
+                out = _cout(cfg)
+                if cfg.kind == "workspace" and isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("repos"), Mapping):
+                    out["config"]["repos"] = copy.deepcopy(dict(raw_cfg["repos"]))
+                return out
             return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl))}
         except Exception as err:
             return _er(getattr(err, "code", "ERROR"), _red(str(err), self._skr))

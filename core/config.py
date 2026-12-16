@@ -50,6 +50,10 @@ def _ident(v: Any, name: str, code: str = "CONFIG_ERROR") -> str:
 def _rel_slash(v: Any, name: str, code: str = "CONFIG_ERROR") -> str:
     s = _str(v, name, code)
     _req(not s.startswith("/") and "\\" not in s and ".." not in s.split("/") and ".." not in s, f"bad {name}", code); return s
+def _repo_key(v: Any, name: str = "repos.key", code: str = "CONFIG_ERROR") -> str:
+    _req(isinstance(v, str) and bool(v) and not v.startswith("/") and not v.endswith("/"), f"bad {name}", code)
+    _req(all(bool(seg) and seg not in (".", "..") and bool(IDENT_RE.fullmatch(seg)) for seg in v.split("/")), f"bad {name}", code)
+    return v
 def _walk_untrusted(val: Any, path: str, code: str, *, allow_repo_keys: bool = False) -> None:
     if isinstance(val, str):
         _req(not _URL_SCHEME_RE.search(val), f"forbidden URL scheme in {path}", code)
@@ -132,7 +136,7 @@ def _validate_untrusted_fields(m: Mapping[str, Any], code: str) -> None:
             if "gates" in om: _validate_gates_raw(om["gates"], code)
     if "repos" in m and isinstance(m["repos"], Mapping):
         for rk, rv in m["repos"].items():
-            _rel_slash(rk, "repos.key", code)
+            _repo_key(rk, "repos.key", code)
             if isinstance(rv, Mapping): _validate_untrusted_fields(rv, code)
 def _validate_untrusted_raw(raw: Any, code: str = "CONFIG_ERROR") -> Mapping[str, Any]:
     m = _map(raw, "config", code)
@@ -281,7 +285,36 @@ def _validate_override(raw: Any, base: GatePolicy, *, now: datetime, require_une
         exp_str = exp_dt.isoformat().replace("+00:00", "Z")
     ovr = GateOverride(oid, ns, dict(gt), reason, exp_str, s_sha)
     return ovr, {"id": ovr.id, "scope": ns, "gates": dict(gt), "reason": ovr.reason, **({"expires_at": exp_str} if exp_str else {})}
-def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tuple[PresetRef, ...] = (), now: datetime | None = None, require_unexpired: bool = False) -> ProjectConfig:
+def _validate_workspace_repos(
+    parent: Mapping[str, Any],
+    parent_pls: Sequence[Mapping[str, Any]],
+    parent_refs: Sequence[PresetRef],
+    ver: int,
+    project_root: Path,
+    *,
+    now: datetime | None,
+    require_unexpired: bool,
+    preset_loader: PresetLoader | None,
+) -> None:
+    repos = _map(parent.get("repos"), "repos")
+    parent_own = {k: v for k, v in parent.items() if k not in ("kind", "repos", "inherit", "presets")}
+    for rk, raw_entry in repos.items():
+        _repo_key(rk, "repos.key")
+        entry = _map(raw_entry, f"repos.{rk}")
+        _req("apps" not in entry and "repos" not in entry and "inherit" not in entry and "kind" not in entry, f"bad repos.{rk}")
+        _v2(entry, ver)
+        e_pls, e_refs = _expand_presets(entry["presets"], preset_loader) if "presets" in entry else ([], [])
+        c_acc: dict[str, Any] = {}
+        for pl in (*parent_pls, *e_pls):
+            c_acc = _mlayer(c_acc, pl, p=True)
+        for ly in (parent_own, {k: v for k, v in entry.items() if k != "presets"}):
+            c_acc = _mlayer(c_acc, ly)
+        c_refs = (*parent_refs, *e_refs)
+        c_acc["kind"], c_acc["version"] = "repo", ver
+        if c_refs:
+            c_acc["presets"] = [{"app": r.app, "name": r.name} for r in c_refs]
+        _parse_merged(c_acc, project_root / rk, preset_refs=c_refs, now=now, require_unexpired=require_unexpired)
+def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tuple[PresetRef, ...] = (), now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, parent_raw: Mapping[str, Any] | None = None, parent_pls: Sequence[Mapping[str, Any]] = ()) -> ProjectConfig:
     ts, kind, ver = now or datetime.now(timezone.utc), raw.get("kind", "repo"), raw.get("version")
     _req("apps" not in raw and not (set(raw) - TOP_KEYS) and type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "bad hdr")
     _v2(raw, ver)
@@ -304,7 +337,10 @@ def _parse_merged(raw: Mapping[str, Any], project_root: Path, *, preset_refs: tu
     for o in ovrs_in:
         ovr, _ = _validate_override(o, gates, now=ts, require_unexpired=require_unexpired)
         _req(ovr.id not in seen, f"duplicate: {ovr.id}"); seen.add(ovr.id); ovrs.append(ovr)
-    return ProjectConfig(ver, kind, project_root, ws, fg, trackers, gates, tuple(rules), tuple(ovrs), preset_refs, hooks)
+    cfg = ProjectConfig(ver, kind, project_root, ws, fg, trackers, gates, tuple(rules), tuple(ovrs), preset_refs, hooks)
+    if kind == "workspace":
+        _validate_workspace_repos(parent_raw or raw, parent_pls, preset_refs, ver, project_root, now=ts, require_unexpired=require_unexpired, preset_loader=preset_loader)
+    return cfg
 def _parse_inherit_depth(raw: Any, code: str = "CONFIG_ERROR") -> int:
     if type(raw) is bool: return 1 if raw else 0
     if isinstance(raw, str):
@@ -335,7 +371,7 @@ def parse_config(raw: Mapping[str, Any], project_root: Path, *, now: datetime | 
     for pl in pls: acc = _mlayer(acc, pl, p=True)
     acc = _mlayer(acc, {k: v for k, v in m.items() if k != "presets"})
     if "presets" in m: acc["presets"] = [{"app": r.app, "name": r.name} for r in refs]
-    return _parse_merged(acc, project_root, preset_refs=tuple(refs), now=now, require_unexpired=require_unexpired)
+    return _parse_merged(acc, project_root, preset_refs=tuple(refs), now=now, require_unexpired=require_unexpired, preset_loader=preset_loader, parent_raw=m, parent_pls=pls)
 def _merge_parent(root: Path, raw: Mapping[str, Any], code: str = "CONFIG_ERROR", *, preset_loader=None, expand_presets: bool = False) -> tuple[dict[str, Any], tuple[PresetRef, ...]]:
     m = _validate_untrusted_raw(raw, code); _req("apps" not in m, "apps forbidden", code)
     depth = _parse_inherit_depth(m.get("inherit", False), code)
