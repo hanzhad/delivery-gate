@@ -1050,7 +1050,7 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertEqual(fg_wf.events, [])
 
         # 6. protect_workflows=False strips .github/workflows/** via runtime adapter wiring.
-        from tests.test_cli_v2 import _install_fake_app
+        from tests._helpers import install_fake_app as _install_fake_app
         dg_home = self.root / "dg_home"
         _install_fake_app(dg_home, "local-worktree", ["workspace"])
         _install_fake_app(dg_home, "github", ["forge"])
