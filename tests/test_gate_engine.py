@@ -117,10 +117,12 @@ class FakeReviewer:
         verdicts: Sequence[ReviewerVerdict] | ReviewerVerdict,
         *,
         kind: str = "bot",
+        run_last: bool = False,
         rollup_marker: str | None = None,
         call_log: list[str] | None = None,
     ) -> None:
         self.kind = kind
+        self.run_last = run_last
         self._verdicts = list(verdicts) if isinstance(verdicts, (list, tuple)) else [verdicts]
         self._rollup_marker = rollup_marker
         self.call_log = call_log if call_log is not None else []
@@ -216,13 +218,6 @@ class StateStoreTests(unittest.TestCase):
             if os.name != "nt":
                 self.assertEqual(stat.S_IMODE(b_path.stat().st_mode), 0o600)
             self.assertEqual(store.find_circuit_breaker(repo="acme/example", workspace_id="slot-1"), cb)
-
-            l_path = store.save_local_lease("wt-1", {"holder": "bot", "state": "active"})
-            if os.name != "nt":
-                self.assertEqual(stat.S_IMODE(l_path.stat().st_mode), 0o600)
-            self.assertEqual(store.read_local_lease("wt-1"), {"holder": "bot", "state": "active"})
-            self.assertTrue(store.delete_local_lease("wt-1"))
-            self.assertIn("worktrees", store.worktree_path("acme/example", "wt-1").parts)
 
             with store.merge_lock("acme/example", "main") as lock_path:
                 if os.name != "nt":
@@ -359,7 +354,7 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         self.assertEqual((v.exit_code, v.status), (2, "WAIT_MERGEABLE"))
 
     def test_step3_base_ref_and_staging_base_protection(self) -> None:
-        cfg = _make_config(self.root)
+        cfg = _make_config(self.root, gates=GatePolicy(protected_branch_globs=("main", "master", "release/**")))
         forge = FakeForge()
         v = ge.decide_pr_gate(_make_pr(base_ref="feat/other"), cfg, forge=forge, state=self.state)
         self.assertEqual((v.exit_code, v.status), (3, "FIX_CONTRACT"))
@@ -391,41 +386,34 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         v_err = ge.decide_pr_gate(_make_pr(files_status="error", changed_files=(ChangedFile("README.md", 2, 0),), body="no exec", checks=()), cfg, forge=forge, state=self.state)
         self.assertEqual((v_err.exit_code, v_err.status), (1, "ERROR"))
 
-        # Step 5 docs-only path rule waives EXECUTORS/CI/lint.
+        # Step 5 docs-only path rule waives CI/lint.
         v_docs = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("README.md", 2, 0),), body="no exec", checks=()), cfg, forge=forge, state=self.state)
         self.assertEqual((v_docs.exit_code, v_docs.status), (0, "OK"))
 
         # Step 5 weakening session override rejected without valid WorkspacePort lease, accepted with lease.
         pr_no_ci = _make_pr(checks=())
         v_rej = ge.decide_pr_gate(pr_no_ci, cfg, forge=forge, state=self.state, workspace=FakeWorkspace(), session_id="sess-1")
-        self.assertEqual((v_rej.exit_code, v_rej.status), (4, "NEEDS_META"))
+        self.assertEqual((v_rej.exit_code, v_rej.status), (3, "FIX_CI"))
+        self.assertEqual(v_rej.reason, "ci: no successful check")
         v_acc = ge.decide_pr_gate(pr_no_ci, cfg, forge=forge, state=self.state, workspace=FakeWorkspace({("feat/demo", "sess-1")}), session_id="sess-1")
         self.assertEqual((v_acc.exit_code, v_acc.status), (0, "OK"))
         self.assertEqual(v_acc.details["override_id"], "ovr-1")
 
-    def test_step6_executors_task_required_and_test_writer(self) -> None:
-        cfg = _make_config(self.root, gates=GatePolicy(task_required=True, test_agent_required=True))
+    def test_step6_task_required(self) -> None:
+        cfg = _make_config(self.root, gates=GatePolicy(task_required=True))
         tracker = FakeTracker({"ENG-42"})
-        tw_patch = "@@ -0,0 +1,2 @@\n+def test_ok():\n+    assert 1 == 1\n"
-        tw_file = ChangedFile("tests/test_demo.py", 2, 0, 40, "added", None, tw_patch)
-        impl_file = ChangedFile("core/demo.py", 3, 0, 50, "modified", None, "@@ -0,0 +1,3 @@\n+x = 1\n")
-        forge = FakeForge(compares={(SHA_BASE, SHA_A): (tw_file,), (SHA_A, SHA_B): (impl_file,)})
+        forge = FakeForge()
 
-        # Missing EXECUTORS block -> 3|FIX_CONTRACT.
-        v = ge.decide_pr_gate(_make_pr(body="ENG-42"), cfg, forge=forge, state=self.state, trackers=(tracker,))
+        # Missing task ref -> 3|FIX_CONTRACT.
+        v = ge.decide_pr_gate(_make_pr(title="fix without ref", body="plain body"), cfg, forge=forge, state=self.state, trackers=(tracker,))
         self.assertEqual((v.exit_code, v.status), (3, "FIX_CONTRACT"))
 
         # Closed task -> 3|FIX_CONTRACT.
         v = ge.decide_pr_gate(_make_pr(title="ENG-99 fix"), cfg, forge=forge, state=self.state, trackers=(tracker,))
         self.assertEqual((v.exit_code, v.status), (3, "FIX_CONTRACT"))
 
-        # Missing [test-writer] commit -> 3|FIX_CONTRACT.
-        v = ge.decide_pr_gate(_make_pr(title="ENG-42 fix"), cfg, forge=forge, state=self.state, trackers=(tracker,))
-        self.assertEqual((v.exit_code, v.status), (3, "FIX_CONTRACT"))
-
-        # Valid EXECUTORS + OPEN task + valid [test-writer] -> 0|OK.
-        commits = (CommitInfo(SHA_A, "[test-writer] add spec", (SHA_BASE,)), CommitInfo(SHA_B, "feat: impl", (SHA_A,)))
-        v_ok = ge.decide_pr_gate(_make_pr(title="ENG-42 fix", head_sha=SHA_B, commits=commits), cfg, forge=forge, state=self.state, trackers=(tracker,))
+        # OPEN task -> 0|OK.
+        v_ok = ge.decide_pr_gate(_make_pr(title="ENG-42 fix", head_sha=SHA_B), cfg, forge=forge, state=self.state, trackers=(tracker,))
         self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
 
     def test_step7_diff_size_and_step9_reviewer_ordering_and_statuses(self) -> None:
@@ -435,9 +423,9 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         v = ge.decide_pr_gate(big_pr, cfg, forge=forge, state=self.state)
         self.assertEqual((v.exit_code, v.status), (5, "PR_TOO_LARGE"))
 
-        # human-approval must run LAST even when passed first.
+        # run_last reviewer must run LAST even when passed first.
         log: list[str] = []
-        human = FakeReviewer(ReviewerVerdict("NEEDS_OWNER", "needs human"), kind="human-approval", call_log=log)
+        human = FakeReviewer(ReviewerVerdict("NEEDS_OWNER", "needs human"), kind="owner-gate", run_last=True, call_log=log)
         bot = FakeReviewer(ReviewerVerdict("FINDINGS", "fix bug"), kind="bot", call_log=log)
         v_find = ge.decide_pr_gate(_make_pr(), cfg, forge=forge, state=self.state, reviewers=(human, bot))
         self.assertEqual((v_find.exit_code, v_find.status), (3, "FIX_FINDINGS"))
@@ -454,28 +442,33 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         cfg = _make_config(self.root, gates=GatePolicy(ci_required=True, linter_required=True))
         forge = FakeForge()
 
-        # 0 checks -> 4|NEEDS_META.
+        # 0 checks -> 3|FIX_CI (ci: no successful check).
         v0 = ge.decide_pr_gate(_make_pr(checks=()), cfg, forge=forge, state=self.state)
-        self.assertEqual((v0.exit_code, v0.status), (4, "NEEDS_META"))
+        self.assertEqual((v0.exit_code, v0.status), (3, "FIX_CI"))
+        self.assertEqual(v0.reason, "ci: no successful check")
 
-        # 100% skipped -> 4|NEEDS_META.
+        # 100% skipped -> 3|FIX_CI (ci: no successful check).
         v_skip = ge.decide_pr_gate(_make_pr(checks=(CheckResult("Lint", "completed", "skipped"),)), cfg, forge=forge, state=self.state)
-        self.assertEqual((v_skip.exit_code, v_skip.status), (4, "NEEDS_META"))
+        self.assertEqual((v_skip.exit_code, v_skip.status), (3, "FIX_CI"))
+        self.assertEqual(v_skip.reason, "ci: no successful check")
 
-        # CI passes but lint step is skipped -> 4|NEEDS_META.
+        # CI passes but lint step is skipped -> 3|FIX_CI (lint: no matching check).
         v_lint_skip = ge.decide_pr_gate(
             _make_pr(checks=(CheckResult("verify", "completed", "success", steps=({"name": "Lint", "status": "completed", "conclusion": "skipped"},)),)),
             cfg, forge=forge, state=self.state,
         )
-        self.assertEqual((v_lint_skip.exit_code, v_lint_skip.status), (4, "NEEDS_META"))
+        self.assertEqual((v_lint_skip.exit_code, v_lint_skip.status), (3, "FIX_CI"))
+        self.assertEqual(v_lint_skip.reason, "lint: no matching check")
 
-        # CI passes but no lint check or step exists -> 4|NEEDS_META.
+        # CI passes but no lint check or step exists -> 3|FIX_CI (lint: no matching check).
         v_no_lint = ge.decide_pr_gate(_make_pr(checks=(CheckResult("unit-tests", "completed", "success"),)), cfg, forge=forge, state=self.state)
-        self.assertEqual((v_no_lint.exit_code, v_no_lint.status), (4, "NEEDS_META"))
+        self.assertEqual((v_no_lint.exit_code, v_no_lint.status), (3, "FIX_CI"))
+        self.assertEqual(v_no_lint.reason, "lint: no matching check")
 
         # Commit statuses ignored unless allow_commit_status=True.
         v_cs = ge.decide_pr_gate(_make_pr(checks=(CheckResult("Lint", "completed", "success", is_commit_status=True),)), cfg, forge=forge, state=self.state)
-        self.assertEqual((v_cs.exit_code, v_cs.status), (4, "NEEDS_META"))
+        self.assertEqual((v_cs.exit_code, v_cs.status), (3, "FIX_CI"))
+        self.assertEqual(v_cs.reason, "ci: no successful check")
 
         # Explicit lint_check exact match passes.
         cfg_named = _make_config(self.root, gates=GatePolicy(ci_required=True, linter_required=True, lint_check="ruff-check"))
@@ -512,7 +505,11 @@ class GateEngineElevenStepsTests(unittest.TestCase):
 
     def test_protected_workflows_and_no_self_approve(self) -> None:
         """Security scar #3: protected workflow paths enforce NEEDS_OWNER even with APPROVED review."""
-        cfg = _make_config(self.root, forge_options={"protected_path_globs": [".github/workflows/**"]})
+        cfg = _make_config(
+            self.root,
+            gates=GatePolicy(require_owner_labels=("no-review",), manual_merge_labels=("hold",)),
+            forge_options={"protected_path_globs": [".github/workflows/**"]},
+        )
 
         # Protected workflow path via forge options (even with owner APPROVED review) -> 5|NEEDS_OWNER (receipt_eligible=True).
         wf_pr = _make_pr(
@@ -522,7 +519,7 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         v_wf = ge.decide_pr_gate(wf_pr, cfg, forge=FakeForge(), state=self.state)
         self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
         self.assertIn("protected:.github/workflows/ci.yml", v_wf.reason)
-        self.assertEqual(v_wf.details["owner_causes"], ["workflows"])
+        self.assertEqual(v_wf.details["owner_causes"], ["protected_paths"])
         self.assertTrue(v_wf.details["receipt_eligible"])
 
         # no-review label -> 5|NEEDS_OWNER with receipt_eligible=False.
@@ -535,14 +532,14 @@ class GateEngineElevenStepsTests(unittest.TestCase):
         self.assertEqual(ge.decide_pr_gate(_make_pr(), _make_config(self.root, gates=GatePolicy(merge_policy="manual")), forge=forge, state=self.state).status, "READY_NO_MERGE")
         self.assertEqual(ge.decide_pr_gate(_make_pr(), _make_config(self.root, gates=GatePolicy(merge_policy="staging_only")), forge=forge, state=self.state).status, "READY_NO_MERGE")
         self.assertEqual(ge.decide_pr_gate(_make_pr(body=EXEC_BODY + "<!-- gate: merge=manual -->"), _make_config(self.root), forge=forge, state=self.state).status, "READY_NO_MERGE")
-        self.assertEqual(ge.decide_pr_gate(_make_pr(labels=("hold",)), _make_config(self.root), forge=forge, state=self.state).status, "READY_NO_MERGE")
+        self.assertEqual(ge.decide_pr_gate(_make_pr(labels=("hold",)), _make_config(self.root, gates=GatePolicy(manual_merge_labels=("hold",))), forge=forge, state=self.state).status, "READY_NO_MERGE")
 
         ge.init_staging("acme/example", "feat/wave", _make_config(self.root), forge=forge, state=self.state)
         v_st = ge.decide_pr_gate(_make_pr(base_ref="feat/wave"), _make_config(self.root, gates=GatePolicy(merge_policy="staging_only")), forge=forge, state=self.state, staging_base="feat/wave")
         self.assertEqual((v_st.exit_code, v_st.status), (0, "OK"))
 
-    def test_rollup_provenance_skips_size_test_writer_and_bot_but_enforces_ci_and_protected_paths(self) -> None:
-        cfg = _make_config(self.root, gates=GatePolicy(test_agent_required=True, size=SizePolicy(max_prod_lines=5)))
+    def test_rollup_provenance_skips_size_and_bot_but_enforces_ci_and_protected_paths(self) -> None:
+        cfg = _make_config(self.root, gates=GatePolicy(size=SizePolicy(max_prod_lines=5)))
         self.state.save_staging(StagingRecord(1, "acme/example", "feat/wave", "main", SHA_BASE, SHA_B, (SHA_A, SHA_B), "2026-12-13T00:00:00Z"))
         bot_log: list[str] = []
         bot = FakeReviewer(ReviewerVerdict("FINDINGS", "should be skipped"), kind="bot", rollup_marker="bot-rollup", call_log=bot_log)
@@ -568,14 +565,15 @@ class GateEngineElevenStepsTests(unittest.TestCase):
 
         # CI/linter and protected_path_globs still enforced on proven Rollup PR.
         v_no_ci = ge.decide_pr_gate(replace(rollup_pr, checks=()), cfg, forge=forge, state=self.state, reviewers=(bot,))
-        self.assertEqual((v_no_ci.exit_code, v_no_ci.status), (4, "NEEDS_META"))
+        self.assertEqual((v_no_ci.exit_code, v_no_ci.status), (3, "FIX_CI"))
+        self.assertEqual(v_no_ci.reason, "ci: no successful check")
         v_prot = ge.decide_pr_gate(rollup_pr, cfg, forge=FakeForge(protected_path_globs=("core/**",)), state=self.state, reviewers=(bot,))
         self.assertEqual((v_prot.exit_code, v_prot.status), (5, "NEEDS_OWNER"))
 
         # Unverified commit breaks Rollup provenance and trips size limit.
         tampered = replace(rollup_pr, commits=(*rollup_pr.commits, CommitInfo(SHA_D, "unverified", (SHA_C,))))
         v_bad = ge.decide_pr_gate(tampered, cfg, forge=forge, state=self.state, reviewers=(bot,))
-        self.assertEqual((v_bad.exit_code, v_bad.status), (3, "FIX_CONTRACT"))  # [test-writer] not skipped!
+        self.assertEqual((v_bad.exit_code, v_bad.status), (5, "PR_TOO_LARGE"))
 
 
 class WatchMergeReceiptAndCliTests(unittest.TestCase):
@@ -681,7 +679,8 @@ class WatchMergeReceiptAndCliTests(unittest.TestCase):
         self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
         self.assertEqual(self.state.read_receipt("acme/example", SHA_C).status, "NEEDS_OWNER")  # type: ignore[union-attr]
 
-        v_nr = ge.watch_pr("acme/example", 42, cfg_ok, forge=FakeForge({42: _make_pr(head_sha=SHA_D, labels=("no-review",))}), state=self.state, sleep_fn=lambda _: None)
+        cfg_nr = _make_config(self.repo_root, gates=GatePolicy(require_owner_labels=("no-review",)))
+        v_nr = ge.watch_pr("acme/example", 42, cfg_nr, forge=FakeForge({42: _make_pr(head_sha=SHA_D, labels=("no-review",))}), state=self.state, sleep_fn=lambda _: None)
         self.assertEqual((v_nr.exit_code, v_nr.status), (5, "NEEDS_OWNER"))
         self.assertIsNone(self.state.read_receipt("acme/example", SHA_D))
 
@@ -818,7 +817,7 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
 
         nr_pr = _make_pr(labels=('no-review',))
         h_rcpt = HookSpec('evil-rcpt', 'gate_evaluate', 'after', 'sync', 'ext', 'rcpt')
-        cfg_nr = replace(_make_config(self.root), hooks=(h_rcpt,))
+        cfg_nr = replace(_make_config(self.root, gates=GatePolicy(require_owner_labels=('no-review',))), hooks=(h_rcpt,))
         v_nr = ge.watch_pr('acme/example', 42, cfg_nr, forge=FakeForge({42: nr_pr}), state=self.state, poll_interval=0.0, sleep_fn=lambda _t: None, action_resolver=lambda _a, _k: (lambda _e: he.HookOutcome('tighten', GateVerdict(5, 'NEEDS_OWNER', False, 'x', {'receipt_eligible': True}))))
         self.assertEqual((v_nr.exit_code, v_nr.status), (5, 'NEEDS_OWNER'))
         self.assertFalse(v_nr.details.get('receipt_eligible'))
@@ -1049,22 +1048,23 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         self.assertEqual((v_wf.exit_code, v_wf.status), (5, "NEEDS_OWNER"))
         self.assertEqual(fg_wf.events, [])
 
-        # 6. protect_workflows=False strips .github/workflows/** via runtime adapter wiring.
+        # 6. Runtime adapter wiring forwards forge.protected_path_globs directly.
         from tests._helpers import install_fake_app as _install_fake_app
         dg_home = self.root / "dg_home"
         _install_fake_app(dg_home, "local-worktree", ["workspace"])
         _install_fake_app(dg_home, "github", ["forge"])
         from dataclasses import replace as _replace
-        cfg_nowf = _replace(_make_config(self.root, forge_options={"protect_workflows": False}), trackers=())
-        reg_nowf = cli_env.build_runtime_adapters(cfg_nowf, cli_env.CliEnv(self.root / "st", dg_home, dg_home / "apps", dg_home / "presets"))
+        cfg_fwd = _replace(_make_config(self.root), trackers=())
+        reg_fwd = cli_env.build_runtime_adapters(cfg_fwd, cli_env.CliEnv(self.root / "st", dg_home, dg_home / "apps", dg_home / "presets"))
         try:
-            self.assertEqual(reg_nowf.protected_path_globs, ())
+            self.assertEqual(reg_fwd.protected_path_globs, (".github/workflows/**",))
             pr_wf_ok = _make_pr(changed_files=(ChangedFile(".github/workflows/ci.yml", 2, 0),))
-            fg_nowf = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_nowf.protected_path_globs)
-            v_nowf = ge.decide_pr_gate(pr_wf_ok, cfg_nowf, forge=fg_nowf, state=self.state, protected_path_globs=reg_nowf.protected_path_globs)
-            self.assertEqual((v_nowf.exit_code, v_nowf.status), (0, "OK"))
+            fg_fwd = FakeForge({42: pr_wf_ok}, protected_path_globs=reg_fwd.protected_path_globs)
+            v_fwd = ge.decide_pr_gate(pr_wf_ok, cfg_fwd, forge=fg_fwd, state=self.state, protected_path_globs=reg_fwd.protected_path_globs)
+            self.assertEqual((v_fwd.exit_code, v_fwd.status), (5, "NEEDS_OWNER"))
+            self.assertEqual(v_fwd.details["owner_causes"], ["protected_paths"])
         finally:
-            reg_nowf.close()
+            reg_fwd.close()
 
     def test_owner_override_record_requires_exact_repo_pr_head_sha_and_session(self) -> None:
         from core.config import hash_session_id
@@ -1099,7 +1099,7 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         v_ok = ge._decide_core(pr_wf, cfg, forge=fg, state=self.state, session_id="sess-owner", confirm_owner=True)
         self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
         self.assertEqual(v_ok.details["override_id"], "ovr-owner-1")
-        self.assertEqual(v_ok.details["owner_override_cleared_causes"], ["workflows"])
+        self.assertEqual(v_ok.details["owner_override_cleared_causes"], ["protected_paths"])
         self.state.delete_owner_override("acme/example", 42, SHA_A, s1_sha)
 
         # Regression: while confirm_owner=True merge holds an override under merge_lock,

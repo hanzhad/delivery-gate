@@ -36,7 +36,6 @@ def _sample_repo_config(repo: str = "acme/example", **extra: object) -> dict:
             "linter_required": True,
             "lint_check": None,
             "task_required": True,
-            "test_agent_required": False,
             "merge_policy": "auto",
             "allow_commit_status": False,
             "reviewers": [{"kind": "auto-review"}],
@@ -149,7 +148,7 @@ class ConfigAndInheritanceTests(unittest.TestCase):
                 "repos": {
                     "api": {
                         "forge": {"kind": "git-forge", "repo": "acme/api", "default_branch": "main"},
-                        "gates": {"test_agent_required": True},
+                        "gates": {"ci_required": False},
                     }
                 },
             }
@@ -159,7 +158,7 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             self.assertEqual(loaded.kind, "repo")
             self.assertEqual(loaded.forge.repo, "acme/api")
             self.assertTrue(loaded.gates.task_required)
-            self.assertTrue(loaded.gates.test_agent_required)
+            self.assertFalse(loaded.gates.ci_required)
             self.assertEqual(len(loaded.overrides), 1)
             self.assertEqual(loaded.overrides[0].id, "ws-freeze")
 
@@ -289,7 +288,7 @@ class ConfigAndInheritanceTests(unittest.TestCase):
                 "repos": {
                     "crm": {
                         "forge": {"kind": "git-forge", "repo": "acme/crm", "default_branch": "main"},
-                        "gates": {"test_agent_required": True},
+                        "gates": {"ci_required": False},
                     },
                     "platform/crm": {
                         "forge": {"kind": "git-forge", "repo": "acme/platform-crm", "default_branch": "main"},
@@ -309,7 +308,7 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             cfg_mod.write_config(direct, {"version": 1, "inherit": ".."}, now=NOW)
             loaded_direct = cfg_mod.load_config(direct, now=NOW)
             self.assertEqual(loaded_direct.forge.repo, "acme/crm")
-            self.assertTrue(loaded_direct.gates.test_agent_required)
+            self.assertFalse(loaded_direct.gates.ci_required)
             self.assertTrue(loaded_direct.gates.linter_required)
 
             # Depth 2 via "../..": exact subpath "platform/crm" wins over "crm" fallback
@@ -328,7 +327,7 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             cfg_mod.write_config(nested_fallback, {"version": 1, "inherit": "../.."}, now=NOW)
             loaded_fallback = cfg_mod.load_config(nested_fallback, now=NOW)
             self.assertEqual(loaded_fallback.forge.repo, "acme/crm")
-            self.assertTrue(loaded_fallback.gates.test_agent_required)
+            self.assertFalse(loaded_fallback.gates.ci_required)
 
             # Depth 3 via "../../..": fallback and exact subpath
             cfg_mod.write_config(deep_fallback, {"version": 1, "inherit": "../../.."}, now=NOW)
@@ -484,6 +483,10 @@ class ConfigAndInheritanceTests(unittest.TestCase):
             )
             self.assertEqual(
                 cfg_mod.extract_pr_strengthen_directives("normal body", ["hold"]),
+                {},
+            )
+            self.assertEqual(
+                cfg_mod.extract_pr_strengthen_directives("normal body", ["hold"], manual_merge_labels=("hold",)),
                 {"merge_policy": "manual"},
             )
 
@@ -570,13 +573,10 @@ class CliEnvAndWiringTests(unittest.TestCase):
             root.mkdir()
             cfg = cfg_mod.write_config(root, _sample_repo_config(), now=NOW)
             reg_default = cli_env.RuntimeAdapters(reviewers=())
+            self.assertEqual(reg_default.collect_reviewer_health(cfg), {})
+            reg_custom = cli_env.RuntimeAdapters(reviewers=(_FakeReviewer({"ext_rev": {"registered": True, "enabled": True, "paused": False}}),))
             self.assertEqual(
-                reg_default.collect_reviewer_health(cfg)["auto_review"],
-                {"registered": False, "enabled": False, "paused": False},
-            )
-            reg_custom = cli_env.RuntimeAdapters(reviewers=(_FakeReviewer({"auto_review": {"registered": True, "enabled": True, "paused": False}}),))
-            self.assertEqual(
-                reg_custom.collect_reviewer_health(cfg)["auto_review"],
+                reg_custom.collect_reviewer_health(cfg)["ext_rev"],
                 {"registered": True, "enabled": True, "paused": False},
             )
 
@@ -612,7 +612,6 @@ class CliEnvAndWiringTests(unittest.TestCase):
                     data = json.loads(out)
                     self.assertTrue(data["ok"])
                     self.assertTrue(data["effective_gates"]["docs_only"])
-                    self.assertIn("auto_review", data)
 
             # override add with --session and future UTC expires_at
             future = (datetime.now(timezone.utc) + timedelta(hours=6)).isoformat().replace("+00:00", "Z")
@@ -786,7 +785,7 @@ class V2PresetsAndLayerTests(unittest.TestCase):
                 "version": 2,
                 "kind": "workspace",
                 "presets": [{"app": "p", "name": "base"}, {"app": "p", "name": "overlay"}],
-                "gates": {"test_agent_required": True},
+                "gates": {"ci_required": True},
                 "repos": {
                     "api": {
                         "forge": {"repo": "acme/api"},
@@ -818,7 +817,6 @@ class V2PresetsAndLayerTests(unittest.TestCase):
             self.assertEqual([r.kind for r in loaded.gates.reviewers], ["rev-b"])
             self.assertTrue(loaded.gates.ci_required)
             self.assertTrue(loaded.gates.task_required)
-            self.assertTrue(loaded.gates.test_agent_required)
             self.assertFalse(loaded.gates.linter_required)
             self.assertEqual(loaded.gates.size.max_prod_lines, 500)
             self.assertEqual(loaded.gates.size.max_prod_bytes, 20000)

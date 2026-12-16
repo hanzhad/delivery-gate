@@ -5,7 +5,6 @@ import json, os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
-from core.reviewers import CheckRunReviewer as _CR, HumanApprovalReviewer as _HR
 from runtime import app_host as ah, marketplace as mkt, trust
 
 _D = Path.home() / ".delivery-gate"
@@ -19,9 +18,7 @@ class RuntimeAdapters:
   workspace: Any = None; forge: Any = None; trackers: tuple[Any, ...] = (); reviewers: tuple[Any, ...] = ()
   protected_path_globs: tuple[str, ...] = (); action_resolver: Any = None; app_host: Any = None
   def collect_reviewer_health(self, cfg):
-    h = {k: v for r in self.reviewers if callable(f := getattr(r, "health", None)) and isinstance(d := f(cfg), Mapping) for k, v in d.items()}
-    if any(r.kind == "auto-review" for r in cfg.gates.reviewers) and "auto_review" not in h: h["auto_review"] = {"registered": False, "enabled": False, "paused": False}
-    return h
+    return {k: v for r in self.reviewers if callable(f := getattr(r, "health", None)) and isinstance(d := f(cfg), Mapping) for k, v in d.items()}
   def close(self):
     if self.app_host: self.app_host.close()
 
@@ -52,6 +49,6 @@ def build_runtime_adapters(config, env=None, *, app_host=None, offline=False, of
   ws = h.workspace_adapter(w, c.workspace.options) if (w := r(c.workspace.kind)) in am else None
   fg = h.forge_adapter(f, c.forge.options) if (f := r(c.forge.kind)) in am else None
   trs = tuple(h.tracker_adapter(k, t.options) for t in c.trackers if (k := r(t.kind)) in am)
-  revs = tuple(_CR(x) if x.kind == "check-run" else _HR(x) if x.kind == "human-approval" else h.reviewer_adapter(r(x.kind), x.options) for x in c.gates.reviewers if x.kind in ("check-run", "human-approval") or r(x.kind) in am)
-  gp = tuple(g for g in (fg.protected_path_globs if fg else ()) if bool(c.forge.options.get("protect_workflows", True)) or g != ".github/workflows/**")
+  revs = tuple(h.reviewer_adapter(r(x.kind), x.options) for x in c.gates.reviewers if r(x.kind) in am)
+  gp = tuple(fg.protected_path_globs) if fg else ()
   return RuntimeAdapters(ws, fg, trs, revs, gp, lambda a, act: h.action_resolver(r(a), act), h)

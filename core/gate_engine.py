@@ -5,11 +5,10 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from core import models as M
 from core.config import _glob_match as _bmatch, extract_pr_strengthen_directives as _pr_str, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_gates as _res_g
-from core.diff_policy import evaluate_diff_budget as _budget, find_test_writer_commit as _find_tw, match_glob, validate_test_writer as _val_tw
+from core.diff_policy import evaluate_diff_budget as _budget, match_glob
 from core.hook_engine import HookLatticeError, StageHookEvent, dispatch_hooks, enforce_monotonic_verdict
 from core.state_store import StateStoreError
 
-EXEC_RE = re.compile(r"<!--\s*EXECUTORS:START\s*-->(.+?)<!--\s*EXECUTORS:END\s*-->", re.DOTALL)
 LINT_RE, SHA40_RE, HEX64_RE = re.compile(r"\blint(?:er|ing)?\b", re.I), re.compile(r"^[0-9a-fA-F]{40}$"), re.compile(r"^[0-9a-f]{64}$")
 MAX_INFRA_FAILURES = 6
 _RV = {"ERROR": (1, "ERROR"), "BLOCKED_INFRA": (7, "BLOCKED_INFRA"), "REFUSED_SIZE": (5, "PR_TOO_LARGE"), "FINDINGS": (3, "FIX_FINDINGS"), "WAIT": (2, "WAIT_REVIEW")}
@@ -17,8 +16,8 @@ _iso = lambda t=None: (t or datetime.now(timezone.utc)).astimezone(timezone.utc)
 format_verdict = lambda v: f"{v.exit_code}|{v.status}|{int(v.allow_admin)}|{v.reason}"
 _v = lambda c, s, r, **d: M.GateVerdict(c, s, False, r, d)
 _fc, _er = (lambda r, **d: _v(3, "FIX_CONTRACT", r, **d)), (lambda r, **d: _v(1, "ERROR", r, **d))
-_bad_st = lambda b, df, globs=(): not (s := b.strip()) or s == df or any(_bmatch(s, g) for g in (tuple(str(x).strip() for x in globs if str(x).strip()) or ("main", "master", "release/**")))
-_is_h = lambda r: getattr(r, "kind", "") == "human-approval"
+_bad_st = lambda b, df, globs=(): not (s := b.strip()) or s == df or any(_bmatch(s, g) for g in (str(x).strip() for x in globs if str(x).strip()))
+_is_h = lambda r: bool(getattr(r, "run_last", False))
 def _is_rollup(pr, rec, df):
   if not rec or (rec.repo, rec.staging_branch, rec.default_branch) != (pr.repo, pr.head_ref, df) or not rec.verified_commits or not pr.commits: return False, 0
   ver, shas, kn, mg, n = set(rec.verified_commits), {c.sha for c in pr.commits}, {rec.initial_base_oid, *rec.verified_commits}, [], 0
@@ -35,7 +34,7 @@ def _is_rollup(pr, rec, df):
     kn.update(c.sha for c in mg if c not in nxt); mg = nxt
   return n >= 1, n
 def _cst(st, c): s, k = (st or "").lower(), (c or "").lower(); return "pending" if s not in ("completed", "complete") or not k else ("success" if k == "success" else "skipped" if k in ("skipped", "neutral") else "failed")
-_ci_v = lambda st, l: _v(3, "FIX_CI", f"{l} fail") if "failed" in st else _v(2, "WAIT_CI", f"{l} wait") if "pending" in st else (None if "success" in st else _v(4, "NEEDS_META", f"{l} needs success"))
+_ci_v = lambda st, l: _v(3, "FIX_CI", f"{l} fail") if "failed" in st else _v(2, "WAIT_CI", f"{l} wait") if "pending" in st else (None if "success" in st else _v(3, "FIX_CI", "ci: no successful check" if l == "CI" else "lint: no matching check"))
 def _eval_ci(chks, ci, lint, lchk):
   if ci and (v := _ci_v([_cst(c.status, c.conclusion) for c in chks], "CI")): return v
   if not lint: return None
@@ -44,7 +43,7 @@ def _eval_ci(chks, ci, lint, lchk):
 def _pglobs(exp, fg, cfg, eff=None):
   a, o = getattr(fg, "protected_path_globs", ()), cfg.forge.options
   gp = getattr(eff if eff is not None else cfg.gates, "protected_path_globs", ())
-  return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), gp, o.get("protected_path_globs", ()), o.get("protected_workflow_globs", ())) for g in s if isinstance(g, str) and g))
+  return tuple(dict.fromkeys(g for s in (exp, (a() if callable(a) else a) or (), gp, o.get("protected_path_globs", ())) for g in s if isinstance(g, str) and g))
 def _audit_rcpt(fg, st, pr, status, v, ts, oid=None):
   for o in v.details.get("weakening_overrides", ()):
     b = f"<!-- gate-override-audit --> Applied override {o['id']} ({','.join(sorted(o.get('gates', {})))}): {o['reason']}"
@@ -107,15 +106,11 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     wk = [o for o in meta["applied_overrides"] if _is_wk(o["gates"], config.gates)]
     cm = {"is_rollup": rollup, "weakening_overrides": wk, "override_id": wk[0]["id"] if wk else None, "override_session_sha256": wk[0].get("session_sha256") if wk else None, **meta}
     ret, fc = (lambda c, s, m, **kw: _v(c, s, m, **cm, **kw)), (lambda m: _v(3, "FIX_CONTRACT", m, **cm))
-    if not eff.docs_only and not ((m := EXEC_RE.search(pr.body or "")) and m.group(1).strip()): return fc("no EXECUTORS")
     vtask = task_id or (ext[0][1].key if ext else "")
     if eff.task_required:
       if not trackers or not ext: return fc("no task")
       if not (vr := next((ref for tr, ref in ext if tr.validate_open(ref).valid), None)): return fc("no OPEN task")
       vtask = vr.key
-    if eff.test_agent_required and not rollup:
-      if not (tc := _find_tw(pr.commits)): return fc("no [test-writer]")
-      if not (tw := _val_tw(pr.commits, forge.compare_commits(r, pr.base_sha, tc.sha), () if tc.sha == sha else forge.compare_commits(r, tc.sha, sha), eff.size)).valid: return fc(tw.reason)
     if not rollup and (bg := _budget(pr.changed_files, eff.size)).exceeded_bucket: return ret(5, "PR_TOO_LARGE", bg.exceeded_bucket, diff_budget=asdict(bg))
     if cv := _eval_ci([c for c in pr.checks if eff.allow_commit_status or not c.is_commit_status], eff.ci_required, eff.linter_required, eff.lint_check): return replace(cv, details={**cm, **cv.details})
     fcs, causes, ctx = set(), [], M.ReviewEvalContext(r, n, sha, eff.docs_only, rollup, config, base_sha=pr.base_sha, effective_size=eff.size)
@@ -130,8 +125,8 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
         return ret(5, "CIRCUIT_BREAKER", f"{len(fcs)} commits", circuit_breaker=asdict(rec))
       if rv.status in _RV: return ret(*_RV[rv.status], rv.reason)
       if rv.status == "NEEDS_OWNER": causes.append(("human_approval", rv.reason))
-    if h := next((p for g in _pglobs(protected_path_globs, forge, config, eff) for p in paths if match_glob(p, g)), None): causes.append(("workflows", f"protected:{h}"))
-    rol = {x.strip().lower() for x in getattr(eff, "require_owner_labels", ()) if str(x).strip()} or {"no-review"}
+    if h := next((p for g in _pglobs(protected_path_globs, forge, config, eff) for p in paths if match_glob(p, g)), None): causes.append(("protected_paths", f"protected:{h}"))
+    rol = {x.strip().lower() for x in getattr(eff, "require_owner_labels", ()) if str(x).strip()}
     if hits := sorted(rol & {l.strip().lower() for l in pr.labels}): causes.append(("no_review_label", ",".join(hits)))
     rd = (pr.review_decision or "").strip().upper()
     if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
