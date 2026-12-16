@@ -2,7 +2,7 @@
 """Scan a tree or git history for content that must not be published.
 
     scan.py --tree PATH [--deny-file FILE] [--own-repo OWNER/REPO]
-    scan.py --history [--range A..B] [--deny-file FILE] [--own-repo OWNER/REPO]
+    scan.py --history [--range A..B | --all] [--deny-file FILE] [--own-repo OWNER/REPO]
 
 Exit code 0 means zero findings; exit code 1 means one or more findings;
 exit code 2 means usage or git failure. Standard library only.
@@ -203,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tree", metavar="PATH")
     parser.add_argument("--history", action="store_true")
     parser.add_argument("--range", metavar="A..B")
+    parser.add_argument("--all", action="store_true")
     parser.add_argument("--deny-file", metavar="PATH")
     parser.add_argument("--own-repo", metavar="OWNER/REPO")
     args = parser.parse_args(argv)
@@ -210,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("give exactly one of --tree and --history")
     if args.range and not args.history:
         parser.error("--range goes with --history")
+    if args.all and not args.history:
+        parser.error("--all goes with --history")
+    if args.all and args.range:
+        parser.error("--all cannot be combined with --range")
     deny: list[tuple[int, str]] = []
     deny_path = args.deny_file or os.environ.get("SCAN_DENY_FILE")
     if deny_path:
@@ -222,8 +227,9 @@ def main(argv: list[str] | None = None) -> int:
     if not own_repo or "/" not in own_repo:
         parser.error("--own-repo must be OWNER/REPO")
     try:
+        rev_args = [args.range] if args.range else (["--all"] if args.all else ["HEAD"])
         findings = scan_tree(args.tree, deny, own_repo=own_repo) if args.tree else scan_history(
-            [args.range] if args.range else ["--all"], deny, own_repo=own_repo
+            rev_args, deny, own_repo=own_repo
         )
     except (OSError, RuntimeError) as err:
         print(f"scan failed: {err}", file=sys.stderr)
