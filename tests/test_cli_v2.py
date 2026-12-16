@@ -496,6 +496,81 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["decision"], "allow")
 
+  def test_guard_check_denies_forge_protected_path_globs(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "dev-slots", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 1,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+
+      pay = json.dumps({
+          "project_root": str(repo),
+          "tool_name": "write_file",
+          "args": {"TargetFile": str(repo / ".github" / "workflows" / "ci.yml")},
+      })
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
+      self.assertEqual(rc, 0, out)
+      res = json.loads(out)
+      self.assertEqual(res["decision"], "deny")
+      self.assertIn(".github/workflows", res["reason"])
+
+  def test_workspace_and_staging_close_app_host(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "dev-slots", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 1,
+          "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "PR_GATE_PROJECTS_ROOT": str(root / "projs")}
+      orig_close = cli_env.RuntimeAdapters.close
+
+      with mock.patch.object(cli_env.RuntimeAdapters, "close", autospec=True, side_effect=orig_close) as close_spy:
+        rc, out, _ = _run_cli(["workspace", "status", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(close_spy.call_count, 1)
+
+        close_spy.reset_mock()
+        rc, out, _ = _run_cli(["workspace", "run", "--project-root", str(repo), "--slot", "slot-1", "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(close_spy.call_count, 1)
+
+        close_spy.reset_mock()
+        rc, out, _ = _run_cli(["staging", "check", "feat/t1", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(close_spy.call_count, 1)
+
+        close_spy.reset_mock()
+        with mock.patch.object(cli.ge, "check_staging", side_effect=RuntimeError("boom")):
+          rc, out, _ = _run_cli(["staging", "check", "feat/t1", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(close_spy.call_count, 1)
+
+        close_spy.reset_mock()
+        rc, out, _ = _run_cli(["config", "get", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(close_spy.call_count, 1)
+
+        close_spy.reset_mock()
+        with mock.patch.object(cli_env.RuntimeAdapters, "collect_reviewer_health", side_effect=ValueError("boom")):
+          rc, out, _ = _run_cli(["config", "get", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(close_spy.call_count, 1)
+
 
 if __name__ == "__main__":
   unittest.main()

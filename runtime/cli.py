@@ -210,7 +210,8 @@ def _run_guard(rem):
             tn, ta = (str(tc.get("name") or "").strip(), tc.get("args") or {}) if isinstance(tc := g("toolCall"), dict) else (str(g("tool_name") or "").strip(), g("args") or {})
             if not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
             gp = lc.forge.options.get("guard_protected_paths") if lc else ()
-            prot, stg = (tuple(x for x in gp if isinstance(x, str)) if isinstance(gp, (list, tuple)) else ()), ((lc.forge.default_branch,) if lc and lc.forge.default_branch else ())
+            raw_prot = (*(pts.protected_path_globs if pts else ()), *(x for x in (gp if isinstance(gp, (list, tuple)) else ()) if isinstance(x, str)))
+            prot, stg = tuple(dict.fromkeys(raw_prot)), ((lc.forge.default_branch,) if lc and lc.forge.default_branch else ())
             rls = [*(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ()), *([_lb_gm(lc, env.state_dir)] if lc else ())]
             d = g_e.evaluate_pre_tool(tn, ta, g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, staging_branches=stg, protected_paths=prot, home_dir=env.home_dir, root_session_id=rsid), adapter_rules=rls, config_loader=(lambda x: lc if x == rt else cfg_mod.load_config(x, preset_loader=ldr)) if lc else None, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
             return {"ok": True, "action": d.action, "decision": ("force_ask" if d.action == "ask" else d.action), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
@@ -235,7 +236,9 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
         reg = _reg_for(env, rt); cfg = cfg_mod.load_config(rt, preset_loader=reg.load_preset)
         files = [ln.strip() for ln in sys.stdin.read().splitlines() if ln.strip()] if ns.files_stdin else None
         eff, meta = cfg_mod.resolve_effective_gates(cfg, changed_files=files, pr_number=ns.pr, task_id=ns.task, session_id=ns.session)
-        pts = build_adapters(cfg, env, registry=reg); h = pts.collect_reviewer_health(cfg); _cp(pts)
+        pts = build_adapters(cfg, env, registry=reg)
+        try: h = pts.collect_reviewer_health(cfg)
+        finally: _cp(pts)
         return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_gates": cfg_mod.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}, f"repo={cfg.forge.repo} merge_policy={eff.merge_policy}"
     cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(resolve_cli_env(), ns.project_root).load_preset)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
@@ -318,7 +321,7 @@ def _lw(p, loc=None, ws=0, opts=()):
   for o in opts: p.add_argument(o)
 def _dispatch_rc(cmd):
   def _h(args):
-    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
+    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None)); reg = None
     try:
       p = _AP(prog=f"pr-gate {cmd}"); sp = p.add_subparsers(dest="action", required=True)
       if cmd == "staging":
@@ -337,6 +340,7 @@ def _dispatch_rc(cmd):
       if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(r := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{r.staging_branch}")
       return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge))
     except _GERR as e: return _emit(fmt, {"ok": False, "code": getattr(e, "code", "ERROR"), "error": str(e)}, 1)
+    finally: _cp(reg)
   return _h
 def _run_pr_gate(argv):
   p = _AP(prog="pr-gate"); pa = p.add_argument; pa("pr_pos", nargs="?", type=int); pa("--pr", type=int); _lw(p, 0, 1, ("--staging-base", "--session"))
@@ -365,7 +369,7 @@ def _is_pr_gate(argv):
 
 _ld=lambda l:{**asdict(l),"project_root":str(l.project_root),"worktree_path":str(l.worktree_path) if l.worktree_path else None}
 def _run_workspace(args):
- fmt,rem=_extract_trailing_format(getattr(args,"rest",()),getattr(args,"format",None))
+ fmt,rem=_extract_trailing_format(getattr(args,"rest",()),getattr(args,"format",None));pts=None
  okw=lambda r,m=None:_emit(fmt,{"ok":True,"workspace":_ld(r)},0,m or r.workspace_id)
  try:
   p=_AP(prog="pr-gate workspace");_lw(p,0);sp=p.add_subparsers(dest="action",required=True);ps={}
@@ -374,7 +378,7 @@ def _run_workspace(args):
    if k!="acquire":_lw(s,None,1)
    for f in fs.split():s.add_argument(f.rstrip("!?#"),**({"required":True} if f[-1]=="!" else {"action":"store_true"} if f[-1]=="?" else {"type":int} if f[-1]=="#" else {}))
   ps["run"].add_argument("cmd",nargs=argparse.REMAINDER)
-  ns,env=p.parse_args(rem),resolve_cli_env();cfg=_lcfg(env,ns);ws=build_adapters(cfg,env).workspace
+  ns,env=p.parse_args(rem),resolve_cli_env();cfg=_lcfg(env,ns);pts=build_adapters(cfg,env);ws=pts.workspace
   if not ws:return _ev(fmt,f"no adapter for {cfg.workspace.kind}")
   wid,act,pr=_ws(ns),ns.action,cfg.project_root
   if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id or --slot required")
@@ -391,6 +395,7 @@ def _run_workspace(args):
   if act=="release":ws.release(pr,wid,ns.holder,discard=ns.discard);return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard},0,f"released {wid}")
   ls=ws.status(pr,wid);return _emit(fmt,{"ok":True,"workspaces":[_ld(x) for x in ls]},0,"\n".join(f"{x.workspace_id}\t{x.state}\t{x.holder}" for x in ls) or "no workspaces")
  except (*_GERR,PermissionError,json.JSONDecodeError) as e:return _emit(fmt,{"ok":False,"code":getattr(e,"code","ERROR"),"error":str(e)},1)
+ finally:_cp(pts)
 
 
 def _handle_mcp(args: argparse.Namespace) -> int:
