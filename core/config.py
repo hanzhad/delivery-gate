@@ -60,7 +60,7 @@ def _walk_untrusted(val: Any, path: str, code: str, *, allow_repo_keys: bool = F
             ks = str(k)
             if not allow_repo_keys:
                 _req(ks not in FORBIDDEN_CONFIG_KEYS, f"forbidden key {k!r}", code)
-            _walk_untrusted(v, f"{path}.{ks}", code, allow_repo_keys=(not allow_repo_keys and ks == "repos"))
+            _walk_untrusted(v, f"{path}.{ks}", code, allow_repo_keys=(not allow_repo_keys and path == "config" and ks == "repos" and val.get("kind") == "workspace"))
         return
     if isinstance(val, Sequence) and not isinstance(val, (bytes, bytearray)):
         for idx, item in enumerate(val):

@@ -169,7 +169,7 @@ def _handle_deliver(args):
         tsks = [TaskNode(t["task_id"], t.get("title") or t["task_id"], t["branch"], tuple(t.get("depends_on", ())), t.get("problem", ""), tuple(t.get("boundaries", ())), tuple(t.get("acceptance_criteria", ())), t.get("test_command", ""), bool(t.get("skip_test_writer", False))) for t in (req["tasks"] if isinstance(req.get("tasks"), list) else [req.get("task") if isinstance(req.get("task"), dict) else req])]
         ek = {k: req[k] for k in ("session_id", "watch_poll_interval", "watch_max_polls", "max_fix_rounds") if k in req}
         rep = de.DeliveryEngine(cfg, workspace=pts.workspace, forge=pts.forge, state=StateStore(env.state_dir), runner=_StdioRunner(sys.stdin, sys.stdout), trackers=pts.trackers, reviewers=pts.reviewers, holder=req.get("holder") or "delivery-engine", action_resolver=pts.action_resolver, post_merge_sync=_sy, **ek).deliver_plan(tsks, base_branch=req.get("base_branch"), staging_merge=bool(req.get("staging_merge")), max_parallel=int(req.get("max_parallel", 1)))
-        _w({"ok": rep.ok, "result": {"waves": [list(w) for w in rep.waves], "results": [{k: v for k, v in asdict(r).items() if k != "triage"} for r in rep.results], "sync_warning": sw["v"]}}); return 0 if rep.ok else 1
+        _w({"ok": rep.ok, "result": {"waves": [list(w) for w in rep.waves], "results": [asdict(r) for r in rep.results], "sync_warning": sw["v"]}}); return 0 if rep.ok else 1
     except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, de.DeliveryError, ValueError, KeyError, OSError, json.JSONDecodeError) as e:
         c = getattr(e, "code", None) or "ERROR"; _w({"ok": False, "code": c, "error": str(e)}); return 7 if c == "BLOCKED_INFRA" else 1
     finally: _cp(pts)
@@ -212,7 +212,7 @@ def _run_guard(rem):
         ds = "continue" if d.action == "deny" else "allow"; return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
     finally: _cp(pts)
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
-    p = argparse.ArgumentParser(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
+    p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
     g = pg.add_mutually_exclusive_group(); g.add_argument("--project-root", type=Path); g.add_argument("--repo")
     for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--resolved", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
@@ -232,7 +232,7 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
 def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
-    p = argparse.ArgumentParser(prog="pr-gate override"); sp = p.add_subparsers(dest="action", required=True)
+    p = _AP(prog="pr-gate override"); sp = p.add_subparsers(dest="action", required=True)
     pa, pc = sp.add_parser("add"), sp.add_parser("clear")
     pa.add_argument("--project-root", type=Path, required=True); pa.add_argument("--session"); pa.add_argument("--stdin-json", action="store_true", required=True)
     pc.add_argument("--project-root", type=Path, required=True); pc.add_argument("--id", required=True)
@@ -301,6 +301,7 @@ def _emit_v(f, v):
   print(json.dumps({"ok": v.exit_code == 0, "exit_code": v.exit_code, "status": v.status, "allow_admin": v.allow_admin, "reason": v.reason, "details": dict(v.details)}, sort_keys=True) if f in ("json", "ndjson") else ge.format_verdict(v), flush=True)
   return v.exit_code
 _ev, _ws = (lambda f, m: _emit_v(f, GateVerdict(1, "ERROR", False, m))), (lambda ns: getattr(ns, "workspace_id", None) or getattr(ns, "slot", None))
+_eb = lambda f, e: _emit_v(f, GateVerdict(7, "BLOCKED_INFRA", False, str(e))) if getattr(e, "code", None) == "BLOCKED_INFRA" else _ev(f, str(e))
 _lcfg = lambda e, ns: (rt := cfg_mod.discover_project_root_by_repo(e.projects_root, ns.repo) if ns.repo else (ns.project_root or Path.cwd()), cfg_mod.load_config(rt, preset_loader=_reg_for(e, rt).load_preset))[1]
 def _lw(p, loc=None, ws=0, opts=()):
   mx = p.add_mutually_exclusive_group
@@ -327,7 +328,8 @@ def _dispatch_rc(cmd):
       reg, rp = build_adapters(cfg, env), ns.repo or cfg.forge.repo
       if ns.action == "init": return _ev(fmt, "no forge") if not reg.forge else _emit(fmt, {"ok": True, "staging": asdict(r := ge.init_staging(rp, ns.branch, cfg, forge=reg.forge, state=st))}, 0, f"0|OK|0|{r.staging_branch}")
       return _emit_v(fmt, ge.check_staging(rp, ns.branch, cfg, state=st, forge=reg.forge))
-    except _GERR as e: return _emit(fmt, {"ok": False, "code": getattr(e, "code", "ERROR"), "error": str(e)}, 1)
+    except _GERR as e:
+      c = getattr(e, "code", "ERROR"); return _emit(fmt, {"ok": False, "code": c, "error": str(e)}, 7 if c == "BLOCKED_INFRA" else 1)
     finally: _cp(reg)
   return _h
 def _run_pr_gate(argv):
@@ -344,7 +346,7 @@ def _run_pr_gate(argv):
       if ns.merge and v.exit_code == 0 and v.status == "OK": v = ge.merge_pr(rp, n, cfg, confirm_owner=ns.confirm_owner, post_merge_sync=local_sync.sync_local_checkout, _run_eval_hooks=False, **kw)
     else: v = ge.merge_pr(rp, n, cfg, confirm_owner=ns.confirm_owner, post_merge_sync=local_sync.sync_local_checkout, **kw) if ns.merge else ge.decide_pr_gate(reg.forge.fetch_pr_snapshot(rp, n), cfg, read_only=True, **kw)
     return _emit_v(fmt, v)
-  except _GERR as e: return _ev(fmt, str(e))
+  except _GERR as e: return _eb(fmt, e)
   finally: _cp(locals().get('reg'))
 def _is_pr_gate(argv):
   i = 0
@@ -382,7 +384,8 @@ def _run_workspace(args):
   if act=="park":return okw(r:=ws.park(pr,wid,ns.holder,reason=ns.reason),f"parked {r.workspace_id}")
   if act=="release":ws.release(pr,wid,ns.holder,discard=ns.discard);return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard},0,f"released {wid}")
   ls=ws.status(pr,wid);return _emit(fmt,{"ok":True,"workspaces":[_ld(x) for x in ls]},0,"\n".join(f"{x.workspace_id}\t{x.state}\t{x.holder}" for x in ls) or "no workspaces")
- except (*_GERR,PermissionError,json.JSONDecodeError) as e:return _emit(fmt,{"ok":False,"code":getattr(e,"code","ERROR"),"error":str(e)},1)
+ except (*_GERR,PermissionError,json.JSONDecodeError) as e:
+  c=getattr(e,"code","ERROR");return _emit(fmt,{"ok":False,"code":c,"error":str(e)},7 if c=="BLOCKED_INFRA" else 1)
  finally:_cp(pts)
 
 
@@ -407,8 +410,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--version",
-        action="version",
-        version=f"pr-gate {__version__}",
+        action="store_true",
+        help="Show version and exit.",
     )
     parser.add_argument(
         "--format",
@@ -452,6 +455,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if _is_pr_gate(raw): return _run_pr_gate(raw)
         p = build_parser(); args, unk = p.parse_known_args(raw)
+        if getattr(args, "version", False):
+            return _emit("json" if wj else (args.format or "text"), {"ok": True, "version": __version__}, 0, f"pr-gate {__version__}")
         if hasattr(args, "rest"): args.rest = [*unk, *args.rest]
         elif unk: p.error(f"unrecognized arguments: {' '.join(unk)}")
         return h(args) if (h := getattr(args, "handler", None)) else (p.print_help(), 0)[1]

@@ -1256,6 +1256,42 @@ class McpEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mcp.serve_stdio("ro")
 
+    def test_mcp_call_tool_closes_adapter_bundle_on_success_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            from core.models import ForgeConfig, GatePolicy, ProjectConfig, WorkspaceConfig
+            cfg = ProjectConfig(version=2, kind="repo", project_root=root, workspace=WorkspaceConfig("local-worktree"), forge=ForgeConfig("github", "acme/example", "main"), gates=GatePolicy(ci_required=False, linter_required=False, task_required=False))
+            closed: list[str] = []
+
+            class _ClosableBundle:
+                workspace = None
+                trackers = ()
+                reviewers = ()
+                action_resolver = None
+
+                def __init__(self, fail_forge: bool = False) -> None:
+                    self.forge = mock.MagicMock()
+                    self.forge.protected_path_globs = ()
+                    if fail_forge:
+                        self.forge.fetch_pr_snapshot.side_effect = RuntimeError("boom")
+                    else:
+                        from core.models import PRSnapshot
+                        self.forge.fetch_pr_snapshot.return_value = PRSnapshot("acme/example", 42, "OPEN", False, "MERGEABLE", "feat/x", "a" * 40, "main", "b" * 40, "t", "<!-- EXECUTORS:START -->\n- a\n<!-- EXECUTORS:END -->", "u")
+
+                def collect_reviewer_health(self, _c: object) -> dict[str, object]:
+                    return {}
+
+                def close(self) -> None:
+                    closed.append("closed")
+
+            bundles = [_ClosableBundle(False), _ClosableBundle(False), _ClosableBundle(True)]
+            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, state=StateStore(Path(tmp) / "st"), adapter_factory=lambda _c: bundles.pop(0))
+            self.assertTrue(srv.call_tool("gate_config_get", {})["ok"])
+            self.assertTrue(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
+            self.assertFalse(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
+            self.assertEqual(len(closed), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

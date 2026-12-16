@@ -572,5 +572,49 @@ class CliV2Tests(unittest.TestCase):
         self.assertEqual(close_spy.call_count, 1)
 
 
+  def test_gate2_regressions_blocked_infra_invalid_args_and_triage(self) -> None:
+    from core.delivery_engine import DeliveryReport, TaskDeliveryResult, TriageOutcome
+    from core.models import TaskNode
+    with tempfile.TemporaryDirectory() as tmp:
+      root, home, st = Path(tmp) / "repo", Path(tmp) / "home", Path(tmp) / "state"
+      (root / ".delivery-gate").mkdir(parents=True)
+      (root / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/app", "default_branch": "main"},
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st), "DELIVERY_GATE_OFFLINE": "1"}
+      rc_pr, out_pr, _ = _run_cli(["42", "--project-root", str(root), "--json"], env=env)
+      self.assertEqual(rc_pr, 7, out_pr)
+      self.assertEqual(json.loads(out_pr)["status"], "BLOCKED_INFRA")
+
+      rc_st, out_st, _ = _run_cli(["staging", "check", "feat/x", "--project-root", str(root), "--json"], env=env)
+      self.assertEqual(rc_st, 7, out_st)
+      self.assertEqual(json.loads(out_st)["code"], "BLOCKED_INFRA")
+
+      for argv in (["config", "get", "--json", "--bogus-flag"], ["override", "add", "--json", "--bogus-flag"]):
+        rc_bad, out_bad, err_bad = _run_cli(argv, env=env)
+        self.assertEqual(rc_bad, 2, err_bad)
+        self.assertEqual(json.loads(out_bad)["code"], "INVALID_ARGS")
+
+      _install_fake_app(home, "dev-slots", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      (root / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/app", "default_branch": "main"},
+      }), encoding="utf-8")
+      triage_obj = TriageOutcome(decision="split", split_tasks=(TaskNode("T1a", "part a", "feat/a"),), justification="too big")
+      rep = DeliveryReport(ok=False, results=(TaskDeliveryResult("T1", "feat/t1", "SLICE_TOO_LARGE", triage=triage_obj),), waves=(("T1",),))
+      req = json.dumps({"api_version": 1, "project_root": str(root), "task": {"task_id": "T1", "branch": "feat/t1"}}) + "\n"
+      env.pop("DELIVERY_GATE_OFFLINE", None)
+      with mock.patch("core.delivery_engine.DeliveryEngine.deliver_plan", return_value=rep):
+        rc_del, out_del, err_del = _run_cli(["deliver", "--json"], env=env, stdin_text=req)
+      self.assertEqual(rc_del, 1, err_del)
+      res_row = json.loads(out_del)["result"]["results"][0]
+      self.assertEqual(res_row["triage"]["decision"], "split")
+      self.assertEqual(res_row["triage"]["split_tasks"][0]["task_id"], "T1a")
+
+
 if __name__ == "__main__":
   unittest.main()

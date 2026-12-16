@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
+import json
 import os
 import sys
 import tarfile
@@ -17,7 +20,8 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import build_nuitka as bn  # noqa: E402
-from runtime import trust  # noqa: E402
+from core import __version__  # noqa: E402
+from runtime import cli, trust  # noqa: E402
 
 
 class BuildNuitkaTests(unittest.TestCase):
@@ -86,6 +90,18 @@ class BuildNuitkaTests(unittest.TestCase):
             with mock.patch("subprocess.run", side_effect=_fake_run):
                 bn.smoke_test_binary(dist, "linux-amd64")
             self.assertEqual([c[1:] for c in seen], [["--version"], ["--help"], ["doctor", "--help"], ["--json", "--version"]])
+
+            for argv in (["--json", "--version"], ["--format", "json", "--version"], ["--version", "--format", "json"]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out.getvalue()), {"ok": True, "version": __version__})
+            out_txt = io.StringIO()
+            with contextlib.redirect_stdout(out_txt):
+                rc_txt = cli.main(["--version"])
+            self.assertEqual(rc_txt, 0)
+            self.assertEqual(out_txt.getvalue().strip(), f"pr-gate {__version__}")
 
     def test_build_standalone_smoke_and_checksum_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -16,4 +16,4 @@ pr-gate = "runtime.cli:main"
 delivery-gate = "runtime.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["core*", "runtime*", "adapters*"]
+include = ["core*", "runtime*"]
