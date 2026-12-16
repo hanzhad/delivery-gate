@@ -107,7 +107,32 @@ def resolve_official_index_url(official_index_url: str | None = None, *, environ
 _GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
 RESERVED_MCP_TOOLS = frozenset({"pr_gate_status", "gate_config_get", "gate_merge", "gate_config_set", "gate_override_set"})
 _MCP_KEYS = frozenset({"name", "mode", "description", "inputSchema", "action"})
+_WEAK_MODES = frozenset({"increase", "decrease", "true", "false", "subset_of_base", "superset_of_base", "any_change", "never"})
+_HOOK_STAGES = frozenset({"acquire", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge"})
+_HOOK_REQ = frozenset({"stage", "when", "mode", "action"})
+_HOOK_KEYS = _HOOK_REQ | {"id", "app", "timeout_sec", "enabled", "options"}
+_DOC_FILES = ("AGENTS.md", "SKILL.md")
 _is_seq = lambda v: isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray))
+
+
+def recovery_hint_for_app(app_name: str, *, source: str = "") -> str:
+  an = str(app_name or "").strip()
+  if not an: return "Run 'delivery-gate setup'."
+  if source == "local": return f"Run 'delivery-gate app register <source_dir> --name {an} --confirm-owner'."
+  return f"Run 'delivery-gate app update {an}' (or 'delivery-gate setup')."
+
+
+def recovery_hint_for_preset(provider: str, name: str) -> str:
+  pr, pn = str(provider or "").strip(), str(name or "").strip()
+  if not (pr and pn): return "Run 'delivery-gate setup'."
+  if pr == "local": return f"Run 'delivery-gate preset import <file> --name {pn}' (or 'delivery-gate setup')."
+  return f"Run 'delivery-gate preset update {pr}/{pn}' (or 'delivery-gate setup')."
+
+
+def _with_hint(msg: str, hint: str) -> str:
+  return msg if "delivery-gate " in msg else f"{msg}. {hint}"
+
+
 def validate_mcp_input_schema(schema: Any, *, label: str = "inputSchema") -> dict[str, Any]:
   _req(isinstance(schema, Mapping) and schema.get("type") == "object", f"{label} must be an object schema")
   if "properties" in schema:
@@ -122,6 +147,33 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
   l = f"{app_name}:" if app_name else ""; _req(isinstance(manifest, Mapping), f"{l}bad manifest")
   for k in ("extends", "dependencies", "requires_apps"):
     _req(k not in manifest, f"{l}app inheritance forbidden:{k}", code="CONFIG_ERROR")
+  if "priority" in manifest:
+    _req(type(manifest["priority"]) is int, f"{l}bad priority:{manifest['priority']!r}")
+  for bk in ("run_last", "evaluates_on_findings", "counts_toward_breaker", "singleton"):
+    if bk in manifest: _req(type(manifest[bk]) is bool, f"{l}bad {bk}:{manifest[bk]!r}")
+  if "default_hooks" in manifest:
+    _req(_is_seq(dhs := manifest["default_hooks"]), f"{l}bad default_hooks")
+    for h in dhs:
+      _req(isinstance(h, Mapping) and set(h) <= _HOOK_KEYS and _HOOK_REQ <= set(h), f"{l}bad default_hooks item")
+      _req(h["stage"] in _HOOK_STAGES and h["when"] in ("before", "after") and h["mode"] in ("sync", "async"), f"{l}bad default_hooks stage/when/mode")
+      _id(h["action"], "default_hooks.action")
+      if "app" in h: _id(h["app"], "default_hooks.app")
+      if "id" in h and h["id"] is not None: _req(isinstance(h["id"], str) and bool(h["id"].strip()), f"{l}bad default_hooks.id")
+      if "timeout_sec" in h: _req(type(h["timeout_sec"]) is int and h["timeout_sec"] > 0, f"{l}bad default_hooks.timeout_sec")
+      if "enabled" in h: _req(type(h["enabled"]) is bool, f"{l}bad default_hooks.enabled")
+      if "options" in h: _req(isinstance(h["options"], Mapping), f"{l}bad default_hooks.options")
+  if "option_weakening" in manifest:
+    _req(isinstance(ow := manifest["option_weakening"], Mapping), f"{l}bad option_weakening")
+    for ok, rl in ow.items():
+      _req(isinstance(ok, str) and bool(ok.strip()), f"{l}bad option_weakening key:{ok!r}")
+      if isinstance(rl, str): _req(rl in _WEAK_MODES, f"{l}bad option_weakening[{ok!r}]:{rl!r}")
+      elif isinstance(rl, Mapping):
+        _req(set(rl) == {"mode", "order"} and rl.get("mode") == "rank" and _is_seq(ord_ := rl.get("order")) and bool(ord_), f"{l}bad option_weakening[{ok!r}]")
+        _req(all(not isinstance(x, (list, dict, tuple)) for x in ord_), f"{l}bad option_weakening[{ok!r}].order")
+      else: raise TrustError(f"{l}bad option_weakening[{ok!r}]")
+  if "files" in manifest and manifest["files"] is not None:
+    _req(isinstance(fs := manifest["files"], Mapping), f"{l}bad files", code="CONFIG_ERROR")
+    for rp, sh in fs.items(): _rel(rp, app_name or "app"); _hex64(sh, f"{app_name or 'app'}/{rp}")
   for k in ("env_allowlist", "env_prefixes"):
     if k in manifest:
       _req(_is_seq(sq := manifest[k]), f"{l}bad {k}")
@@ -129,7 +181,7 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
   if "guard" in manifest:
     _req(isinstance(gd := manifest["guard"], Mapping), f"{l}bad guard")
     for k in _GLK:
-      if k in gd: _req(_is_seq(v := gd[k]) and all(isinstance(x, str) and bool(x.strip()) for x in v), f"{l}bad guard.{k}")
+      if k in gd: _req(_is_seq(v := gd[k]) and all(isinstance(x, str) and bool(x.strip()) and "\x00" not in x for x in v), f"{l}bad guard.{k}")
     if "ask_rules" in gd:
       _req(_is_seq(rs := gd["ask_rules"]) and all(isinstance(r, Mapping) for r in rs), f"{l}bad guard.ask_rules")
       for r in rs:
@@ -155,10 +207,10 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
       validate_mcp_input_schema(it["inputSchema"], label=f"{l}mcp_tools[{tn}].inputSchema")
   return dict(manifest)
 def load_verified_app_manifest(home_dir: Path, app_name: str, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, Any]:
-  an = _id(app_name, "app"); verify_installed_app(home_dir, an, lock_data=lock_data); mp = home_dir / "apps" / an / "app.json"
+  an = _id(app_name, "app"); ent = verify_installed_app(home_dir, an, lock_data=lock_data); mp = home_dir / "apps" / an / "app.json"
   if not mp.is_file(): return {}
   try: raw = json.loads(mp.read_text(encoding="utf-8"))
-  except (OSError, json.JSONDecodeError) as e: raise TrustError(f"bad app.json:{an}:{e}", code="TAMPER_DETECTED") from e
+  except (OSError, json.JSONDecodeError) as e: raise TrustError(_with_hint(f"bad app.json:{an}:{e}", recovery_hint_for_app(an, source=str(ent.get("source") or ""))), code="TAMPER_DETECTED") from e
   return validate_app_manifest(raw, app_name=an)
 
 
@@ -284,12 +336,18 @@ def _validate_lock(raw: Any) -> dict[str, Any]:
 
 
 def read_apps_lock(home_dir: Path) -> dict[str, Any]:
-  path = apps_lock_path(home_dir); _no_sym(path)
-  if not path.exists(): return {"schema": 1, "apps": {}, "presets": {}}
-  assert_trusted_path(path, home_dir=home_dir)
-  try: raw = json.loads(path.read_text(encoding="utf-8"))
-  except (OSError, json.JSONDecodeError) as err: raise TrustError(f"bad apps.lock.json:{err}", code="TAMPER_DETECTED") from err
-  return _validate_lock(raw)
+  path = apps_lock_path(home_dir)
+  try:
+    _no_sym(path)
+    if not path.exists(): return {"schema": 1, "apps": {}, "presets": {}}
+    assert_trusted_path(path, home_dir=home_dir)
+    try: raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err: raise TrustError(f"bad apps.lock.json:{err}", code="TAMPER_DETECTED") from err
+    return _validate_lock(raw)
+  except TrustError as err:
+    if err.code in ("TAMPER_DETECTED", "BLOCKED_INFRA"):
+      raise TrustError(_with_hint(str(err), "Run 'delivery-gate setup'."), code=err.code) from err
+    raise
 
 
 def write_apps_lock(home_dir: Path, lock_data: Mapping[str, Any]) -> Path:
@@ -314,30 +372,52 @@ def resolve_preset_path(home_dir: Path, provider: str, name: str, *, sources: Se
 
 
 def verify_installed_app(home_dir: Path, app_name: str, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, Any]:
-  an = _id(app_name, "app"); _no_sym(home_dir)
-  if home_dir.exists(): assert_trusted_path(home_dir, home_dir=home_dir)
-  data = _validate_lock(lock_data) if lock_data is not None else read_apps_lock(home_dir)
-  ent = data["apps"].get(an); _req(ent is not None, f"unlocked app:{an!r}", code="BLOCKED_INFRA"); assert ent is not None
-  ad = home_dir / "apps" / an; _no_sym(ad)
-  if ent["kind"] == "presets" and not ent["files"] and not ad.exists(): return dict(ent)
-  _tamper(ad.is_dir(), f"missing app:{ad}"); assert_trusted_path(ad, home_dir=home_dir)
-  act: dict[str, Path] = {}
-  for root, dirs, files in os.walk(ad, followlinks=False):
-    rp = Path(root); assert_trusted_path(rp, home_dir=home_dir, check_parents=False)
-    for d in sorted(dirs): _tamper(not is_path_link(rp / d), f"symlink:{rp / d}")
-    for f in sorted(files): fp = rp / f; assert_trusted_path(fp, home_dir=home_dir, check_parents=False); act[fp.relative_to(ad).as_posix()] = fp
-  exp: Mapping[str, str] = ent["files"]; _tamper(set(act) == set(exp), f"app file mismatch:{an}")
-  for rel, sh in exp.items(): _tamper(sha256_file(act[rel]) == sh, f"sha256 mismatch:{an}/{rel}")
-  return dict(ent)
+  an = _id(app_name, "app")
+  src = ""
+  try:
+    _no_sym(home_dir)
+    if home_dir.exists(): assert_trusted_path(home_dir, home_dir=home_dir)
+    data = _validate_lock(lock_data) if lock_data is not None else read_apps_lock(home_dir)
+    ent = data["apps"].get(an); _req(ent is not None, f"unlocked app:{an!r}", code="BLOCKED_INFRA"); assert ent is not None
+    src = str(ent.get("source") or "")
+    ad = home_dir / "apps" / an; _no_sym(ad)
+    if ent["kind"] == "presets" and not ent["files"] and not ad.exists(): return dict(ent)
+    _tamper(ad.is_dir(), f"missing app:{ad}"); assert_trusted_path(ad, home_dir=home_dir)
+    act: dict[str, Path] = {}
+    for root, dirs, files in os.walk(ad, followlinks=False):
+      rp = Path(root); assert_trusted_path(rp, home_dir=home_dir, check_parents=False)
+      for d in sorted(dirs): _tamper(not is_path_link(rp / d), f"symlink:{rp / d}")
+      for f in sorted(files): fp = rp / f; assert_trusted_path(fp, home_dir=home_dir, check_parents=False); act[fp.relative_to(ad).as_posix()] = fp
+    exp: Mapping[str, str] = ent["files"]; _tamper(set(act) == set(exp), f"app file mismatch:{an}")
+    for rel, sh in exp.items(): _tamper(sha256_file(act[rel]) == sh, f"sha256 mismatch:{an}/{rel}")
+    if (mp := ad / "app.json").is_file():
+      try: mf = json.loads(mp.read_text(encoding="utf-8"))
+      except (OSError, json.JSONDecodeError): mf = None
+      if isinstance(mf, Mapping) and isinstance(mf_files := mf.get("files"), Mapping):
+        for doc in _DOC_FILES:
+          if doc in mf_files:
+            dsh = _hex64(mf_files[doc], f"{an}/{doc}")
+            _tamper(doc in act and exp.get(doc) == dsh and sha256_file(act[doc]) == dsh, f"sha256 mismatch:{an}/{doc}")
+    return dict(ent)
+  except TrustError as err:
+    if err.code in ("TAMPER_DETECTED", "BLOCKED_INFRA"):
+      hint = "Run 'delivery-gate setup'." if err.code == "BLOCKED_INFRA" and not src else recovery_hint_for_app(an, source=src)
+      raise TrustError(_with_hint(str(err), hint), code=err.code) from err
+    raise
 
 
 def verify_installed_preset(home_dir: Path, provider: str, name: str, *, lock_data: Mapping[str, Any] | None = None, sources: Sequence[Mapping[str, Any]] | None = None) -> Path:
   key, path = resolve_preset_path(home_dir, provider, name, sources=sources)
-  data = _validate_lock(lock_data) if lock_data is not None else read_apps_lock(home_dir)
-  ent = data["presets"].get(key); _req(ent is not None, f"unlocked preset:{key!r}", code="BLOCKED_INFRA"); assert ent is not None
-  _no_sym(path); _tamper(path.is_file(), f"missing preset:{path}"); assert_trusted_path(path, home_dir=home_dir)
-  _tamper(path.resolve(strict=False) == (home_dir / ent["path"]).resolve(strict=False), f"preset path mismatch:{key}")
-  _tamper(sha256_file(path) == ent["sha256"], f"sha256 mismatch:{key}"); return path
+  try:
+    data = _validate_lock(lock_data) if lock_data is not None else read_apps_lock(home_dir)
+    ent = data["presets"].get(key); _req(ent is not None, f"unlocked preset:{key!r}", code="BLOCKED_INFRA"); assert ent is not None
+    _no_sym(path); _tamper(path.is_file(), f"missing preset:{path}"); assert_trusted_path(path, home_dir=home_dir)
+    _tamper(path.resolve(strict=False) == (home_dir / ent["path"]).resolve(strict=False), f"preset path mismatch:{key}")
+    _tamper(sha256_file(path) == ent["sha256"], f"sha256 mismatch:{key}"); return path
+  except TrustError as err:
+    if err.code in ("TAMPER_DETECTED", "BLOCKED_INFRA"):
+      raise TrustError(_with_hint(str(err), recovery_hint_for_preset(provider, name)), code=err.code) from err
+    raise
 
 
 def _member_rel(raw: str, *, allow_root: bool = False) -> PurePosixPath | None:

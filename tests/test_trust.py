@@ -1,11 +1,13 @@
 """Unit tests for runtime.trust, runtime.local_sync, and scripts/scan.py --own-repo."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -288,6 +290,145 @@ class LockfileAndIntegrityTests(unittest.TestCase):
                     trust.validate_app_manifest(mf, app_name="child")
                 self.assertEqual(ctx.exception.code, "CONFIG_ERROR")
 
+    def test_validate_app_manifest_v3_metadata_and_option_weakening(self) -> None:
+        valid_mf = {
+            "schema": 1,
+            "api_version": 1,
+            "name": "policy-app",
+            "provides": ["reviewer", "hooks", "guard"],
+            "priority": 950,
+            "run_last": True,
+            "evaluates_on_findings": True,
+            "counts_toward_breaker": False,
+            "singleton": True,
+            "guard": {"protected_paths": [".agents/rules/**"]},
+            "default_hooks": [
+                {
+                    "id": "pre-pr",
+                    "stage": "open_pr",
+                    "when": "before",
+                    "mode": "sync",
+                    "action": "check",
+                    "timeout_sec": 30,
+                    "enabled": True,
+                    "options": {"strict": True},
+                }
+            ],
+            "option_weakening": {
+                "max_prod_lines": "increase",
+                "min_score": "decrease",
+                "skip_on_rollup": "true",
+                "require_ci": "false",
+                "ignored_globs": "subset_of_base",
+                "protected_globs": "superset_of_base",
+                "lint_check": "any_change",
+                "notes": "never",
+                "merge_policy": {"mode": "rank", "order": ["auto", "staging_only", "manual"]},
+            },
+            "files": {
+                "AGENTS.md": hashlib.sha256(b"# Rules\n").hexdigest(),
+                "SKILL.md": hashlib.sha256(b"# Skill\n").hexdigest(),
+            },
+        }
+        validated = trust.validate_app_manifest(valid_mf, app_name="policy-app")
+        self.assertEqual(validated["priority"], 950)
+        self.assertEqual(validated["option_weakening"]["merge_policy"]["mode"], "rank")
+
+        invalid_cases = [
+            {"priority": "950"},
+            {"priority": True},
+            {"run_last": "yes"},
+            {"evaluates_on_findings": 1},
+            {"counts_toward_breaker": 0},
+            {"singleton": "true"},
+            {"guard": {"protected_paths": "not-a-list"}},
+            {"guard": {"protected_paths": [""]}},
+            {"default_hooks": "bad"},
+            {"default_hooks": [{"stage": "unknown", "when": "before", "mode": "sync", "action": "check"}]},
+            {"default_hooks": [{"stage": "open_pr", "when": "before", "mode": "sync"}]},
+            {"default_hooks": [{"stage": "open_pr", "when": "before", "mode": "sync", "action": "check", "timeout_sec": 0}]},
+            {"option_weakening": ["increase"]},
+            {"option_weakening": {"x": "unknown_mode"}},
+            {"option_weakening": {"x": {"mode": "rank", "order": []}}},
+            {"option_weakening": {"x": {"mode": "other", "order": ["a"]}}},
+            {"option_weakening": {"x": {"mode": "rank", "order": ["a"], "extra": 1}}},
+            {"option_weakening": {"x": 42}},
+        ]
+        for bad in invalid_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(trust.TrustError):
+                    trust.validate_app_manifest(bad, app_name="bad-app")
+
+    def test_agents_skill_hash_verification_and_actionable_recovery_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            agents_b = b"# App rules\n"
+            skill_b = b"# App skill\n"
+            app_mf = json.dumps({
+                "schema": 1,
+                "api_version": 1,
+                "name": "doc-app",
+                "provides": ["hooks"],
+                "files": {
+                    "AGENTS.md": hashlib.sha256(agents_b).hexdigest(),
+                    "SKILL.md": hashlib.sha256(skill_b).hexdigest(),
+                },
+            }).encode("utf-8")
+            self._write_locked_app(
+                home,
+                "doc-app",
+                {"app.json": app_mf, "AGENTS.md": agents_b, "SKILL.md": skill_b},
+            )
+            verified = trust.verify_installed_app(home, "doc-app")
+            self.assertIn("AGENTS.md", verified["files"])
+            self.assertIn("SKILL.md", verified["files"])
+
+            # Mismatched AGENTS.md sha256 inside app.json vs lockfile triggers TAMPER_DETECTED with recovery hint.
+            bad_mf = json.dumps({
+                "schema": 1,
+                "api_version": 1,
+                "name": "doc-app",
+                "provides": ["hooks"],
+                "files": {"AGENTS.md": "0" * 64},
+            }).encode("utf-8")
+            ap = home / "apps" / "doc-app" / "app.json"
+            trust.clear_readonly(ap)
+            ap.write_bytes(bad_mf)
+            trust.set_readonly(ap)
+            trust.update_apps_lock(
+                home,
+                lambda d: d["apps"]["doc-app"]["files"].__setitem__("app.json", hashlib.sha256(bad_mf).hexdigest()),
+            )
+            with self.assertRaises(trust.TrustError) as ctx_doc:
+                trust.verify_installed_app(home, "doc-app")
+            self.assertEqual(ctx_doc.exception.code, "TAMPER_DETECTED")
+            self.assertIn("delivery-gate app update doc-app", str(ctx_doc.exception))
+
+            # Local source tamper advises app register --confirm-owner.
+            trust.update_apps_lock(home, lambda d: d["apps"]["doc-app"].__setitem__("source", "local"))
+            with self.assertRaises(trust.TrustError) as ctx_loc:
+                trust.verify_installed_app(home, "doc-app")
+            self.assertEqual(ctx_loc.exception.code, "TAMPER_DETECTED")
+            self.assertIn("delivery-gate app register", str(ctx_loc.exception))
+            self.assertIn("--confirm-owner", str(ctx_loc.exception))
+
+            # Unlocked app advises delivery-gate setup.
+            with self.assertRaises(trust.TrustError) as ctx_un:
+                trust.verify_installed_app(home, "missing-app")
+            self.assertEqual(ctx_un.exception.code, "BLOCKED_INFRA")
+            self.assertIn("delivery-gate setup", str(ctx_un.exception))
+
+            # Preset failure advises preset update / preset import.
+            with self.assertRaises(trust.TrustError) as ctx_pr:
+                trust.verify_installed_preset(home, "official", "std")
+            self.assertEqual(ctx_pr.exception.code, "BLOCKED_INFRA")
+            self.assertIn("delivery-gate preset update official/std", str(ctx_pr.exception))
+
+            with self.assertRaises(trust.TrustError) as ctx_pl:
+                trust.verify_installed_preset(home, "local", "custom")
+            self.assertEqual(ctx_pl.exception.code, "BLOCKED_INFRA")
+            self.assertIn("delivery-gate preset import", str(ctx_pl.exception))
+
 
 class SafeArchiveExtractionTests(unittest.TestCase):
     def test_zip_extraction_and_malicious_member_rejection(self) -> None:
@@ -397,7 +538,7 @@ class LocalSyncAndScanTests(unittest.TestCase):
             sample.write_text(f"See {ref_custom}\n", encoding="utf-8")
 
             proc_default = subprocess.run(
-                ["python3", str(SCAN_PY), "--tree", str(sample)],
+                [sys.executable, str(SCAN_PY), "--tree", str(sample)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -405,7 +546,7 @@ class LocalSyncAndScanTests(unittest.TestCase):
             self.assertEqual(proc_default.returncode, 1)
 
             proc_flag = subprocess.run(
-                ["python3", str(SCAN_PY), "--tree", str(sample), "--own-repo", "myorg/myapps"],
+                [sys.executable, str(SCAN_PY), "--tree", str(sample), "--own-repo", "myorg/myapps"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -414,7 +555,7 @@ class LocalSyncAndScanTests(unittest.TestCase):
 
             env = {**os.environ, "SCAN_OWN_REPO": "myorg/myapps"}
             proc_env = subprocess.run(
-                ["python3", str(SCAN_PY), "--tree", str(sample)],
+                [sys.executable, str(SCAN_PY), "--tree", str(sample)],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -424,7 +565,7 @@ class LocalSyncAndScanTests(unittest.TestCase):
 
             sample.write_text(f"See {ref_core}\n", encoding="utf-8")
             proc_foreign = subprocess.run(
-                ["python3", str(SCAN_PY), "--tree", str(sample), "--own-repo", "myorg/myapps"],
+                [sys.executable, str(SCAN_PY), "--tree", str(sample), "--own-repo", "myorg/myapps"],
                 capture_output=True,
                 text=True,
                 check=False,

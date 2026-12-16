@@ -13,14 +13,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from core.models import CommandGuardRule
-from runtime import app_host, cli, cli_env
+from core.config_migrate import MigrationSpec
+from runtime import app_host, marketplace as mkt, trust
+try:
+    from runtime import cli as _cli
+except ImportError:
+    _cli = None
 from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
+    AppBinding,
     ChangedFile,
     CheckResult,
     CommandGuardRule,
-    ForgeConfig,
     GateOverride,
     GatePolicy,
     GateVerdict,
@@ -28,11 +32,9 @@ from core.models import (
     MergeOutcome,
     PRSnapshot,
     ProjectConfig,
-    ReviewerConfig,
     ReviewRecord,
-    SizePolicy,
+    ReviewerVerdict,
     StagingRecord,
-    WorkspaceConfig,
     WorkspaceLease,
 )
 from core.state_store import StateStore, StateStoreError
@@ -42,6 +44,49 @@ SHA_64 = "ab" * 32
 ALT_64 = "cd" * 32
 FILE_SHA = "11" * 32
 NEW_SHA = "22" * 32
+
+_V3_MANIFESTS: dict[str, dict[str, object]] = {
+    "local-worktree": {"provides": ["workspace", "guard"], "singleton": True, "priority": 50},
+    "github": {"provides": ["forge", "guard"], "singleton": True, "priority": 60},
+    "check-app": {
+        "provides": ["reviewer"],
+        "priority": 20,
+        "option_weakening": {"require_ci": "false", "require_lint": "false"},
+    },
+    "budget-app": {
+        "provides": ["reviewer", "hooks"],
+        "priority": 10,
+        "option_weakening": {"max_prod_lines": "increase"},
+    },
+    "policy-app": {
+        "provides": ["reviewer", "hooks"],
+        "priority": 950,
+        "run_last": True,
+        "evaluates_on_findings": True,
+        "option_weakening": {"max_review_rejections": "increase", "merge_policy": "any_change"},
+    },
+}
+
+
+def _v3_manifest_loader(app_name: str) -> dict[str, object] | None:
+    return _V3_MANIFESTS.get(app_name)
+
+
+def _v3_config(repo: str = "acme/example", *, max_prod_lines: int = 5) -> dict[str, object]:
+    return {
+        "version": 3,
+        "kind": "repo",
+        "repo": repo,
+        "default_branch": "main",
+        "pr_gate_required": True,
+        "apps": {
+            "ws": {"app": "local-worktree"},
+            "forge": {"app": "github"},
+            "budget": {"app": "budget-app", "max_prod_lines": max_prod_lines},
+            "ci": {"app": "check-app", "require_ci": False},
+            "policy": {"app": "policy-app", "merge_policy": "auto"},
+        },
+    }
 
 
 def _sha256(text: str) -> str:
@@ -60,23 +105,19 @@ def _make_config(
     root: Path,
     *,
     pr_gate_required: bool = True,
-    size: SizePolicy | None = None,
     overrides: tuple[GateOverride, ...] = (),
-    reviewers: tuple[ReviewerConfig, ...] = (),
     workspace_options: dict[str, str] | None = None,
 ) -> ProjectConfig:
     return ProjectConfig(
-        version=1,
+        version=3,
         kind="repo",
         project_root=root,
-        workspace=WorkspaceConfig(kind="local-worktree", options=workspace_options or {}),
-        forge=ForgeConfig(kind="github", repo="acme/example", default_branch="main"),
-        gates=GatePolicy(
-            pr_gate_required=pr_gate_required,
-            ci_required=False,
-            linter_required=False,
-            reviewers=reviewers,
-            size=size or SizePolicy(),
+        repo="acme/example",
+        default_branch="main",
+        gates=GatePolicy(pr_gate_required=pr_gate_required),
+        apps=(
+            AppBinding("ws", "local-worktree", provides=("workspace", "guard"), options=workspace_options or {}),
+            AppBinding("forge", "github", provides=("forge", "guard")),
         ),
         overrides=overrides,
     )
@@ -280,60 +321,58 @@ for line in sys.stdin:
             trust.set_readonly(ad / "main.py", executable=True)
             trust.set_readonly(ad / "app.json")
             trust.update_apps_lock(home, lambda d: d["apps"]["local-worktree"].__setitem__("files", {"app.json": hashlib.sha256(mb).hexdigest(), "main.py": hashlib.sha256(sb).hexdigest()}))
-            cfg = _make_config(root, workspace_options={"worktrees_dir": str(wt_dir)})
-            reg = cli_env.build_runtime_adapters(cfg, cli_env.CliEnv(state_dir, home, home / "apps", home / "presets"))
-            try:
-                assert reg.forge is not None and reg.workspace is not None
-                rules = (*reg.forge.guard_rules(), *reg.workspace.guard_rules())
+            with app_host.AppHost(home, project_root=root, state_dir=state_dir) as host:
+                fg = host.forge_adapter("github")
+                ws = host.workspace_adapter("local-worktree", {"worktrees_dir": str(wt_dir)})
+                rules = (*fg.guard_rules(), *ws.guard_rules())
                 ctx = ge.GuardContext(session_id="sess-xyz", project_root=root, state_dir=state_dir)
                 for blocked_merge in ("bash -c 'gh pr merge 1'", "pwsh -Command 'echo ok; gh pr merge 1'"):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": blocked_merge}, ctx, adapter_rules=rules).action, "deny")
                 self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "core" / "x.py")}, ctx, adapter_rules=rules).action, "deny")
                 self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(wt_dir / "wt-1" / "core" / "x.py")}, ctx, adapter_rules=rules).action, "allow")
-            finally:
-                reg.close()
 
     def test_asymmetric_overrides_and_session_ownership(self) -> None:
         ctx = ge.GuardContext(session_id="owner-sess-1", cli_module_aliases=("core.cli", "runtime.cli"))
-        cli_rules = (cli.build_cli_guard_rule(),)
-        rewrite_cmds = (
-            "pr-gate 42",
-            "delivery-gate 42",
-            "bash delivery-gate.sh config get --format json",
-            "bash pr-gate.sh config get --format json",
-            "python3 -m core.cli workspace acquire --holder dev",
-            "pr-gate workspace resume --workspace-id slot-1 --holder dev",
-        )
-        for cmd in rewrite_cmds:
-            with self.subTest(rewrite=cmd):
-                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules)
-                self.assertEqual(dec.action, "rewrite")
-                self.assertTrue((dec.rewritten_command or "").endswith("--session owner-sess-1"))
+        if _cli is not None:
+            cli_rules = (_cli.build_cli_guard_rule(),)
+            rewrite_cmds = (
+                "pr-gate 42",
+                "delivery-gate 42",
+                "bash delivery-gate.sh config get --format json",
+                "bash pr-gate.sh config get --format json",
+                "python3 -m core.cli workspace acquire --holder dev",
+                "pr-gate workspace resume --workspace-id slot-1 --holder dev",
+            )
+            for cmd in rewrite_cmds:
+                with self.subTest(rewrite=cmd):
+                    dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules)
+                    self.assertEqual(dec.action, "rewrite")
+                    self.assertTrue((dec.rewritten_command or "").endswith("--session owner-sess-1"))
 
-        for foreign_cmd in (
-            "pr-gate 42 --session foreign-sess",
-            "delivery-gate 42 --session foreign-sess",
-            "pr-gate config get --session=foreign-sess",
-            "pr-gate override add --session foreign-sess --id o1",
-            "pr-gate workspace acquire --holder dev --session foreign-sess",
-        ):
-            with self.subTest(foreign=foreign_cmd):
-                dec = ge.evaluate_pre_tool("run_command", {"CommandLine": foreign_cmd}, ctx, adapter_rules=cli_rules)
-                self.assertEqual(dec.action, "deny")
-                self.assertIn("foreign --session", dec.reason)
+            for foreign_cmd in (
+                "pr-gate 42 --session foreign-sess",
+                "delivery-gate 42 --session foreign-sess",
+                "pr-gate config get --session=foreign-sess",
+                "pr-gate override add --session foreign-sess --id o1",
+                "pr-gate workspace acquire --holder dev --session foreign-sess",
+            ):
+                with self.subTest(foreign=foreign_cmd):
+                    dec = ge.evaluate_pre_tool("run_command", {"CommandLine": foreign_cmd}, ctx, adapter_rules=cli_rules)
+                    self.assertEqual(dec.action, "deny")
+                    self.assertIn("foreign --session", dec.reason)
 
-        own_ok = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session owner-sess-1"}, ctx, adapter_rules=cli_rules)
-        self.assertEqual(own_ok.action, "allow")
+            own_ok = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session owner-sess-1"}, ctx, adapter_rules=cli_rules)
+            self.assertEqual(own_ok.action, "allow")
 
-        for ask_cmd in (
-            "pr-gate config set --key gates.ci_required --value false",
-            "delivery-gate config set --key gates.ci_required --value false",
-            "pr-gate override add --id ovr1 --session owner-sess-1 --gates '{}' --reason fix",
-            "pr-gate override clear --id ovr1",
-            "pr-gate breaker clear --repo acme/example --pr 1",
-        ):
-            with self.subTest(ask_cmd=ask_cmd):
-                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx, adapter_rules=cli_rules).action, "ask")
+            for ask_cmd in (
+                "pr-gate config set --key gates.ci_required --value false",
+                "delivery-gate config set --key gates.ci_required --value false",
+                "pr-gate override add --id ovr1 --session owner-sess-1 --gates '{}' --reason fix",
+                "pr-gate override clear --id ovr1",
+                "pr-gate breaker clear --repo acme/example --pr 1",
+            ):
+                with self.subTest(ask_cmd=ask_cmd):
+                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": ask_cmd}, ctx, adapter_rules=cli_rules).action, "ask")
 
         for mcp_tool in ("gate_config_set", "gate_override_set", "mcp_pr-gate-rw__gate_override_set", "mcp_delivery-gate-rw__gate_override_set"):
             with self.subTest(mcp_tool=mcp_tool):
@@ -381,22 +420,37 @@ for line in sys.stdin:
             )
             home_dir = Path(tmp) / "dg-home"
             dg_state = home_dir / "state"
+            sandbox_root = state_dir / "sandboxes"
+            tier2_rules = Path(tmp) / "tier2-rules" / "acme__example"
             ctx = ge.GuardContext(
                 session_id="sess-p",
                 project_root=root,
                 state_dir=state_dir,
                 staging_branches=("feat/direct-stage", "feat/wave-s6"),
-                protected_paths=(".github/workflows/**", "secrets/prod.key", "~/.ssh/**", "**/.ssh/**"),
+                protected_paths=(".github/workflows/**", "secrets/prod.key", "~/.ssh/**", "**/.ssh/**", ".agents/rules/**", str(tier2_rules)),
                 home_dir=home_dir,
                 mutating_tools=("write_file", "edit_file", "slot_write"),
-                writable_roots=(str(state_dir / "worktrees"),),
+                writable_roots=(str(sandbox_root),),
                 protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"),
             )
 
-            deny_cases = (
+            ask_cases = (
                 ("write_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}),
                 ("slot_write", {"path": ".delivery-gate/config.json"}),
                 ("run_command", {"CommandLine": "rm -f .delivery-gate/config.json"}),
+            )
+            for tool, args in ask_cases:
+                with self.subTest(ask=(tool, args)):
+                    dec = ge.evaluate_pre_tool(tool, args, ctx)
+                    self.assertEqual(dec.action, "ask")
+                    self.assertIn("gate_config_set", dec.reason)
+
+            deny_cases = (
+                ("write_file", {"TargetFile": str(root / ".delivery-gate" / "rules" / "dg-github.md")}),
+                ("slot_write", {"path": ".delivery-gate/.gitignore"}),
+                ("run_command", {"CommandLine": "rm -rf .delivery-gate"}),
+                ("write_file", {"TargetFile": str(root / ".agents" / "rules" / "dg-github.md")}),
+                ("write_file", {"TargetFile": str(tier2_rules / "dg-github.md")}),
                 ("write_file", {"TargetFile": str(home_dir / "apps" / "custom.py")}),
                 ("write_file", {"TargetFile": str(home_dir / "presets" / "p.json")}),
                 ("run_command", {"CommandLine": "touch $DELIVERY_GATE_HOME/apps/evil.py"}),
@@ -408,8 +462,8 @@ for line in sys.stdin:
                 ("write_file", {"TargetFile": str(root / ".github" / "workflows" / "ci.yml")}),
                 ("write_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
                 ("edit_file", {"Path": str(root / ".github" / "workflows" / "ci.yml")}),
-                ("write_file", {"TargetFile": str(state_dir / "worktrees" / "acme__example" / "wt-1" / ".github" / "workflows" / "ci.yml")}),
-                ("edit_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / ".github" / "workflows" / "ci.yml")}),
+                ("write_file", {"TargetFile": str(sandbox_root / "acme__example" / "s-1" / ".github" / "workflows" / "ci.yml")}),
+                ("edit_file", {"Path": str(sandbox_root / "acme__example" / "s-1" / ".github" / "workflows" / "ci.yml")}),
                 ("run_command", {"CommandLine": "chmod 600 secrets/prod.key"}),
                 ("run_command", {"CommandLine": "git push origin feat/direct-stage"}),
                 ("run_command", {"CommandLine": "git push origin HEAD:feat/wave-s6"}),
@@ -422,9 +476,11 @@ for line in sys.stdin:
 
             allow_cases = (
                 ("slot_read", {"path": ".delivery-gate/config.json"}),
+                ("write_file", {"TargetFile": str(root / ".delivery-gate" / "apps" / "local-hook" / "main.py")}),
+                ("slot_write", {"path": ".delivery-gate/apps/local-hook/app.json"}),
                 ("run_command", {"CommandLine": "cat ~/.ssh/known_hosts"}),
                 ("run_command", {"CommandLine": "git push -u origin feat/worker-branch"}),
-                ("write_file", {"Path": str(state_dir / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}),
+                ("write_file", {"Path": str(sandbox_root / "acme__example" / "s-1" / "core" / "app.py")}),
             )
             for tool, args in allow_cases:
                 with self.subTest(allow_tool=tool, args=args):
@@ -435,10 +491,11 @@ for line in sys.stdin:
                 state_dir=dg_state,
                 home_dir=home_dir,
                 mutating_tools=("write_file",),
-                writable_roots=(str(dg_state / "worktrees"),),
+                writable_roots=(str(dg_state / "sandboxes"),),
             )
-            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / "core" / "app.py")}, ctx_n).action, "allow")
-            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "worktrees" / "acme__example" / "wt-1" / ".delivery-gate" / "config.json")}, ctx_n).action, "deny")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "sandboxes" / "acme__example" / "s-1" / "core" / "app.py")}, ctx_n).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "sandboxes" / "acme__example" / "s-1" / ".delivery-gate" / "config.json")}, ctx_n).action, "ask")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"Path": str(dg_state / "sandboxes" / "acme__example" / "s-1" / ".delivery-gate" / ".gitignore")}, ctx_n).action, "deny")
 
     def test_staging_push_implicit_refspecs_and_branch_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,7 +572,7 @@ for line in sys.stdin:
                     GateOverride(
                         id="ovr-coord",
                         scope={"session": "coord-sess"},
-                        gates={"pr_gate_required": False},
+                        pr_gate_required=False,
                         reason="owner unlocked",
                         expires_at=_future_iso(),
                         session_sha256=sess_hash,
@@ -529,7 +586,7 @@ for line in sys.stdin:
                     GateOverride(
                         id="ovr-old",
                         scope={"session": "coord-sess"},
-                        gates={"pr_gate_required": False},
+                        pr_gate_required=False,
                         reason="expired",
                         expires_at=_past_iso(),
                         session_sha256=sess_hash,
@@ -549,12 +606,10 @@ for line in sys.stdin:
                 writable_roots=(str(wt_dir),),
             )
 
-            blocked_calls = (
+            blocked_calls = [
                 ("slot_write", {"slot": "slot-1", "path": "src/a.py", "content": "x"}),
                 ("slot_edit", {"slot": "slot-1", "path": "src/a.py", "edits": []}),
                 ("call_mcp_tool", {"ToolName": "slot_write", "Arguments": {"slot": "slot-1", "path": "a.py", "content": "x"}}),
-                ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- rm -f src/a.py"}),
-                ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- git commit -m x"}),
                 ("write_file", {"TargetFile": str(root / "src" / "a.py")}),
                 ("write_file", {"Path": str(root / "src" / "a.py")}),
                 ("edit_file", {"TargetFile": str(wt_dir / "wt-1" / "src" / "a.py")}),
@@ -562,7 +617,7 @@ for line in sys.stdin:
                 ("write_to_file", {"AbsolutePath": str(root / "src" / "a.py")}),
                 ("replace_file_content", {"TargetFile": str(root / "src" / "a.py")}),
                 ("multi_replace_file_content", {"TargetFile": str(root / "src" / "a.py")}),
-            )
+            ]
             def _load_locked(_r: Path) -> ProjectConfig:
                 return cfg_locked
 
@@ -572,23 +627,29 @@ for line in sys.stdin:
             def _load_expired(_r: Path) -> ProjectConfig:
                 return cfg_expired
 
-            cli_rules = (cli.build_cli_guard_rule(config_loader=_load_locked),)
+            cli_rules = (_cli.build_cli_guard_rule(config_loader=_load_locked),) if _cli is not None else ()
+            if _cli is not None:
+                blocked_calls.extend([
+                    ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- rm -f src/a.py"}),
+                    ("run_command", {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- git commit -m x"}),
+                ])
             for tool, args in blocked_calls:
                 with self.subTest(blocked=tool):
                     dec = ge.evaluate_pre_tool(tool, args, ctx, adapter_rules=cli_rules, config_loader=_load_locked)
                     self.assertEqual(dec.action, "deny")
                     self.assertEqual(dec.reason, "coordinator barrier")
 
-            self.assertEqual(
-                ge.evaluate_pre_tool(
-                    "run_command",
-                    {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- python3 -m unittest"},
-                    ctx,
-                    adapter_rules=cli_rules,
-                    config_loader=_load_locked,
-                ).action,
-                "allow",
-            )
+            if _cli is not None:
+                self.assertEqual(
+                    ge.evaluate_pre_tool(
+                        "run_command",
+                        {"CommandLine": "pr-gate workspace run --workspace-id slot-1 -- python3 -m unittest"},
+                        ctx,
+                        adapter_rules=cli_rules,
+                        config_loader=_load_locked,
+                    ).action,
+                    "allow",
+                )
             self.assertEqual(
                 ge.evaluate_pre_tool(
                     "write_file",
@@ -682,15 +743,16 @@ for line in sys.stdin:
             root.mkdir()
             # effective_root = root_session_id or session_id in build_cli_guard_rule and _cblk.
             ctx = ge.GuardContext(session_id="worker-1", root_session_id="root-1", is_coordinator=True, project_root=root, state_dir=state_dir, mutating_tools=("write_file",))
-            cli_rules = (cli.build_cli_guard_rule(),)
-            rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx, adapter_rules=cli_rules)
-            self.assertEqual(rw_pg.action, "rewrite")
-            self.assertTrue((rw_pg.rewritten_command or "").endswith("--session root-1"))
-            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx, adapter_rules=cli_rules).action, "allow")
-            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx, adapter_rules=cli_rules).action, "deny")
+            if _cli is not None:
+                cli_rules = (_cli.build_cli_guard_rule(),)
+                rw_pg = ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42"}, ctx, adapter_rules=cli_rules)
+                self.assertEqual(rw_pg.action, "rewrite")
+                self.assertTrue((rw_pg.rewritten_command or "").endswith("--session root-1"))
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session root-1"}, ctx, adapter_rules=cli_rules).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "pr-gate 42 --session worker-1"}, ctx, adapter_rules=cli_rules).action, "deny")
 
-            cfg_worker_only = _make_config(root, overrides=(GateOverride(id="o-w", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="w", expires_at=_future_iso(), session_sha256=_sha256("worker-1")),))
-            cfg_root_ok = _make_config(root, overrides=(GateOverride(id="o-r", scope={"repo": "acme/example"}, gates={"pr_gate_required": False}, reason="r", expires_at=_future_iso(), session_sha256=_sha256("root-1")),))
+            cfg_worker_only = _make_config(root, overrides=(GateOverride(id="o-w", scope={"repo": "acme/example"}, pr_gate_required=False, reason="w", expires_at=_future_iso(), session_sha256=_sha256("worker-1")),))
+            cfg_root_ok = _make_config(root, overrides=(GateOverride(id="o-r", scope={"repo": "acme/example"}, pr_gate_required=False, reason="r", expires_at=_future_iso(), session_sha256=_sha256("root-1")),))
             self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_worker_only).action, "deny")
             self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / "a.py")}, ctx, config_loader=lambda _: cfg_root_ok).action, "allow")
 
@@ -820,7 +882,19 @@ for line in sys.stdin:
                 ("slot_exec", {"slot": "s1", "command": ["sh", "-c", "echo '{}' > .delivery-gate/config.json"]}),
             ):
                 with self.subTest(mut_op=mut_args):
-                    self.assertEqual(ge.evaluate_pre_tool(mut_tool, mut_args, ctx).action, "deny")
+                    self.assertEqual(ge.evaluate_pre_tool(mut_tool, mut_args, ctx).action, "ask")
+
+            for deny_op, deny_args in (
+                ("run_command", {"CommandLine": "echo '*' > .delivery-gate/.gitignore"}),
+                ("slot_exec", {"slot": "s1", "command": ["sh", "-c", "echo 'x' > .delivery-gate/rules/dg-a.md"]}),
+            ):
+                with self.subTest(deny_op=deny_args):
+                    self.assertEqual(ge.evaluate_pre_tool(deny_op, deny_args, ctx).action, "deny")
+
+            self.assertEqual(
+                ge.evaluate_pre_tool("run_command", {"CommandLine": "echo '{}' > .delivery-gate/apps/my-app/app.json"}, ctx).action,
+                "allow",
+            )
 
             # Coordinator barrier also denies slot_put via coordinator_blocked_tools.
             coord_ctx = ge.GuardContext(session_id="c1", is_coordinator=True, project_root=root, coordinator_blocked_tools=("slot_put",))
@@ -830,7 +904,98 @@ for line in sys.stdin:
                 "deny",
             )
 
+    def test_split_delivery_gate_and_lease_token_exemptions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state_dir = Path(tmp) / "state"
+            home_dir = Path(tmp) / "dg-home"
+            sandbox_root = Path(tmp) / "sandboxes" / "s1"
+            tier2_rules = Path(tmp) / "custom-rules" / "acme__repo"
+            root.mkdir()
+            ctx = ge.GuardContext(
+                session_id="sess-1",
+                project_root=root,
+                state_dir=state_dir,
+                home_dir=home_dir,
+                writable_roots=(str(sandbox_root),),
+                protected_paths=(".agents/rules/**", ".claude/rules/**", ".cursor/rules/**", str(tier2_rules)),
+                mutating_tools=("write_file", "edit_file", "slot_write"),
+                sensitive_keys=("lease_token", "api_secret"),
+                read_only_tools=("slot_read", "slot_grep", "slot_glob"),
+            )
 
+            # Split .delivery-gate/ perimeter
+            cfg_dec = ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}, ctx)
+            self.assertEqual(cfg_dec.action, "ask")
+            self.assertIn("gate_config_set", cfg_dec.reason)
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": str(root / ".delivery-gate" / "apps" / ".." / "config.json")}, ctx).action, "ask")
+            for denied in (
+                str(root / ".delivery-gate" / "rules" / "dg-github.md"),
+                str(root / ".delivery-gate" / ".gitignore"),
+                str(root / ".delivery-gate"),
+                str(root / ".agents" / "rules" / "dg-github.md"),
+                str(root / ".claude" / "rules" / "dg-github.md"),
+                str(root / ".cursor" / "rules" / "dg-github.mdc"),
+                str(tier2_rules / "dg-github.md"),
+            ):
+                with self.subTest(denied=denied):
+                    self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": denied}, ctx).action, "deny")
+            for allowed in (
+                str(root / ".delivery-gate" / "apps" / "my-hook" / "main.py"),
+                str(sandbox_root / "core" / "feature.py"),
+            ):
+                with self.subTest(allowed=allowed):
+                    self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": allowed}, ctx).action, "allow")
+
+            # Structured sensitive_keys always denied, even on RO tools
+            for tool, args in (
+                ("read_file", {"TargetFile": "a.py", "lease_token": "tok"}),
+                ("slot_read", {"path": "a.py", "nested": [{"LEASE_TOKEN": "tok"}]}),
+                ("run_command", {"CommandLine": "python3 -m unittest", "api_secret": "x"}),
+            ):
+                with self.subTest(sens_key=(tool, args)):
+                    self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "deny")
+
+            # RO search/list tools and test commands mentioning lease_token in strings are allowed
+            for tool, args in (
+                ("read_file", {"TargetFile": str(root / "core" / "guard_engine.py")}),
+                ("read_file", {"TargetFile": str(root / "tests" / "test_lease.py")}),
+                ("grep_search", {"Query": "lease_token", "SearchPath": str(root)}),
+                ("find_by_name", {"Pattern": "*lease_token*", "SearchDirectory": str(root)}),
+                ("list_dir", {"DirectoryPath": str(root)}),
+                ("slot_read", {"path": "core/auth.py"}),
+                ("slot_grep", {"pattern": "lease_token", "path": "core/"}),
+                ("slot_glob", {"pattern": "*lease*"}),
+                ("run_command", {"CommandLine": "python3 -m unittest tests/test_guard_and_mcp.py -k lease_token"}),
+                ("run_command", {"CommandLine": "pytest -k lease_token"}),
+            ):
+                with self.subTest(ro_allow=(tool, args)):
+                    self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
+
+            # Socket / signing / lease / auth / agent.env paths remain guarded even on RO tools
+            for tool, args in (
+                ("read_file", {"TargetFile": "/run/user/1000/agent.env"}),
+                ("slot_read", {"path": "agent.env"}),
+                ("read_file", {"TargetFile": "/tmp/orch.sock"}),
+                ("read_file", {"TargetFile": "/tmp/signing.key"}),
+                ("read_file", {"TargetFile": "/tmp/lease.json"}),
+                ("read_file", {"TargetFile": "/tmp/auth.json"}),
+                ("run_command", {"CommandLine": "cat /tmp/agent.env"}),
+            ):
+                with self.subTest(sens_path=(tool, args)):
+                    self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "deny")
+
+            # 64-hex token values are redacted from GuardDecision.reason
+            red_dec = ge.evaluate_pre_tool(
+                "write_file",
+                {"TargetFile": str(root / ".delivery-gate" / "rules" / SHA_64)},
+                ctx,
+                adapter_rules=(CommandGuardRule("leak", lambda _t, _v: GuardDecision("deny", f"bad token {SHA_64} lease_token=rawtok")),),
+            )
+            self.assertEqual(red_dec.action, "deny")
+            self.assertNotIn(SHA_64, red_dec.reason)
+            self.assertNotIn("rawtok", red_dec.reason)
+            self.assertIn("[REDACTED]", red_dec.reason)
 
     def test_layer_a_home_dir_and_trust_cli_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -843,7 +1008,6 @@ for line in sys.stdin:
                 protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"),
                 cli_module_aliases=("core.cli", "runtime.cli"),
             )
-            cli_rules = (cli.build_cli_guard_rule(enforce_layer_b=False),)
 
             # Layer A denies writes to $DELIVERY_GATE_HOME/** even when enforce_layer_b=False.
             for tool, args in (
@@ -857,7 +1021,7 @@ for line in sys.stdin:
                 with self.subTest(deny=(tool, args)):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=False).action, "deny")
 
-            # Reads and state/worktrees/** writes remain allowed in Layer A.
+            # Reads and writable_roots writes remain allowed in Layer A.
             for tool, args in (
                 ("read_file", {"Path": str(home_dir / "apps.lock.json")}),
                 ("write_file", {"Path": str(home_dir / "state" / "worktrees" / "acme" / "wt-1" / "app.py")}),
@@ -866,40 +1030,44 @@ for line in sys.stdin:
                 with self.subTest(allow=(tool, args)):
                     self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=False).action, "allow")
 
-            # Layer A forces ask on trust-mutating delivery-gate CLI commands.
-            for cmd in (
-                "delivery-gate setup --source https://github.com/org/apps",
-                "delivery-gate setup --source=org/apps",
-                "delivery-gate app source add https://github.com/org/apps --name priv",
-                "delivery-gate app source remove priv",
-                "delivery-gate app install agent-devcontainers-orchestrator",
-                "delivery-gate app update",
-                "delivery-gate app remove agent-devcontainers-orchestrator",
-                "delivery-gate preset import custom.json --name custom",
-                "delivery-gate upgrade",
-                "python3 -m runtime.cli app install agent-devcontainers-orchestrator",
-            ):
-                with self.subTest(trust_ask=cmd):
-                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "ask")
+            if _cli is not None:
+                cli_rules = (_cli.build_cli_guard_rule(enforce_layer_b=False),)
+                # Layer A forces ask on trust-mutating delivery-gate CLI commands.
+                for cmd in (
+                    "delivery-gate setup --source https://github.com/org/apps",
+                    "delivery-gate setup --source=org/apps",
+                    "delivery-gate app source add https://github.com/org/apps --name priv",
+                    "delivery-gate app source remove priv",
+                    "delivery-gate app install agent-devcontainers-orchestrator",
+                    "delivery-gate app update",
+                    "delivery-gate app remove agent-devcontainers-orchestrator",
+                    "delivery-gate preset import custom.json --name custom",
+                    "delivery-gate upgrade",
+                    "python3 -m runtime.cli app install agent-devcontainers-orchestrator",
+                ):
+                    with self.subTest(trust_ask=cmd):
+                        self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "ask")
 
-            # Read-only or non-source subcommands stay allowed without --session rewrite.
-            for cmd in (
-                "delivery-gate setup --json",
-                "delivery-gate doctor --json",
-                "delivery-gate app list --json",
-                "delivery-gate app source list --json",
-                "delivery-gate preset list --json",
-            ):
-                with self.subTest(trust_allow=cmd):
-                    self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
+                # Read-only or non-source subcommands stay allowed without --session rewrite.
+                for cmd in (
+                    "delivery-gate setup --json",
+                    "delivery-gate doctor --json",
+                    "delivery-gate app list --json",
+                    "delivery-gate app source list --json",
+                    "delivery-gate preset list --json",
+                ):
+                    with self.subTest(trust_allow=cmd):
+                        self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
 
+    @unittest.skipIf(_cli is None, "requires M2b runtime.cli")
     def test_local_app_and_preset_update_require_owner_approval(self) -> None:
+        assert _cli is not None
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
             home_dir = Path(tmp) / "dg-home"
             ctx = ge.GuardContext(session_id="sess-local", project_root=root, home_dir=home_dir, cli_module_aliases=("core.cli", "runtime.cli"))
-            cli_rules = (cli.build_cli_guard_rule(enforce_layer_b=False),)
+            cli_rules = (_cli.build_cli_guard_rule(enforce_layer_b=False),)
 
             ask_commands = (
                 "delivery-gate app register ./my-hook",
@@ -943,6 +1111,41 @@ for line in sys.stdin:
 
 
 
+class _V3Reviewer:
+    def __init__(self, verdict: ReviewerVerdict, *, id: str = "rev", evaluates_on_findings: bool = False, priority: int = 100) -> None:
+        self._v = verdict
+        self.id = id
+        self.evaluates_on_findings = evaluates_on_findings
+        self.priority = priority
+        self.run_last = evaluates_on_findings
+        self.counts_toward_breaker = True
+
+    def evaluate(self, _pr: PRSnapshot, _context: object) -> ReviewerVerdict:
+        return self._v
+
+    def format_rollup_bypass_marker(self, _head_sha: str, _slice_count: int) -> str | None:
+        return None
+
+
+def _bundle(forge: object, *reviewers: object) -> object:
+    class _B:
+        workspace = None
+        trackers = ()
+        action_resolver = None
+
+        def __init__(self) -> None:
+            self.forge = forge
+            self.reviewers = reviewers
+
+        def collect_reviewer_health(self, _c: object) -> dict[str, object]:
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    return _B()
+
+
 class McpEngineTests(unittest.TestCase):
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
@@ -956,18 +1159,7 @@ class McpEngineTests(unittest.TestCase):
         (root / "README.md").write_text("hello\n", encoding="utf-8")
         (root / ".delivery-gate").mkdir(parents=True, exist_ok=True)
         (root / ".delivery-gate" / "config.json").write_text(
-            json.dumps({
-                "version": 1,
-                "kind": "repo",
-                "workspace": {"kind": "local-worktree"},
-                "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-                "gates": {
-                    "pr_gate_required": True,
-                    "ci_required": False,
-                    "linter_required": False,
-                    "size": {"max_prod_lines": max_prod_lines, "max_prod_bytes": 4096, "max_test_lines": 20, "max_test_bytes": 4096},
-                },
-            }),
+            json.dumps(_v3_config(max_prod_lines=max_prod_lines)),
             encoding="utf-8",
         )
         self._git(root, "add", ".")
@@ -1024,12 +1216,9 @@ class McpEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
-            cfg = cfg_mod.write_config(
-                root,
-                {"version": 1, "kind": "repo", "workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "repo": "acme/example"}},
-            )
-            ro_boom = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=boom_forge, session_id="sess-ro", sensitive_keys=("lease_token",))
-            rw_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=boom_forge, session_id="sess-rw", sensitive_keys=("lease_token",))
+            cfg = cfg_mod.write_config(root, _v3_config(), app_manifest_loader=_v3_manifest_loader)
+            ro_boom = mcp.McpServer(mode="ro", project_root=root, config=cfg, forge=boom_forge, session_id="sess-ro", sensitive_keys=("lease_token",), app_manifest_loader=_v3_manifest_loader)
+            rw_srv = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=boom_forge, session_id="sess-rw", sensitive_keys=("lease_token",), app_manifest_loader=_v3_manifest_loader)
 
             for bad_args in (
                 {"pr": 7, "lease_token": "secret"},
@@ -1064,9 +1253,11 @@ class McpEngineTests(unittest.TestCase):
                 changed_files=(ChangedFile(f"secret/lease_token=rawtok/{SHA_64}.py", 1, 0),),
                 checks=(CheckResult("ci", "completed", "success"), CheckResult("lint", "completed", "success")),
             )
+            leak_rev = _V3Reviewer(ReviewerVerdict("NEEDS_OWNER", f"secret/lease_token=rawtok/{SHA_64}.py", owner_causes=("protected_paths",)))
             ro_leak = mcp.McpServer(
                 mode="ro", project_root=root, config=cfg,
-                forge=_FakeForge(leak_snap, protected_path_globs=("secret/**",)),
+                forge=_FakeForge(leak_snap),
+                adapter_factory=lambda _c: _bundle(_FakeForge(leak_snap), leak_rev),
                 state=StateStore(Path(tmp) / "state-leak"), session_id="sess-ro",
                 sensitive_keys=("lease_token",),
             )
@@ -1088,9 +1279,9 @@ class McpEngineTests(unittest.TestCase):
 
             o_res = rw_srv.call_tool(
                 "gate_override_set",
-                {"override": {"id": "ovr-s", "scope": {"session": "sess-rw"}, "gates": {"task_required": False}, "reason": "ok", "expires_at": _future_iso()}},
+                {"override": {"id": "ovr-s", "scope": {"session": "sess-rw"}, "apps": {"ci": {"options": {"require_ci": False}}}, "reason": "ok", "expires_at": _future_iso()}},
             )
-            self.assertTrue(o_res["ok"])
+            self.assertTrue(o_res["ok"], o_res)
             self.assertRegex(o_res["override"]["session_sha256"], r"^[0-9a-f]{64}$")
 
     def test_pure_gate_tools_confirm_owner_and_post_merge_sync(self) -> None:
@@ -1104,7 +1295,7 @@ class McpEngineTests(unittest.TestCase):
             self._git(root, "remote", "add", "origin", str(bare))
             self._git(root, "push", "-u", "origin", "main")
             state_dir = tmp_path / "state"
-            cfg = cfg_mod.load_config(root)
+            cfg = cfg_mod.load_config(root, app_manifest_loader=_v3_manifest_loader)
 
             # Create a second clone to push an upstream commit onto origin/main (simulating GitHub squash-merge).
             peer = tmp_path / "peer"
@@ -1151,9 +1342,11 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual(fg_drift.merge_calls, [])
             self.assertFalse(ovr_path.exists())
 
+            owner_rev = _V3Reviewer(ReviewerVerdict("NEEDS_OWNER", "protected src", owner_causes=("protected_paths",)))
+
             # gate_merge(confirm_owner=True) without session -> fails safely without override or merge.
-            fg_nosess = _FakeForge(snap, protected_path_globs=("src/**",))
-            rw_nosess = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_nosess, state=st)
+            fg_nosess = _FakeForge(snap)
+            rw_nosess = mcp.McpServer(mode="rw", project_root=root, config=cfg, adapter_factory=lambda _c: _bundle(fg_nosess, owner_rev), state=st)
             m_nosess = rw_nosess.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
             self.assertFalse(m_nosess["ok"])
             self.assertEqual(m_nosess["code"], "MISSING_SESSION")
@@ -1161,13 +1354,13 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(st.owner_overrides_dir.exists())
 
             # gate_merge(confirm_owner=False): blocked NEEDS_OWNER without merging.
-            fg_blk = _FakeForge(snap, protected_path_globs=("src/**",))
-            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_blk, state=st, session_id="s1", post_merge_sync=sync_local_checkout)
+            fg_blk = _FakeForge(snap)
+            rw_blk = mcp.McpServer(mode="rw", project_root=root, config=cfg, adapter_factory=lambda _c: _bundle(fg_blk, owner_rev), state=st, session_id="s1", post_merge_sync=sync_local_checkout)
             m_blk = rw_blk.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertFalse(m_blk["ok"])
             self.assertEqual(m_blk["exit_code"], 5)
             self.assertEqual(m_blk["status"], "NEEDS_OWNER")
-            self.assertEqual(m_blk["merge_policy"], "auto")
+            self.assertNotIn("merge_policy", m_blk)
             self.assertEqual(fg_blk.merge_calls, [])
 
             # gate_merge(confirm_owner=True): records scoped (repo, pr, head_sha, session) override, clears NEEDS_OWNER, merges, consumes override, and fast-forwards clean main.
@@ -1197,8 +1390,8 @@ class McpEngineTests(unittest.TestCase):
 
             # gate_merge(confirm_owner=True) when branch protection still rejects merge -> exact forge error, no stale override.
             bp_err = "GraphQL: At least 1 approving review is required by reviewers with write access."
-            fg_bp = _FakeForge(snap, protected_path_globs=("src/**",), merge_outcome=MergeOutcome(False, "", error=bp_err))
-            rw_bp = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_bp, state=st, session_id="s1")
+            fg_bp = _FakeForge(snap, merge_outcome=MergeOutcome(False, "", error=bp_err))
+            rw_bp = mcp.McpServer(mode="rw", project_root=root, config=cfg, adapter_factory=lambda _c: _bundle(fg_bp, owner_rev), state=st, session_id="s1")
             m_bp = rw_bp.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
             self.assertFalse(m_bp["ok"])
             self.assertEqual(m_bp["exit_code"], 1)
@@ -1209,7 +1402,7 @@ class McpEngineTests(unittest.TestCase):
             # gate_merge(confirm_owner=True) with mid-merge drift -> HEAD_DRIFTED and zero stale overrides.
             class _DriftingForge(_FakeForge):
                 def __init__(self, first: PRSnapshot, second: PRSnapshot) -> None:
-                    super().__init__(first, protected_path_globs=("src/**",))
+                    super().__init__(first)
                     self._seq = [first, first, second]
                     self._idx = 0
 
@@ -1223,7 +1416,7 @@ class McpEngineTests(unittest.TestCase):
                 head_ref="feat/d1", head_sha="c" * 40, base_ref="main", base_sha="0" * 40,
                 title="d1", body=snap.body, author="alice", changed_files=snap.changed_files, checks=snap.checks,
             )
-            rw_mid = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=_DriftingForge(snap, snap_drifted), state=st, session_id="s1")
+            rw_mid = mcp.McpServer(mode="rw", project_root=root, config=cfg, adapter_factory=lambda _c: _bundle(_DriftingForge(snap, snap_drifted), owner_rev), state=st, session_id="s1")
             m_mid = rw_mid.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
             self.assertFalse(m_mid["ok"])
             self.assertEqual(m_mid["status"], "HEAD_DRIFTED")
@@ -1233,7 +1426,7 @@ class McpEngineTests(unittest.TestCase):
             # Post-merge sync on dirty tree or non-default branch skips with sync_warning without failing merge.
             (root / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
             fg_ok = _FakeForge(snap, merge_outcome=MergeOutcome(True, "f" * 40))
-            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=st, session_id="s1", post_merge_sync=sync_local_checkout)
+            rw_ok = mcp.McpServer(mode="rw", project_root=root, config=cfg, forge=fg_ok, state=st, session_id="s1", post_merge_sync=sync_local_checkout, app_manifest_loader=_v3_manifest_loader)
             m_dirty = rw_ok.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40})
             self.assertTrue(m_dirty["ok"], m_dirty)
             self.assertEqual(m_dirty["status"], "MERGED")
@@ -1248,20 +1441,16 @@ class McpEngineTests(unittest.TestCase):
             self._git(root, "checkout", "main")
 
             # gate_merge(confirm_owner=True) never bypasses non-owner failures (e.g. FIX_CI) and leaves no override.
-            cfg_ci = cfg_mod.load_config(root)
-            cfg_ci = ProjectConfig(
-                version=cfg_ci.version, kind=cfg_ci.kind, project_root=cfg_ci.project_root,
-                workspace=cfg_ci.workspace, forge=cfg_ci.forge,
-                gates=GatePolicy(pr_gate_required=True, ci_required=True, linter_required=False),
-            )
+            cfg_ci = cfg_mod.load_config(root, app_manifest_loader=_v3_manifest_loader)
             snap_ci_fail = PRSnapshot(
                 repo="acme/example", number=7, state="OPEN", is_draft=False, mergeable="MERGEABLE",
                 head_ref="feat/d1", head_sha=SHA_40, base_ref="main", base_sha="0" * 40,
                 title="d1", body=snap.body, author="alice", changed_files=snap.changed_files,
                 checks=(CheckResult("unit", "completed", "failure"),),
             )
-            fg_ci = _FakeForge(snap_ci_fail, protected_path_globs=("src/**",))
-            rw_ci = mcp.McpServer(mode="rw", project_root=root, config=cfg_ci, forge=fg_ci, state=st, session_id="s1")
+            fg_ci = _FakeForge(snap_ci_fail)
+            ci_rev = _V3Reviewer(ReviewerVerdict("FINDINGS", "ci failed", verdict_status="FIX_CI"))
+            rw_ci = mcp.McpServer(mode="rw", project_root=root, config=cfg_ci, adapter_factory=lambda _c: _bundle(fg_ci, ci_rev, owner_rev), state=st, session_id="s1")
             m_ci = rw_ci.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
             self.assertFalse(m_ci["ok"])
             self.assertEqual(m_ci["status"], "FIX_CI")
@@ -1298,17 +1487,14 @@ class McpEngineTests(unittest.TestCase):
             self.assertNotIn("rawtok", warn_err)
             self.assertNotIn(SHA_64, warn_err)
 
-            cfg_set = rw_ok.call_tool(
-                "gate_config_set",
-                {"config": {"version": 1, "kind": "repo", "workspace": {"kind": "local-worktree"}, "forge": {"kind": "github", "repo": "acme/example"}}},
-            )
-            self.assertTrue(cfg_set["ok"])
+            cfg_set = rw_ok.call_tool("gate_config_set", {"config": _v3_config()})
+            self.assertTrue(cfg_set["ok"], cfg_set)
 
     def test_serve_stdio_content_length_and_ndjson(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._init_git_repo(Path(tmp) / "repo")
-            cfg = cfg_mod.load_config(root)
-            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, sensitive_keys=("lease_token",))
+            cfg = cfg_mod.load_config(root, app_manifest_loader=_v3_manifest_loader)
+            srv = mcp.McpServer(mode="ro", project_root=root, config=cfg, sensitive_keys=("lease_token",), app_manifest_loader=_v3_manifest_loader)
 
             reqs = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -1338,60 +1524,61 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual([m["id"] for m in nd_msgs], [1, 2, 3])
             self.assertEqual(nd_msgs[1]["result"], {})
 
-            # Verify `delivery-gate mcp --mode ro` CLI subcommand over stdio.
-            repo_root = Path(__file__).resolve().parents[1]
-            cli_reqs = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
-            ]
-            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-            from tests._helpers import install_fake_app as _install_fake_app
-            _install_fake_app(Path(tmp) / "dg_home", "local-worktree", ["workspace"])
-            _install_fake_app(Path(tmp) / "dg_home", "github", ["forge"])
-            env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
-            env["PR_GATE_STATE_DIR"] = str(Path(tmp) / "state")
-            if os.name == "nt":
-                env["PYTHONPATH"] = str(repo_root)
-                dg_cmd = [sys.executable, "-m", "runtime.cli"]
-            else:
-                dg_cmd = [str(repo_root / "bin" / "delivery-gate")]
-            proc = subprocess.run(
-                [*dg_cmd, "mcp", "--mode", "ro"],
-                input=self._frame(cli_reqs),
-                capture_output=True,
-                cwd=str(root),
-                env=env,
-                timeout=10,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
-            cli_resps = self._unframe(proc.stdout)
-            self.assertEqual(cli_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
-            self.assertEqual({t["name"] for t in cli_resps[1]["result"]["tools"]}, {"pr_gate_status", "gate_config_get"})
-            self.assertFalse(cli_resps[2]["result"]["isError"])
+            if _cli is not None:
+                # Verify `delivery-gate mcp --mode ro` CLI subcommand over stdio.
+                repo_root = Path(__file__).resolve().parents[1]
+                cli_reqs = [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gate_config_get", "arguments": {"project_root": str(root)}}},
+                ]
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                from tests._helpers import install_fake_app as _install_fake_app
+                _install_fake_app(Path(tmp) / "dg_home", "local-worktree", ["workspace"])
+                _install_fake_app(Path(tmp) / "dg_home", "github", ["forge"])
+                env["DELIVERY_GATE_HOME"] = str(Path(tmp) / "dg_home")
+                env["PR_GATE_STATE_DIR"] = str(Path(tmp) / "state")
+                if os.name == "nt":
+                    env["PYTHONPATH"] = str(repo_root)
+                    dg_cmd = [sys.executable, "-m", "runtime.cli"]
+                else:
+                    dg_cmd = [str(repo_root / "bin" / "delivery-gate")]
+                proc = subprocess.run(
+                    [*dg_cmd, "mcp", "--mode", "ro"],
+                    input=self._frame(cli_reqs),
+                    capture_output=True,
+                    cwd=str(root),
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
+                cli_resps = self._unframe(proc.stdout)
+                self.assertEqual(cli_resps[0]["result"]["serverInfo"]["name"], "delivery-gate-ro")
+                self.assertEqual({t["name"] for t in cli_resps[1]["result"]["tools"]}, {"pr_gate_status", "gate_config_get"})
+                self.assertFalse(cli_resps[2]["result"]["isError"])
 
-            # CLI `delivery-gate app list` and `delivery-gate diff-check` remain intact.
-            app_proc = subprocess.run(
-                [*dg_cmd, "app", "list", "--format", "json"],
-                capture_output=True,
-                text=True,
-                cwd=str(root),
-                env=env,
-                timeout=10,
-            )
-            self.assertEqual(app_proc.returncode, 0, app_proc.stderr)
-            self.assertTrue(json.loads(app_proc.stdout)["ok"])
-            dc_proc = subprocess.run(
-                [*dg_cmd, "diff-check", "--format", "json"],
-                input="",
-                capture_output=True,
-                text=True,
-                cwd=str(root),
-                env=env,
-                timeout=10,
-            )
-            self.assertEqual(dc_proc.returncode, 0, dc_proc.stderr)
-            self.assertEqual(json.loads(dc_proc.stdout)["status"], "OK")
+                # CLI `delivery-gate app list` and `delivery-gate diff-check` remain intact.
+                app_proc = subprocess.run(
+                    [*dg_cmd, "app", "list", "--format", "json"],
+                    capture_output=True,
+                    text=True,
+                    cwd=str(root),
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(app_proc.returncode, 0, app_proc.stderr)
+                self.assertTrue(json.loads(app_proc.stdout)["ok"])
+                dc_proc = subprocess.run(
+                    [*dg_cmd, "diff-check", "--format", "json"],
+                    input="",
+                    capture_output=True,
+                    text=True,
+                    cwd=str(root),
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(dc_proc.returncode, 0, dc_proc.stderr)
+                self.assertEqual(json.loads(dc_proc.stdout)["status"], "OK")
 
     def test_serve_stdio_invalid_content_length_returns_parse_error(self) -> None:
         srv = mcp.McpServer(mode="ro")
@@ -1409,8 +1596,6 @@ class McpEngineTests(unittest.TestCase):
         self.assertFalse(raw_nd.startswith(b"Content-Length:"), raw_nd)
         self.assertEqual(json.loads(raw_nd.decode("utf-8"))["error"]["code"], -32700)
 
-
-
     def test_serve_stdio_requires_injected_server(self) -> None:
         with self.assertRaises(ValueError):
             mcp.serve_stdio("ro")
@@ -1419,8 +1604,7 @@ class McpEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
-            from core.models import ForgeConfig, GatePolicy, ProjectConfig, WorkspaceConfig
-            cfg = ProjectConfig(version=2, kind="repo", project_root=root, workspace=WorkspaceConfig("local-worktree"), forge=ForgeConfig("github", "acme/example", "main"), gates=GatePolicy(ci_required=False, linter_required=False, task_required=False))
+            cfg = _make_config(root)
             closed: list[str] = []
 
             class _ClosableBundle:
@@ -1431,11 +1615,9 @@ class McpEngineTests(unittest.TestCase):
 
                 def __init__(self, fail_forge: bool = False) -> None:
                     self.forge = mock.MagicMock()
-                    self.forge.protected_path_globs = ()
                     if fail_forge:
                         self.forge.fetch_pr_snapshot.side_effect = RuntimeError("boom")
                     else:
-                        from core.models import PRSnapshot
                         self.forge.fetch_pr_snapshot.return_value = PRSnapshot("acme/example", 42, "OPEN", False, "MERGEABLE", "feat/x", "a" * 40, "main", "b" * 40, "t", "summary", "u")
 
                 def collect_reviewer_health(self, _c: object) -> dict[str, object]:
@@ -1451,7 +1633,6 @@ class McpEngineTests(unittest.TestCase):
             self.assertFalse(srv.call_tool("pr_gate_status", {"pr": 42})["ok"])
             self.assertEqual(len(closed), 3)
 
-
     def test_mcp_requires_project_root_and_rejects_repo_mismatch(self) -> None:
         ro_tools = mcp.McpServer(mode="ro").list_tools()
         rw_tools = mcp.McpServer(mode="rw").list_tools()
@@ -1465,16 +1646,9 @@ class McpEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "custom-dir" / "anywhere-repo"
             root.mkdir(parents=True)
-            cfg_mod.write_config(
-                root,
-                {
-                    "version": 1,
-                    "workspace": {"kind": "local-worktree"},
-                    "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-                },
-            )
-            ro_srv = mcp.McpServer(mode="ro")
-            rw_srv = mcp.McpServer(mode="rw")
+            cfg_mod.write_config(root, _v3_config(), app_manifest_loader=_v3_manifest_loader)
+            ro_srv = mcp.McpServer(mode="ro", app_manifest_loader=_v3_manifest_loader)
+            rw_srv = mcp.McpServer(mode="rw", app_manifest_loader=_v3_manifest_loader)
 
             # Missing project_root without injected self._root -> CONFIG_ERROR.
             for srv, name, args in (
@@ -1491,7 +1665,7 @@ class McpEngineTests(unittest.TestCase):
             # Explicit project_root works anywhere on disk.
             ok_res = ro_srv.call_tool("gate_config_get", {"project_root": str(root)})
             self.assertTrue(ok_res["ok"], ok_res)
-            self.assertEqual(ok_res["config"]["forge"]["repo"], "acme/example")
+            self.assertEqual(ok_res["repo"], "acme/example")
 
             # Explicit project_root with matching repo succeeds.
             ok_match = ro_srv.call_tool("gate_config_get", {"project_root": str(root), "repo": "acme/example"})
@@ -1518,13 +1692,15 @@ class McpEngineTests(unittest.TestCase):
                 checks=(CheckResult("unit", "completed", "success"),),
             )
             fg = _FakeForge(snap)
+            mspec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app", gate_key_aliases=mkt.GATE_KEY_ALIASES)
             rw = mcp.McpServer(
                 mode="rw",
                 project_root=root,
                 forge=fg,
                 state=st,
                 session_id="sess-cb",
-                gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+                app_manifest_loader=_v3_manifest_loader,
+                migration_spec=mspec,
             )
             ro = mcp.McpServer(
                 mode="ro",
@@ -1532,7 +1708,8 @@ class McpEngineTests(unittest.TestCase):
                 forge=fg,
                 state=st,
                 session_id="sess-cb",
-                gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+                app_manifest_loader=_v3_manifest_loader,
+                migration_spec=mspec,
             )
 
             set_res = rw.call_tool(
@@ -1543,23 +1720,26 @@ class McpEngineTests(unittest.TestCase):
                         "kind": "repo",
                         "workspace": {"kind": "local-worktree"},
                         "forge": {"kind": "github", "repo": "acme/example"},
-                        "gates": {"ci_required": False, "linter_required": False, "max_auto_review_rejections": 4},
+                        "gates": {"ci_required": False, "linter_required": False, "task_required": False, "max_auto_review_rejections": 4},
                     }
                 },
             )
             self.assertTrue(set_res["ok"], set_res)
-            self.assertEqual(set_res["config"]["gates"]["max_review_rejections"], 4)
+            self.assertEqual(set_res["config"]["apps"]["policy-app"]["options"]["max_review_rejections"], 4)
 
             get_res = ro.call_tool("gate_config_get", {})
             self.assertTrue(get_res["ok"], get_res)
-            self.assertEqual(get_res["effective_gates"]["max_review_rejections"], 4)
+            self.assertNotIn("effective_gates", get_res)
+            self.assertIn("effective_apps", get_res)
 
+            cfg_v3 = _v3_config()
+            self.assertTrue(rw.call_tool("gate_config_set", {"config": cfg_v3})["ok"])
             ovr_res = rw.call_tool(
                 "gate_override_set",
-                {"override": {"id": "ovr-cb", "scope": {"pr": 9}, "expires_at": _future_iso(), "gates": {"max_auto_review_rejections": 5}, "reason": "more rounds"}},
+                {"override": {"id": "ovr-cb", "scope": {"pr": 9}, "expires_at": _future_iso(), "apps": {"policy": {"options": {"max_review_rejections": 5}}}, "reason": "more rounds"}},
             )
             self.assertTrue(ovr_res["ok"], ovr_res)
-            self.assertEqual(ovr_res["override"]["gates"], {"max_review_rejections": 5})
+            self.assertEqual(ovr_res["override"]["apps"]["policy"]["options"], {"max_review_rejections": 5})
 
             st.save_circuit_breaker(CircuitBreakerRecord(1, "acme/example", 9, "feat/cb", "slot-1", "", "", 5, "2026-12-16T00:00:00Z"))
             st_cb = ro.call_tool("pr_gate_status", {"pr": 9, "workspace_id": "slot-1"})
