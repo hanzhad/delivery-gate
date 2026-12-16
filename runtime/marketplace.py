@@ -162,7 +162,7 @@ def _srcs(home: Path, sn):
 def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version=None) -> dict:
   tgt, so = name_or_url.strip(), None
   if source_name: so = _srcs(home, source_name)[0][1]
-  elif "/" in tgt or ":" in tgt: so = T.normalize_source_url(tgt).to_dict()
+  elif "/" in tgt or ":" in tgt: so = T.normalize_source_url(tgt).to_dict(); tgt = so["name"]
   hit = _ri(_li(so, net), tgt)
   if hit is None and so is None and not source_name:
     for s in _ls(home):
@@ -183,11 +183,14 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
       if ep := str(am.get("entrypoint") or ""): T._rel(ep, cn)
     elif _im(sfiles) and sfiles:
       kind = "script"
+      mbase = (murl.rsplit("/", 1)[0] + "/") if "/" in murl else ""
       for rp, rs in sfiles.items():
         rel = T._rel(rp, cn)
-        fb = _fr(so, up.urljoin(murl.rsplit("/", 1)[0] + "/", rel), net); _vsha(fb, rs, f"{cn}/{rel}")
+        fb = _fr(so, up.urljoin(mbase, rel), net); _vsha(fb, rs, f"{cn}/{rel}")
         tp = stg / rel; tp.parent.mkdir(parents=True, exist_ok=True); tp.write_bytes(fb)
       ep = str(mf.get("entrypoint") or next(iter(sfiles)))
+    elif _im(arts) and arts:
+      raise _E(f"unsupported platform:{cn}:{plat}", code=_NF)
     if not (stg / "app.json").exists(): (stg / "app.json").write_bytes(mb)
     fmap = {Path(r, f).relative_to(stg).as_posix(): T.sha256_file(Path(r, f)) for r, _, fs in os.walk(stg) for f in fs}
     _sd(stg, home / "apps" / cn)
@@ -234,7 +237,9 @@ def ensure_apps_for_config(env, raw_or_cfg, *, offline=False, official_index_url
     if off is None: off = _li(None, net)
     return off
   for prov, pn in prs:
-    if prov in ("official", *sm) and f"{prov}/{pn}" not in lock["presets"]:
+    if f"{prov}/{pn}" in lock["presets"]:
+      _vp(home, prov, pn, lock_data=lock)
+    elif prov in ("official", *sm):
       src = None if prov == "official" else sm[prov]
       pm = ((_off() if src is None else _li(src, net)).get("presets") or {}).get(pn)
       if not _im(pm): raise _E(f"unknown preset:{prov}/{pn}", code=_UA)
@@ -333,6 +338,18 @@ def replace_tree_windows_safe(src_dir: Path, dst_dir: Path, *, replace_fn=os.rep
       _sr(dp, executable=dp.suffix in (".exe", ".sh", ""))
 
 
+def _parse_checksum(stxt: str, aname: str) -> str:
+  for ln in stxt.splitlines():
+    parts = ln.strip().split(None, 1)
+    if not parts: continue
+    h = parts[0].lower()
+    if len(parts) == 1:
+      if T.HEX64_RE.fullmatch(h): return h
+    elif parts[1].strip().lstrip("*").removeprefix("./") == aname:
+      return h
+  return ""
+
+
 def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_url=None, official_index_url=None, http_get=None, runner=None, replace_fn=os.replace) -> dict:
   home, net, bin_dir = _home(env), _N(offline, official_index_url, http_get, runner), _home(env) / "bin"
   prune_old_files(bin_dir); rel = _jl(_ht(core_release_url or CORE_RELEASE_API, net), "release", _BI)
@@ -344,7 +361,7 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
   sname = next((n for n in assets if n in (f"{aname}.sha256", "SHA256SUMS", "checksums.txt")), None)
   if not sname: raise _E("missing sha256 asset", code=_TD)
   stxt = _ht(str(assets[sname]["browser_download_url"]), net).decode("utf-8")
-  exp = next((ln.split()[0].lower() for ln in stxt.splitlines() if aname in ln or (ln.strip() and len(ln.split()) == 1)), "")
+  exp = _parse_checksum(stxt, aname)
   with tfm.TemporaryDirectory() as tmp:
     arc, stg = Path(tmp) / aname, Path(tmp) / "stg"
     ab = _ht(str(assets[aname]["browser_download_url"]), net); _vsha(ab, exp, aname); arc.write_bytes(ab)

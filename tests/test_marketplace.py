@@ -560,6 +560,196 @@ class MarketplaceTest(unittest.TestCase):
       self.assertFalse(doc_bad["ok"])
       self.assertTrue(any(a["id"] == "lockfile" and a["severity"] == "error" for a in doc_bad["actions"]))
 
+  def test_install_app_tier2_url_and_slug(self) -> None:
+    app_main = b"print('my-app')\n"
+    app_manifest = _json_bytes({
+        "schema": 1,
+        "api_version": 1,
+        "name": "my-app",
+        "version": "1.0.0",
+        "provides": ["action"],
+        "entrypoint": "main.py",
+        "files": {"main.py": _sha(app_main)},
+    })
+    app_index = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "my-app": {
+                "version": "1.0.0",
+                "provides": ["action"],
+                "manifest_url": "apps/my-app/app.json",
+                "manifest_sha256": _sha(app_manifest),
+            }
+        },
+    })
+
+    def _runner(cmd, **_kwargs):
+      if cmd[:3] == ["gh", "auth", "status"]:
+        return subprocess.CompletedProcess(cmd, 0, "logged in", "")
+      if cmd[:2] == ["gh", "api"]:
+        ep = cmd[2]
+        if "contents/index.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_index.decode("utf-8"), "")
+        if "contents/apps/my-app/app.json" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_manifest.decode("utf-8"), "")
+        if "contents/apps/my-app/main.py" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_main.decode("utf-8"), "")
+      return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+
+    for target in ("https://github.com/acme/my-app", "acme/my-app"):
+      with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp) / "home"
+        ent = mkt.install_app(home, target, runner=_runner)
+        self.assertEqual(ent["name"], "my-app")
+        self.assertEqual(ent["kind"], "script")
+        self.assertTrue((home / "apps" / "my-app" / "main.py").is_file())
+        trust.verify_installed_app(home, "my-app")
+
+  def test_install_artifact_app_unsupported_platform_fails(self) -> None:
+    base = "https://example.test/official/"
+    other_plat = "plan9-mips64"
+    bad_manifest = _json_bytes({
+        "schema": 1,
+        "api_version": 1,
+        "name": "plat-only",
+        "version": "1.0.0",
+        "provides": ["action"],
+        "artifacts": {
+            other_plat: {
+                "url": base + f"releases/plat-only-{other_plat}.zip",
+                "sha256": "0" * 64,
+                "entrypoint": "bin/tool",
+            }
+        },
+    })
+    idx_bytes = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "plat-only": {
+                "version": "1.0.0",
+                "provides": ["action"],
+                "manifest_url": base + "apps/plat-only/app.json",
+                "manifest_sha256": _sha(bad_manifest),
+            }
+        },
+    })
+    routes = {
+        base + "index.json": idx_bytes,
+        base + "apps/plat-only/app.json": bad_manifest,
+    }
+    requested: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      with self.assertRaises(mkt.MarketplaceError):
+        mkt.install_app(
+            home,
+            "plat-only",
+            official_index_url=base + "index.json",
+            http_get=_http_for(routes, requested),
+        )
+      self.assertFalse((home / "apps" / "plat-only").exists())
+      self.assertFalse((home / "apps.lock.json").exists())
+
+  def test_ensure_apps_for_config_detects_tampered_cached_preset(self) -> None:
+    routes, requested = _build_official_site()
+    http_get = _http_for(routes, requested)
+    idx_url = "https://example.test/official/index.json"
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      cfg = {
+          "version": 2,
+          "workspace": {"kind": "dev-slots"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "presets": [{"app": "official", "name": "python-std"}],
+      }
+      mkt.ensure_apps_for_config(home, cfg, official_index_url=idx_url, http_get=http_get)
+      preset_path = home / "presets" / "official" / "python-std.json"
+      trust.clear_readonly(preset_path)
+      preset_path.write_text('{"gates": {"pr_gate_required": false}}', encoding="utf-8")
+      with self.assertRaises(trust.TrustError) as ctx:
+        mkt.ensure_apps_for_config(home, cfg, offline=True, official_index_url=idx_url, http_get=http_get)
+      self.assertEqual(ctx.exception.code, "TAMPER_DETECTED")
+
+  def test_upgrade_core_checksums_substring_collision(self) -> None:
+    routes, requested = _build_official_site()
+    plat = mkt.current_platform()
+    new_bin = b"UPGRADED-BIN"
+    arc_name = f"delivery-gate-v9.9.9-{plat}.zip"
+    arc_bytes = _make_zip({"delivery-gate": new_bin})
+    sums_txt = (
+        f"{'1' * 64}  {arc_name}.sha256\n"
+        f"{'2' * 64}  {arc_name}.sig\n"
+        f"{_sha(arc_bytes)}  *./{arc_name}\n"
+    ).encode("utf-8")
+    rel_api = "https://example.test/core/releases/latest"
+    routes[rel_api] = _json_bytes({
+        "tag_name": "v9.9.9",
+        "assets": [
+            {"name": arc_name, "browser_download_url": f"https://example.test/core/{arc_name}"},
+            {"name": "SHA256SUMS", "browser_download_url": "https://example.test/core/SHA256SUMS"},
+        ],
+    })
+    routes[f"https://example.test/core/{arc_name}"] = arc_bytes
+    routes["https://example.test/core/SHA256SUMS"] = sums_txt
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      res = mkt.upgrade_core_and_apps(
+          home,
+          core_release_url=rel_api,
+          official_index_url="https://example.test/official/index.json",
+          http_get=_http_for(routes, requested),
+      )
+      self.assertTrue(res["ok"])
+      self.assertEqual((home / "bin" / "delivery-gate").read_bytes(), new_bin)
+
+  def test_install_script_app_root_manifest_url(self) -> None:
+    app_main = b"print('root-app')\n"
+    app_manifest = _json_bytes({
+        "schema": 1,
+        "api_version": 1,
+        "name": "root-app",
+        "version": "1.0.0",
+        "provides": ["action"],
+        "entrypoint": "main.py",
+        "files": {"main.py": _sha(app_main)},
+    })
+    app_index = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "root-app": {
+                "version": "1.0.0",
+                "provides": ["action"],
+                "manifest_url": "app.json",
+                "manifest_sha256": _sha(app_manifest),
+            }
+        },
+    })
+    fetched: list[str] = []
+
+    def _runner(cmd, **_kwargs):
+      if cmd[:3] == ["gh", "auth", "status"]:
+        return subprocess.CompletedProcess(cmd, 0, "logged in", "")
+      if cmd[:2] == ["gh", "api"]:
+        ep = cmd[2]
+        fetched.append(ep)
+        if "contents/index.json?" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_index.decode("utf-8"), "")
+        if "contents/app.json?" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_manifest.decode("utf-8"), "")
+        if "contents/main.py?" in ep:
+          return subprocess.CompletedProcess(cmd, 0, app_main.decode("utf-8"), "")
+      return subprocess.CompletedProcess(cmd, 1, "", "unsupported")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      mkt.source_add(home, "https://github.com/acme/root-app", name="root-src")
+      ent = mkt.install_app(home, "root-app", source_name="root-src", runner=_runner)
+      self.assertEqual(ent["name"], "root-app")
+      self.assertEqual(ent["kind"], "script")
+      self.assertTrue((home / "apps" / "root-app" / "main.py").is_file())
+      self.assertFalse(any("app.json/" in ep for ep in fetched))
+      trust.verify_installed_app(home, "root-app")
+
 
 if __name__ == "__main__":
   unittest.main()
