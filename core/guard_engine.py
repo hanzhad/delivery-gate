@@ -27,7 +27,8 @@ _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _rc=re.compile
 _UR,_WA,_WQ=_rc(r"(?i)(?:https?|ssh|git|file)://"),_rc(r"^[A-Za-z]:[\\/]"),_rc(r"^(?:[A-Za-z]:[\\/]|\.\.?[\\/])")
-_EP,_EO,_SD,_AR=_rc(r"(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[/\\]"),_rc(r"^\$\{?[A-Za-z_]\w*\}?$|^%[A-Za-z_]\w*%$"),_rc(r"^s[^A-Za-z0-9\s].*"),_rc(r"^(?:[12]?>>?|&>|<(?!<|&))(.+)$")
+_EV=r"\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%"
+_EP,_EO,_SD,_AR=_rc(f"(?:{_EV})[/\\\\]"),_rc(f"^(?:{_EV})$"),_rc(r"^s[^A-Za-z0-9\s].*"),_rc(r"^(?:[12]?>>?|&>|<(?!<|&))(.+)$")
 _PK=(*_PKEYS,"notebook_path","project_root")
 _GR,_G1=_s("grep rg egrep fgrep"),_s("-m --message -o --push-option --repo --head --base")
 _DC,_CF,_FR,_PC=_s("cd pushd popd set-location sl push-location pop-location"),_s("-l -p -e -@ /d -path -literalpath -passthru"),_GR|_s("rm cp chmod chown ls"),_GR|_s("sed awk perl")
@@ -58,19 +59,20 @@ def _takes_ctx(fn) -> bool:
 _seq, _sx = lambda v: _is(v, Sequence) and not _is(v, (str, bytes)), lambda t: next((t[:-len(e)] for e in _EXT if t.lower().endswith(e)), t)
 _cmd, _pk = lambda t: _sx(t.replace("\\", "/").rsplit("/", 1)[-1].lower()), lambda c, x: x if x is not None and _RK[x.action] > _RK[c.action] else c
 _strip_trailing_sep=_sts=lambda s:re.sub(r"^([A-Za-z]:[/\\]|[/\\])[/\\]*\Z|[/\\]+\Z",lambda m:m[1]or"",s)
-_path_inside=_in=lambda p,r:(pn:=p.replace("\\","/"))==(rn:=r.replace("\\","/"))or pn.startswith(rn if rn.endswith("/")else rn+"/")
+_in=lambda p,r:(pn:=p.replace("\\","/"))==(rn:=r.replace("\\","/"))or pn.startswith(rn if rn.endswith("/")else rn+"/")
+_rm,_rs=re.match,re.search
 _np,_xu,_nm,_pn,_PX=lambda p:_sts(re.sub(r"^(?:\./)+","",p.replace("\\","/").strip())),os.path.expanduser,os.path.normpath,posixpath.normpath,os.name!="nt"
 def _rk(p):s=_xu(str(p));return _sts(_pn(s.replace("\\","/")).lower()if _PX and _WA.match(s)else os.path.normcase(_nm(s)))
 _root_key=_rk
 def _jn(s,b,px=0):
  ia=lambda x:_WA.match(x)or x[:1]=="/"or Path(x).is_absolute()
  try:
-  if not(se:=_xu(s)):return None
+  if not(se:=_xu(s)):return
   if not ia(se):
-   if not b or not(be:=_xu(str(b)))or not ia(be):return None
+   if not b or not(be:=_xu(str(b)))or not ia(be):return
    se=f"{be}{''if be[-1]in'/\\'else('/'if _PX or'/'in be and'\\'not in be else os.sep)}{se}"
   return _sts(_pn(se.replace("\\","/"))if _PX and(_WA.match(se)or"\\"in se)else(_nm(se).replace("\\","/")if px else _nm(se)))
- except RuntimeError:return None
+ except RuntimeError:return
 _ap=lambda w,b=None:_jn(str(w),b,1)or _sts(_nm(str(w)).replace("\\","/"))
 _na=lambda r,b=None:Path(nm)if(s:=str(r).strip())and not _UR.search(s)and(nm:=_jn(s,b))else None
 _rp, _base = lambda w, b=None: _ap(w, b).lower(), lambda c: Path(c.cwd or c.project_root) if (c.cwd or c.project_root) else None
@@ -163,11 +165,11 @@ def _uk_x(argv,cli_module_aliases=(),bd=None):
   if ex == "env":
    rem: list[tuple[str, bool]] = []
    while i < n and ((t := tk[i])[:1] == "-" or "=" in t and t[:1] != "="):
-    if(m:=re.match(r"^(?:-C|--chdir=)(.+)\Z",t))or t in("-C","--chdir")and i+1<n:cd=_na(m[1]if m else tk[i+1],cd)or cd;dc=1;i+=1+(not m)
+    if(m:=_rm(r"^(?:-C|--chdir=)(.+)\Z",t))or t in("-C","--chdir")and i+1<n:cd=_na(m[1]if m else tk[i+1],cd)or cd;dc=1;i+=1+(not m)
     elif t in("-u","--unset"):i+=2
     elif t in("-S","--split-string")and i+1<n:rem=_tokenize_shell(tk[i+1]);wp=()if wp is None else wp;i+=2;break
     else: i += 1
-   ep.extend(tk[:i]);ps=rem+ps[i:];continue
+   ep+=tk[:i];ps=rem+ps[i:];continue
   if ex in _SH:
    while i < n and (t := tk[i]) != "--":
     if t in ("-o", "+o"): i += 2
@@ -178,7 +180,7 @@ def _uk_x(argv,cli_module_aliases=(),bd=None):
    while i < n and (lo := tk[i].lower())[:1] == "-":
     if lo in ("-command", "-c") and i + 1 < n: inl = _tokenize_shell(tk[i + 1] if i + 2 == n else " ".join(shlex.quote(x) if " " in x or "\t" in x else x for x in tk[i + 1:])); break
     if lo in ("-file", "-f"): i += 1; break
-    if m:=re.match(r"(?i)^-(?:workingdirectory|wd)(?:[:=](.*)|\Z)",tk[i]):
+    if m:=_rm(r"(?i)^-(?:workingdirectory|wd)(?:[:=](.*)|\Z)",tk[i]):
      if(v:=m[1])is not None or i+1<n:cd=_na(tk[i+1]if v is None else v,cd)or cd;dc=1;i+=1+(v is None)
      else:i+=1
     else:i+=2 if(lo in _PW_VF and":"not in lo and"="not in lo and i+1<n)else 1
@@ -279,9 +281,9 @@ def _cmd_sens_args(tk: Sequence[str]) -> list[str]:
     i += 2 if i + 1 < n else 1; continue
   out.append(t); i += 1
  return out
-def _chome(ps,m,c,*,check_state_dir=0):
- if not m or not c.home_dir and not(check_state_dir and c.state_dir):return None
- b,hd,sd=_base(c),(_rp(c.home_dir)if c.home_dir else""),(_rp(c.state_dir)if c.state_dir else"")
+def _chome(ps,m,c,*,cs=0):
+ if not m or not c.home_dir and not(cs and c.state_dir):return
+ b,hd,sd=_base(c),c.home_dir and _rp(c.home_dir)or"",c.state_dir and _rp(c.state_dir)or""
  wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
  pevs = tuple(x.lower() for x in _s3(c.protected_env_vars))
  env_wrs = tuple(w[len(rb) + 1:] for w in wrs for rb in (hd, sd) if rb and _in(w, rb) and len(w) > len(rb) + 1)
@@ -292,8 +294,8 @@ def _chome(ps,m,c,*,check_state_dir=0):
   ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
   in_wt = ".." not in lo and bool(any(_in(rp, w) for w in wrs) or (env_hit and ew_hit))
   if not in_wt:
-   if c.home_dir is not None and(lo=="~/.delivery-gate"or lo.startswith("~/.delivery-gate/")):return _pr("home_dir")
-   if check_state_dir and sd and(_in(rp,sd)or len(sd)>3 and sd in lo):return _pr("state_dir")
+   if c.home_dir and(lo=="~/.delivery-gate"or lo[:17]=="~/.delivery-gate/"):return _pr("home_dir")
+   if cs and sd and(_in(rp,sd)or len(sd)>3 and sd in lo):return _pr("state_dir")
    if env_hit or hd and(_in(rp,hd)or len(hd)>3 and hd in lo):return _pr(env_hit or"home_dir")
  return None
 def _dg_decision(chk: str, dg_action: GuardAction) -> GuardDecision | None:
@@ -463,29 +465,31 @@ def _bind_dg_mcp(ts: str, args: Any, ctx: GuardContext) -> GuardDecision | None:
   if (os_ := sc.get("session")) is not None and str(os_).strip() and str(os_).strip() != eff: return _gd("deny", f"foreign session '{str(os_).strip()}'")
   if (oh := sc.get("session_sha256")) is not None and str(oh).strip() and str(oh).strip().lower() != _cg.hash_session_id(eff): return _gd("deny", "foreign session_sha256")
  return _gd("rewrite", "bind session", rewritten_args={"session": eff}) if not (rs is not None and str(rs).strip()) else None
+_rcw=lambda c,d:replace(c,cwd=d)if d!=c.cwd else c
+_hop=lambda ps:any(not q and t in _OPS for t,q in ps)
 _ECS=ExtractedCommandSegment
 def find_target_root(path,*,cwd=None,writable_roots=(),fallback_root=None):
- if(np:=_na(path,cwd))is None:return None
+ if not(np:=_na(path,cwd)):return
  try:
   c=np
   while c and not c.exists():c=c.parent if c.parent!=c else None
   for d in((x:=c if c.is_dir()else c.parent),*x.parents)if c else():
    if is_path_link(dg:=d/".delivery-gate")or(cf:=dg/"config.json").exists()or is_path_link(cf):return d
- except(OSError,ValueError):return None
+ except(OSError,ValueError):return
  return vfb if writable_roots and fallback_root and(vfb:=_ftr(fallback_root))and".."not in np.parts and any(_in(_rk(np),_rk(wn))for wr in writable_roots if str(wr).strip()and(wn:=_na(wr,cwd)))else None
 _ftr=find_target_root
 def _pp(v):
  if v[:1]in"/~."or _WA.match(v)or"\\"in v or len(ps:=v.split("/"))!=2 or not all(p and p not in(".","..")and re.fullmatch(r"[A-Za-z0-9._-]+",p)for p in ps):return 1
  try:return Path(v).exists()
  except OSError:return 0
-_nr=lambda t:not _UR.search(t)and not re.match(r"^(?:(?:FETCH_|ORIG_|MERGE_)?HEAD\Z|\+?(?:refs/|HEAD:))",t)
+_nr=lambda t:not _UR.search(t)and not _rm(r"^(?:(?:FETCH_|ORIG_|MERGE_)?HEAD\Z|\+?(?:refs/|HEAD:))",t)
 def _xs(rp,kp,cd,sk,bd,dc,jn):
  rp,kp,hr=tuple(rp),tuple(kp),_has_redir(kp)
  if not kp:return _ECS(rp,(),hr,cd,(),dc,jn),cd
- c0,n,ep,sd,nd=kp[0][0],len(kp),[],cd,cd;c,ap=_cmd(c0),lambda x:(p:=_na(x,sd))is not None and ep.append(p)
+ c0,n,ep,sd,nd=kp[0][0],len(kp),[],cd,cd;c,ap=_cmd(c0),lambda x:(p:=_na(x,sd))and ep.append(p)
  if c in _DC:
   if c[:3]=="pop":
-   if sk:nd=sd=sk.pop();ep+=[sd];dc=True
+   if sk:nd=sd=sk.pop();ep+=[sd];dc=1
   else:
    dt,i=None,1
    while i<n:
@@ -493,11 +497,11 @@ def _xs(rp,kp,cd,sk,bd,dc,jn):
     if not q:
      if t=="--":dt=kp[i+1][0]if i+1<n else None;break
      if l=="-stackname":i+=2;continue
-     if l.startswith(("-stackname:","-stackname="))or l in _CF:i+=1;continue
-     if re.match(r"-(?:literal)?path:",l):dt=t.split(":",1)[1];break
+     if l[:11]in("-stackname:","-stackname=")or l in _CF:i+=1;continue
+     if _rm(r"-(?:literal)?path:",l):dt=t.split(":",1)[1];break
     dt=t;break
-   if dt and dt!="-"and(nw:=_na(dt,cd)):sk+=[cd]if c[:4]=="push"and cd else[];nd=sd=nw;ep+=[nw];dc=True
-  return _ECS(rp,kp,hr,sd,tuple(ep),dc,jn),nd
+   if dt and dt!="-"and(nw:=_na(dt,cd)):sk+=[cd]if c[:4]=="push"and cd else[];nd=sd=nw;ep+=[nw];dc=1
+  return _ECS(rp,kp,hr,sd,tuple(ep),bool(dc),jn),nd
  nr,rt,i=[],[],0
  while i<n:
   t,q=kp[i]
@@ -512,17 +516,17 @@ def _xs(rp,kp,cd,sk,bd,dc,jn):
   while i<m:
    t,q=nr[i]
    if not q:
-    if(m2:=re.match(r"^(?:-C(.+)|--work-tree=(.*))\Z",t))or t in("-C","--work-tree")and i+1<m:v=nr[i+1][0]if not m2 else m2[1]or m2[2]or"";gd,wr=(_na(v,gd)or gd,wr)if t[:2]=="-C"else(gd,v);hg=1;i+=1+(not m2);continue
+    if(m2:=_rm(r"^(?:-C(.+)|--work-tree=(.*))\Z",t))or t in("-C","--work-tree")and i+1<m:v=nr[i+1][0]if not m2 else m2[1]or m2[2]or"";gd,wr=(_na(v,gd)or gd,wr)if t[:2]=="-C"else(gd,v);hg=1;i+=1+(not m2);continue
     if t[:1]=="-":i+=1+(t in _GGS and i+1<m);continue
    sub,si=t.lower(),i;break
-  sd=(_na(wr,gd)if wr else None)or gd;ep+=[sd]if hg and sd else[];dc=dc or bool(hg and sd);ad=skp=0
+  sd=(wr and _na(wr,gd))or gd;ep+=[sd]if hg and sd else[];dc=dc or bool(hg and sd);ad=skp=0
   for t,q in nr[si+1:]:
    if skp:skp=0
    elif not q and t=="--":ad=1
    elif not ad and not q and t[:1]=="-":skp=t in _GCS
    elif(sub in _GPC or ad)and _nr(t):ap(t)
  else:
-  re.search(r"^[~.]|[/\\]",c0)and ap(c0)
+  _rs(r"^[~.]|[/\\]",c0)and ap(c0)
   ipy,ip,ir,ish=bool(_PY.match(c)),c in _PC,c in _FR,c in _SH;ifl=c in _FP or ipy;hx=any(not q and(t in("-e","-f")or t.split("=",1)[0]in("--expression","--file","--regexp"))for t,q in nr);fp=ad=i=0;m=len(nr)
   while i<m:
    t,q=nr[i]
@@ -532,12 +536,12 @@ def _xs(rp,kp,cd,sk,bd,dc,jn):
      if t in("--project-root","--cwd")and i+1<m or t.startswith(("--project-root=","--cwd=")):d="="not in t;ap(nr[i+1][0]if d else t.split("=",1)[1]);i+=1+d;continue
      if t[:1]=="-"or ish and t=="+o":i+=1+((t=="-R"and not ir or t in _NPF or ipy and t in("-c","-m","-W","-X","-Q")or ish and t in("-o","+o","-c"))and i+1<m);continue
    if not _UR.search(t):
-    if ip and(_SD.match(t)or re.search(r"[ \t\n\r]",t)or not hx and not fp):fp=1
+    if ip and(_SD.match(t)or _rs(r"[ \t\n\r]",t)or not hx and not fp):fp=1
     elif ifl or t[:1]in"/~."or _WA.match(t)or _EP.search(t)or _EO.match(t)or("/"in t or"\\"in t)and _nr(t):ap(t)
    i+=1
  for x in rt:ap(x)
- if(dc or sd and(not bd or _rk(sd)!=_rk(bd)))and not ep and sd:ep+=[sd];dc=True
- return _ECS(rp,kp,hr,sd,tuple(ep),dc,jn),nd
+ if(dc or sd and(not bd or _rk(sd)!=_rk(bd)))and not ep and sd:ep+=[sd];dc=1
+ return _ECS(rp,kp,hr,sd,tuple(ep),bool(dc),jn),nd
 def _mp(u):
  if not _is(u,Mapping):return[]
  o=[v.strip()for k in _PK if _is(v:=u.get(k),str)and v.strip()]
@@ -550,13 +554,13 @@ def _pq(u):
  return _tokenize_shell(rc)if _is(u,Mapping)and(rc:=next((v for k in("CommandLine","commandLine","command","cmd")if _is(v:=u.get(k),str)and v.strip()),""))else[]
 def extract_guard_targets(tool_name,args,*,cwd=None,project_root=None,mcp_tool_suffixes=(),cli_module_aliases=(),writable_roots=(),fallback_root=None):
  _,u,_,_=unwrap_mcp_call(tool_name,args,mcp_tool_suffixes=mcp_tool_suffixes)
- cp,ma,wr=(Path(cwd)if cwd is not None else None),cli_module_aliases,writable_roots
- bd,cr=cp or(Path(project_root)if project_root is not None else None),cp and _ftr(cp);fb=cr if cp is not None else(fallback_root and _ftr(fallback_root))
- ep,sg=[np for rp in _mp(u)if(np:=_na(rp,bd))is not None],[]
+ cp,ma,wr=(Path(cwd)if cwd else None),cli_module_aliases,writable_roots
+ bd,cr=cp or(Path(project_root)if project_root else None),cp and _ftr(cp);fb=cr if cp else(fallback_root and _ftr(fallback_root))
+ ep,sg=[np for rp in _mp(u)if(np:=_na(rp,bd))],[]
  if rp:=_pq(u):
   def _pr(sp,jn,cd,sk,sub=0,pdc=0):
    kp,ud,dc=_uk_x(sp,ma,cd)[:3]
-   if any(not q and t in _OPS for t,q in kp):
+   if _hop(kp):
     sd,ss,sbs=ud,list(sk),_sj(kp)
     for si,(sr,sj)in enumerate(sbs):sd=_pr(sr,jn if si==len(sbs)-1 else sj,sd,ss,sj=="|",dc or pdc)
     return cd
@@ -566,24 +570,28 @@ def extract_guard_targets(tool_name,args,*,cwd=None,project_root=None,mcp_tool_s
   for sp,jn in _sj(rp):cd=_pr(sp,jn,cd,sk,jn=="|")
  pr,ur,hug={},{},0
  for p in ep:
-  if(pk:=_rk(p))not in pr:rt=_ftr(p,cwd=bd,writable_roots=wr,fallback_root=fb);pr[pk]=(p,rt);(ur.setdefault(_rk(rt),rt)if rt is not None else(hug:=1))
- dp=tuple(p for p,_ in pr.values());tr,elb=(tuple(ur.values()),True)if ur else(((fb,),True)if not dp and fb is not None else((),False))
- return GuardTargetPlan(cr,bool(dp),tr,bool(hug),elb,dp,tuple(pr.values()),tuple(sg))
+  if(pk:=_rk(p))not in pr:rt=_ftr(p,cwd=bd,writable_roots=wr,fallback_root=fb);pr[pk]=(p,rt);(ur.setdefault(_rk(rt),rt)if rt else(hug:=1))
+ dp=tuple(p for p,_ in pr.values());tr=tuple(ur.values())or((fb,)if not dp and fb else())
+ return GuardTargetPlan(cr,bool(dp),tr,bool(hug),bool(tr),dp,tuple(pr.values()),tuple(sg))
 def format_external_target_reason(reason,action,target_root,*,cwd=None,cwd_root=None):
- if action not in("deny","ask")or cwd_root is not None and _rk(cwd_root)==_rk(target_root)or cwd is not None and _in(_rk(cwd),_rk(target_root)):return reason
+ if action not in("deny","ask")or cwd_root and _rk(cwd_root)==_rk(target_root)or cwd and _in(_rk(cwd),_rk(target_root)):return reason
  n=f"Target repository '{target_root.name}' ({target_root}) is governed by delivery-gate. Open a workspace slot in that repository, inspect policy with gate_config_get, or merge via gate_merge."
  return _redact_reason(f"{reason}. {n}"if reason else n)
+_fer=format_external_target_reason
 def _fp(raws,pl,tr,bd=None):
  if not tr:return[]
  rm,tk,o={_rk(p):r for p,r in pl.path_roots},_rk(tr),[]
  for raw in raws:
   if not raw or raw[:1]=="-":continue
   ca=m[1]if(m:=_AR.match(raw))else raw
-  if(nm:=_na(ca,bd))is None or(pk:=_rk(nm))not in rm:
+  if not(nm:=_na(ca,bd))or(pk:=_rk(nm))not in rm:
    if not pl.has_explicit_paths:o+=[ca]
-  elif(r:=rm[pk])is not None and _rk(r)==tk:o+=[ca]
+  elif(r:=rm[pk])and _rk(r)==tk:o+=[ca]
  return o
-_fs=lambda ps:" ".join(shlex.quote(t)if q or t not in _OPS and t not in _REDIR_OPS and t!="<"and not _FD_DUP.match(t)and re.search(r"[ \t\n\r'\";&|><$`]",t)else t for t,q in ps)
+_fs=lambda ps:" ".join(shlex.quote(t)if q or t not in _OPS and t not in _REDIR_OPS and t!="<"and not _FD_DUP.match(t)and _rs(r"[ \t\n\r'\";&|><$`]",t)else t for t,q in ps)
+def _hb_chk(elb,imcp,c,tg,gf):
+ if not elb or imcp or not c.project_root or not _in_host_checkout(tg,c):return
+ return _gd("deny",_host_deny_reason(c))if(g:=gf())and _cblk(c,g)else None
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: GuardAction = "ask") -> GuardDecision:
  raw_args = args; ts, args, _ak, err = unwrap_mcp_call(tool_name, args, mcp_tool_suffixes=ctx.mcp_tool_suffixes)
  if err is not None: return err
@@ -597,11 +605,10 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   nonlocal _cfg_loaded, _cfg_val
   if not _cfg_loaded: _cfg_val = _lcfg(ctx, config_loader); _cfg_loaded = True
   return _cfg_val
- def _host_barrier(targets: Sequence[str], c: GuardContext | None = None) -> GuardDecision | None:
-  hc = c or ctx
-  if not enforce_layer_b or is_mcp or not hc.project_root or not _in_host_checkout(targets, hc): return None
+ def _host_barrier(targets: Sequence[str]) -> GuardDecision | None:
+  if not enforce_layer_b or is_mcp or not ctx.project_root or not _in_host_checkout(targets, ctx): return None
   g = _get_cfg()
-  return _gd("deny", _host_deny_reason(hc)) if (g is not None and _cblk(hc, g)) else None
+  return _gd("deny", _host_deny_reason(ctx)) if (g is not None and _cblk(ctx, g)) else None
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
  if enforce_layer_b: dec = _md(dec, _bind_dg_mcp(ts, args, ctx), rwa)
  if _seq(args): rt = [str(a) for a in args]; ps = _cmd_sens_args(rt) if (ts in et or (rt and _cmd(rt[0]) == "git")) else list(rt)
@@ -621,12 +628,12 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  def _ev(sp,ctx,jn=""):
   nonlocal dec
   kp,uwd,_=_uk_x(sp,ctx.cli_module_aliases,ctx.cwd or ctx.project_root)[:3]
-  if any((not q)and t in _OPS for t,q in kp):
+  if _hop(kp):
    sd=uwd
-   for sp2,sj2 in _sj(kp):sd=_ev(sp2,replace(ctx,cwd=sd)if sd!=ctx.cwd else ctx,sj2)
+   for p2,j2 in _sj(kp):sd=_ev(p2,_rcw(ctx,sd),j2)
    return ctx.cwd
   if not kp:views.append(_Seg([t for t,_ in sp],False));return ctx.cwd
-  bc=ctx.cwd;ctx=replace(ctx,cwd=uwd)if uwd!=ctx.cwd else ctx
+  bc=ctx.cwd;ctx=_rcw(ctx,uwd)
   ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
   cmd_toks, redirs = _split_redirs(kp)
   cmd_un = (_sx(cmd_toks[0]), *cmd_toks[1:]) if cmd_toks else ()
@@ -638,13 +645,13 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(mut_ps, is_mut, ctx, dg_action=delivery_gate_action))
    if un != ke: dec = _pk(dec, _cperim(mut_ke, is_mut, ctx, dg_action=delivery_gate_action))
-   if cmd_mut: dec = _pk(dec, _host_barrier(_seg_write_targets(cmd_un), ctx))
-   if redirs: dec = _pk(dec, _host_barrier(redirs, ctx))
+   if cmd_mut: dec = _pk(dec, _host_barrier(_seg_write_targets(cmd_un)))
+   if redirs: dec = _pk(dec, _host_barrier(redirs))
   elif ctx.home_dir is not None:
    dec = _pk(dec, _chome(mut_ps, is_mut, ctx))
    if un != ke: dec = _pk(dec, _chome(mut_ke, is_mut, ctx))
-  return _xs(sp,kp,uwd,dstk,bc or ctx.project_root,False,jn)[1]if jn!="|"and _cmd(ke[0])in _DC else bc
- for sp,jn in segs:c2=_ev(sp,replace(ctx,cwd=cdir)if cdir!=ctx.cwd else ctx,jn);cdir=cdir if jn=="|"else c2
+  return _xs(sp,kp,uwd,dstk,bc or ctx.project_root,0,jn)[1]if jn!="|"and _cmd(ke[0])in _DC else bc
+ for sp,jn in segs:c2=_ev(sp,_rcw(ctx,cdir),jn);cdir=cdir if jn=="|"else c2
  if ps:
   dec = _pk(dec, _sens_path(ps, ctx))
   if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in mt, ctx, dg_action=delivery_gate_action))
@@ -663,29 +670,28 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  safe_reason = _redact_reason(dec.reason, sk) if dec.reason else dec.reason
  return _gd(dec.action, safe_reason, dec.rewritten_command, rwa if (dec.action != "deny" and rwa) else None)
 def evaluate_pre_tool_by_targets(tool_name,args,plan,context_factory,*,cwd=None):
- cc,pl={},plan;_gc=lambda rt:cc.get(k:=None if rt is None else _rk(rt))or cc.setdefault(k,context_factory(rt))
- bc=_gc(pl.target_roots[0]if pl.target_roots else None)[0];ts,ua,_,err=unwrap_mcp_call(tool_name,args,mcp_tool_suffixes=bc.mcp_tool_suffixes)
- if err is not None:return err
+ cc,pl={},plan;_gc=lambda rt:cc.get(k:=rt and _rk(rt))or cc.setdefault(k,context_factory(rt))
+ bc=_gc((pl.target_roots or(None,))[0])[0];ts,ua,_,err=unwrap_mcp_call(tool_name,args,mcp_tool_suffixes=bc.mcp_tool_suffixes)
+ if err:return err
  sk=set()
  def _sk(c):return _gd("deny",f"forbidden argument: {h}")if(sk.update(x.lower()for x in _s3(c.sensitive_keys))or sk)and(h:=_find_sensitive(ua,sk)or args is not ua and _find_sensitive(args,sk))else None
  if d:=_sk(bc):return d
  ps=_mp(ua)or([str(a)for a in ua if str(a)[:1]!="-"]if _seq(ua)and not pl.segments else[])
  if _is(ua,Mapping):
-  if "grep" not in ts.lower():ps+=[v for pk in("Pattern","pattern")if _is(v:=ua.get(pk),str)and v.strip()]
-  for lk in("Includes","includes"):
-   if _seq(pa:=ua.get(lk)):ps+=[str(p)for p in pa if p]
-   elif _is(pa,str)and pa.strip():ps+=[pa]
+  if"grep"not in ts.lower():ps+=[v for k in("Pattern","pattern")if _is(v:=ua.get(k),str)and v.strip()]
+  for k in("Includes","includes"):ps+=[str(p)for p in pa if p]if _seq(pa:=ua.get(k))else([pa]if _is(pa,str)and pa.strip()else[])
  rm,_al,rwa,ga={_rk(p):r for p,r in pl.path_roots},_gd("allow",""),{},ts in("gate_config_set","gate_override_set")
  dec,_rw,_jf=_al,(lambda sd:sd.action=="rewrite"and sd.rewritten_command),(lambda j:"\n"if j=="\n"else f" {j} ")
  def _one(r,seg,si,eok):
   c,rls,ldr,fb=_gc(r)
   if d:=_sk(c):return d
-  elb,im,is_mcp=bool(fb and eok and r),ts in _s3(c.mutating_tools),ts in _s3(c.mcp_tool_suffixes);ec=replace(c,cwd=seg.seg_dir)if seg and seg.seg_dir else c
+  elb,im,imcp=bool(fb and eok and r),ts in _s3(c.mutating_tools),ts in _s3(c.mcp_tool_suffixes);ec=replace(c,cwd=seg.seg_dir)if seg and seg.seg_dir else c
   la,lb,rd=_al,(_gd("ask",ts)if elb and ga else _al),_al;lb=_md(lb,_bind_dg_mcp(ts,ua,ec),rwa)if elb else lb;vs,cbp=[],[]
-  def _hb(targets):
-   if not elb or is_mcp or not ec.project_root or not _in_host_checkout(targets,ec):return None
-   g=_lcfg(ec,ldr);return _gd("deny",_host_deny_reason(ec))if(g is not None and _cblk(ec,g))else None
-  def _lc(xs,mut,bd,ist=0):nonlocal la,lb;la=_pk(_pk(la,_sens_path(xs,ec,is_test=ist)),_chome(xs,mut,ec,check_state_dir=1));sc=elb and _fp(xs,pl,r,bd)or[];lb=_pk(lb,_cperim(sc,mut,ec,dg_action="ask"))if sc else lb;return sc
+  _hb=lambda tg:_hb_chk(elb,imcp,ec,tg,lambda:_lcfg(ec,ldr))
+  def _lc(xs,mut,bd,ist=0):
+   nonlocal la,lb;la=_pk(_pk(la,_sens_path(xs,ec,is_test=ist)),_chome(xs,mut,ec,cs=1))
+   if sc:=elb and _fp(xs,pl,r,bd)or[]:lb=_pk(lb,_cperim(sc,mut,ec,dg_action="ask"))
+   return sc
   if seg:
    vs+=[_Seg(seg.raw_tokens,_has_redir(seg.raw_pairs))]
    if ke:=seg.tokens:
@@ -695,7 +701,7 @@ def evaluate_pre_tool_by_targets(tool_name,args,plan,context_factory,*,cwd=None)
     if elb:
      lb=_pk(lb,_cpush(un,ec,allow_host_git=ts not in _s3(ec.exec_tools),git_c_resolved=bool(seg.seg_dir)))
      ct,rds=_split_redirs(seg.unwrapped_pairs);cu=(_sx(ct[0]),*ct[1:])if ct else()
-     if _mut(cu,has_redirect=False):lb=_pk(lb,_hb(_seg_write_targets(cu)))
+     if _mut(cu,has_redirect=0):lb=_pk(lb,_hb(_seg_write_targets(cu)))
      if rds:lb=_pk(lb,_hb(rds))
    if elb and r:cbp=[str(p)for p in seg.explicit_paths if(rp_:=rm.get(_rk(p)))and _rk(rp_)==_rk(r)]
   elif si:vs+=[si]
@@ -703,29 +709,30 @@ def evaluate_pre_tool_by_targets(tool_name,args,plan,context_factory,*,cwd=None)
   _cl=lambda f,x:f(ts,x,ec)if _takes_ctx(f)else f(ts,x)
   for rl in rls:
    for v in(vs if rl.matcher else()):rd=_md(rd,_cl(rl.matcher,v),rwa)
-   if(mf:=getattr(rl,"mcp_matcher",None))and _is(ua,Mapping):rd=_md(rd,_cl(mf,ua),rwa)
+   if(mf:=getattr(rl,"mcp_matcher",0))and _is(ua,Mapping):rd=_md(rd,_cl(mf,ua),rwa)
   if elb and r and ec.is_coordinator and((mw:=ts in _s3(c.coordinator_blocked_tools))or im):
-   g=_lcfg(ec,ldr);lb=_pk(lb,_gd("deny","coordinator barrier"))if(mw or cbp and _in_rw(cbp,ec,g)or not pl.has_explicit_paths and _in_rw((),ec,g))and _cblk(ec,g)else lb
-  if elb and not is_mcp and im:lb=_pk(lb,_hb(cbp))
-  d=_pk(lb,rd);return _pk(la,replace(d,reason=format_external_target_reason(d.reason,d.action,r,cwd=cwd,cwd_root=pl.cwd_root))if elb and r and d.action in("deny","ask")else d)
+   g=_lcfg(ec,ldr)
+   if(mw or(cbp or not pl.has_explicit_paths)and _in_rw(cbp,ec,g))and _cblk(ec,g):lb=_pk(lb,_gd("deny","coordinator barrier"))
+  if elb and not imcp and im:lb=_pk(lb,_hb(cbp))
+  d=_pk(lb,rd);return _pk(la,replace(d,reason=_fer(d.reason,d.action,r,cwd=cwd,cwd_root=pl.cwd_root))if elb and r and d.action in("deny","ask")else d)
  if len(pl.segments)>1:
   sdl,elb_=[],pl.enforce_layer_b
   for si,seg in enumerate(pl.segments):
-   sr=list(dict.fromkeys(rr for ep in seg.explicit_paths if(rr:=rm.get(_rk(ep)))is not None));er,sb=(sr,1)if sr else((None,),0)if seg.explicit_paths else((s_r,),elb_)if seg.seg_dir and(s_r:=_ftr(seg.seg_dir))else(pl.target_roots,elb_)if pl.target_roots and not pl.has_explicit_paths else((None,),0);sd=_al
-   for r in er:sd=_pk(sd,_one(r,seg,ps if si==0 else(),sb))
+   sr=[*{rr:1 for ep in seg.explicit_paths if(rr:=rm.get(_rk(ep)))}];er,sb=(sr,1)if sr else((None,),0)if seg.explicit_paths else((s_r,),elb_)if seg.seg_dir and(s_r:=_ftr(seg.seg_dir))else(pl.target_roots,elb_)if pl.target_roots and not pl.has_explicit_paths else((None,),0);sd=_al
+   for r in er:sd=_pk(sd,_one(r,seg,()if si else ps,sb))
    sdl+=[(seg,sd)];dec=_md(dec,sd,rwa)
-  if dec.action=="rewrite"and any(_rw(sd)for _,sd in sdl):
+  if dec.action=="rewrite"and any(_rw(d)for _,d in sdl):
    pos,oc,ma=0,[],bc.cli_module_aliases
-   _cos=lambda p:sum(_cos(sr)for sr,_ in _sj(kp))if(kp:=_uk_x(p,ma)[0])and any(not q and t in _OPS for t,q in kp)else 1
+   _cos=lambda p:sum(_cos(sr)for sr,_ in _sj(kp))if(kp:=_uk_x(p,ma)[0])and _hop(kp)else 1
    for op,oj in _sj(_pq(ua)):
     k=_cos(op);grp=sdl[pos:pos+k];pos+=k
-    if any(_rw(sd)for _,sd in grp):it="".join((sd.rewritten_command if _rw(sd)else _fs(so.raw_pairs))+(_jf(so.joiner_after)if gi+1<len(grp)else"")for gi,(so,sd)in enumerate(grp));ot=shlex.join([*px,it])if k>1 and(px:=_uk_x(op,ma)[3])else it
+    if any(_rw(d)for _,d in grp):it="".join((_rw(sd)or _fs(so.raw_pairs))+(_jf(so.joiner_after)if gi+1<len(grp)else"")for gi,(so,sd)in enumerate(grp));ot=shlex.join([*px,it])if k>1 and(px:=_uk_x(op,ma)[3])else it
     else:ot=_fs(op)
     oc+=[ot+(_jf(oj)if oj else"")]
    dec=_gd("rewrite",dec.reason,"".join(oc),dec.rewritten_args)
  else:
   for r in(pl.target_roots or(None,)):dec=_md(dec,_one(r,pl.segments[0]if pl.segments else None,ps,pl.enforce_layer_b),rwa)
- return _gd(dec.action,_redact_reason(dec.reason,sk)if dec.reason else dec.reason,dec.rewritten_command,rwa if(dec.action!="deny"and rwa)else None)
+ return _gd(dec.action,_redact_reason(dec.reason,sk)if dec.reason else dec.reason,dec.rewritten_command,rwa if dec.action!="deny"and rwa else None)
 def evaluate_stop(session_id: str, events: Sequence[Any], *, retry_counts: Mapping, head_sha: str = "", max_retries: int = 3) -> GuardDecision:
  op, ar = {}, ("acquire", "resume")
  for ev in events:

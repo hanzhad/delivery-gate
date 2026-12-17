@@ -14,11 +14,10 @@ from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine
 from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
-import contextlib, functools, hashlib, inspect, re, shlex, tempfile, threading, time
-
-_G_TTL, _G_LK, _G_CFG, _G_WR, _LT = 15.0, threading.Lock(), {}, {}, (list, tuple)
-_GUARD_CACHE_LOCK, _GUARD_CFG_CACHE, _GUARD_WR_CACHE = _G_LK, _G_CFG, _G_WR
-_u = lambda xs: tuple(dict.fromkeys(xs))
+import contextlib, functools, hashlib, inspect, re, shlex, tempfile
+import threading, time
+_G_TTL,_G_LK,_G_CFG,_G_WR,_LT,_sup,_is=15.0,threading.Lock(),{},{},(list,tuple),contextlib.suppress,isinstance
+_u=lambda xs:tuple(dict.fromkeys(xs))
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
@@ -606,131 +605,25 @@ def _extract_rel_paths(tn: str, ta: Any, roots: Sequence[Path], cwd: Path | None
       rel = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/")).lstrip("/")
       if rel and rel != "." and not rel.startswith("../") and rel not in out: out.append(rel)
   return out
-def _cst(r):
-  try:s=(r/".delivery-gate"/"config.json").stat();return s.st_mtime_ns,s.st_size
-  except OSError:return(-1,-1)
-def _cput(d,k,v):
-  if len(d)>=128:d.pop(next(iter(d)))
-  d[k]=v
-def _lgc(r,e,*,verified_manifests=None):
-  k,ldr,now=(g_e._root_key(r),str(e.home_dir),*_cst(r)),cli_env.load_project_config,time.monotonic()
-  with _G_LK:
-    if(c:=_G_CFG.get(k))and c[2]is ldr and now-c[0]<_G_TTL:return c[1]
-  kw:dict[str,Any]={"offline":True}
-  if verified_manifests is not None:
-    try:ps=inspect.signature(ldr).parameters
-    except(TypeError,ValueError):ps={}
-    if"verified_manifests"in ps or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in ps.values()):kw["verified_manifests"]=verified_manifests
-  cfg=ldr(r,e,**kw)
-  with _G_LK:_cput(_G_CFG,k,(now,cfg,ldr))
-  return cfg
-def _swrs(c,e):
-  o=[str(e.state_dir/"worktrees")]
-  for b in c.apps:
-    if b.enabled and isinstance(op:=b.options,Mapping):
-      if isinstance(w:=op.get("worktrees_dir"),str)and w.strip():o.append(w.strip())
-      if isinstance(ws:=op.get("writable_roots"),_LT):o.extend(x.strip()for x in ws if isinstance(x,str)and x.strip())
-  return _u(o)
-def _ws_wrs(pts,rt):
-  with contextlib.suppress(Exception):
-    if pts and pts.workspace and isinstance(rs:=pts.workspace.writable_roots(rt),_LT):
-      out=[]
-      for p in rs:
-        if s:=str(p).strip():
-          pp=Path(s).expanduser()
-          out.append(s if pp.is_absolute()else g_e._ap(s,rt))
-      return _u(out)
-  return()
-def _mk_rhead(rt,pts):
-  def _rhead(gd):
-    if not gd:return""
-    with contextlib.suppress(Exception):
-      if pts and pts.workspace:
-        gr = gd.resolve(strict=False)
-        for ls in pts.workspace.status(rt):
-          if ls.workspace_path and ls.branch and (gr == (wr := ls.workspace_path.resolve(strict=False)) or wr in gr.parents): return ls.branch.strip()
-    with contextlib.suppress(Exception):
-      if (p := subprocess.run(["git", "-C", str(gd), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=2, check=False)).returncode == 0: return "" if (s := p.stdout.strip()) == "HEAD" else s
-    return ""
-  return _rhead
 def _run_guard(rem):
   ns,pay=_mkp("delivery-gate guard",[(a,("--stdin-json!",))for a in("check","stop","resolve-root")]).parse_args(rem),json.loads(sys.stdin.read()or"{}")
-  if not isinstance(pay,dict):raise ValueError("object required")
-  env,g=cli_env.resolve_cli_env(),pay.get;cwd=Path(s).expanduser()if isinstance(s:=g("cwd"),str)and s.strip()else None
+  if not isinstance(pay, dict): raise ValueError("object required")
+  env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
+  v_mfs: dict[str, dict[str, Any]] = {}
+  gm = _load_gm(env.home_dir, manifests_out=v_mfs); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
   hd,sd,bld,ftr,rkf=env.home_dir,env.state_dir,cli_env.build_runtime_adapters,g_e.find_target_root,g_e._root_key
-  rpr=str(g("project_root")or"").strip();vpr=ftr(Path(rpr).expanduser())if(cwd is None and rpr)else None
-  v_mfs:dict[str,dict[str,Any]]={}
-  gm=_load_gm(hd,manifests_out=v_mfs);sid,rsid,ic,tn,ta=_epay(pay,gm["payload_mapping"]);st=StateStore(sd)
+  vpr=ftr(Path(rpr).expanduser())if not cwd and(rpr:=str(g("project_root")or"").strip())else None
+  st = StateStore(env.state_dir)
   cfgs,adps,wrm,mka={},{},{},("core.cli","runtime.cli")
   try:
-    if ns.action == "stop":
-      has_events = isinstance(g("events"), list)
-      rt = ftr(cwd) if cwd is not None else vpr
-      if has_events:
-        lc, pts = None, None
-      else:
-        lc = _lgc(rt, env, verified_manifests=v_mfs) if rt else None
-        pts = adps.setdefault("_stop", bld(lc, env, offline=True, workspace_only=True)) if lc else None
-      eff, sha = rsid or sid, str(g("head_sha") or "")
-      if has_events:
-        evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)]
-      elif pts and pts.workspace and rt is not None:
-        try:
-          leases = _workspace_status_with_timeout(pts.workspace, rt, _GUARD_STOP_STATUS_TIMEOUT)
-        except (app_host.AppHostError, TimeoutError, OSError) as err:
-          ds = _mdec("allow", "stop", gm["response_mapping"])
-          return {"ok": True, "action": "allow", "decision": ds, "reason": f"warning: workspace status unavailable ({err})"}, ds
-        evs = [g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in leases if l.state not in ("parked", "released") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())]
-      else:
-        evs = []
-      rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
-      cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
-      d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
-      if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
-      ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
-    if ns.action == "check" and not tn: return {"ok": True, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
-    _pl = lambda wrs=(), fb=None: g_e.extract_guard_targets(tn, ta, cwd=cwd, project_root=vpr, writable_roots=wrs, fallback_root=fb or vpr, mcp_tool_suffixes=gm["mcp_tool_suffixes"], cli_module_aliases=mka)
-    plan = _pl()
-    if plan.has_ungated_paths and (fb := plan.cwd_root or vpr):
-      fk, fc = rkf(fb), None
-      with contextlib.suppress(cfg_mod.ConfigError, trust.TrustError, OSError): fc = _lgc(fb, env, verified_manifests=v_mfs)
-      if fc:
-        cfgs[fk], sw, now = fc, _swrs(fc, env), time.monotonic()
-        wk, dyn = (fk, str(hd), str(sd), *_cst(fb), id(bld)), None
-        with _G_LK:
-          if (wh := _G_WR.get(wk)) and wh[2] is bld and now - wh[0] < _G_TTL: dyn = wh[1]
-        cw = _u((*sw, *(dyn or ())))
-        _hit = lambda wrs: bool(wrs) and any(ftr(p, cwd=cwd or vpr, writable_roots=wrs, fallback_root=fb) is not None for p, r in plan.path_roots if r is None)
-        ok_w = _hit(cw)
-        if not ok_w and dyn is None and ns.action == "check" and any(b.enabled and "workspace" in b.provides for b in fc.apps):
-          fp = None
-          try:
-            fp = bld(fc, env, offline=True); dw = _ws_wrs(fp, fb)
-            with _G_LK: _cput(_G_WR, wk, (time.monotonic(), dw, bld))
-            cw = _u((*sw, *dw))
-            if (ok_w := _hit(cw)): adps[fk], wrm[fk], fp = fp, dw, None
-          except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, OSError): pass
-          finally: _cp(fp)
-        if ok_w: plan = _pl(cw, fb)
-    if ns.action == "resolve-root":
-      tr = [str(p) for p in plan.target_roots]; po = tr[0] if len(tr) == 1 else None
-      return {"ok": True, "project_root": po, "target_roots": tr, "cwd_root": str(plan.cwd_root) if plan.cwd_root else None, "enforce_layer_b": plan.enforce_layer_b, "has_explicit_paths": plan.has_explicit_paths, "multi_root": len(tr) > 1, "mode": "layer_b" if plan.enforce_layer_b else "layer_a_only"}, po or "none"
-    t2, rcs, rd = _home_rules_dir(hd), [], st.receipts_dir
-    bp, bax, mt_s = (*gm["protected_paths"], *([t2] if t2 else ())), _ask_rules(gm["ask_rules"]), g_e._s3(gm["mutating_tools"])
-    for sp in (sorted(rd.glob("staging-*.json")) if rd.is_dir() else ()):
-      with contextlib.suppress(OSError, json.JSONDecodeError, StateStoreError):
-        if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): rcs.append((rs.get("repo"), sb.strip()))
-    t2r = [CGR("t2", matcher=lambda ts, tk, c=None: g_e._cperim(tk, True, replace(c, project_root=None, staging_branches=(), protected_paths=(t2,)), dg_action="allow") if c and tk and (g_e._mut(tk) if isinstance(tk, g_e._Seg) else ts in mt_s) else None)] if t2 else []
-    eff_sid = (rsid or sid).strip()
     def _cf(rt):
       if rt is None:
-        ex, wrs = [*bax, *t2r], () if g_e._path_inside(rkf(sd), rkf(hd)) else (str(sd / "worktrees"),)
-        rls = [build_cli_guard_rule(config_loader=None, enforce_layer_b=False, delivery_gate_action="allow", extra_rules=ex), *ex]
-        return g_e.GuardContext(sid, ic, None, sd, cwd, (), _u(bp), home_dir=hd, root_session_id=rsid, cli_module_aliases=mka, writable_roots=_u(wrs), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), **{k: tuple(gm[k]) for k in _GLKS[1:]}), rls, None, False
-      rk = rkf(rt); lc = cfgs[rk] = cfgs.get(rk) or _lgc(rt, env, verified_manifests=v_mfs); pts = adps[rk] = adps.get(rk) or bld(lc, env, offline=True)
+        ex,wrs=[*bax,*t2r],()if g_e._in(rkf(sd),rkf(hd))else(str(sd/"worktrees"),)
+        rls=[build_cli_guard_rule(enforce_layer_b=0,delivery_gate_action="allow",extra_rules=ex),*ex]
+        return g_e.GuardContext(sid,ic,None,sd,cwd,(),_u(bp),15.0,hd,rsid,cli_module_aliases=mka,writable_roots=wrs,protected_env_vars=("DELIVERY_GATE_HOME","PR_GATE_STATE_DIR"),**{k:tuple(gm[k])for k in _GLKS[1:]}),rls,None,0
+      rk=rkf(rt);lc=cfgs[rk]=cfgs.get(rk)or _lgc(rt,env,v_mfs);pts=adps[rk]=adps.get(rk)or bld(lc,env,offline=True)
       ws = pts.workspace if pts else None
-      _rhead = _mk_rhead(rt, pts)
-      wrs = (*_swrs(lc, env), *(wrm[rk] if rk in wrm else _ws_wrs(pts, rt)))
+      _rhead=_mk_rhead(rt,pts);wrs=(*_swrs(lc,env),*(wrm[rk]if rk in wrm else _ws_wrs(pts,rt)))
       ws_id = _extract_ws_id(pay, tn, ta, gm["workspace_id_keys"])
       resolved_ws_id, branch, ws_path = ws_id, "", None
       if ws and rt:
@@ -812,9 +705,8 @@ def _run_guard(rem):
               with contextlib.suppress(OSError, StateStoreError):
                 st._w(tcache_path, {"schema": 1, "workspace_id": resolved_ws_id, "branch": branch, "task_id": task_id, "tickets": fetched})
       cfg_gp = [x for b in (eff_cfg.apps if eff_cfg else ()) if b.enabled and isinstance(rgp := b.options.get("guard_protected_paths"), (list, tuple)) for x in rgp if isinstance(x, str) and x]
-      prot = _u((*bp, *cfg_gp))
-      stgs = [*([eff_cfg.default_branch] if eff_cfg and eff_cfg.default_branch else ()), *(sb for rp, sb in rcs if not eff_cfg.repo or rp == eff_cfg.repo)]
-      ldr_fn = lambda x, _rk=rk, _lc=lc: _lc if rkf(Path(x)) == _rk else _lgc(Path(x), env, verified_manifests=v_mfs)
+      prot=_u((*bp,*cfg_gp));stgs=[*([eff_cfg.default_branch]if eff_cfg.default_branch else()),*(sb for rp,sb in rcs if not eff_cfg.repo or rp==eff_cfg.repo)]
+      ldr_fn=lambda x,_rk=rk,_lc=lc:_lc if rkf(Path(x))==_rk else _lgc(Path(x),env,v_mfs)
       if pts and eff_cfg is not None:
         if pts.app_host is not None:
           lk = trust.read_apps_lock(env.home_dir)
@@ -831,16 +723,106 @@ def _run_guard(rem):
           app_guards = tuple(r for r in raw_guards if not (r.name.endswith(":guard") and (an := r.name[:-6]) in eff_by_app and not any(b.enabled for b in eff_by_app[an])))
       else:
         app_guards = ()
-      wrapped_guards = [_wrap_guard_rule_with_hint(r, rt, hd, rule_patterns=gm["harness_protected_paths"], repo=eff_cfg.repo if eff_cfg else "") for r in app_guards]
-      extra = [*bax, *wrapped_guards, _lb_gm(eff_cfg, sd)]
-      rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=True, delivery_gate_action="ask", extra_rules=extra), *extra]
+      wrapped_guards = [_wrap_guard_rule_with_hint(r, rt or cwd, env.home_dir, rule_patterns=gm["harness_protected_paths"], repo=eff_cfg.repo if eff_cfg else "") for r in app_guards]
+      extra = [*_ask_rules(gm["ask_rules"]), *wrapped_guards, *([_lb_gm(eff_cfg, env.state_dir)] if eff_cfg else ())]
+      rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
       ws_app = next((b.app for b in eff_cfg.apps if b.enabled and "workspace" in b.provides), "") if eff_cfg else ""
-      ws_hint = (_rule_hint_path(ws_app, rt, hd, rule_patterns=gm["harness_protected_paths"], repo=eff_cfg.repo if eff_cfg else "") or "") if ws_app else ""
-      return g_e.GuardContext(sid, ic, rt, sd, cwd, _u(stgs), prot, home_dir=hd, root_session_id=rsid, cli_module_aliases=mka, writable_roots=_u(wrs), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, workspace_rule_hint=ws_hint, workspace_id=resolved_ws_id, branch=branch, task_id=task_id, active_roles=active_roles, tickets=tickets, **{k: tuple(gm[k]) for k in _GLKS[1:]}), rls, ldr_fn, True
-    d = g_e.evaluate_pre_tool_by_targets(tn, ta, plan, _cf, cwd=cwd or vpr)
-    return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
+      ws_hint = (_rule_hint_path(ws_app, rt or cwd, env.home_dir, rule_patterns=gm["harness_protected_paths"], repo=eff_cfg.repo if eff_cfg else "") or "") if ws_app else ""
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=tuple(dict.fromkeys(wrs)), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, workspace_rule_hint=ws_hint, workspace_id=resolved_ws_id, branch=branch, task_id=task_id, active_roles=active_roles, tickets=tickets, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+      return ctx, rls, ldr_fn, True
+    if ns.action!="stop":
+      if ns.action=="check"and not tn:return{"ok":True,"action":"deny","decision":"deny","reason":"missing tool_name"},"deny"
+      _pl=lambda wrs=(),fb=None:g_e.extract_guard_targets(tn,ta,cwd=cwd,project_root=vpr,writable_roots=wrs,fallback_root=fb or vpr,mcp_tool_suffixes=gm["mcp_tool_suffixes"],cli_module_aliases=mka)
+      plan=_pl()
+      if plan.has_ungated_paths and(fb:=plan.cwd_root or vpr):
+        fk,fc,ce=rkf(fb),None,(cfg_mod.ConfigError,trust.TrustError,OSError)
+        with _sup(*ce):fc=_lgc(fb,env,v_mfs)
+        if fc:
+          cfgs[fk],sw,now=fc,_swrs(fc,env),time.monotonic()
+          wk,dyn=(fk,str(hd),str(sd),*_cst(fb),id(bld)),None
+          with _G_LK:
+            if(wh:=_G_WR.get(wk))and wh[2]is bld and now-wh[0]<_G_TTL:dyn=wh[1]
+          cw=_u((*sw,*(dyn or())))
+          _hit=lambda wrs:bool(wrs)and any(ftr(p,cwd=cwd or vpr,writable_roots=wrs,fallback_root=fb)for p,r in plan.path_roots if not r)
+          ok_w=_hit(cw)
+          if not ok_w and dyn is None and ns.action=="check"and any(b.enabled and"workspace"in b.provides for b in fc.apps):
+            fp=None
+            try:
+              fp=bld(fc,env,offline=1);dw=_ws_wrs(fp,fb)
+              with _G_LK:_cput(_G_WR,wk,(time.monotonic(),dw,bld))
+              cw=_u((*sw,*dw))
+              if(ok_w:=_hit(cw)):adps[fk],wrm[fk],fp=fp,dw,None
+            except(*ce,app_host.AppHostError):pass
+            finally:_cp(fp)
+          if ok_w:plan=_pl(cw,fb)
+      if ns.action=="resolve-root":
+        p=plan;tr=[str(x)for x in p.target_roots];po=tr[0]if len(tr)==1 else None;eb=p.enforce_layer_b
+        return{"ok":True,"project_root":po,"target_roots":tr,"cwd_root":str(p.cwd_root)if p.cwd_root else None,"enforce_layer_b":eb,"has_explicit_paths":p.has_explicit_paths,"multi_root":len(tr)>1,"mode":"layer_b"if eb else"layer_a_only"},po or"none"
+      t2,rcs,rd=_home_rules_dir(hd),[],st.receipts_dir
+      bp,bax,mt_s=(*gm["protected_paths"],*([t2]if t2 else())),_ask_rules(gm["ask_rules"]),g_e._s3(gm["mutating_tools"])
+      for sp in(sorted(rd.glob("staging-*.json"))if rd.is_dir()else()):
+        with _sup(OSError,json.JSONDecodeError,StateStoreError):
+          if _is(rs:=st._r(sp),dict)and _is(sb:=rs.get("staging_branch"),str)and sb.strip():rcs+=[(rs.get("repo"),sb.strip())]
+      t2r=[CGR("t2",lambda ts,tk,c=None:g_e._cperim(tk,1,replace(c,project_root=None,staging_branches=(),protected_paths=(t2,)),dg_action="allow")if c and tk and(g_e._mut(tk)if _is(tk,g_e._Seg)else ts in mt_s)else None)]if t2 else[]
+      eff_sid=(rsid or sid).strip()
+      d=g_e.evaluate_pre_tool_by_targets(tn,ta,plan,_cf,cwd=cwd or vpr)
+      return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
+    has_events=_is(g("events"),list);rt=ftr(cwd)if cwd else vpr
+    lc=None if has_events or not rt else _lgc(rt,env,v_mfs);pts=adps.setdefault("_stop",bld(lc,env,offline=True,workspace_only=True))if lc else None
+    eff, sha = rsid or sid, str(g("head_sha") or "")
+    if has_events:
+      evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)]
+    elif pts and pts.workspace and rt is not None:
+      try:
+        leases = _workspace_status_with_timeout(pts.workspace, rt, _GUARD_STOP_STATUS_TIMEOUT)
+      except (app_host.AppHostError, TimeoutError, OSError) as err:
+        ds = _mdec("allow", "stop", gm["response_mapping"])
+        return {"ok": True, "action": "allow", "decision": ds, "reason": f"warning: workspace status unavailable ({err})"}, ds
+      evs = [g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in leases if l.state not in ("parked", "released") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())]
+    else:
+      evs = []
+    rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
+    cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
+    d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))
+    if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
+    ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
   finally:
     for b in adps.values(): _cp(b)
+def _cst(r):
+  try:s=(r/".delivery-gate"/"config.json").stat();return s.st_mtime_ns,s.st_size
+  except OSError:return(-1,-1)
+def _cput(d,k,v):len(d)>=128 and d.pop(next(iter(d)));d[k]=v
+def _lgc(r,e,vm=None):
+  k,ldr,now=(g_e._root_key(r),str(e.home_dir),*_cst(r)),cli_env.load_project_config,time.monotonic()
+  with _G_LK:
+    if(c:=_G_CFG.get(k))and c[2]is ldr and now-c[0]<_G_TTL:return c[1]
+  try:cfg=ldr(r,e,offline=1,verified_manifests=vm)
+  except TypeError:cfg=ldr(r,e,offline=1)
+  with _G_LK:_cput(_G_CFG,k,(now,cfg,ldr))
+  return cfg
+def _swrs(c,e):
+  o=[str(e.state_dir/"worktrees")]
+  for b in c.apps:
+    if b.enabled and _is(op:=b.options,Mapping):
+      if _is(w:=op.get("worktrees_dir"),str)and(w:=w.strip()):o+=[w]
+      if _is(ws:=op.get("writable_roots"),_LT):o+=[x for r in ws if _is(r,str)and(x:=r.strip())]
+  return _u(o)
+def _ws_wrs(pts,rt):
+  with _sup(Exception):
+    if pts and pts.workspace and _is(rs:=pts.workspace.writable_roots(rt),_LT):return _u(s if Path(s).expanduser().is_absolute()else g_e._ap(s,rt)for p in rs if(s:=str(p).strip()))
+  return()
+def _mk_rhead(rt,pts):
+  def _rhead(gd):
+    if not gd:return""
+    with _sup(Exception):
+      if pts and pts.workspace:
+        gr=gd.resolve(strict=0)
+        for ls in pts.workspace.status(rt):
+          if ls.workspace_path and ls.branch and(gr==(wr:=ls.workspace_path.resolve(strict=0))or wr in gr.parents):return ls.branch.strip()
+    with _sup(Exception):
+      if(p:=subprocess.run(["git","-C",str(gd),"rev-parse","--abbrev-ref","HEAD"],capture_output=1,text=1,timeout=2,check=0)).returncode==0:return""if(s:=p.stdout.strip())=="HEAD"else s
+    return""
+  return _rhead
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
     pg, ps = sp.add_parser("get"), sp.add_parser("set")
