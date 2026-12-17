@@ -1039,34 +1039,214 @@ def _infer_repo_slug(remote_url: str) -> str | None:
   return cand if T._OR_RE.fullmatch(cand) else None
 
 
-def init_project_config(project_root: Path, *, repo=None, workspace=None, forge=None, default_branch="main", presets=(), force=False, runner=None, env=None) -> dict:
+def _infer_default_branch(project_root: Path, net: _N) -> str:
+  out = _run(["git", "-C", str(project_root), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], net)
+  if out.returncode == 0:
+    br = out.stdout.strip().removeprefix("origin/").strip()
+    if br and br != "HEAD":
+      return br
+  show = _run(["git", "-C", str(project_root), "remote", "show", "origin"], net)
+  if show.returncode == 0:
+    if m := re.search(r"^\s*HEAD branch:\s*(\S+)", show.stdout, re.MULTILINE):
+      br = m.group(1).strip()
+      if br and br != "(unknown)":
+        return br
+  return "main"
+
+
+def _resolve_from_config_path(from_path: Path | str) -> Path:
+  raw_txt = "" if from_path is None else str(from_path)
+  if not raw_txt.strip():
+    raise _E("missing --from path", code=_CE)
+  src_p = Path(from_path).expanduser()
+  if is_path_link(src_p):
+    raise _E(f"symlink:{src_p}", code=_CE)
+  if not src_p.exists():
+    raise _E(f"missing:{src_p}", code=_CE)
+  if src_p.is_dir():
+    dg = src_p / ".delivery-gate"
+    if is_path_link(dg):
+      raise _E(f"symlink:{dg}", code=_CE)
+    cfg_p = dg / "config.json"
+    if is_path_link(cfg_p):
+      raise _E(f"symlink:{cfg_p}", code=_CE)
+    if not cfg_p.is_file():
+      raise _E(f"missing:{cfg_p}", code=_CE)
+    return cfg_p
+  if not src_p.is_file():
+    raise _E(f"missing:{src_p}", code=_CE)
+  return src_p
+
+
+def _write_init_gitignore(project_root: Path, content: str) -> None:
+  dg = project_root / ".delivery-gate"
+  C._check_symlinks(project_root, _CE)
+  tmp: str | None = None
+  try:
+    with tfm.NamedTemporaryFile("w", encoding="utf-8", dir=str(dg), prefix=".tmp-", delete=False) as fh:
+      tmp = fh.name
+      fh.write(content)
+      fh.flush()
+      os.fsync(fh.fileno())
+    os.replace(tmp, dg / ".gitignore")
+    tmp = None
+  finally:
+    if tmp and os.path.exists(tmp):
+      os.unlink(tmp)
+
+
+def _collect_env_requirements(home: Path | None, raw: Map[str, Any]) -> tuple[list[str], list[str], list[str]]:
+  if home is None:
+    ref_apps, _ = _needed(raw)
+    return [], [], ref_apps
+  sm = [s["name"] for s in _ls(home)]
+  lock = _rl(home)
+  ref_apps, seed_prs = _needed(raw, sm)
+  apps_seen = list(ref_apps)
+  visited_prs: set[tuple[str, str]] = set()
+  queue: list[tuple[str, str, int]] = [(p, n, 1) for p, n in seed_prs]
+  while queue:
+    prov, pn, depth = queue.pop(0)
+    if (prov, pn) in visited_prs or depth > C.MAX_PRESET_DEPTH:
+      continue
+    visited_prs.add((prov, pn))
+    key = f"{prov}/{pn}"
+    if key not in lock.get("presets", {}):
+      continue
+    try:
+      pdata = _jl(_vp(home, prov, pn, lock_data=lock).read_bytes(), f"preset:{key}", code=_CE)
+    except (T.TrustError, OSError):
+      continue
+    p_apps, p_prs = _needed(pdata, sm)
+    for a in p_apps:
+      if a not in apps_seen:
+        apps_seen.append(a)
+    for cp, cn in p_prs:
+      queue.append((cp, cn, depth + 1))
+
+  am = _alias_map(home, lock)
+  req_env: list[str] = []
+  env_pfx: list[str] = []
+  uninstalled: list[str] = []
+  installed_apps = lock.get("apps") or {}
+  for an in apps_seen:
+    canon = am.get(an, an)
+    if canon not in installed_apps:
+      if an not in uninstalled:
+        uninstalled.append(an)
+      continue
+    try:
+      mf = T.load_verified_app_manifest(home, canon, lock_data=lock)
+    except (T.TrustError, OSError):
+      continue
+    for k in mf.get("env_allowlist") or ():
+      if isinstance(k, str) and k and k not in req_env:
+        req_env.append(k)
+    for p in mf.get("env_prefixes") or ():
+      if isinstance(p, str) and p and p not in env_pfx:
+        env_pfx.append(p)
+  return req_env, env_pfx, uninstalled
+
+
+def init_project_config(
+    project_root: Path,
+    *,
+    repo=None,
+    workspace=None,
+    forge=None,
+    default_branch=None,
+    presets=(),
+    force=False,
+    from_path=None,
+    runner=None,
+    env=None,
+    sync_rules: bool = True,
+) -> dict:
   cp, r = project_root / ".delivery-gate" / "config.json", repo
+  net = _N(runner=runner)
+  home = _home(env) if env is not None else None
   ws, fg = str(workspace or "").strip(), str(forge or "").strip()
   plist = [str(p).strip() for p in (presets or ()) if str(p).strip()]
-  if not plist:
+
+  src_v3: dict[str, Any] | None = None
+  if from_path is not None:
+    src_cfg_path = _resolve_from_config_path(from_path)
+    try:
+      src_raw = C._read_json(src_cfg_path, code=_CE)
+      C._validate_untrusted_raw(src_raw, _CE)
+      ver = src_raw.get("version")
+      if type(ver) is not int or ver not in C.SUPPORTED_VERSIONS:
+        raise _E(f"unsupported config version: {ver!r}", code=_CE)
+      if ver in (1, 2):
+        lock = _rl(home) if home is not None else {"schema": 1, "apps": {}, "presets": {}}
+        ms = _migration_spec(home, lock) if home is not None else cm.MigrationSpec()
+        src_v3 = cm.migrate_config_dict(src_raw, spec=ms, is_preset=False)
+      else:
+        if set(src_raw) - C.TOP_KEYS_V3:
+          raise _E("invalid config keys", code=_CE)
+        src_v3 = dict(src_raw)
+    except C.ConfigError as err:
+      raise _E(str(err), code=err.code) from err
+  elif not plist:
     if not ws: raise _E("missing --workspace", code=_CE)
     if not fg: raise _E("missing --forge", code=_CE)
+
+  try:
+    C._check_symlinks(project_root, _CE)
+  except C.ConfigError as err:
+    raise _E(str(err), code=err.code) from err
+
   if cp.exists() and not force: raise _E(f"config exists:{cp}", code="EXISTS")
   if not r:
-    out = _run(["git", "-C", str(project_root), "remote", "get-url", "origin"], _N(runner=runner))
+    out = _run(["git", "-C", str(project_root), "remote", "get-url", "origin"], net)
     if out.returncode == 0: r = _infer_repo_slug(out.stdout)
   if not r: raise _E("cannot infer --repo", code=_CE)
-  raw: dict[str, Any] = {"version": 3, "kind": "repo", "repo": r, "default_branch": default_branch}
-  if plist:
-    raw["presets"] = [{"app": (p.split("/", 1)[0] if "/" in p else "official"), "name": (p.split("/", 1)[1] if "/" in p else p)} for p in plist]
-  apps_sec: dict[str, dict[str, Any]] = {}
-  if ws: apps_sec["ws"] = {"app": ws}
-  if fg: apps_sec["forge"] = {"app": fg}
-  if apps_sec or not plist:
-    raw["apps"] = apps_sec
-  C._validate_untrusted_raw(raw, _CE); C._save_config(project_root, raw)
-  if env is not None:
+
+  dbr = default_branch.strip() if isinstance(default_branch, str) and default_branch.strip() else _infer_default_branch(project_root, net)
+  raw: dict[str, Any] = {"version": 3, "kind": "repo", "repo": r, "default_branch": dbr}
+  if src_v3 is not None:
+    for key in ("presets", "roles", "apps", "path_rules", "pr_gate_required"):
+      if key in src_v3:
+        raw[key] = json.loads(json.dumps(src_v3[key]))
+  else:
+    if plist:
+      raw["presets"] = [{"app": (p.split("/", 1)[0] if "/" in p else "official"), "name": (p.split("/", 1)[1] if "/" in p else p)} for p in plist]
+    apps_sec: dict[str, dict[str, Any]] = {}
+    if ws: apps_sec["ws"] = {"app": ws}
+    if fg: apps_sec["forge"] = {"app": fg}
+    if apps_sec or not plist:
+      raw["apps"] = apps_sec
+
+  try:
+    C._validate_untrusted_raw(raw, _CE)
+    C._save_config(project_root, raw)
+    if from_path is not None:
+      _write_init_gitignore(project_root, "*\n.env\n")
+  except C.ConfigError as err:
+    raise _E(str(err), code=err.code) from err
+
+  if env is not None and sync_rules:
     try:
       from runtime import rules_sync
       rules_sync.sync_project_rules(project_root, env=env)
     except ImportError:
       pass
-  return {"ok": True, "path": str(cp), "config": raw}
+    except (C.ConfigError, T.TrustError, app_host.AppHostError) as err:
+      code = getattr(err, "code", None)
+      if not (code == _BI or (code == _CE and "missing:" in str(err))):
+        raise
+
+  req_env, env_pfx, uninstalled = _collect_env_requirements(home, raw)
+  res: dict[str, Any] = {
+      "ok": True,
+      "path": str(cp),
+      "config": raw,
+      "required_env": req_env,
+      "env_prefixes": env_pfx,
+  }
+  if uninstalled:
+    res["uninstalled_apps"] = uninstalled
+  return res
 
 
 def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, delivery_gate_bin="delivery-gate", os_name=None, official_index_url=None, http_get=None, runner=None) -> dict:

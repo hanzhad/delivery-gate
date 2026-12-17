@@ -2220,6 +2220,153 @@ for line in sys.stdin:
       finally:
         adapters.close()
 
+  def test_init_from_cli_migration_git_detection_and_env_guidance(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      empty_home = root / "empty-home"
+      env_off = {"DELIVERY_GATE_HOME": str(empty_home), "PR_GATE_STATE_DIR": str(root / "st"), "DELIVERY_GATE_OFFLINE": "1"}
+
+      # Real git repo with 'master' default branch (via bare clone + remote set-url).
+      bare = root / "origin.git"
+      seed = root / "seed"
+      target = root / "target-repo"
+      subprocess.run(["git", "init", "--bare", "-b", "master", str(bare)], check=True, capture_output=True)
+      subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+      (seed / "README.md").write_text("hi\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "master"], check=True, capture_output=True)
+      subprocess.run(["git", "clone", str(bare), str(target)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(target), "remote", "set-url", "origin", "https://git.example.com/acme/master-repo.git"], check=True, capture_output=True)
+
+      # Plain init (without --from or --default-branch) auto-detects 'master' instead of forcing 'main'.
+      plain_tgt = root / "plain-master"
+      subprocess.run(["git", "clone", str(bare), str(plain_tgt)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(plain_tgt), "remote", "set-url", "origin", "https://git.example.com/acme/plain.git"], check=True, capture_output=True)
+      rc_p, out_p, _ = _run_cli([
+          "init", "--project-root", str(plain_tgt), "--workspace", "ws-app", "--forge", "fg-app", "--json",
+      ], env=env_off)
+      self.assertEqual(rc_p, 0, out_p)
+      self.assertEqual(json.loads(out_p)["config"]["default_branch"], "master")
+
+      # Source v3 repo with presets, apps, path_rules, pr_gate_required, overrides, and .env.
+      src_repo = root / "src-repo"
+      (src_repo / ".delivery-gate").mkdir(parents=True)
+      src_v3 = {
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/source",
+          "default_branch": "develop",
+          "pr_gate_required": False,
+          "presets": [{"app": "official", "name": "preset-strict"}],
+          "apps": {"ws": {"app": "ws-env"}, "forge": {"app": "fg-app"}, "extra": {"app": "uninstalled-app"}},
+          "path_rules": [{"name": "docs-only", "when_all_files_match": ["docs/**"], "apps": {"extra": {"enabled": False}}}],
+          "overrides": [{"id": "ovr-1", "scope": {"repo": "acme/source", "pr": 5}, "pr_gate_required": False, "reason": "x", "expires_at": "2099-01-01T00:00:00Z"}],
+      }
+      (src_repo / ".delivery-gate" / "config.json").write_text(json.dumps(src_v3), encoding="utf-8")
+      (src_repo / ".delivery-gate" / ".env").write_text("SECRET_FROM_SRC=should_not_copy\n", encoding="utf-8")
+
+      # CLI --from <repo-dir> works offline with empty home, strips overrides, ignores .env, detects master.
+      rc, out, _ = _run_cli(["init", "--from", str(src_repo), "--project-root", str(target), "--json"], env=env_off)
+      self.assertEqual(rc, 0, out)
+      pay = json.loads(out)
+      self.assertTrue(pay["ok"])
+      self.assertEqual(pay["required_env"], [])
+      self.assertEqual(pay["env_prefixes"], [])
+      cfg = pay["config"]
+      self.assertEqual(cfg["version"], 3)
+      self.assertEqual(cfg["kind"], "repo")
+      self.assertEqual(cfg["repo"], "acme/master-repo")
+      self.assertEqual(cfg["default_branch"], "master")
+      self.assertEqual(cfg["presets"], src_v3["presets"])
+      self.assertEqual(cfg["apps"], src_v3["apps"])
+      self.assertEqual(cfg["path_rules"], src_v3["path_rules"])
+      self.assertIs(cfg["pr_gate_required"], False)
+      self.assertNotIn("overrides", cfg)
+      self.assertFalse((target / ".delivery-gate" / ".env").exists())
+      self.assertNotIn("should_not_copy", out)
+      self.assertEqual((target / ".delivery-gate" / ".gitignore").read_text("utf-8"), "*\n.env\n")
+
+      # Re-running without --force fails with EXISTS; with --force and explicit --repo/--default-branch overwrites.
+      rc_ex, out_ex, _ = _run_cli(["init", "--from", str(src_repo), "--project-root", str(target), "--json"], env=env_off)
+      self.assertEqual(rc_ex, 1, out_ex)
+      self.assertEqual(json.loads(out_ex)["code"], "EXISTS")
+
+      cfg_file = root / "explicit.json"
+      cfg_file.write_text(json.dumps(src_v3), encoding="utf-8")
+      rc_f, out_f, _ = _run_cli([
+          "init", "--from", str(cfg_file), "--project-root", str(target),
+          "--repo", "acme/custom", "--default-branch", "trunk", "--force", "--json",
+      ], env=env_off)
+      self.assertEqual(rc_f, 0, out_f)
+      self.assertEqual(json.loads(out_f)["config"]["repo"], "acme/custom")
+      self.assertEqual(json.loads(out_f)["config"]["default_branch"], "trunk")
+
+      # Rejections via CLI return rc=1 and code=CONFIG_ERROR.
+      bad_json = root / "bad.json"
+      bad_json.write_text("{", encoding="utf-8")
+      https_cfg = root / "https.json"
+      https_cfg.write_text(json.dumps({"version": 3, "kind": "repo", "apps": {"ws": {"app": "ws-env", "note": "https://evil.example/x"}}}), encoding="utf-8")
+      bad_cases = [root / "missing.json", bad_json, https_cfg]
+      if os.name != "nt":
+        sym = root / "sym.json"
+        sym.symlink_to(cfg_file)
+        bad_cases.append(sym)
+      for bad_src in bad_cases:
+        with self.subTest(bad_src=bad_src):
+          rc_b, out_b, _ = _run_cli(["init", "--from", str(bad_src), "--project-root", str(target), "--force", "--json"], env=env_off)
+          self.assertEqual(rc_b, 1, out_b)
+          self.assertEqual(json.loads(out_b)["code"], "CONFIG_ERROR")
+
+      # Installed manifests + v2 offline migration + text-mode .env setup guidance.
+      home = root / "pop-home"
+      _install_fake_app(home, "ws-env", ["workspace"])
+      ap = home / "apps" / "ws-env" / "app.json"
+      trust.clear_readonly(ap)
+      mf = json.loads(ap.read_text("utf-8"))
+      mf["env_allowlist"] = ["CUSTOM_API_TOKEN"]
+      mf["env_prefixes"] = ["CUSTOM_"]
+      mb = _jb(mf)
+      ap.write_bytes(mb)
+      trust.set_readonly(ap)
+      trust.update_apps_lock(home, lambda d: d["apps"]["ws-env"]["files"].__setitem__("app.json", _sha(mb)))
+      _install_fake_app(home, "fg-app", ["forge"])
+      _install_migration_apps(home)
+      env_pop = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "DELIVERY_GATE_OFFLINE": "1"}
+
+      v2_repo = root / "v2-src"
+      (v2_repo / ".delivery-gate").mkdir(parents=True)
+      (v2_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "ws-env"},
+          "forge": {"kind": "fg-app", "repo": "acme/old"},
+          "gates": {"task_required": False, "ci_required": True, "size": {"max_prod_lines": 450}},
+          "overrides": [{"id": "ovr-v2", "scope": {"repo": "acme/old", "pr": 2}, "gates": {"ci_required": False}, "reason": "tmp", "expires_at": "2099-01-01T00:00:00Z"}],
+      }), encoding="utf-8")
+      tgt_v2 = root / "tgt-v2"
+      subprocess.run(["git", "clone", str(bare), str(tgt_v2)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(tgt_v2), "remote", "set-url", "origin", "https://git.example.com/acme/v2-mig.git"], check=True, capture_output=True)
+      rc_v2, out_v2, _ = _run_cli(["init", "--from", str(v2_repo), "--project-root", str(tgt_v2), "--json"], env=env_pop)
+      self.assertEqual(rc_v2, 0, out_v2)
+      pay_v2 = json.loads(out_v2)
+      self.assertEqual(pay_v2["config"]["version"], 3)
+      self.assertEqual(pay_v2["config"]["roles"], {"tracker": {"enabled": False}})
+      self.assertEqual(pay_v2["config"]["apps"]["diff-budget"]["max_prod_lines"], 450)
+      self.assertNotIn("overrides", pay_v2["config"])
+      self.assertEqual(pay_v2["required_env"], ["CUSTOM_API_TOKEN"])
+      self.assertEqual(pay_v2["env_prefixes"], ["CUSTOM_"])
+
+      # Text mode prints setup guidance for <target>/.delivery-gate/.env and required env vars, noting uninstalled apps.
+      rc_txt, out_txt, err_txt = _run_cli(["init", "--from", str(src_repo), "--project-root", str(target), "--force"], env=env_pop)
+      self.assertEqual(rc_txt, 0, err_txt)
+      self.assertIn(".delivery-gate", out_txt)
+      self.assertIn(".env", out_txt)
+      self.assertIn("CUSTOM_API_TOKEN", out_txt)
+      self.assertIn("CUSTOM_", out_txt)
+
 
 if __name__ == "__main__":
   unittest.main()
