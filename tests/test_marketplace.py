@@ -2474,7 +2474,7 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
             mkt.init_project_config(tgt, from_path=bad_src, runner=_runner_for("https://git.example.com/acme/tgt.git"), env=home)
           self.assertEqual(err.exception.code, "CONFIG_ERROR")
 
-      # v1 and v2 offline migration before writing v3 target config + EXISTS / --force checks.
+      # v1 and v2 configs are rejected cleanly as unsupported (v3-only).
       for src_ver in (1, 2):
         with self.subTest(src_ver=src_ver):
           legacy_src = root / f"legacy-v{src_ver}"
@@ -2496,36 +2496,46 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
           tgt_m = root / f"tgt-v{src_ver}"
           tgt_m.mkdir()
           with mock.patch.dict(os.environ, {"DELIVERY_GATE_OFFLINE": "1"}, clear=False):
-            res_m = mkt.init_project_config(
-                tgt_m,
-                from_path=legacy_src,
-                runner=_runner_for("https://git.example.com/acme/mig.git", show_head="master"),
-                env=home,
-            )
-          written = json.loads((tgt_m / ".delivery-gate" / "config.json").read_text("utf-8"))
-          self.assertEqual(written["version"], 3)
-          self.assertEqual(written["kind"], "repo")
-          self.assertEqual(written["repo"], "acme/mig")
-          self.assertEqual(written["default_branch"], "master")
-          self.assertIs(written["pr_gate_required"], False)
-          self.assertEqual(written["presets"], [{"app": "official", "name": "base"}])
-          self.assertEqual(written["apps"]["diff-budget"]["max_prod_lines"], 400)
-          self.assertEqual(written["path_rules"][0]["apps"]["ci"], {"require_ci": False})
-          self.assertNotIn("overrides", written)
-          self.assertEqual((tgt_m / ".delivery-gate" / ".gitignore").read_text("utf-8"), "*\n.env\n")
-          self.assertTrue(res_m["ok"])
+            with self.assertRaises(mkt.MarketplaceError) as legacy_err:
+              mkt.init_project_config(
+                  tgt_m,
+                  from_path=legacy_src,
+                  runner=_runner_for("https://git.example.com/acme/mig.git", show_head="master"),
+                  env=home,
+              )
+          self.assertEqual(legacy_err.exception.code, "CONFIG_ERROR")
+          self.assertIn("unsupported config version", str(legacy_err.exception))
+          self.assertIn("version 3", str(legacy_err.exception))
+          self.assertFalse((tgt_m / ".delivery-gate" / "config.json").exists())
 
-      # Existing target fails with EXISTS unless force=True.
+      # Valid v3 config writes target config + .gitignore, then EXISTS unless force=True.
       v3_src = root / "v3-src.json"
       v3_src.write_text(json.dumps({
           "version": 3, "kind": "repo",
           "apps": {"ws": {"app": "ws-app"}, "fg": {"app": "fg-app"}},
       }), encoding="utf-8")
+      tgt_v3 = root / "tgt-v3"
+      tgt_v3.mkdir()
+      with mock.patch.dict(os.environ, {"DELIVERY_GATE_OFFLINE": "1"}, clear=False):
+        res_v3 = mkt.init_project_config(
+            tgt_v3,
+            from_path=v3_src,
+            runner=_runner_for("https://git.example.com/acme/mig.git", show_head="master"),
+            env=home,
+        )
+      written = json.loads((tgt_v3 / ".delivery-gate" / "config.json").read_text("utf-8"))
+      self.assertEqual(written["version"], 3)
+      self.assertEqual(written["kind"], "repo")
+      self.assertEqual(written["repo"], "acme/mig")
+      self.assertEqual(written["default_branch"], "master")
+      self.assertEqual((tgt_v3 / ".delivery-gate" / ".gitignore").read_text("utf-8"), "*\n.env\n")
+      self.assertTrue(res_v3["ok"])
+
       with self.assertRaises(mkt.MarketplaceError) as ex:
-        mkt.init_project_config(tgt_m, from_path=v3_src, runner=_runner_for("https://git.example.com/acme/mig.git"), env=home)
+        mkt.init_project_config(tgt_v3, from_path=v3_src, runner=_runner_for("https://git.example.com/acme/mig.git"), env=home)
       self.assertEqual(ex.exception.code, "EXISTS")
       forced = mkt.init_project_config(
-          tgt_m, from_path=v3_src, force=True,
+          tgt_v3, from_path=v3_src, force=True,
           repo="acme/explicit", default_branch="release",
           runner=_runner_for("https://git.example.com/acme/mig.git", sym_ref="origin/master"), env=home,
       )
