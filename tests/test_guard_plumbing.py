@@ -537,6 +537,7 @@ class RunGuardPlumbingTests(unittest.TestCase):
             "demo-harness",
             ["harness"],
             guard={
+                "mcp_tool_suffixes": ["slot_edit"],
                 "mutating_tools": ["write_file", "slot_edit"],
                 "payload_mapping": {
                     "workspace_id_keys": ["target", "slot_id", "workspace_id"],
