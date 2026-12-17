@@ -422,7 +422,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  if sk and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
   return _gd("deny", f"forbidden argument: {hit}")
  mt, et, cbt, msfx = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools), _s3(ctx.mcp_tool_suffixes)
- is_mcp = ts in msfx or ts in et
+ is_mcp = ts in msfx
  _cfg_loaded, _cfg_val = False, None
  def _get_cfg():
   nonlocal _cfg_loaded, _cfg_val
