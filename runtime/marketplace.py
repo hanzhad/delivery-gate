@@ -1173,18 +1173,13 @@ def init_project_config(
     src_cfg_path = _resolve_from_config_path(from_path)
     try:
       src_raw = C._read_json(src_cfg_path, code=_CE)
-      C._validate_untrusted_raw(src_raw, _CE)
       ver = src_raw.get("version")
       if type(ver) is not int or ver not in C.SUPPORTED_VERSIONS:
-        raise _E(f"unsupported config version: {ver!r}", code=_CE)
-      if ver in (1, 2):
-        lock = _rl(home) if home is not None else {"schema": 1, "apps": {}, "presets": {}}
-        ms = _migration_spec(home, lock) if home is not None else cm.MigrationSpec()
-        src_v3 = cm.migrate_config_dict(src_raw, spec=ms, is_preset=False)
-      else:
-        if set(src_raw) - C.TOP_KEYS_V3:
-          raise _E("invalid config keys", code=_CE)
-        src_v3 = dict(src_raw)
+        raise _E(f"unsupported config version: {ver!r}; only version 3 is supported", code=_CE)
+      C._validate_untrusted_raw(src_raw, _CE)
+      if set(src_raw) - C.TOP_KEYS_V3:
+        raise _E("invalid config keys", code=_CE)
+      src_v3 = dict(src_raw)
     except C.ConfigError as err:
       raise _E(str(err), code=err.code) from err
   elif not plist:
