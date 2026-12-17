@@ -1,7 +1,7 @@
 """JSON-over-stdio (api_version: 1) subprocess app host and port adapters."""
 from __future__ import annotations
 
-import json, os, queue, re, shutil, subprocess, sys, threading, time
+import json, os, queue, re, shutil, stat, subprocess, sys, threading, time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Mapping as Map, Sequence as Seq
@@ -19,7 +19,7 @@ _OS_BASE_ENV = frozenset({
   "SSH_AUTH_SOCK", "SYSTEMROOT", "COMSPEC",
 })
 _OS_BASE_PREFIXES = ("GIT_",)
-_ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.workspace_compare", "host.workspace_commit_log"})
+_ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.forge_assign", "host.workspace_compare", "host.workspace_commit_log"})
 _PENDING = object()
 _RPC_TL = threading.local()
 _PY_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.I)
@@ -58,13 +58,44 @@ def scrub_app_env(environ: Map[str, str] | None = None, *, is_python: bool = Fal
   return out
 
 
+def _load_repo_env(project_root: Path | None, *, env_allowlist: Seq[str] | None = None, env_prefixes: Seq[str] | None = None) -> dict[str, str]:
+  exact = frozenset(_val_env(env_allowlist, "env_allowlist")) if env_allowlist is not None else frozenset()
+  pfxs = _val_env(env_prefixes, "env_prefixes") if env_prefixes is not None else ()
+  if project_root is None or (not exact and not pfxs): return {}
+  if trust.is_path_link(project_root): return {}
+  dg_dir = project_root / ".delivery-gate"
+  if trust.is_path_link(dg_dir) or not dg_dir.is_dir(): return {}
+  env_path = dg_dir / ".env"
+  if trust.is_path_link(env_path): return {}
+  try: st = os.lstat(env_path)
+  except OSError: return {}
+  if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): return {}
+  try: raw = env_path.read_text(encoding="utf-8", errors="replace")
+  except OSError: return {}
+  out: dict[str, str] = {}
+  for line in raw.splitlines():
+    s = line.strip()
+    if not s or s.startswith("#"): continue
+    if s.startswith("export "): s = s[7:].lstrip()
+    if "=" not in s: continue
+    k, v = s.split("=", 1)
+    k, v = k.strip(), v.strip()
+    if not k or any(c.isspace() for c in k) or "\x00" in k: continue
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"): v = v[1:-1]
+    ku = k.upper()
+    if ku in _OS_BASE_ENV or ku.startswith(_OS_BASE_PREFIXES) or ku in ("PYTHONUTF8", "PYTHONIOENCODING", "PYTHONDONTWRITEBYTECODE"): continue
+    if ku in exact or (pfxs and ku.startswith(pfxs)): out[k] = v
+  return out
+
+
 def _read_app_manifest(home_dir: Path, app_name: str) -> dict[str, Any]:
   mp = home_dir / "apps" / app_name / "app.json"
   if not mp.is_file(): return {}
   try: mf = json.loads(mp.read_text(encoding="utf-8"))
   except (OSError, json.JSONDecodeError) as err: raise AppHostError(f"bad app.json:{app_name}:{err}") from err
   if not isinstance(mf, Map): raise AppHostError(f"bad app.json:{app_name}", code="TRUST_ERROR")
-  return dict(mf)
+  try: return trust.validate_app_manifest(mf, app_name=app_name)
+  except trust.TrustError as err: raise AppHostError(str(err), code=err.code, app_name=app_name) from err
 
 
 def _python_exe() -> str:
@@ -368,8 +399,13 @@ class SubprocessWorkspaceAdapter:
     return tuple(_to_cf(x) for x in (r.get("files") or [] if isinstance(r, Map) else r))
   def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return _to_lease(self._w("park", project_root, workspace_id, holder=holder, reason=reason))
   def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False, receipt_verified: bool = False, repo: str = "", branch: str = "", state_dir: Path | None = None) -> None:
-    del receipt_verified, repo, branch, state_dir
-    self._w("release", project_root, workspace_id, holder=holder, discard=discard)
+    self._w(
+      "release", project_root, workspace_id,
+      holder=holder, discard=discard,
+      receipt_verified=bool(receipt_verified),
+      repo=repo, branch=branch,
+      state_dir=str(state_dir) if state_dir is not None else None,
+    )
   def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
   def writable_roots(self, project_root: Path) -> tuple[Path, ...]:
     try:
@@ -418,15 +454,17 @@ class SubprocessTrackerAdapter:
   def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, binding_id: str | None = None) -> None:
     self._proc, self.kind, self.options = proc, app_name, dict(options)
     self.id = binding_id or app_name
+  def _merged_opts(self, options: Map[str, Any] | None) -> dict[str, Any]:
+    return {**self.options, **(dict(options) if options else {})}
   def extract_refs(self, text: str, options: Map[str, Any] | None = None) -> list:
-    del options
-    r = self._proc.call("tracker.extract_refs", {"text": text})
+    r = self._proc.call("tracker.extract_refs", {"text": text, "options": self._merged_opts(options)})
     return [TaskRef(str(x.get("tracker_kind") or self.kind), str(x["key"]), str(x.get("raw") or x["key"])) for x in (r.get("refs") or [] if isinstance(r, Map) else r)]
   def validate_open(self, ref: TaskRef, options: Map[str, Any] | None = None) -> TrackerValidation:
-    del options
-    r = self._proc.call("tracker.validate_open", {"ref": asdict(ref)})
+    r = self._proc.call("tracker.validate_open", {"ref": asdict(ref), "options": self._merged_opts(options)})
     st = r.get("status")
-    return TrackerValidation(bool(r["valid"]), str(r.get("state") or ""), r.get("error"), status=st if st in ("VALID", "INVALID", "BLOCKED_INFRA") else None)
+    norm_st = st if st in ("VALID", "INVALID", "BLOCKED_INFRA") else None
+    valid = bool(r["valid"]) if "valid" in r else (norm_st == "VALID")
+    return TrackerValidation(valid, str(r.get("state") or ""), r.get("error"), status=norm_st)
   def health(self, config: ProjectConfig) -> dict:
     r = self._proc.call("tracker.health", {
       "repo": config.repo,
@@ -453,6 +491,20 @@ def _hook_cb(ev: StageHookEvent, default_forge: Any) -> Callable[[str, Map[str, 
       fg = ev.forge if ev.forge is not None else default_forge
       if fg is None: raise AppHostError("forge unavailable", code="FORBIDDEN_CALLBACK")
       return _forge_compare_cb(fg, ev.repo)(method, params, _rem)
+    if method == "host.forge_assign":
+      if ev.read_only: raise AppHostError("forge_assign forbidden in read_only mode", code="FORBIDDEN_CALLBACK")
+      fg = ev.forge if ev.forge is not None else default_forge
+      if fg is None: raise AppHostError("forge unavailable", code="FORBIDDEN_CALLBACK")
+      repo = str(params.get("repo") or ev.repo or "")
+      pr_raw = params.get("pr_number") if "pr_number" in params else ev.pr_number
+      assignees_raw = params.get("assignees")
+      try: pr_num = int(pr_raw) if pr_raw is not None else 0
+      except (TypeError, ValueError) as err: raise AppHostError("bad pr_number", code="INVALID_PARAMS") from err
+      if not repo or pr_num <= 0 or isinstance(assignees_raw, (str, bytes)) or not isinstance(assignees_raw, Seq):
+        raise AppHostError("missing repo/pr_number/assignees", code="INVALID_PARAMS")
+      assignees = [str(x).strip() for x in assignees_raw if str(x or "").strip()]
+      fg.assign_pr(repo, pr_num, assignees)
+      return {"ok": True}
     if method in ("host.workspace_compare", "host.workspace_commit_log"):
       if ev.workspace is None or not ev.workspace_id: raise AppHostError("workspace unavailable", code="FORBIDDEN_CALLBACK")
       wid = str(params.get("workspace_id") or ev.workspace_id)
@@ -541,11 +593,14 @@ class AppHost:
     opts = dict(options or {}); key = (app_name, json.dumps(opts, sort_keys=True))
     with self._lock:
       if key in self._procs: return self._procs[key]
-      try: le = trust.verify_installed_app(self.home_dir, app_name)
+      try:
+        trust.verify_home_env_clean(self.home_dir)
+        le = trust.verify_installed_app(self.home_dir, app_name)
       except trust.TrustError as e: raise AppHostError(str(e), code=e.code, app_name=app_name) from e
       mf = _read_app_manifest(self.home_dir, app_name)
       cmd, cwd, is_py = _build_command(self.home_dir, app_name, le)
       env = scrub_app_env(self.environ, is_python=is_py, env_allowlist=mf.get("env_allowlist"), env_prefixes=mf.get("env_prefixes"))
+      env.update(_load_repo_env(self.project_root, env_allowlist=mf.get("env_allowlist"), env_prefixes=mf.get("env_prefixes")))
       init_p = {
         "app": app_name,
         "config": {"repo": self.repo, "default_branch": self.default_branch, "project_root": str(self.project_root) if self.project_root else "", "options": opts},
@@ -579,18 +634,36 @@ class AppHost:
       out.extend(self.guard_rules(app_name, opts))
     return tuple(out)
 
-  def action_resolver(self, app_name: str, action: str) -> Callable[[StageHookEvent], HookOutcome]:
+  @staticmethod
+  def _synthesize_pr_diff(pr: PRSnapshot | None) -> str | None:
+    if not isinstance(pr, PRSnapshot): return None
+    chunks: list[str] = []
+    for f in pr.changed_files:
+      patch = (f.patch or "").rstrip("\n")
+      if not patch: continue
+      if patch.startswith(("diff --git ", "--- ")):
+        chunks.append(patch)
+      else:
+        old_p = f.previous_path or f.path
+        chunks.append(f"diff --git a/{old_p} b/{f.path}\n--- a/{old_p}\n+++ b/{f.path}\n{patch}")
+    return ("\n".join(chunks) + "\n") if chunks else None
+
+  def action_resolver(self, app_name: str, action: str, options: Map[str, Any] | None = None) -> Callable[[StageHookEvent], HookOutcome]:
     proc = self.process(app_name)
     actions = proc.start().get("actions") or {}
     if action not in actions: actions = (proc.call("action.describe", {}) or {}).get("actions") or {}
     if action not in actions: raise AppHostError(f"unknown action {app_name}:{action}", code="APP_ERROR")
     meta = actions[action] if isinstance(actions[action], Map) else {}
+    base_opts = dict(options or {})
     def _run(ev: StageHookEvent) -> HookOutcome:
       diff_text: str | None = None
       if ev.workspace is not None and ev.workspace_id:
         rd = ev.workspace.fs_diff(ev.project_root, ev.workspace_id, base_ref=ev.base_branch or None)
         if isinstance(rd, Map) and rd.get("diff") is not None: diff_text = str(rd["diff"])
-      ev_p = {k: getattr(ev, k) for k in ("stage", "when", "repo", "workspace_id", "branch", "base_branch", "pr_number", "head_sha", "task_id", "session_id", "read_only")} | {"project_root": str(ev.project_root) if ev.project_root else None, "options": dict(ev.options), "verdict": asdict(ev.verdict) if ev.verdict is not None else None, "pr": _ser_pr(ev.pr) if isinstance(ev.pr, PRSnapshot) else None}
+      elif not ev.workspace_id and ev.pr is not None:
+        diff_text = self._synthesize_pr_diff(ev.pr)
+      merged_opts = {**base_opts, **dict(ev.options)}
+      ev_p = {k: getattr(ev, k) for k in ("stage", "when", "repo", "workspace_id", "branch", "base_branch", "pr_number", "head_sha", "task_id", "session_id", "read_only")} | {"project_root": str(ev.project_root) if ev.project_root else None, "options": merged_opts, "verdict": asdict(ev.verdict) if ev.verdict is not None else None, "pr": _ser_pr(ev.pr) if isinstance(ev.pr, PRSnapshot) else None}
       r = proc.call("action.run", {"action": action, "event": ev_p, "diff_text": diff_text}, callback_handler=_hook_cb(ev, self._forge))
       vd = r.get("verdict") if isinstance(r, Map) else None
       gv = GateVerdict(int(vd["exit_code"]), str(vd["status"]), bool(vd.get("allow_admin", False)), str(vd.get("reason") or ""), dict(vd.get("details") or {})) if isinstance(vd, Map) else None
