@@ -32,7 +32,7 @@ def _load(cls, raw, tups=()):
 class StateStore:
   def __init__(s, state_dir: Path) -> None:
     s.state_dir, s.receipts_dir, s.breakers_dir = state_dir, state_dir / "gate-receipts", state_dir / "circuit-breakers"
-    s.locks_dir = state_dir / "merge-locks"
+    s.evals_dir, s.locks_dir = state_dir / "gate-evals", state_dir / "merge-locks"
     s.session_roots_dir, s.owner_overrides_dir = state_dir / "session-roots", state_dir / "owner-overrides"
   def _prep(s, p): d = p.parent; _ns(s.state_dir, d, p); d.mkdir(parents=True, exist_ok=True); os.chmod(d, 0o700); _ns(d, p); return d
   def _w(s, p, data):
@@ -52,10 +52,13 @@ class StateStore:
     if not isinstance(raw, dict): raise StateStoreError("bad json")
     return raw
   def receipt_path(s, r, h): return s.receipts_dir / f"{_sha(r, h)}.json"
+  def eval_receipt_path(s, r, n, h): return s.evals_dir / f"{_sha(f'{r}#{n}', h.lower())}.json"
   def staging_path(s, r, b): return s.receipts_dir / f"staging-{_sha(r, b)}.json"
   def breaker_path(s, r, n): return s.breakers_dir / f"{_slug(r)}--pr-{n}.json"
   def save_receipt(s, r): return s._w(s.receipt_path(r.repo, r.head_sha), asdict(r))
   def read_receipt(s, r, h): return _load(M.GateReceipt, s._r(s.receipt_path(r, h)))
+  def save_eval_receipt(s, r): return s._w(s.eval_receipt_path(r.repo, r.pr, r.head_sha), asdict(r))
+  def read_eval_receipt(s, r, n, h): return _load(M.GateEvalRecord, s._r(s.eval_receipt_path(r, n, h)))
   def owner_override_path(s, r, n, h, ss): return s.owner_overrides_dir / f"{_sha(f'{r}#{n}#{ss}', h.lower())}.json"
   def save_owner_override(s, r): return s._w(s.owner_override_path(r.repo, r.pr, r.head_sha, r.session_sha256), asdict(r))
   def read_owner_override(s, r, n, h, ss): return _load(M.OwnerOverrideRecord, s._r(s.owner_override_path(r, n, h, ss)))

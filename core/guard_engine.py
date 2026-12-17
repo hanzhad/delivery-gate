@@ -13,6 +13,7 @@ _DG_SUB = re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\]+([^'\"\s)]+)|(?
 _H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _RO_TOOLS = _s("read_file grep_search find_by_name list_dir view_file view_file_outline view_code_item")
 _SENS_FILES = frozenset({"agent.env", "lease_token", "signing_key", "signing.key", "auth_token", "auth.json", "lease.json", "signing.json"})
+_ENV_TPL = frozenset({".env.example", ".env.sample", ".env.template"})
 _CODE_EXTS = (".py", ".pyi", ".md", ".rst", ".txt", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".toml", ".yaml", ".yml", ".html", ".css")
 _MCP_SFX = ("gate_override_set", "gate_config_set", "gate_config_get", "pr_gate_status", "gate_merge")
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
@@ -215,7 +216,7 @@ def _dg_decision(chk: str, dg_action: GuardAction) -> GuardDecision | None:
  sub = posixpath.normpath(raw_sub.replace("\\", "/").strip("/").lower())
  if sub in ("", "."): return _gd("deny", "protected: .delivery-gate")
  if sub == ".." or sub.startswith("../"): return None
- if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/"): return _gd("deny", f"protected: .delivery-gate/{sub}")
+ if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/") or sub == ".env" or (sub.startswith(".env.") and sub not in _ENV_TPL): return _gd("deny", f"protected: .delivery-gate/{sub}")
  if sub == "config.json":
   return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)")
  return None
@@ -232,8 +233,8 @@ def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> 
  wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
  for raw in ps:
   if not raw or raw[:1] == "-": continue
-  lo = raw.replace("\\", "/").strip().lower(); bn = lo.rsplit("/", 1)[-1]
-  if bn == "agent.env" or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
+  lo = raw.replace("\\", "/").strip().rstrip("/").lower(); bn = lo.rsplit("/", 1)[-1]
+  if bn == "agent.env" or bn == ".env" or (bn.startswith(".env.") and bn not in _ENV_TPL) or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
   if is_test and "/" not in lo: continue
   if bn in _SENS_FILES: return _pr(bn)
   if any(t in bn for t in ("lease", "signing", "auth")) and bn.endswith((".key", ".pem", ".token", ".env")): return _pr(bn)

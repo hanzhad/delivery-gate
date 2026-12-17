@@ -216,7 +216,20 @@ class McpServer:
             return _er("FORBIDDEN_ARG", f"forbidden argument: {hit}")
         if name not in _MAPS[self.mode] and name not in self._adapter_tools:
             return _er("UNKNOWN_TOOL", f"unknown tool '{name}'")
-        sess = g("session") or self.session_id
+        bound = str(self.session_id or "").strip()
+        raw_sess = g("session")
+        raw_sess_s = str(raw_sess).strip() if raw_sess is not None else ""
+        if name in ("gate_merge", "gate_override_set") and bound:
+            if raw_sess_s and raw_sess_s != bound:
+                return _er("SESSION_MISMATCH", f"foreign session '{raw_sess_s}'")
+            if name == "gate_override_set" and isinstance(ov := g("override"), Mapping) and isinstance(sc := ov.get("scope"), Mapping):
+                if (os_ := str(sc.get("session") or "").strip()) and os_ != bound:
+                    return _er("SESSION_MISMATCH", f"foreign session '{os_}'")
+                if (oh := str(sc.get("session_sha256") or "").strip()) and oh.lower() != _cg.hash_session_id(bound):
+                    return _er("SESSION_MISMATCH", "foreign session_sha256")
+            sess: str | None = bound
+        else:
+            sess = raw_sess_s or bound or None
         try:
             if (tool := self._adapter_tools.get(name)) is not None:
                 if err_msg := _validate_adapter_args(tool.input_schema, a):
@@ -236,6 +249,7 @@ class McpServer:
                             c, changed_files=g("files"), pr_number=g("pr"), task_id=g("task"), session_id=sess
                         )
                         h = rg.collect_reviewer_health(eff) if callable(_ga(rg, "collect_reviewer_health")) else {}
+                        th = rg.collect_tracker_health(eff) if callable(_ga(rg, "collect_tracker_health")) else {}
                         return {
                             **_cout(c),
                             "resolved": True,
@@ -249,6 +263,7 @@ class McpServer:
                             "effective_roles": _cg.effective_roles_dict(eff),
                             **meta,
                             "reviewer_health": h,
+                            "tracker_health": th,
                             **h,
                         }
                     if (fg := self._fg or _ga(rg, "forge")) is None:
