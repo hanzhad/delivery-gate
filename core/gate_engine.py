@@ -384,21 +384,22 @@ def verify_receipt(config, *, state, workspace_id=None, branch=None, head_sha=No
     if not r.allow_release or r.repo != rp or r.head_sha.lower() != sh or r.status not in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"): return _v(3, "RECEIPT_INVALID", "invalid")
     return _v(3, "SESSION_MISMATCH", "session mismatch") if r.override_session_sha256 and r.override_session_sha256 != hs else _v(0, "VERIFIED", r.status, receipt=asdict(r))
   except StateStoreError as err: return _er(str(err))
-def acquire_workspace(config, *, workspace, holder, session_id=None, task_id=None, action_resolver=None, **options):
+def acquire_workspace(config, *, workspace, holder, session_id=None, task_id=None, action_resolver=None, state=None, forge=None, **options):
+  del state
   eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, workspace=workspace)
   if eff.hooks:
-    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="before", repo=config.repo, project_root=config.project_root, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace), action_resolver=action_resolver)
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="before", repo=config.repo, project_root=config.project_root, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
     if not dr0.ok or dr0.outcome.decision == "tighten": raise RuntimeError(dr0.error or (dr0.outcome.verdict.reason if dr0.outcome.verdict else dr0.outcome.reason) or "acquire blocked")
   lease = workspace.acquire(config.project_root, holder, session_id=session_id, **options)
   if eff.hooks:
-    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="after", repo=config.repo, project_root=config.project_root, workspace_id=lease.workspace_id, branch=lease.branch, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace), action_resolver=action_resolver)
+    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="after", repo=config.repo, project_root=config.project_root, workspace_id=lease.workspace_id, branch=lease.branch, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
     if not dr1.ok or dr1.outcome.decision == "tighten": raise RuntimeError(dr1.error or (dr1.outcome.verdict.reason if dr1.outcome.verdict else dr1.outcome.reason) or "acquire failed")
   return lease
-def release_workspace(config, *, workspace, workspace_id, holder, state, discard=False, branch=None, head_sha=None, session_id=None, task_id=None, action_resolver=None):
+def release_workspace(config, *, workspace, workspace_id, holder, state, discard=False, branch=None, head_sha=None, session_id=None, task_id=None, action_resolver=None, forge=None):
   eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, head_ref=branch, workspace=workspace)
   br, sha, repo = (branch or "").strip(), (head_sha or "").strip(), config.repo
   if eff.hooks:
-    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="before", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace), action_resolver=action_resolver)
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="before", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
     if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
   receipt_verified = False
   if not discard:
@@ -414,7 +415,7 @@ def release_workspace(config, *, workspace, workspace_id, holder, state, discard
   workspace.release(config.project_root, workspace_id, holder, discard=discard, receipt_verified=receipt_verified, repo=repo, branch=br, state_dir=state.state_dir if state is not None else None)
   v = _v(0, "OK", "released", workspace_id=workspace_id, branch=br, head_sha=sha)
   if eff.hooks:
-    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="after", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, verdict=v, workspace=workspace), action_resolver=action_resolver, base_verdict=v)
+    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="after", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, verdict=v, workspace=workspace, forge=forge), action_resolver=action_resolver, base_verdict=v)
     v = _apply_hook_res(v, dr1)
   return v
 def open_pr(config, *, forge, head, base=None, title="", body="", repo=None, trackers=(), workspace=None, workspace_id="", session_id=None, task_id=None, action_resolver=None):

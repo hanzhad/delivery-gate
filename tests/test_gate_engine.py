@@ -1356,6 +1356,113 @@ class Dg3GateHardeningTests(unittest.TestCase):
         self.assertEqual((v_opr_t.exit_code, v_opr_t.status), (3, "FIX_FINDINGS"))
         self.assertEqual(len(fg.created_prs), 1)
 
+    def test_cli_workspace_acquire_release_and_pr_create(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from runtime import cli, cli_env
+
+        hook_calls: list[tuple[str, str]] = []
+        tighten_stage: list[str] = []
+
+        def hook_fn(ev: he.StageHookEvent) -> he.HookOutcome:
+            hook_calls.append((ev.stage, ev.when))
+            if ev.stage in tighten_stage and ev.when == "before":
+                return he.HookOutcome("tighten", GateVerdict(3, "FIX_FINDINGS", False, f"blocked {ev.stage}"))
+            return he.HookOutcome("continue")
+
+        hooks = (
+            HookSpec("acq-b", "acquire", "before", "sync", "ext-app", "h"),
+            HookSpec("acq-a", "acquire", "after", "sync", "ext-app", "h"),
+            HookSpec("rel-b", "release", "before", "sync", "ext-app", "h"),
+            HookSpec("rel-a", "release", "after", "sync", "ext-app", "h"),
+            HookSpec("opr-b", "open_pr", "before", "sync", "ext-app", "h"),
+            HookSpec("opr-a", "open_pr", "after", "sync", "ext-app", "h"),
+        )
+        cfg = _make_config(
+            self.root,
+            apps=(
+                AppBinding("ws", "ws-app", True, {}, (), ("workspace",), 50, singleton=True),
+                AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True),
+                AppBinding("issues", "tr-app", True, {}, (), ("tracker",), 80),
+                AppBinding("ext", "ext-app", True, {}, hooks, ("hooks",), 100),
+            ),
+        )
+        ws = FakeWorkspace(
+            leases=(WorkspaceLease("slot-1", self.root, "dev", branch="feat/demo", state="active"),),
+            commits=(CommitInfo(SHA_A, "feat: demo", (SHA_BASE,)),),
+        )
+        fg = FakeForge()
+        tr = FakeTracker({"ENG-1"}, id="issues")
+        adapters = cli_env.RuntimeAdapters(
+            workspace=ws,
+            forge=fg,
+            trackers=(tr,),
+            action_resolver=lambda _a, _k: hook_fn,
+        )
+        env = cli_env.CliEnv(self.state.state_dir, Path(self._tmp.name) / "home")
+
+        def run_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(argv)
+            return rc, json.loads(buf.getvalue())
+
+        self.assertTrue(cli._is_pr_gate(["77"]))
+        self.assertTrue(cli._is_pr_gate(["--pr", "77"]))
+        self.assertFalse(cli._is_pr_gate(["pr", "create", "--title", "ENG-1 x"]))
+
+        with (
+            mock.patch.object(cli, "resolve_cli_env", return_value=env),
+            mock.patch.object(cli_env, "load_project_config", return_value=cfg),
+            mock.patch.object(cli, "build_adapters", return_value=adapters),
+        ):
+            rc_acq, out_acq = run_cli(["workspace", "acquire", "--project-root", str(self.root), "--holder", "dev", "--session", "sess-1", "--json"])
+            self.assertEqual(rc_acq, 0, out_acq)
+            self.assertEqual(out_acq["workspace"]["workspace_id"], "slot-acq")
+            self.assertEqual(hook_calls, [("acquire", "before"), ("acquire", "after")])
+
+            hook_calls.clear()
+            tighten_stage.append("acquire")
+            rc_acq_blk, out_acq_blk = run_cli(["workspace", "acquire", "--project-root", str(self.root), "--holder", "dev", "--json"])
+            self.assertEqual(rc_acq_blk, 1)
+            self.assertFalse(out_acq_blk["ok"])
+            self.assertEqual(len(ws.acquire_calls), 1)
+            tighten_stage.clear()
+
+            hook_calls.clear()
+            rc_rel_no, out_rel_no = run_cli(["workspace", "release", "--project-root", str(self.root), "--workspace-id", "slot-1", "--holder", "dev", "--json"])
+            self.assertEqual(rc_rel_no, 3)
+            self.assertEqual(out_rel_no["status"], "RECEIPT_MISSING")
+            self.assertEqual(ws.release_calls, [])
+
+            self.state.save_receipt(GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE))
+            hook_calls.clear()
+            rc_rel, out_rel = run_cli(["workspace", "release", "--project-root", str(self.root), "--workspace-id", "slot-1", "--holder", "dev", "--json"])
+            self.assertEqual(rc_rel, 0, out_rel)
+            self.assertTrue(out_rel["ok"])
+            self.assertTrue(ws.release_calls[0]["receipt_verified"])
+            self.assertEqual(hook_calls, [("release", "before"), ("release", "after")])
+
+            hook_calls.clear()
+            rc_pr, out_pr = run_cli([
+                "pr", "create", "--project-root", str(self.root), "--repo", "acme/example",
+                "--head", "feat/demo", "--base", "main", "--title", "ENG-1 add", "--body", "desc",
+                "--session", "sess-1", "--workspace-id", "slot-1", "--json",
+            ])
+            self.assertEqual(rc_pr, 0, out_pr)
+            self.assertEqual(out_pr["details"]["pr_number"], 101)
+            self.assertEqual(fg.created_prs, [("acme/example", "feat/demo", "main", "ENG-1 add", "desc")])
+            self.assertEqual(hook_calls, [("open_pr", "before"), ("open_pr", "after")])
+
+            rc_pr_bad, out_pr_bad = run_cli([
+                "pr", "create", "--project-root", str(self.root),
+                "--head", "feat/demo", "--title", "missing ref", "--json",
+            ])
+            self.assertEqual(rc_pr_bad, 3)
+            self.assertEqual(out_pr_bad["status"], "FIX_CONTRACT")
+            self.assertEqual(len(fg.created_prs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
