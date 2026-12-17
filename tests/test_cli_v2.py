@@ -2320,7 +2320,7 @@ for line in sys.stdin:
           self.assertEqual(rc_b, 1, out_b)
           self.assertEqual(json.loads(out_b)["code"], "CONFIG_ERROR")
 
-      # Installed manifests + v2 offline migration + text-mode .env setup guidance.
+      # Installed manifests + v2 rejection + v3 env collection + text-mode .env setup guidance.
       home = root / "pop-home"
       _install_fake_app(home, "ws-env", ["workspace"])
       ap = home / "apps" / "ws-env" / "app.json"
@@ -2333,7 +2333,6 @@ for line in sys.stdin:
       trust.set_readonly(ap)
       trust.update_apps_lock(home, lambda d: d["apps"]["ws-env"]["files"].__setitem__("app.json", _sha(mb)))
       _install_fake_app(home, "fg-app", ["forge"])
-      _install_migration_apps(home)
       env_pop = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st"), "DELIVERY_GATE_OFFLINE": "1"}
 
       v2_repo = root / "v2-src"
@@ -2350,14 +2349,21 @@ for line in sys.stdin:
       subprocess.run(["git", "clone", str(bare), str(tgt_v2)], check=True, capture_output=True)
       subprocess.run(["git", "-C", str(tgt_v2), "remote", "set-url", "origin", "https://git.example.com/acme/v2-mig.git"], check=True, capture_output=True)
       rc_v2, out_v2, _ = _run_cli(["init", "--from", str(v2_repo), "--project-root", str(tgt_v2), "--json"], env=env_pop)
-      self.assertEqual(rc_v2, 0, out_v2)
+      self.assertEqual(rc_v2, 1, out_v2)
       pay_v2 = json.loads(out_v2)
-      self.assertEqual(pay_v2["config"]["version"], 3)
-      self.assertEqual(pay_v2["config"]["roles"], {"tracker": {"enabled": False}})
-      self.assertEqual(pay_v2["config"]["apps"]["diff-budget"]["max_prod_lines"], 450)
-      self.assertNotIn("overrides", pay_v2["config"])
-      self.assertEqual(pay_v2["required_env"], ["CUSTOM_API_TOKEN"])
-      self.assertEqual(pay_v2["env_prefixes"], ["CUSTOM_"])
+      self.assertIs(pay_v2["ok"], False)
+      self.assertEqual(pay_v2["code"], "CONFIG_ERROR")
+      self.assertIn("unsupported config version", pay_v2["error"])
+      self.assertIn("version 3", pay_v2["error"])
+      self.assertFalse((tgt_v2 / ".delivery-gate" / "config.json").exists())
+
+      rc_v3, out_v3, _ = _run_cli(["init", "--from", str(src_repo), "--project-root", str(tgt_v2), "--json"], env=env_pop)
+      self.assertEqual(rc_v3, 0, out_v3)
+      pay_v3 = json.loads(out_v3)
+      self.assertEqual(pay_v3["config"]["version"], 3)
+      self.assertNotIn("overrides", pay_v3["config"])
+      self.assertEqual(pay_v3["required_env"], ["CUSTOM_API_TOKEN"])
+      self.assertEqual(pay_v3["env_prefixes"], ["CUSTOM_"])
 
       # Text mode prints setup guidance for <target>/.delivery-gate/.env and required env vars, noting uninstalled apps.
       rc_txt, out_txt, err_txt = _run_cli(["init", "--from", str(src_repo), "--project-root", str(target), "--force"], env=env_pop)
