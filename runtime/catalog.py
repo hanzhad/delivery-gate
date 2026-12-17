@@ -53,10 +53,24 @@ def _build_item(item_type: str, source: str, name: str, meta: Mapping[str, Any])
         item["kind"] = str(meta.get("kind") or "").strip() or (provides[0] if provides else "app")
         item["provides"] = provides
         item["aliases"] = _str_list(meta.get("aliases"))
+        item["is_harness"] = "harness" in provides
+        item["config_snippet"] = None if item["is_harness"] else {"apps": {name: {"app": name}}}
     else:
         item["kind"] = str(meta.get("kind") or "").strip() or "preset"
         item["requires_apps"] = _str_list(meta.get("requires_apps"))
+        item["requires_presets"] = _str_list(meta.get("requires_presets"))
+        item["config_snippet"] = {"version": 3, "presets": [{"app": source, "name": name}]}
     return item
+
+
+def _safe_readme_rel(path: str) -> str:
+    rel = path.strip()
+    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
+        raise mkt.MarketplaceError(f"unsafe readme path: {path!r}", code="CONFIG_ERROR")
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise mkt.MarketplaceError(f"unsafe readme path: {path!r}", code="CONFIG_ERROR")
+    return rel
 
 
 def _normalize_tags_filter(tag: str | Sequence[str] | None) -> list[str]:
@@ -91,6 +105,7 @@ def _matches_item(item: Mapping[str, Any], query: str, kind: str | None, tags: S
         *(str(x) for x in item.get("aliases", ())),
         *(str(x) for x in item.get("provides", ())),
         *(str(x) for x in item.get("requires_apps", ())),
+        *(str(x) for x in item.get("requires_presets", ())),
         *(str(x) for x in item.get("prerequisites", ())),
     ]
     return any(query in field.lower() for field in haystack)
@@ -164,14 +179,14 @@ def show_catalog_item(
             if hit is not None:
                 canon_name, meta = hit
                 item = _build_item("app", src_label, canon_name, meta)
-                raw = mkt._fr(src_obj, item["readme"], net)
+                raw = mkt._fr(src_obj, _safe_readme_rel(item["readme"]), net)
                 item["readme_markdown"] = raw.decode("utf-8", errors="replace")
                 return item
         if kind in (None, "preset"):
             presets = idx.get("presets") or {}
             if isinstance(presets, Mapping) and target in presets and isinstance(presets[target], Mapping):
                 item = _build_item("preset", src_label, target, presets[target])
-                raw = mkt._fr(src_obj, item["readme"], net)
+                raw = mkt._fr(src_obj, _safe_readme_rel(item["readme"]), net)
                 item["readme_markdown"] = raw.decode("utf-8", errors="replace")
                 return item
     raise mkt.MarketplaceError(f"catalog item not found: {name}", code="NOT_FOUND")

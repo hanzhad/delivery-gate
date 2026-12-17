@@ -76,7 +76,9 @@ def _official_routes() -> dict[str, bytes]:
         "manifest_sha256": _sha(mf),
     }
   preset = _jb({"version": 3, "pr_gate_required": True})
+  full_preset = _jb({"version": 3, "pr_gate_required": True, "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}}})
   routes[base + "presets/python-std.json"] = preset
+  routes[base + "presets/agent-devcontainers-github.json"] = full_preset
   routes[base + "index.json"] = _jb({
       "schema": 1,
       "apps": apps_meta,
@@ -86,7 +88,13 @@ def _official_routes() -> dict[str, bytes]:
               "url": base + "presets/python-std.json",
               "sha256": _sha(preset),
               "requires_apps": ["agent-devcontainers-orchestrator", "github"],
-          }
+          },
+          "agent-devcontainers-github": {
+              "version": "1.0.0",
+              "url": base + "presets/agent-devcontainers-github.json",
+              "sha256": _sha(full_preset),
+              "requires_apps": ["agent-devcontainers-orchestrator", "github"],
+          },
       },
       "default_apps": ["agent-devcontainers-orchestrator", "github", "antigravity"],
       "default_harness": "antigravity",
@@ -217,7 +225,20 @@ class CliV2Tests(unittest.TestCase):
 
         rc, out, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--workspace", "agent-devcontainers-orchestrator", "--forge", "github", "--preset", "official/python-std", "--json"], env=env)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/example")
+        init_pay = json.loads(out)
+        self.assertEqual(init_pay["config"]["version"], 3)
+        self.assertEqual(init_pay["config"]["repo"], "acme/example")
+        self.assertEqual(init_pay["config"]["apps"]["ws"]["app"], "agent-devcontainers-orchestrator")
+        self.assertEqual(init_pay["config"]["apps"]["forge"]["app"], "github")
+
+        preset_only_repo = root / "preset-only-repo"
+        preset_only_repo.mkdir()
+        rc_po, out_po, _ = _run_cli(["init", "--project-root", str(preset_only_repo), "--repo", "acme/preset-only", "--preset", "official/agent-devcontainers-github", "--json"], env=env)
+        self.assertEqual(rc_po, 0, out_po)
+        po_cfg = json.loads(out_po)["config"]
+        self.assertEqual(po_cfg["version"], 3)
+        self.assertEqual(po_cfg["presets"], [{"app": "official", "name": "agent-devcontainers-github"}])
+        self.assertNotIn("apps", po_cfg)
 
         rc_no_ws, _, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--json"], env=env)
         self.assertEqual(rc_no_ws, 1)
@@ -268,12 +289,14 @@ class CliV2Tests(unittest.TestCase):
       rc, out, _ = _run_cli(["app", "source", "remove", "priv", "--json"], env=env)
       self.assertEqual(rc, 0, out)
 
-      # Doctor pass then fail after tamper
+      # Doctor pass then fail after tamper (including --project-root check)
       (home / "bin").mkdir(parents=True, exist_ok=True)
       (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
-      rc, out, _ = _run_cli(["doctor", "--json"], env=env)
+      rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
       self.assertEqual(rc, 0, out)
-      self.assertTrue(json.loads(out)["ok"])
+      doc_pay = json.loads(out)
+      self.assertTrue(doc_pay["ok"])
+      self.assertTrue(any(c["id"] == "repo_config" and c["ok"] for c in doc_pay["checks"]))
 
       tampered = home / "apps" / "agent-devcontainers-orchestrator" / "main.py"
       trust.clear_readonly(tampered)

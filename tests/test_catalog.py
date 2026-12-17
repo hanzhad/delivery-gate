@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from core import config as cfg_mod
+from core.config_migrate import MigrationSpec
 from runtime import catalog, cli, marketplace as mkt
 
 
@@ -45,7 +46,7 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
             "agent-devcontainers-orchestrator": {
                 "version": "1.2.0",
                 "aliases": ["agent-devcontainers"],
-                "provides": ["workspace"],
+                "provides": ["workspace", "guard"],
                 "summary": "Isolated devcontainer slot workspace",
                 "tags": ["docker", "workspace", "isolation"],
                 "prerequisites": ["docker"],
@@ -53,25 +54,61 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
             },
             "github": {
                 "version": "1.1.0",
-                "aliases": ["github-issues"],
-                "provides": ["forge", "tracker"],
-                "summary": "GitHub forge and issue tracker",
-                "tags": ["git", "forge", "ci"],
+                "provides": ["forge", "guard"],
+                "summary": "GitHub forge and guard",
+                "tags": ["git", "forge"],
                 "prerequisites": ["gh"],
+            },
+            "github-issues": {
+                "version": "1.0.0",
+                "provides": ["tracker"],
+                "summary": "GitHub Issues task tracker",
+                "tags": ["git", "tracker"],
+                "prerequisites": ["gh"],
+            },
+            "claude-code": {
+                "version": "1.0.0",
+                "provides": ["harness"],
+                "summary": "Claude Code harness",
+                "tags": ["ide", "harness"],
+            },
+            "cursor": {
+                "version": "1.0.0",
+                "provides": ["harness"],
+                "summary": "Cursor harness",
+                "tags": ["ide", "harness"],
+            },
+            "check-run": {
+                "version": "1.0.0",
+                "provides": ["reviewer"],
+                "summary": "Check-run CI/lint reviewer",
+                "tags": ["ci", "reviewer"],
+            },
+            "diff-budget": {
+                "version": "1.0.0",
+                "provides": ["reviewer", "hooks"],
+                "summary": "Diff size budget policy",
+                "tags": ["size", "policy"],
+            },
+            "pr-policy": {
+                "version": "1.0.0",
+                "provides": ["reviewer", "hooks"],
+                "summary": "PR merge policy and circuit breaker",
+                "tags": ["policy", "merge"],
             },
             "shared-name": {
                 "version": "0.1.0",
-                "provides": ["action"],
+                "provides": ["hooks"],
                 "summary": "App sharing name with preset",
                 "tags": ["shared"],
             },
         },
         "presets": {
             "python-std": {
-                "version": "1.0.0",
+                "version": "2.0.0",
                 "summary": "Standard Python delivery gates",
                 "tags": ["python", "ci"],
-                "requires_apps": ["agent-devcontainers-orchestrator", "github"],
+                "requires_apps": ["agent-devcontainers-orchestrator", "github", "github-issues", "check-run", "diff-budget", "pr-policy"],
                 "prerequisites": ["python3"],
             },
             "shared-name": {
@@ -87,6 +124,12 @@ def _build_official_catalog() -> tuple[dict[str, bytes], list[str], str]:
         idx_url: index_bytes,
         base + "apps/agent-devcontainers-orchestrator/docs/GUIDE.md": b"# Agent Devcontainers Orchestrator\n\nCustom README.\n",
         base + "apps/github/README.md": b"# GitHub App\n\nDefault app README.\n",
+        base + "apps/github-issues/README.md": b"# GitHub Issues App\n\nTracker README.\n",
+        base + "apps/claude-code/README.md": b"# Claude Code\n",
+        base + "apps/cursor/README.md": b"# Cursor\n",
+        base + "apps/check-run/README.md": b"# Check Run\n",
+        base + "apps/diff-budget/README.md": b"# Diff Budget\n",
+        base + "apps/pr-policy/README.md": b"# PR Policy\n",
         base + "apps/shared-name/README.md": b"# Shared App\n",
         base + "presets/python-std/README.md": b"# Python Standard\n\nDefault preset README.\n",
         base + "presets/custom-shared.md": b"# Shared Preset\n",
@@ -154,48 +197,77 @@ def _build_private_runner() -> tuple[object, list[str]]:
 
 class PresetTagsConfigTests(unittest.TestCase):
     def test_preset_tags_valid_stripped_and_backward_compatible(self) -> None:
+        manifests = {
+            "local-worktree": {"provides": ["workspace"]},
+            "github": {"provides": ["forge"]},
+            "github-issues": {"provides": ["tracker"]},
+            "check-run": {"provides": ["reviewer"]},
+            "diff-budget": {"provides": ["reviewer"]},
+            "pr-policy": {"provides": ["reviewer"]},
+        }
         presets = {
             ("official", "tagged"): {
-                "version": 2,
+                "version": 3,
                 "tags": ["python", "ci"],
-                "gates": {"pr_gate_required": True, "ci_required": True},
+                "pr_gate_required": True,
+                "apps": {"ci": {"app": "check-run", "require_ci": True}},
             },
             ("official", "empty-tags"): {
-                "version": 2,
+                "version": 3,
                 "tags": [],
-                "gates": {"linter_required": True},
-            },
-            ("official", "legacy"): {
-                "version": 1,
-                "gates": {"task_required": True},
+                "apps": {"lint": {"app": "check-run", "require_lint": True}},
             },
         }
         raw = {
-            "version": 2,
+            "version": 3,
             "kind": "repo",
+            "repo": "acme/demo",
             "presets": [
                 {"app": "official", "name": "tagged"},
                 {"app": "official", "name": "empty-tags"},
-                {"app": "official", "name": "legacy"},
             ],
+            "apps": {
+                "ws": {"app": "local-worktree"},
+                "forge": {"app": "github"},
+                "issues": {"app": "github-issues"},
+            },
+        }
+        cfg = cfg_mod.parse_config(
+            raw, Path("/tmp/demo"), preset_loader=lambda a, n: presets[(a, n)], app_manifest_loader=manifests.get
+        )
+        self.assertTrue(cfg.gates.pr_gate_required)
+        self.assertTrue(any(b.id == "ci" and b.options.get("require_ci") for b in cfg.apps))
+        self.assertTrue(any(b.id == "lint" and b.options.get("require_lint") for b in cfg.apps))
+        self.assertNotIn("tags", cfg_mod.config_to_dict(cfg))
+
+        # Legacy v1/v2 presets with tags remain backward-compatible through migration.
+        legacy_presets = {("official", "legacy"): {"version": 1, "tags": ["legacy"], "gates": {"task_required": True}}}
+        legacy_raw = {
+            "version": 2,
+            "kind": "repo",
+            "presets": [{"app": "official", "name": "legacy"}],
             "workspace": {"kind": "local-worktree"},
             "forge": {"kind": "github", "repo": "acme/demo"},
+            "trackers": [{"kind": "github-issues"}],
         }
-        cfg = cfg_mod.parse_config(raw, Path("/tmp/demo"), preset_loader=lambda a, n: presets[(a, n)])
-        self.assertTrue(cfg.gates.pr_gate_required)
-        self.assertTrue(cfg.gates.ci_required)
-        self.assertTrue(cfg.gates.linter_required)
-        self.assertTrue(cfg.gates.task_required)
-        self.assertNotIn("tags", cfg_mod.config_to_dict(cfg))
+        lcfg = cfg_mod.parse_config(
+            legacy_raw,
+            Path("/tmp/demo"),
+            preset_loader=lambda a, n: legacy_presets[(a, n)],
+            app_manifest_loader=manifests.get,
+            migration_spec=MigrationSpec(ci_app="check-run", size_app="diff-budget", policy_app="pr-policy"),
+        )
+        self.assertTrue(any("tracker" in b.provides and b.enabled for b in lcfg.apps))
 
     def test_preset_tags_invalid_values_raise_config_error(self) -> None:
         bad_values = ("python", 123, {"a": "b"}, [""], ["   "], ["ok", 42], [None])
+        manifests = {"local-worktree": {"provides": ["workspace"]}, "github": {"provides": ["forge"]}, "check-run": {"provides": ["reviewer"]}}
         raw = {
-            "version": 2,
+            "version": 3,
             "kind": "repo",
+            "repo": "acme/demo",
             "presets": [{"app": "official", "name": "bad"}],
-            "workspace": {"kind": "local-worktree"},
-            "forge": {"kind": "github", "repo": "acme/demo"},
+            "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
         }
         for bad in bad_values:
             with self.subTest(tags=bad):
@@ -203,7 +275,8 @@ class PresetTagsConfigTests(unittest.TestCase):
                     cfg_mod.parse_config(
                         raw,
                         Path("/tmp/demo"),
-                        preset_loader=lambda _a, _n, v=bad: {"tags": v, "gates": {"ci_required": True}},
+                        preset_loader=lambda _a, _n, v=bad: {"version": 3, "tags": v, "apps": {"ci": {"app": "check-run"}}},
+                        app_manifest_loader=manifests.get,
                     )
 
     def test_preset_import_accepts_valid_tags_and_rejects_invalid_tags(self) -> None:
@@ -211,12 +284,12 @@ class PresetTagsConfigTests(unittest.TestCase):
             root = Path(tmp)
             home = root / "home"
             good = root / "good.json"
-            good.write_text(json.dumps({"tags": ["python", "strict"], "gates": {"ci_required": True}}), encoding="utf-8")
+            good.write_text(json.dumps({"version": 3, "tags": ["python", "strict"], "pr_gate_required": True}), encoding="utf-8")
             ent = mkt.preset_import(home, good, name="good-tagged")
             self.assertEqual(ent["ref"], "local/good-tagged")
 
             bad = root / "bad.json"
-            bad.write_text(json.dumps({"tags": ["ok", ""], "gates": {"ci_required": True}}), encoding="utf-8")
+            bad.write_text(json.dumps({"version": 3, "tags": ["ok", ""], "pr_gate_required": True}), encoding="utf-8")
             with self.assertRaises(mkt.MarketplaceError) as ctx:
                 mkt.preset_import(home, bad, name="bad-tagged")
             self.assertEqual(ctx.exception.code, "CONFIG_ERROR")
@@ -236,7 +309,7 @@ class CatalogSearchAndShowTests(unittest.TestCase):
                 http_get=_http_for(routes, requested),
                 runner=runner,
             )
-            self.assertEqual(len(items), 7)
+            self.assertEqual(len(items), 13)
             self.assertEqual(requested, [idx_url])
             self.assertEqual(git_fetched, ["index.json"])
 
@@ -246,19 +319,26 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertEqual(ado["source"], "official")
             self.assertEqual(ado["version"], "1.2.0")
             self.assertEqual(ado["tags"], ["docker", "workspace", "isolation"])
-            self.assertEqual(ado["provides"], ["workspace"])
+            self.assertEqual(ado["provides"], ["workspace", "guard"])
+            self.assertFalse(ado["is_harness"])
+            self.assertEqual(ado["config_snippet"], {"apps": {"agent-devcontainers-orchestrator": {"app": "agent-devcontainers-orchestrator"}}})
             self.assertEqual(ado["prerequisites"], ["docker"])
             self.assertEqual(ado["readme"], "apps/agent-devcontainers-orchestrator/docs/GUIDE.md")
             self.assertEqual(ado["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
+
+            cc = next(it for it in items if it["name"] == "claude-code")
+            self.assertTrue(cc["is_harness"])
+            self.assertIsNone(cc["config_snippet"])
 
             py_preset = next(it for it in items if it["name"] == "python-std")
             self.assertEqual(py_preset["item_type"], "preset")
             self.assertEqual(py_preset["kind"], "preset")
             self.assertEqual(py_preset["source"], "official")
-            self.assertEqual(py_preset["requires_apps"], ["agent-devcontainers-orchestrator", "github"])
+            self.assertEqual(py_preset["requires_apps"], ["agent-devcontainers-orchestrator", "github", "github-issues", "check-run", "diff-budget", "pr-policy"])
             self.assertEqual(py_preset["prerequisites"], ["python3"])
             self.assertEqual(py_preset["readme"], "presets/python-std/README.md")
             self.assertEqual(py_preset["install_command"], "delivery-gate init --preset official/python-std")
+            self.assertEqual(py_preset["config_snippet"], {"version": 3, "presets": [{"app": "official", "name": "python-std"}]})
 
             corp_app = next(it for it in items if it["name"] == "corp-guard")
             self.assertEqual(corp_app["install_command"], "delivery-gate app install corp-guard --source corp-src")
@@ -280,7 +360,13 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertEqual([i["name"] for i in by_kind_preset], ["python-std", "shared-name"])
 
             by_role = catalog.search_catalog(home, kind="tracker", source_name="official", official_index_url=idx_url, http_get=http_get, runner=runner)
-            self.assertEqual([i["name"] for i in by_role], ["github"])
+            self.assertEqual([i["name"] for i in by_role], ["github-issues"])
+
+            by_harness = catalog.search_catalog(home, kind="harness", source_name="official", official_index_url=idx_url, http_get=http_get, runner=runner)
+            self.assertEqual([i["name"] for i in by_harness], ["claude-code", "cursor"])
+
+            by_reviewer = catalog.search_catalog(home, kind="reviewer", source_name="official", official_index_url=idx_url, http_get=http_get, runner=runner)
+            self.assertEqual([i["name"] for i in by_reviewer], ["check-run", "diff-budget", "pr-policy"])
 
             by_query_alias = catalog.search_catalog(home, "agent-devcontainers", official_index_url=idx_url, http_get=http_get, runner=runner)
             self.assertEqual([i["name"] for i in by_query_alias], ["agent-devcontainers-orchestrator", "python-std"])
@@ -302,10 +388,16 @@ class CatalogSearchAndShowTests(unittest.TestCase):
             self.assertIn("Custom README.", ds["readme_markdown"])
             self.assertEqual(ds["install_command"], "delivery-gate app install agent-devcontainers-orchestrator")
 
-            # Default app README path when readme is absent
-            gh = catalog.show_catalog_item(home, "github-issues", official_index_url=idx_url, http_get=http_get, runner=runner)
+            # Split github (forge/guard) vs github-issues (tracker)
+            gh = catalog.show_catalog_item(home, "github", official_index_url=idx_url, http_get=http_get, runner=runner)
             self.assertEqual(gh["name"], "github")
+            self.assertEqual(gh["provides"], ["forge", "guard"])
             self.assertIn("Default app README.", gh["readme_markdown"])
+
+            ghi = catalog.show_catalog_item(home, "github-issues", official_index_url=idx_url, http_get=http_get, runner=runner)
+            self.assertEqual(ghi["name"], "github-issues")
+            self.assertEqual(ghi["provides"], ["tracker"])
+            self.assertIn("Tracker README.", ghi["readme_markdown"])
 
             # Default preset README path when readme is absent
             py = catalog.show_catalog_item(home, "python-std", official_index_url=idx_url, http_get=http_get, runner=runner)

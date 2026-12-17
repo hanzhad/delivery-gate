@@ -46,15 +46,57 @@ def _official_fixture() -> tuple[dict[str, bytes], list[str], str]:
         "apps": {
             "agent-devcontainers-orchestrator": {
                 "version": "1.2.0",
-                "provides": ["workspace"],
+                "provides": ["workspace", "guard"],
                 "summary": "Isolated devcontainer slot workspace",
                 "tags": ["docker", "workspace"],
                 "prerequisites": ["docker"],
                 "readme": "apps/agent-devcontainers-orchestrator/README.md",
             },
+            "github": {
+                "version": "1.1.0",
+                "provides": ["forge", "guard"],
+                "summary": "GitHub forge and guard",
+                "tags": ["git", "forge"],
+            },
+            "github-issues": {
+                "version": "1.0.0",
+                "provides": ["tracker"],
+                "summary": "GitHub Issues tracker",
+                "tags": ["git", "tracker"],
+            },
+            "claude-code": {
+                "version": "1.0.0",
+                "provides": ["harness"],
+                "summary": "Claude Code harness",
+                "tags": ["ide", "harness"],
+            },
+            "cursor": {
+                "version": "1.0.0",
+                "provides": ["harness"],
+                "summary": "Cursor harness",
+                "tags": ["ide", "harness"],
+            },
+            "diff-budget": {
+                "version": "1.0.0",
+                "provides": ["reviewer", "hooks"],
+                "summary": "Diff budget reviewer",
+                "tags": ["size"],
+            },
+            "pr-policy": {
+                "version": "1.0.0",
+                "provides": ["reviewer", "hooks"],
+                "summary": "PR merge policy reviewer",
+                "tags": ["policy"],
+            },
+            "check-run": {
+                "version": "1.0.0",
+                "provides": ["reviewer"],
+                "summary": "Check-run CI reviewer",
+                "tags": ["ci"],
+            },
             "bad-readme": {
                 "version": "0.1.0",
-                "provides": ["action"],
+                "provides": ["hooks"],
                 "summary": "Item with traversal readme",
                 "readme": "../../etc/passwd",
             },
@@ -212,6 +254,13 @@ class CatalogServerTests(unittest.TestCase):
                 self.assertEqual(data["errors"], [])
                 names = {(it["source"], it["item_type"], it["name"]) for it in data["items"]}
                 self.assertIn(("official", "app", "agent-devcontainers-orchestrator"), names)
+                self.assertIn(("official", "app", "github"), names)
+                self.assertIn(("official", "app", "github-issues"), names)
+                self.assertIn(("official", "app", "claude-code"), names)
+                self.assertIn(("official", "app", "cursor"), names)
+                self.assertIn(("official", "app", "diff-budget"), names)
+                self.assertIn(("official", "app", "pr-policy"), names)
+                self.assertIn(("official", "app", "check-run"), names)
                 self.assertIn(("official", "preset", "python-std"), names)
                 self.assertIn(("corp-src", "app", "corp-guard"), names)
                 self.assertIn(("corp-src", "preset", "corp-py"), names)

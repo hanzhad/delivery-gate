@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, time, urllib.parse as up, urllib.request as ur, uuid
 from pathlib import Path
 from typing import Any, Mapping as Map, Sequence
-from core import __version__, config as C
+from core import __version__, config as C, config_migrate as cm
 from core.state_store import is_path_link
 from runtime import app_host, trust as T
 
@@ -13,11 +13,29 @@ GATE_KEY_ALIASES: dict[str, str] = {"max_auto_review_rejections": "max_review_re
 _BI, _TD, _UA, _NF, _CE = "BLOCKED_INFRA", "TAMPER_DETECTED", "UNTRUSTED_APP", "NOT_FOUND", "CONFIG_ERROR"
 
 
+def _with_recovery(msg: str, code: str, *, app_name: str = "", source: str = "") -> str:
+  if code not in (_TD, _BI) or "delivery-gate " in msg:
+    return msg
+  hint = T.recovery_hint_for_app(app_name, source=source) if app_name else (
+      "Run 'delivery-gate doctor --json' or 'delivery-gate setup'." if code == _BI else "Run 'delivery-gate setup'."
+  )
+  return msg if msg.endswith(hint) else f"{msg}. {hint}"
+
+
 class MarketplaceError(T.TrustError):
-  def __init__(self, msg: str, *, code: str = "ERROR"): super().__init__(msg, code=code)
+  def __init__(self, msg: str, *, code: str = "ERROR", app_name: str = "", source: str = ""):
+    super().__init__(_with_recovery(msg, code, app_name=app_name, source=source), code=code)
 
 
 _E = MarketplaceError
+
+
+def _sync_known(env: Any) -> dict[str, Any] | None:
+  try:
+    from runtime import rules_sync
+    return rules_sync.sync_known_projects(env)
+  except ImportError:
+    return None
 
 
 class _N:
@@ -117,9 +135,10 @@ def _ri(idx, name: str):
   return next(((str(k), dict(m)) for k, m in apps.items() if _im(m) and name in (m.get("aliases") or ())), None)
 
 
-def _vsha(data: bytes, exp_raw: Any, lbl: str) -> str:
+def _vsha(data: bytes, exp_raw: Any, lbl: str, *, app_name: str = "", source: str = "") -> str:
   exp = str(exp_raw or "").lower()
-  if not T.HEX64_RE.fullmatch(exp) or hashlib.sha256(data).hexdigest() != exp: raise _E(f"sha256 mismatch:{lbl}", code=_TD)
+  if not T.HEX64_RE.fullmatch(exp) or hashlib.sha256(data).hexdigest() != exp:
+    raise _E(f"sha256 mismatch:{lbl}", code=_TD, app_name=app_name, source=source)
   return exp
 
 
@@ -312,32 +331,42 @@ def _install(home: Path, name_or_url: str, net: _N, *, source_name=None, version
       if (hit := _ri(_li(s, net), tgt)) is not None: so = s; break
   if hit is None: raise _E(f"untrusted app:{tgt}", code=_UA)
   cn, im = hit
+  src_lbl = so["name"] if so else "official"
   if version and im.get("version") and str(im["version"]) != version: raise _E(f"version mismatch:{cn}", code=_NF)
-  murl = str(im.get("manifest_url") or f"apps/{cn}/app.json"); mb = _fr(so, murl, net); _vsha(mb, im.get("manifest_sha256"), f"{cn}/app.json")
+  murl = str(im.get("manifest_url") or f"apps/{cn}/app.json"); mb = _fr(so, murl, net); _vsha(mb, im.get("manifest_sha256"), f"{cn}/app.json", app_name=cn, source=src_lbl)
   mf = _jl(mb, "app.json")
-  if mf.get("schema") != 1 or mf.get("api_version") != 1 or mf.get("name") != cn: raise _E(f"bad app.json:{cn}", code=_TD)
+  if mf.get("schema") != 1 or mf.get("api_version") != 1 or mf.get("name") != cn: raise _E(f"bad app.json:{cn}", code=_TD, app_name=cn, source=src_lbl)
   if hasattr(T, "validate_app_manifest"):
     try: T.validate_app_manifest(mf, app_name=cn)
-    except T.TrustError as err: raise _E(str(err), code=err.code) from err
+    except T.TrustError as err: raise _E(str(err), code=err.code, app_name=cn, source=src_lbl) from err
   plat, arts, sfiles = current_platform(), mf.get("artifacts") or im.get("artifacts") or {}, mf.get("files") or {}
   art_ready = _im(arts) and plat in arts and _im(arts[plat]) and bool(str(arts[plat].get("sha256") or "").strip())
+  mbase = (murl.rsplit("/", 1)[0] + "/") if "/" in murl else ""
   with tfm.TemporaryDirectory() as tmp:
     stg, dl, kind, ep = Path(tmp) / "s", Path(tmp) / "d", "presets", ""; stg.mkdir(); dl.mkdir()
     if art_ready:
       kind, am = "artifact", arts[plat]; aurl = str(am["url"])
       ap = _dl(aurl, dl / Path(up.urlparse(aurl).path).name, so, net)
-      _vsha(ap.read_bytes(), am.get("sha256"), f"{cn}:{plat}"); T.safe_extract_archive(ap, stg)
+      _vsha(ap.read_bytes(), am.get("sha256"), f"{cn}:{plat}", app_name=cn, source=src_lbl); T.safe_extract_archive(ap, stg)
       if ep := str(am.get("entrypoint") or ""): T._rel(ep, cn)
+      if _im(sfiles):
+        for doc in T._DOC_FILES:
+          if doc in sfiles:
+            dp = stg / doc
+            if dp.exists() and not is_path_link(dp):
+              _vsha(dp.read_bytes(), sfiles[doc], f"{cn}/{doc}", app_name=cn, source=src_lbl)
+            else:
+              fb = _fr(so, up.urljoin(mbase, doc), net); _vsha(fb, sfiles[doc], f"{cn}/{doc}", app_name=cn, source=src_lbl)
+              dp.write_bytes(fb)
     elif _im(sfiles) and sfiles:
       kind = "script"
-      mbase = (murl.rsplit("/", 1)[0] + "/") if "/" in murl else ""
       for rp, rs in sfiles.items():
         rel = T._rel(rp, cn)
-        fb = _fr(so, up.urljoin(mbase, rel), net); _vsha(fb, rs, f"{cn}/{rel}")
+        fb = _fr(so, up.urljoin(mbase, rel), net); _vsha(fb, rs, f"{cn}/{rel}", app_name=cn, source=src_lbl)
         tp = stg / rel; tp.parent.mkdir(parents=True, exist_ok=True); tp.write_bytes(fb)
       ep = str(mf.get("entrypoint") or next(iter(sfiles)))
     elif _im(arts) and plat in arts:
-      raise _E(f"sha256 mismatch:{cn}:{plat}", code=_TD)
+      raise _E(f"sha256 mismatch:{cn}:{plat}", code=_TD, app_name=cn, source=src_lbl)
     elif _im(arts) and arts:
       raise _E(f"unsupported platform:{cn}:{plat}", code=_NF)
     if not (stg / "app.json").exists(): (stg / "app.json").write_bytes(mb)
@@ -487,14 +516,18 @@ def register_local_app(
     for rp, exp_sha in sfiles.items():
       rel = _trel(rp, cn)
       if not isinstance(exp_sha, str) or not T.HEX64_RE.fullmatch(exp_sha.lower()):
-        raise _E(f"bad sha256:{cn}/{rel}", code=_TD)
+        raise _E(f"bad sha256:{cn}/{rel}", code=_TD, app_name=cn, source="local")
       cur = src_dir
       for part in rel.split("/"):
         cur = cur / part
         if is_path_link(cur):
-          raise _E(f"symlink:{cur}", code=_TD)
-      if _tsha(src_dir / rel) != exp_sha.lower():
-        raise _E(f"sha256 mismatch:{cn}/{rel}", code=_TD)
+          raise _E(f"symlink:{cur}", code=_TD, app_name=cn, source="local")
+      try:
+        actual_sha = _tsha(src_dir / rel)
+      except MarketplaceError as err:
+        raise _E(str(err), code=err.code, app_name=cn, source="local") from err
+      if actual_sha != exp_sha.lower():
+        raise _E(f"sha256 mismatch:{cn}/{rel}", code=_TD, app_name=cn, source="local")
 
   lock = _rl(home)
   if cn in lock["apps"] and lock["apps"][cn].get("source") != "local" and not force:
@@ -566,26 +599,112 @@ def register_local_app(
       "installed_at": T._now(),
   }
   _ul(home, lambda d: d["apps"].__setitem__(cn, le))
+  _sync_known(env)
   return {"name": cn, **le}
 
 
-def install_app(env, name_or_url, *, source_name=None, version=None, offline=False, official_index_url=None, http_get=None, runner=None) -> dict:
-  return _install(_home(env), name_or_url, _N(offline, official_index_url, http_get, runner), source_name=source_name, version=version)
+def install_app(env, name_or_url, *, source_name=None, version=None, offline=False, official_index_url=None, http_get=None, runner=None, sync_known: bool = True) -> dict:
+  ent = _install(_home(env), name_or_url, _N(offline, official_index_url, http_get, runner), source_name=source_name, version=version)
+  if sync_known:
+    _sync_known(env)
+  return ent
 
 
 def _needed(raw, src_names=()):
   apps, prs, g = [], [], lambda o, k, d=None: o.get(k, d) if _im(o) else getattr(o, k, d)
-  for sec in (g(raw, "workspace"), g(raw, "forge")):
-    if k := g(sec, "kind"): apps.append(str(k))
-  apps.extend(str(k) for t in g(raw, "trackers") or () if (k := g(t, "kind")))
-  apps.extend(str(k) for rv in g(g(raw, "gates"), "reviewers") or () if (k := g(rv, "kind")))
-  apps.extend(str(a) for h in g(raw, "hooks") or () if g(h, "enabled", True) and (a := g(h, "app")))
-  for pr in g(raw, "presets") or ():
-    if pn := g(pr, "name"):
-      canon = str(g(pr, "app") or "local")
-      if canon not in ("local", "official") and canon not in src_names: apps.append(canon)
-      prs.append((canon, str(pn)))
-  return list(dict.fromkeys(apps)), list(dict.fromkeys(prs))
+  known_bindings: dict[str, str] = {}
+
+  def _collect_hooks(hooks_seq: Any) -> None:
+    for h in hooks_seq or ():
+      if g(h, "enabled", True) and (a := g(h, "app")):
+        apps.append(str(a).strip())
+
+  def _scan_map(m: Any) -> None:
+    if not _im(m):
+      return
+    for pr in m.get("presets") or ():
+      if _im(pr) and (pn := pr.get("name")):
+        canon = str(pr.get("app") or "local")
+        if canon not in ("local", "official") and canon not in src_names:
+          apps.append(canon)
+        prs.append((canon, str(pn)))
+    for sec in (m.get("workspace"), m.get("forge")):
+      if _im(sec) and (k := sec.get("kind")):
+        apps.append(str(k).strip())
+    for t in m.get("trackers") or ():
+      if _im(t) and (k := t.get("kind")):
+        apps.append(str(k).strip())
+    if _im(gt := m.get("gates")):
+      for rv in gt.get("reviewers") or ():
+        if _im(rv) and (k := rv.get("kind")):
+          apps.append(str(k).strip())
+      norm_g = cm._normalize_gates(gt, GATE_KEY_ALIASES)
+      if any(k in norm_g for k in ("ci_required", "linter_required", "lint_check", "allow_commit_status")):
+        apps.append("check-run")
+      if "size" in norm_g:
+        apps.append("diff-budget")
+      if any(k in norm_g for k in cm._POLICY_KEYS):
+        apps.append("pr-policy")
+    _collect_hooks(m.get("hooks"))
+    if m.get("version") in (1, 2) and m.get("kind") == "repo":
+      apps.extend(("check-run", "diff-budget", "pr-policy"))
+    if _im(amap := m.get("apps")):
+      for aid, av in amap.items():
+        if not _im(av):
+          continue
+        if an := av.get("app"):
+          known_bindings[str(aid)] = str(an).strip()
+          apps.append(str(an).strip())
+        elif str(aid) not in known_bindings and av.get("enabled", True) is not False:
+          apps.append(str(aid).strip())
+        _collect_hooks(av.get("hooks"))
+    for key in ("path_rules", "overrides"):
+      for item in m.get(key) or ():
+        if not _im(item):
+          continue
+        if _im(ia := item.get("apps")):
+          for av in ia.values():
+            if _im(av):
+              if an := av.get("app"):
+                apps.append(str(an).strip())
+              _collect_hooks(av.get("hooks"))
+        if _im(igt := item.get("gates")):
+          for rv in igt.get("reviewers") or ():
+            if _im(rv) and (k := rv.get("kind")):
+              apps.append(str(k).strip())
+          norm_ig = cm._normalize_gates(igt, GATE_KEY_ALIASES)
+          if any(k in norm_ig for k in ("ci_required", "linter_required", "lint_check", "allow_commit_status")):
+            apps.append("check-run")
+          if "size" in norm_ig:
+            apps.append("diff-budget")
+          if any(k in norm_ig for k in cm._POLICY_KEYS):
+            apps.append("pr-policy")
+    if m.get("kind") == "workspace" and _im(repos := m.get("repos")):
+      for rv in repos.values():
+        _scan_map(rv)
+
+  if _im(raw):
+    _scan_map(raw)
+  else:
+    for b in g(raw, "apps") or ():
+      if a := g(b, "app"):
+        apps.append(str(a).strip())
+      _collect_hooks(g(b, "hooks"))
+    for key in ("path_rules", "overrides"):
+      for item in g(raw, key) or ():
+        if _im(ia := g(item, "apps")):
+          for av in ia.values():
+            if _im(av):
+              if an := av.get("app"):
+                apps.append(str(an).strip())
+              _collect_hooks(av.get("hooks"))
+    for pr in g(raw, "presets") or ():
+      if pn := g(pr, "name"):
+        canon = str(g(pr, "app") or "local")
+        if canon not in ("local", "official") and canon not in src_names:
+          apps.append(canon)
+        prs.append((canon, str(pn)))
+  return list(dict.fromkeys(a for a in apps if a)), list(dict.fromkeys(prs))
 
 
 def _alias_map(home: Path, lock) -> dict:
@@ -695,7 +814,9 @@ def remove_app(env, name: str, *, confirm_owner: bool = False) -> str:
   ad = home / "apps" / an
   if is_path_link(ad): ad.unlink()
   elif ad.exists(): _remove_tree_safe(ad, trash_dir)
-  _ul(home, lambda d: d["apps"].pop(an, None)); return an
+  _ul(home, lambda d: d["apps"].pop(an, None))
+  _sync_known(env)
+  return an
 
 
 def source_add(env, raw_url: str, *, name=None, ref="main") -> dict:
@@ -806,6 +927,7 @@ def update_presets(
   for prov, pn, pm, src_obj in plans:
     ent = _ip(home, prov, pn, pm, src_obj, net)
     updated.append({"ref": f"{prov}/{pn}", **ent})
+  _sync_known(env)
   return updated
 
 
@@ -814,13 +936,20 @@ def preset_import(env, src_path: Path, *, name=None) -> dict:
   if is_path_link(src_path) or not src_path.is_file(): raise _E(f"missing:{src_path}", code=_NF)
   try: data = _rj(src_path)
   except (OSError, json.JSONDecodeError) as e: raise _E(f"bad JSON:{e}", code=_CE) from e
-  if not _im(data) or any(k in data for k in C.PRESET_FORBIDDEN) or (set(data) - C.PRESET_KEYS): raise _E("invalid preset keys", code=_CE)
-  try: C._walk_untrusted(data, "preset", _CE); C._validate_untrusted_fields(data, _CE)
+  if not _im(data) or any(k in data for k in C.PRESET_FORBIDDEN): raise _E("invalid preset keys", code=_CE)
+  ver = data.get("version")
+  allowed = C.PRESET_KEYS_LEGACY if ver in (1, 2) else C.PRESET_KEYS
+  if set(data) - allowed: raise _E("invalid preset keys", code=_CE)
+  try:
+    C._walk_untrusted(data, "preset", _CE)
+    C._validate_untrusted_fields(data, _CE, lv=ver if ver in (1, 2) else 3)
   except C.ConfigError as e: raise _E(str(e), code=_CE) from e
   pn = T._id(name or src_path.stem, "preset", code=_CE); rel = f"presets/local/{pn}.json"
   dest = T._atomic_write_json(home / rel, data, mode=0o444)
   ent = {"version": "local", "source": "local", "path": rel, "sha256": T.sha256_file(dest), "installed_at": T._now()}
-  _ul(home, lambda d: d["presets"].__setitem__(f"local/{pn}", ent)); return {"ref": f"local/{pn}", **ent}
+  _ul(home, lambda d: d["presets"].__setitem__(f"local/{pn}", ent))
+  _sync_known(env)
+  return {"ref": f"local/{pn}", **ent}
 
 
 def prune_old_files(directory: Path) -> None:
@@ -908,6 +1037,7 @@ def upgrade_core_and_apps(env, *, check_only=False, offline=False, core_release_
     ab = _ht(str(assets[aname]["browser_download_url"]), net); _vsha(ab, exp, aname); arc.write_bytes(ab)
     T.safe_extract_archive(arc, stg); replace_tree_windows_safe(stg, bin_dir, replace_fn=replace_fn)
   up_apps = [_install(home, an, net, source_name=(None if m.get("source") == "official" else m.get("source")), replace_fn=replace_fn)["name"] for an, m in sorted(_rl(home)["apps"].items()) if m.get("source") != "local"]
+  _sync_known(env)
   return {"ok": True, "current_version": __version__, "latest_version": latest, "upgraded_apps": up_apps}
 
 
@@ -925,19 +1055,34 @@ def _infer_repo_slug(remote_url: str) -> str | None:
   return cand if T._OR_RE.fullmatch(cand) else None
 
 
-def init_project_config(project_root: Path, *, repo=None, workspace=None, forge=None, default_branch="main", presets=(), force=False, runner=None) -> dict:
+def init_project_config(project_root: Path, *, repo=None, workspace=None, forge=None, default_branch="main", presets=(), force=False, runner=None, env=None) -> dict:
   cp, r = project_root / ".delivery-gate" / "config.json", repo
   ws, fg = str(workspace or "").strip(), str(forge or "").strip()
-  if not ws: raise _E("missing --workspace", code=_CE)
-  if not fg: raise _E("missing --forge", code=_CE)
+  plist = [str(p).strip() for p in (presets or ()) if str(p).strip()]
+  if not plist:
+    if not ws: raise _E("missing --workspace", code=_CE)
+    if not fg: raise _E("missing --forge", code=_CE)
   if cp.exists() and not force: raise _E(f"config exists:{cp}", code="EXISTS")
   if not r:
     out = _run(["git", "-C", str(project_root), "remote", "get-url", "origin"], _N(runner=runner))
     if out.returncode == 0: r = _infer_repo_slug(out.stdout)
   if not r: raise _E("cannot infer --repo", code=_CE)
-  raw: dict = {"version": 2 if presets else 1, "kind": "repo", "workspace": {"kind": ws}, "forge": {"kind": fg, "repo": r, "default_branch": default_branch}}
-  if presets: raw["presets"] = [{"app": (p.split("/", 1)[0] if "/" in p else "official"), "name": (p.split("/", 1)[1] if "/" in p else p)} for p in presets]
-  C._validate_untrusted_raw(raw, _CE); C._save_config(project_root, raw); return {"ok": True, "path": str(cp), "config": raw}
+  raw: dict[str, Any] = {"version": 3, "kind": "repo", "repo": r, "default_branch": default_branch}
+  if plist:
+    raw["presets"] = [{"app": (p.split("/", 1)[0] if "/" in p else "official"), "name": (p.split("/", 1)[1] if "/" in p else p)} for p in plist]
+  apps_sec: dict[str, dict[str, Any]] = {}
+  if ws: apps_sec["ws"] = {"app": ws}
+  if fg: apps_sec["forge"] = {"app": fg}
+  if apps_sec or not plist:
+    raw["apps"] = apps_sec
+  C._validate_untrusted_raw(raw, _CE); C._save_config(project_root, raw)
+  if env is not None:
+    try:
+      from runtime import rules_sync
+      rules_sync.sync_project_rules(project_root, env=env)
+    except ImportError:
+      pass
+  return {"ok": True, "path": str(cp), "config": raw}
 
 
 def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, delivery_gate_bin="delivery-gate", os_name=None, official_index_url=None, http_get=None, runner=None) -> dict:
@@ -968,7 +1113,26 @@ def run_setup(env, *, source_url=None, harness=None, apps=(), offline=False, del
   if eh and eh != "none":
     if eh not in ia and _ri(off_idx, eh) is not None: ia.append(_install(home, eh, net)["name"])
     with app_host.AppHost(home) as ah: hr = ah.harness_install(eh, delivery_gate_bin=delivery_gate_bin, os_name=os_name)
+  _sync_known(env)
   return {"ok": True, "apps": ia, "presets": ip, "harness": hr}
+
+
+def _manifest_loader(home: Path, lock_data: Map[str, Any]) -> C.AppManifestLoader:
+  am = _alias_map(home, lock_data)
+  def _load(app_name: str) -> Map[str, Any] | None:
+    canon = am.get(app_name, app_name)
+    if canon not in lock_data.get("apps", {}): return None
+    return T.load_verified_app_manifest(home, canon, lock_data=lock_data)
+  return _load
+
+
+def _migration_spec(home: Path, lock_data: Map[str, Any]) -> cm.MigrationSpec:
+  am = _alias_map(home, lock_data)
+  return cm.MigrationSpec(
+      ci_app="check-run", ci_id="ci", lint_id="lint", size_app="diff-budget", size_id="diff-budget",
+      policy_app="pr-policy", policy_id="pr-policy", docs_disable_apps=("test-writer", "executors"),
+      app_aliases=am, tracker_kind_aliases=am, gate_key_aliases=GATE_KEY_ALIASES, hook_app_aliases=am,
+  )
 
 
 def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_name=None, runner=None) -> dict:
@@ -979,12 +1143,14 @@ def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_
     if not ok: acts.append({"id": cid, "severity": sev, "message": msg, "command": cmd})
   bx = home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")
   _add("binary", bx.is_file(), f"binary at {bx}" if bx.is_file() else "binary missing", sev="warn", cmd="delivery-gate upgrade")
+  lock_ok = True
   try:
     lock = _rl(home)
     for an in sorted(lock["apps"]): _va(home, an, lock_data=lock)
     for pk in sorted(lock["presets"]): _vp(home, *pk.split("/", 1), lock_data=lock)
     _add("lockfile", True, f"{len(lock['apps'])} apps, {len(lock['presets'])} presets verified")
   except T.TrustError as e:
+    lock_ok = False
     lock = {"schema": 1, "apps": {}, "presets": {}}; _add("lockfile", False, str(e), cmd="delivery-gate setup --json")
   for an in sorted(lock.get("apps", {})):
     mp = _mp(home, an)
@@ -995,8 +1161,28 @@ def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_
       except Exception as e: _add(f"harness:{an}", False, str(e), cmd=f"delivery-gate setup --harness {an}")
   if project_root and (project_root / ".delivery-gate" / "config.json").exists():
     try:
-      cfg = C.load_config(project_root, preset_loader=lambda p, n: _rj(_vp(home, p, n)), gate_key_aliases=GATE_KEY_ALIASES)
-      missing = [a for a in _needed(cfg, [s["name"] for s in _ls(home)])[0] if a not in _alias_map(home, lock)]
-      _add("repo_config", not missing, "repo config ok" if not missing else f"missing:{','.join(missing)}", cmd=f"delivery-gate app install {missing[0]}" if missing else "")
+      src_names, am = [s["name"] for s in _ls(home)], _alias_map(home, lock)
+      raw_cfg = _rj(project_root / ".delivery-gate" / "config.json")
+      raw_apps, _ = _needed(raw_cfg, src_names)
+      missing = [a for a in raw_apps if a not in am]
+      if missing:
+        _add("repo_config", False, f"missing:{','.join(missing)}", cmd=f"delivery-gate app install {missing[0]}")
+      else:
+        cfg = C.load_config(
+            project_root,
+            preset_loader=lambda p, n: _rj(_vp(home, p, n, lock_data=lock)),
+            app_manifest_loader=_manifest_loader(home, lock),
+            migration_spec=_migration_spec(home, lock),
+        )
+        missing = [a for a in _needed(cfg, src_names)[0] if a not in am]
+        _add("repo_config", not missing, "repo config ok" if not missing else f"missing:{','.join(missing)}", cmd=f"delivery-gate app install {missing[0]}" if missing else "")
     except Exception as e: _add("repo_config", False, str(e), cmd="delivery-gate init --json")
+  if lock_ok:
+    try:
+      if (kp_res := _sync_known(env)) is not None:
+        synced, pruned, warns = kp_res.get("synced") or [], kp_res.get("pruned") or [], kp_res.get("warnings") or []
+        msg = f"synced {len(synced)} known projects" + (f"; pruned {len(pruned)}" if pruned else "")
+        _add("known_projects", not warns, "; ".join(warns) if warns else msg, sev="warn")
+    except Exception as e:
+      _add("known_projects", False, str(e), sev="warn")
   return {"ok": not any(a["severity"] != "warn" for a in acts), "checks": chks, "actions": acts}

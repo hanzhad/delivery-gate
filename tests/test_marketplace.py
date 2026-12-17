@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from core import __version__, config as cfg_mod
-from runtime import app_host, marketplace as mkt, trust
+from runtime import app_host, cli_env, marketplace as mkt, rules_sync, trust
 
 
 def _sha(data: bytes) -> str:
@@ -139,7 +139,7 @@ def _build_official_site() -> tuple[dict[str, bytes], list[str]]:
       },
   })
 
-  preset_bytes = _json_bytes({"gates": {"pr_gate_required": True}})
+  preset_bytes = _json_bytes({"version": 3, "pr_gate_required": True})
 
   index_bytes = _json_bytes({
       "schema": 1,
@@ -333,7 +333,7 @@ class MarketplaceTest(unittest.TestCase):
             }
         },
     })
-    team_preset = _json_bytes({"gates": {"size": {"max_prod_lines": 500}}})
+    team_preset = _json_bytes({"version": 3, "pr_gate_required": True})
     priv_index = _json_bytes({
         "schema": 1,
         "apps": {
@@ -476,7 +476,7 @@ class MarketplaceTest(unittest.TestCase):
       self.assertEqual(k_ctx.exception.code, "CONFIG_ERROR")
 
       good = root / "team-clean.json"
-      good.write_text(json.dumps({"gates": {"pr_gate_required": True}}), encoding="utf-8")
+      good.write_text(json.dumps({"version": 3, "pr_gate_required": True}), encoding="utf-8")
       ent = mkt.preset_import(home, good, name="team-clean")
       self.assertEqual(ent["ref"], "local/team-clean")
       dest = home / "presets" / "local" / "team-clean.json"
@@ -485,7 +485,7 @@ class MarketplaceTest(unittest.TestCase):
 
       exported = root / "out" / "exported.json"
       mkt.preset_export(home, "local/team-clean", exported)
-      self.assertEqual(json.loads(exported.read_text("utf-8")), {"gates": {"pr_gate_required": True}})
+      self.assertEqual(json.loads(exported.read_text("utf-8")), {"version": 3, "pr_gate_required": True})
 
       # Tampering locked preset triggers TAMPER_DETECTED
       trust.clear_readonly(dest)
@@ -682,7 +682,18 @@ class MarketplaceTest(unittest.TestCase):
           runner=_git_runner,
       )
       self.assertTrue(init_res["ok"])
-      self.assertEqual(init_res["config"]["forge"]["repo"], "acme/demo")
+      self.assertEqual(init_res["config"]["version"], 3)
+      self.assertEqual(init_res["config"]["repo"], "acme/demo")
+      self.assertEqual(init_res["config"]["apps"]["ws"]["app"], "agent-devcontainers-orchestrator")
+      self.assertEqual(init_res["config"]["apps"]["forge"]["app"], "github")
+
+      preset_only_dir = root / "preset-only"
+      preset_only_dir.mkdir()
+      po_res = mkt.init_project_config(preset_only_dir, presets=("official/python-std",), runner=_git_runner)
+      self.assertEqual(po_res["config"]["version"], 3)
+      self.assertEqual(po_res["config"]["presets"], [{"app": "official", "name": "python-std"}])
+      self.assertNotIn("apps", po_res["config"])
+
       with self.assertRaises(mkt.MarketplaceError) as ex:
         mkt.init_project_config(repo_dir, repo="acme/other", workspace="agent-devcontainers-orchestrator", forge="github")
       self.assertEqual(ex.exception.code, "EXISTS")
@@ -706,7 +717,7 @@ class MarketplaceTest(unittest.TestCase):
       (bin_dir / bin_name).write_bytes(b"bin")
 
       doc_ok = mkt.run_doctor(home, project_root=repo_dir, runner=_git_runner)
-      self.assertTrue(doc_ok["ok"])
+      self.assertTrue(doc_ok["ok"], doc_ok)
       self.assertEqual(doc_ok["actions"], [])
       self.assertFalse(any(c["id"] == "gh_auth" for c in doc_ok["checks"]))
 
@@ -716,6 +727,7 @@ class MarketplaceTest(unittest.TestCase):
           preset_loader=lambda prov, name: json.loads(
               trust.verify_installed_preset(home, prov, name).read_text("utf-8")
           ),
+          app_manifest_loader=cli_env.build_manifest_loader(home),
       )
       self.assertTrue(loaded.gates.pr_gate_required)
 
@@ -1269,9 +1281,9 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
     routes, requested = _build_official_site()
     base = "https://example.test/official/"
     idx_url = base + "index.json"
-    team_v1 = _json_bytes({"gates": {"size": {"max_prod_lines": 400}}})
-    team_v2 = _json_bytes({"gates": {"size": {"max_prod_lines": 250}}})
-    shared_v1 = _json_bytes({"gates": {"ci_required": True}})
+    team_v1 = _json_bytes({"version": 3, "pr_gate_required": True})
+    team_v2 = _json_bytes({"version": 3, "pr_gate_required": False})
+    shared_v1 = _json_bytes({"version": 3, "roles": {"tracker": {"enabled": False}}})
     priv_idx_v1 = _json_bytes({
         "schema": 1,
         "apps": {},
@@ -1311,7 +1323,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       self._write_local_hook_app(local_src, name="local-hook")
       mkt.register_local_app(home, local_src, confirm_owner=True)
       local_p = root / "local.json"
-      local_p.write_text('{"gates": {"task_required": false}}', encoding="utf-8")
+      local_p.write_text('{"version": 3, "roles": {"tracker": {"enabled": false}}}', encoding="utf-8")
       mkt.preset_import(home, local_p, name="my-local")
 
       cfg = {
@@ -1329,7 +1341,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       ds_bytes_before = (home / "apps" / "agent-devcontainers-orchestrator" / "main.py").read_bytes()
 
       # Publish updated official python-std and corp-src/team presets.
-      new_py_std = _json_bytes({"gates": {"pr_gate_required": True, "ci_required": True}})
+      new_py_std = _json_bytes({"version": 3, "pr_gate_required": True, "roles": {"tracker": {"enabled": False}}})
       off_idx = json.loads(routes[idx_url].decode("utf-8"))
       off_idx["presets"]["python-std"] = {"version": "2.0.0", "url": base + "presets/python-std.json", "sha256": _sha(new_py_std)}
       off_idx["presets"]["shared"] = {"version": "1.0.0", "url": base + "presets/shared.json", "sha256": _sha(shared_v1)}
@@ -1714,7 +1726,7 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
     })
     p_d3_clean = _json_bytes({
         "version": 2,
-        "gates": {"reviewers": [{"kind": "auto-review"}], "max_auto_review_rejections": 3},
+        "gates": {"reviewers": [{"kind": "auto-review"}]},
     })
     p_d2_clean = _json_bytes({
         "version": 2,
@@ -1833,14 +1845,17 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       for pk in ("official/dag-root", "official/dag-left", "official/dag-right", "official/dag-leaf"):
         self.assertIn(pk, dag_lock["presets"])
 
-      # run_doctor validates repo config using max_auto_review_rejections via gate_key_aliases (valid depth <= 3).
+      # run_doctor validates v2 repo config using max_auto_review_rejections via gate_key_aliases (valid depth <= 3).
+      from tests._helpers import install_fake_app
+      for req_app in ("check-run", "diff-budget", "pr-policy"):
+        install_fake_app(home, req_app, ["reviewer"])
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
           "version": 2, "kind": "repo",
           "presets": [{"app": "local", "name": "owner-clean"}],
           "forge": {"repo": "acme/example"},
-          "gates": {"max_auto_review_rejections": 4},
+          "gates": {"max_auto_review_rejections": 4, "task_required": False},
       }), encoding="utf-8")
       (home / "bin").mkdir(parents=True, exist_ok=True)
       (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
@@ -1908,6 +1923,186 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
             )
           self.assertEqual(err.exception.code, "CONFIG_ERROR")
           self.assertIn(kw, str(err.exception))
+
+
+class MarketplaceV3AndSyncTests(unittest.TestCase):
+  def test_v3_needed_and_v1_v2_migration_mapping(self) -> None:
+    v3_raw = {
+        "version": 3,
+        "kind": "repo",
+        "repo": "acme/ex",
+        "presets": [{"app": "official", "name": "base"}],
+        "roles": {"tracker": {"enabled": False}},
+        "apps": {
+            "ws": {"app": "local-worktree"},
+            "forge": {"app": "github"},
+            "diff-budget": {},
+            "custom": {"app": "my-tool", "hooks": [{"app": "hook-extra", "stage": "open_pr", "when": "before", "mode": "sync", "action": "run"}]},
+        },
+        "path_rules": [
+            {"name": "docs", "when_all_files_match": ["docs/**"], "apps": {"ci": {"enabled": False}, "extra": {"app": "docs-app"}}},
+        ],
+    }
+    apps, presets = mkt._needed(v3_raw)
+    self.assertEqual(apps, ["local-worktree", "github", "diff-budget", "my-tool", "hook-extra", "docs-app"])
+    self.assertEqual(presets, [("official", "base")])
+
+    v2_raw = {
+        "version": 2,
+        "kind": "repo",
+        "workspace": {"kind": "local-worktree"},
+        "forge": {"kind": "github", "repo": "acme/ex"},
+        "trackers": [{"kind": "github-issues"}],
+        "gates": {"ci_required": True, "size": {"max_prod_lines": 500}},
+    }
+    v2_apps, _ = mkt._needed(v2_raw)
+    self.assertEqual(set(v2_apps), {"local-worktree", "github", "github-issues", "check-run", "diff-budget", "pr-policy"})
+
+  def test_agents_skill_verification_on_install_and_register_with_recovery_hints(self) -> None:
+    base = "https://example.test/docs/"
+    idx_url = base + "index.json"
+    plat = mkt.current_platform()
+    main_py = b"print('ok')\n"
+    agents_b = b"# App rules\n"
+    skill_b = b"# App skill\n"
+    arc_bytes = _make_zip({"bin/tool": b"#!/bin/sh\necho ok\n", "AGENTS.md": agents_b, "SKILL.md": skill_b})
+
+    scr_mf = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "doc-script", "version": "1.0.0",
+        "provides": ["hooks"], "entrypoint": "main.py",
+        "files": {"main.py": _sha(main_py), "AGENTS.md": _sha(agents_b), "SKILL.md": _sha(skill_b)},
+    })
+    art_mf = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "doc-art", "version": "1.0.0",
+        "provides": ["hooks"],
+        "artifacts": {plat: {"url": base + f"art-{plat}.zip", "sha256": _sha(arc_bytes), "entrypoint": "bin/tool"}},
+        "files": {"AGENTS.md": _sha(agents_b), "SKILL.md": _sha(skill_b)},
+    })
+    idx = _json_bytes({
+        "schema": 1,
+        "apps": {
+            "doc-script": {"version": "1.0.0", "manifest_url": base + "apps/doc-script/app.json", "manifest_sha256": _sha(scr_mf)},
+            "doc-art": {"version": "1.0.0", "manifest_url": base + "apps/doc-art/app.json", "manifest_sha256": _sha(art_mf)},
+        },
+    })
+    routes = {
+        idx_url: idx,
+        base + "apps/doc-script/app.json": scr_mf,
+        base + "apps/doc-script/main.py": main_py,
+        base + "apps/doc-script/AGENTS.md": agents_b,
+        base + "apps/doc-script/SKILL.md": skill_b,
+        base + "apps/doc-art/app.json": art_mf,
+        base + f"art-{plat}.zip": arc_bytes,
+    }
+    http_get = _http_for(routes, [])
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      ent_s = mkt.install_app(home, "doc-script", official_index_url=idx_url, http_get=http_get)
+      self.assertIn("AGENTS.md", ent_s["files"])
+      self.assertIn("SKILL.md", ent_s["files"])
+      ent_a = mkt.install_app(home, "doc-art", official_index_url=idx_url, http_get=http_get)
+      self.assertIn("AGENTS.md", ent_a["files"])
+      self.assertIn("SKILL.md", ent_a["files"])
+
+      # Tampered AGENTS.md during install raises TAMPER_DETECTED with recovery command.
+      routes[base + "apps/doc-script/AGENTS.md"] = b"# Tampered\n"
+      with self.assertRaises(mkt.MarketplaceError) as td_err:
+        mkt.install_app(home, "doc-script", official_index_url=idx_url, http_get=http_get)
+      self.assertEqual(td_err.exception.code, "TAMPER_DETECTED")
+      self.assertIn("delivery-gate app update doc-script", str(td_err.exception))
+
+      # Local register with tampered AGENTS.md raises TAMPER_DETECTED with app register hint.
+      loc = root / "loc-app"
+      loc.mkdir()
+      (loc / "main.py").write_bytes(main_py)
+      (loc / "AGENTS.md").write_bytes(b"# Wrong\n")
+      (loc / "app.json").write_bytes(_json_bytes({
+          "schema": 1, "api_version": 1, "name": "loc-doc", "provides": ["hooks"],
+          "entrypoint": "main.py", "files": {"main.py": _sha(main_py), "AGENTS.md": _sha(agents_b)},
+      }))
+      with self.assertRaises(mkt.MarketplaceError) as loc_err:
+        mkt.register_local_app(home, loc, confirm_owner=True)
+      self.assertEqual(loc_err.exception.code, "TAMPER_DETECTED")
+      self.assertIn("delivery-gate app register", str(loc_err.exception))
+      self.assertIn("--confirm-owner", str(loc_err.exception))
+
+      # Offline install raises BLOCKED_INFRA with actionable recovery command.
+      with self.assertRaises(mkt.MarketplaceError) as off_err:
+        mkt.install_app(home, "doc-script", offline=True, official_index_url=idx_url, http_get=http_get)
+      self.assertEqual(off_err.exception.code, "BLOCKED_INFRA")
+      self.assertIn("delivery-gate", str(off_err.exception))
+
+  def test_known_projects_sync_triggers_across_marketplace_and_prunes_missing(self) -> None:
+    import shutil
+    routes, requested = _build_official_site()
+    base = "https://example.test/official/"
+    idx_url = base + "index.json"
+    gh_main = b"print('github')\n"
+    gh_agents_v1 = b"# GH v1\n"
+    gh_mf_v1 = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "github", "version": "1.1.0",
+        "provides": ["forge", "guard"], "entrypoint": "main.py",
+        "files": {"main.py": _sha(gh_main), "AGENTS.md": _sha(gh_agents_v1)},
+    })
+    idx_obj = json.loads(routes[idx_url].decode("utf-8"))
+    idx_obj["apps"]["github"]["manifest_sha256"] = _sha(gh_mf_v1)
+    routes[idx_url] = _json_bytes(idx_obj)
+    routes[base + "apps/github/app.json"] = gh_mf_v1
+    routes[base + "apps/github/AGENTS.md"] = gh_agents_v1
+    http_get = _http_for(routes, requested)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      state_dir = root / "state"
+      rules_dir = root / "t2-rules"
+      home.mkdir()
+      (home / "config.json").write_text(json.dumps({"rules_dir": str(rules_dir)}), encoding="utf-8")
+      ce = cli_env.CliEnv(state_dir, home)
+
+      mkt.run_setup(ce, harness="none", official_index_url=idx_url, http_get=http_get)
+      repo_live = root / "repo-live"
+      repo_gone = root / "repo-gone"
+      repo_live.mkdir()
+      repo_gone.mkdir()
+      mkt.init_project_config(repo_live, repo="acme/live", workspace="agent-devcontainers-orchestrator", forge="github", env=ce)
+      mkt.init_project_config(repo_gone, repo="acme/gone", workspace="agent-devcontainers-orchestrator", forge="github", env=ce)
+      slug_live = rules_sync.project_slug(repo_live, repo="acme/live")
+      self.assertIn("# GH v1", (rules_dir / slug_live / "dg-github.md").read_text(encoding="utf-8"))
+
+      # Delete repo_gone, publish GH v2, then install_app / update_presets / doctor prune repo_gone and update repo_live.
+      shutil.rmtree(repo_gone)
+      gh_agents_v2 = b"# GH v2\n"
+      gh_mf_v2 = _json_bytes({
+          "schema": 1, "api_version": 1, "name": "github", "version": "1.2.0",
+          "provides": ["forge", "guard"], "entrypoint": "main.py",
+          "files": {"main.py": _sha(gh_main), "AGENTS.md": _sha(gh_agents_v2)},
+      })
+      idx_obj["apps"]["github"]["manifest_sha256"] = _sha(gh_mf_v2)
+      routes[idx_url] = _json_bytes(idx_obj)
+      routes[base + "apps/github/app.json"] = gh_mf_v2
+      routes[base + "apps/github/AGENTS.md"] = gh_agents_v2
+
+      mkt.install_app(ce, "github", official_index_url=idx_url, http_get=http_get)
+      self.assertIn("# GH v2", (rules_dir / slug_live / "dg-github.md").read_text(encoding="utf-8"))
+      self.assertEqual([k["project_root"] for k in rules_sync.load_known_projects(state_dir)], [str(repo_live.resolve())])
+
+      # register_local_app, preset_import, update_presets, remove_app, and run_doctor all complete cleanly.
+      loc = root / "loc-hook"
+      loc.mkdir()
+      (loc / "main.py").write_bytes(b"print('h')\n")
+      (loc / "app.json").write_bytes(_json_bytes({"schema": 1, "api_version": 1, "name": "loc-hook", "provides": ["hooks"], "entrypoint": "main.py"}))
+      mkt.register_local_app(ce, loc, confirm_owner=True)
+      pf = root / "p.json"
+      pf.write_text('{"version": 3, "pr_gate_required": true}', encoding="utf-8")
+      mkt.preset_import(ce, pf, name="p")
+      mkt.update_presets(ce, "official/python-std", official_index_url=idx_url, http_get=http_get)
+      mkt.remove_app(ce, "loc-hook", confirm_owner=True)
+      (home / "bin").mkdir(parents=True, exist_ok=True)
+      (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
+      doc = mkt.run_doctor(ce, project_root=repo_live)
+      self.assertTrue(doc["ok"], doc)
 
 
 if __name__ == "__main__":

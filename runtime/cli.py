@@ -166,9 +166,12 @@ def _run_app(rem, fmt: str = "text"):
                 nm,
                 source_name=(None if (s := (lk["apps"].get(nm) or {}).get("source")) in (None, "official") else str(s)),
                 offline=n.offline,
+                sync_known=False,
             )
             for nm in names
         ]
+        if updated:
+            mkt._sync_known(e)
         pay: dict[str, Any] = {"ok": True, "updated": updated}
         if skipped_local:
             pay["skipped_local"] = skipped_local
@@ -263,12 +266,18 @@ def _call_rules_sync(env: cli_env.CliEnv, project_root: Path) -> Any:
     if params and params[0] in ("project_root", "root", "repo_root"):
         return fn(project_root, env=env) if "env" in params else fn(project_root)
     return fn(env, project_root)
-def _maybe_sync_rules(env: cli_env.CliEnv, project_root: Path) -> dict[str, Any] | None:
+def _maybe_sync_rules(env: cli_env.CliEnv, project_root: Path, *, allow_missing_apps: bool = False) -> dict[str, Any] | None:
     try:
         res = _call_rules_sync(env, project_root)
         return dict(res) if isinstance(res, Mapping) else {"ok": True}
     except ImportError:
         return None
+    except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError) as err:
+        if allow_missing_apps and getattr(err, "code", None) in ("BLOCKED_INFRA", "CONFIG_ERROR") and "missing:" in str(err):
+            return {"ok": False, "skipped": True, "warning": str(err)}
+        if allow_missing_apps and getattr(err, "code", None) == "BLOCKED_INFRA":
+            return {"ok": False, "skipped": True, "warning": str(err)}
+        raise
 def _run_rules(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="delivery-gate rules"); sp = p.add_subparsers(dest="action", required=True)
     ps = sp.add_parser("sync"); ps.add_argument("--project-root", type=Path)
@@ -282,11 +291,17 @@ def _run_rules(rem: list[str]) -> tuple[dict[str, Any], str]:
     return pay, f"synced rules for {rt}"
 def _run_init(rem):
     n = _ns("init", ("--project-root^", "--repo", "--workspace", "--forge", "--default-branch=main", "--preset*", "--force!"), rem)
-    if not (n.workspace and n.workspace.strip()) or not (n.forge and n.forge.strip()):
-        raise ValueError("--workspace and --forge are required")
     root = (n.project_root or Path(".")).resolve()
-    res = mkt.init_project_config(root, repo=n.repo, workspace=n.workspace.strip(), forge=n.forge.strip(), default_branch=n.default_branch, presets=tuple(n.preset), force=n.force)
-    _maybe_sync_rules(resolve_cli_env(), root)
+    res = mkt.init_project_config(
+        root,
+        repo=n.repo,
+        workspace=n.workspace.strip() if n.workspace else None,
+        forge=n.forge.strip() if n.forge else None,
+        default_branch=n.default_branch,
+        presets=tuple(n.preset),
+        force=n.force,
+    )
+    _maybe_sync_rules(resolve_cli_env(), root, allow_missing_apps=True)
     return res, "ok"
 def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
