@@ -21,7 +21,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 import build_nuitka as bn  # noqa: E402
 from core import __version__  # noqa: E402
-from runtime import cli, trust  # noqa: E402
+from runtime import catalog, cli, marketplace, rules_sync, trust  # noqa: E402
 
 
 class BuildNuitkaTests(unittest.TestCase):
@@ -157,6 +157,14 @@ class BuildNuitkaTests(unittest.TestCase):
             "softprops/action-gh-release@v2",
         ):
             self.assertIn(token, rel_txt)
+
+        bn_txt = (REPO_ROOT / "scripts" / "build_nuitka.py").read_text(encoding="utf-8")
+        self.assertIn("--include-package=core", bn_txt)
+        self.assertIn("--include-package=runtime", bn_txt)
+        self.assertTrue(callable(rules_sync.sync_project_rules))
+        self.assertTrue(callable(rules_sync.sync_known_projects))
+        self.assertTrue(callable(catalog.search_catalog))
+        self.assertTrue(callable(marketplace.init_project_config))
 
 
 if __name__ == "__main__":

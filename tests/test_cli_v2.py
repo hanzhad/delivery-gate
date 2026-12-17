@@ -75,8 +75,10 @@ def _official_routes() -> dict[str, bytes]:
         "manifest_url": base + f"apps/{name}/app.json",
         "manifest_sha256": _sha(mf),
     }
-  preset = _jb({"gates": {"pr_gate_required": True}})
+  preset = _jb({"version": 3, "pr_gate_required": True})
+  full_preset = _jb({"version": 3, "pr_gate_required": True, "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}}})
   routes[base + "presets/python-std.json"] = preset
+  routes[base + "presets/agent-devcontainers-github.json"] = full_preset
   routes[base + "index.json"] = _jb({
       "schema": 1,
       "apps": apps_meta,
@@ -86,7 +88,13 @@ def _official_routes() -> dict[str, bytes]:
               "url": base + "presets/python-std.json",
               "sha256": _sha(preset),
               "requires_apps": ["agent-devcontainers-orchestrator", "github"],
-          }
+          },
+          "agent-devcontainers-github": {
+              "version": "1.0.0",
+              "url": base + "presets/agent-devcontainers-github.json",
+              "sha256": _sha(full_preset),
+              "requires_apps": ["agent-devcontainers-orchestrator", "github"],
+          },
       },
       "default_apps": ["agent-devcontainers-orchestrator", "github", "antigravity"],
       "default_harness": "antigravity",
@@ -144,30 +152,39 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(ce.state_dir, root / "st")
 
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"], aliases=["agent-devcontainers"])
-      _install_fake_app(home, "github", ["forge", "tracker", "guard"], aliases=["github-issues"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "github-issues", ["tracker"])
       _install_fake_app(home, "check-run", ["reviewer"])
       _install_fake_app(home, "human-approval", ["reviewer"])
       _install_fake_app(home, "ext-rev", ["reviewer"])
       _install_fake_app(home, "self-review", ["hooks"])
 
       p_file = root / "p.json"
-      p_file.write_text(json.dumps({"gates": {"pr_gate_required": True}}), encoding="utf-8")
+      p_file.write_text(json.dumps({"version": 3, "pr_gate_required": True}), encoding="utf-8")
       mkt.preset_import(home, p_file, name="local-team")
-      self.assertEqual(cli_env.load_preset(ce, "local", "local-team"), {"gates": {"pr_gate_required": True}})
+      self.assertEqual(cli_env.load_preset(ce, "local", "local-team"), {"version": 3, "pr_gate_required": True})
 
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "trackers": [{"kind": "github-issues"}],
-          "gates": {"reviewers": [{"kind": "check-run", "options": {"names": ["ci"]}}, {"kind": "human-approval"}, {"kind": "ext-rev"}]},
-          "hooks": [{"app": "self-review", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers"},
+              "forge": {"app": "github"},
+              "tracker": {"app": "github-issues"},
+              "ci": {"app": "check-run", "options": {"names": ["ci"]}},
+              "human": {"app": "human-approval"},
+              "ext_rev": {"app": "ext-rev"},
+              "self_review": {
+                  "app": "self-review",
+                  "hooks": [{"app": "self-review", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
+              },
+          },
           "presets": [{"app": "local", "name": "local-team"}],
       }), encoding="utf-8")
-      cfg = cfg_mod.load_config(repo, preset_loader=lambda a, n: cli_env.load_preset(ce, a, n))
+      cfg = cli_env.load_project_config(repo, ce)
       adapters = cli_env.build_runtime_adapters(cfg, ce)
       try:
         self.assertIsInstance(adapters.workspace, port_mod.WorkspacePort)
@@ -208,7 +225,20 @@ class CliV2Tests(unittest.TestCase):
 
         rc, out, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--workspace", "agent-devcontainers-orchestrator", "--forge", "github", "--preset", "official/python-std", "--json"], env=env)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/example")
+        init_pay = json.loads(out)
+        self.assertEqual(init_pay["config"]["version"], 3)
+        self.assertEqual(init_pay["config"]["repo"], "acme/example")
+        self.assertEqual(init_pay["config"]["apps"]["ws"]["app"], "agent-devcontainers-orchestrator")
+        self.assertEqual(init_pay["config"]["apps"]["forge"]["app"], "github")
+
+        preset_only_repo = root / "preset-only-repo"
+        preset_only_repo.mkdir()
+        rc_po, out_po, _ = _run_cli(["init", "--project-root", str(preset_only_repo), "--repo", "acme/preset-only", "--preset", "official/agent-devcontainers-github", "--json"], env=env)
+        self.assertEqual(rc_po, 0, out_po)
+        po_cfg = json.loads(out_po)["config"]
+        self.assertEqual(po_cfg["version"], 3)
+        self.assertEqual(po_cfg["presets"], [{"app": "official", "name": "agent-devcontainers-github"}])
+        self.assertNotIn("apps", po_cfg)
 
         rc_no_ws, _, _ = _run_cli(["init", "--project-root", str(repo), "--repo", "acme/example", "--json"], env=env)
         self.assertEqual(rc_no_ws, 1)
@@ -241,7 +271,7 @@ class CliV2Tests(unittest.TestCase):
 
       # Preset import / list / export
       imp_file = root / "team.json"
-      imp_file.write_text(json.dumps({"gates": {"task_required": True}}), encoding="utf-8")
+      imp_file.write_text(json.dumps({"version": 3, "pr_gate_required": True}), encoding="utf-8")
       rc, out, _ = _run_cli(["preset", "import", str(imp_file), "--name", "team", "--json"], env=env)
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["preset"]["ref"], "local/team")
@@ -249,7 +279,7 @@ class CliV2Tests(unittest.TestCase):
       exp_file = root / "exp.json"
       rc, out, _ = _run_cli(["preset", "export", "local/team", "-o", str(exp_file), "--json"], env=env)
       self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(exp_file.read_text("utf-8")), {"gates": {"task_required": True}})
+      self.assertEqual(json.loads(exp_file.read_text("utf-8")), {"version": 3, "pr_gate_required": True})
 
       # Sources add / list / remove
       rc, out, _ = _run_cli(["app", "source", "add", "https://git.example.com/acme/private-apps", "--name", "priv", "--json"], env=env)
@@ -259,17 +289,19 @@ class CliV2Tests(unittest.TestCase):
       rc, out, _ = _run_cli(["app", "source", "remove", "priv", "--json"], env=env)
       self.assertEqual(rc, 0, out)
 
-      # Doctor pass then fail after tamper
+      # Doctor pass then fail after tamper (including --project-root check)
       (home / "bin").mkdir(parents=True, exist_ok=True)
       (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
       rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
       self.assertEqual(rc, 0, out)
-      self.assertTrue(json.loads(out)["ok"])
+      doc_pay = json.loads(out)
+      self.assertTrue(doc_pay["ok"])
+      self.assertTrue(any(c["id"] == "repo_config" and c["ok"] for c in doc_pay["checks"]))
 
       tampered = home / "apps" / "agent-devcontainers-orchestrator" / "main.py"
       trust.clear_readonly(tampered)
       tampered.write_text("tampered\n", encoding="utf-8")
-      rc, out, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
+      rc, out, _ = _run_cli(["doctor", "--json"], env=env)
       self.assertEqual(rc, 1)
       self.assertFalse(json.loads(out)["ok"])
 
@@ -296,21 +328,25 @@ class CliV2Tests(unittest.TestCase):
           },
       )
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+          },
       }), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir)}
 
-      # Layer A outside repo: $DELIVERY_GATE_HOME/** write denied, state/worktrees allowed, trust CLI asks
+      # Layer A outside repo: $DELIVERY_GATE_HOME/** write denied (including legacy state/worktrees), trust CLI asks
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "apps.lock.json")}}))
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["decision"], "deny")
 
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"tool_name": "write_file", "args": {"TargetFile": str(home / "state" / "worktrees" / "wt1" / "f.py")}}))
       self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(out)["decision"], "allow")
+      self.assertEqual(json.loads(out)["decision"], "deny")
 
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"tool_name": "run_command", "args": {"CommandLine": "delivery-gate app install agent-devcontainers-orchestrator"}}))
       self.assertEqual(rc, 0, out)
@@ -350,14 +386,38 @@ class CliV2Tests(unittest.TestCase):
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
-      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "protect-workflows", ["reviewer"])
+      pw_main = home / "apps" / "protect-workflows" / "main.py"
+      pw_man = home / "apps" / "protect-workflows" / "app.json"
+      trust.clear_readonly(pw_main); trust.clear_readonly(pw_man)
+      pw_sc = (
+          b'import json, sys\nfor line in sys.stdin:\n  if not line.strip(): continue\n  r = json.loads(line); rid, m = r["id"], r["method"]\n'
+          b'  if m == "initialize": res = {"name": "protect-workflows", "version": "1.0", "provides": ["reviewer"]}\n'
+          b'  elif m == "shutdown": print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"ok": True}}), flush=True); break\n'
+          b'  elif m == "reviewer.evaluate": res = {"status": "NEEDS_OWNER", "reason": "protected", "owner_causes": ["protected_paths"]}\n'
+          b'  else: res = {"ok": True}\n'
+          b'  print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)\n'
+      )
+      pw_main.write_bytes(pw_sc)
+      pw_mf = json.loads(pw_man.read_text("utf-8"))
+      pw_mf["files"]["main.py"] = _sha(pw_sc)
+      pw_mb = _jb(pw_mf)
+      pw_man.write_bytes(pw_mb)
+      trust.set_readonly(pw_main, executable=True); trust.set_readonly(pw_man)
+      trust.update_apps_lock(home, lambda d: d["apps"]["protect-workflows"].__setitem__("files", {"app.json": _sha(pw_mb), "main.py": _sha(pw_sc)}))
       _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
       cfg_path = repo / ".delivery-gate" / "config.json"
       cfg_path.write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "wf_guard": {"app": "protect-workflows"},
+          },
       }), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
@@ -371,9 +431,9 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["decision"], "allow")
 
-      # PR gate still enforces NEEDS_OWNER via protect_workflows / forge.protected_path_globs.
+      # PR gate still enforces NEEDS_OWNER via protect-workflows reviewer.
       ce = cli_env.resolve_cli_env(env)
-      cfg = cfg_mod.load_config(repo)
+      cfg = cli_env.load_project_config(repo, ce)
       adapters = cli_env.build_runtime_adapters(cfg, ce)
       try:
         self.assertEqual(adapters.protected_path_globs, (".github/workflows/**",))
@@ -393,18 +453,22 @@ class CliV2Tests(unittest.TestCase):
             changed_files=(ChangedFile(".github/workflows/ci.yml", 1, 0, 10),),
             checks=(CheckResult("ci", "completed", "success"), CheckResult("lint", "completed", "success")),
         )
-        verdict = ge.decide_pr_gate(snap, cfg, forge=adapters.forge, state=StateStore(ce.state_dir), read_only=True)
+        verdict = ge.decide_pr_gate(snap, cfg, forge=adapters.forge, state=StateStore(ce.state_dir), reviewers=adapters.reviewers, read_only=True)
         self.assertEqual((verdict.exit_code, verdict.status), (5, "NEEDS_OWNER"))
         self.assertIn("protected_paths", verdict.details.get("owner_causes", ()))
       finally:
         adapters.close()
 
-      # Explicit forge.options.guard_protected_paths denies via guard check.
+      # Explicit forge.guard_protected_paths denies via guard check.
       cfg_path.write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main", "guard_protected_paths": [".github/workflows/**"]},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github", "guard_protected_paths": [".github/workflows/**"]},
+          },
       }), encoding="utf-8")
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
       self.assertEqual(rc, 0, out)
@@ -412,21 +476,22 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(res["decision"], "deny")
       self.assertIn(".github/workflows", res["reason"])
 
-      # Explicit gates.protected_path_globs also denies via guard check.
+      # Explicit ws.guard_protected_paths also denies via guard check.
       cfg_path.write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "gates": {"protected_path_globs": [".github/workflows/**"]},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator", "guard_protected_paths": [".github/workflows/**"]},
+              "forge": {"app": "github"},
+          },
       }), encoding="utf-8")
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["decision"], "deny")
 
   def test_guard_check_populates_writable_roots_from_workspace_status(self) -> None:
-    from core.models import WorkspaceLease
-
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
@@ -436,19 +501,20 @@ class CliV2Tests(unittest.TestCase):
       wt_path.mkdir(parents=True)
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
-      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"], "protected_paths": ["secrets/**"]})
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "gates": {"protected_path_globs": ["secrets/**"]},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+          },
       }), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       fake_ws = mock.MagicMock()
-      fake_ws.status.return_value = (
-          WorkspaceLease("slot-1", repo, "sess-1", state="active", workspace_path=wt_path),
-      )
+      fake_ws.writable_roots.return_value = (wt_path,)
       fake_ws.guard_rules.return_value = ()
       fake_fg = mock.MagicMock()
       fake_fg.guard_rules.return_value = ()
@@ -526,10 +592,14 @@ class CliV2Tests(unittest.TestCase):
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 1,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+          },
       }), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       orig_close = cli_env.RuntimeAdapters.close
@@ -597,13 +667,20 @@ class CliV2Tests(unittest.TestCase):
       repo = root / "custom" / "my-repo"
       sub = repo / "a" / "b"
       sub.mkdir(parents=True)
+      _install_fake_app(home, "local-worktree", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
       cfg_mod.write_config(
           repo,
           {
-              "version": 1,
-              "workspace": {"kind": "local-worktree"},
-              "forge": {"kind": "github", "repo": "acme/local", "default_branch": "main"},
+              "version": 3,
+              "repo": "acme/local",
+              "default_branch": "main",
+              "apps": {
+                  "ws": {"app": "local-worktree"},
+                  "forge": {"app": "github"},
+              },
           },
+          app_manifest_loader=cli_env.build_manifest_loader(home),
       )
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       fake_ws = mock.MagicMock()
@@ -617,13 +694,13 @@ class CliV2Tests(unittest.TestCase):
           os.chdir(repo)
           rc, out, _ = _run_cli(["config", "get", "--json"], env=env)
           self.assertEqual(rc, 0, out)
-          self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+          self.assertEqual(json.loads(out)["config"]["repo"], "acme/local")
 
           # Works from nested subdirectory without --project-root.
           os.chdir(sub)
           rc, out, _ = _run_cli(["config", "get", "--json"], env=env)
           self.assertEqual(rc, 0, out)
-          self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+          self.assertEqual(json.loads(out)["config"]["repo"], "acme/local")
 
           rc, out, _ = _run_cli(["workspace", "status", "--json"], env=env)
           self.assertEqual(rc, 0, out)
@@ -640,7 +717,7 @@ class CliV2Tests(unittest.TestCase):
         # Works with --project-root and --repo together from outside the repo.
         rc, out, _ = _run_cli(["config", "get", "--project-root", str(repo), "--repo", "acme/local", "--json"], env=env)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(out)["config"]["forge"]["repo"], "acme/local")
+        self.assertEqual(json.loads(out)["config"]["repo"], "acme/local")
 
         rc, out, _ = _run_cli(["workspace", "status", "--project-root", str(repo), "--repo", "acme/local", "--json"], env=env)
         self.assertEqual(rc, 0, out)
@@ -681,8 +758,8 @@ class CliV2Tests(unittest.TestCase):
 
     routes = _official_routes()
     base = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/"
-    priv_preset_v1 = _jb({"gates": {"ci_required": False}})
-    priv_preset_v2 = _jb({"gates": {"ci_required": True}})
+    priv_preset_v1 = _jb({"version": 3, "apps": {"ci": {"app": "check-run", "enabled": False}}})
+    priv_preset_v2 = _jb({"version": 3, "apps": {"ci": {"app": "check-run", "enabled": True}}})
     priv_state = {"preset": priv_preset_v1, "ver": "1.0.0"}
 
     def _priv_runner(cmd, **_kw):
@@ -812,27 +889,34 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 0, out)
 
       # preset update (official, private, offline, local/* rejection) without touching running apps.
+      self.assertEqual(_run_cli(["app", "remove", "agent-devcontainers-orchestrator", "--confirm-owner", "--json"], env=env)[0], 0)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(home, "check-run", ["reviewer"])
       mkt.source_add(home, "https://git.example.com/acme/priv-apps", name="corp-src")
       local_p = root / "loc.json"
-      local_p.write_text('{"gates": {"ci_required": false}}', encoding="utf-8")
+      local_p.write_text('{"version": 3, "apps": {"ci": {"app": "check-run", "enabled": false}}}', encoding="utf-8")
       mkt.preset_import(home, local_p, name="mine")
 
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "ci": {"app": "check-run"},
+          },
           "presets": [{"app": "official", "name": "python-std"}, {"app": "corp-src", "name": "team"}],
       }), encoding="utf-8")
       with mock.patch("runtime.marketplace.ur.urlopen", side_effect=_urlopen), mock.patch("runtime.marketplace.sp.run", side_effect=_priv_runner):
-        # Seed official/python-std and corp-src/team in lockfile via ensure_apps_for_config.
-        mkt.ensure_apps_for_config(home, json.loads((repo / ".delivery-gate" / "config.json").read_text("utf-8")))
-        cfg_mod.load_config(repo, preset_loader=lambda a, n: cli_env.load_preset(cli_env.resolve_cli_env(env), a, n))
+        # Seed official/python-std and corp-src/team in lockfile via load_project_config.
+        cli_env.load_project_config(repo, cli_env.resolve_cli_env(env))
 
       apps_lock_before = trust.read_apps_lock(home)["apps"]
-      new_py = _jb({"gates": {"pr_gate_required": True, "ci_required": True}})
+      new_py = _jb({"version": 3, "pr_gate_required": True, "apps": {"ci": {"app": "check-run", "enabled": True}}})
       off_idx = json.loads(routes[base + "index.json"].decode("utf-8"))
       off_idx["presets"]["python-std"] = {"version": "2.0.0", "url": base + "presets/python-std.json", "sha256": _sha(new_py)}
       routes[base + "index.json"] = _jb(off_idx)
@@ -896,7 +980,7 @@ class CliV2Tests(unittest.TestCase):
       home = root / "home"
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
-      _install_fake_app(home, "github", ["forge", "tracker", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
 
       # Local hook directory has NO git repo.
       hook_src = root / "plain-disk-hook"
@@ -913,12 +997,20 @@ class CliV2Tests(unittest.TestCase):
       subprocess.run(["git", "-C", str(repo), "config", "user.email", "user@example.com"], check=True, capture_output=True)
       (repo / ".delivery-gate").mkdir()
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "gates": {"pr_gate_required": True, "ci_required": False, "linter_required": False, "task_required": False, "reviewers": []},
-          "hooks": [{"app": "local-hook", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
+          "repo": "acme/example",
+          "default_branch": "main",
+          "pr_gate_required": True,
+          "roles": {"tracker": {"enabled": False}},
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "local_hook": {
+                  "app": "local-hook",
+                  "hooks": [{"app": "local-hook", "action": "run", "stage": "gate_evaluate", "when": "before", "mode": "sync"}],
+              },
+          },
       }), encoding="utf-8")
       subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
       subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
@@ -928,13 +1020,15 @@ class CliV2Tests(unittest.TestCase):
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["status"], "OK")
 
-      # Tampering registered file blocks execution on next run.
+      # Tampering registered file blocks execution on next run and suggests recovery.
       reg_main = home / "apps" / "local-hook" / "main.py"
       trust.clear_readonly(reg_main)
       reg_main.write_text("print('tampered')\n", encoding="utf-8")
       rc, out, _ = _run_cli(["42", "--project-root", str(repo), "--json"], env=env)
       self.assertEqual(rc, 1)
-      self.assertIn("sha256 mismatch", json.loads(out)["reason"])
+      tamper_reason = json.loads(out)["reason"]
+      self.assertIn("sha256 mismatch", tamper_reason)
+      self.assertIn("delivery-gate app register", tamper_reason)
 
       # Edit source and re-register with --confirm-owner: updated v2 hook executes.
       _write_e2e_hook(hook_src, tighten=True)
@@ -985,14 +1079,18 @@ class CliV2Tests(unittest.TestCase):
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "gates": {"reviewers": [{"kind": "check-run"}, {"kind": "human-approval"}]},
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "ci": {"app": "check-run"},
+              "human": {"app": "human-approval"},
+          },
       }), encoding="utf-8")
       ce = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")})
-      cfg = cfg_mod.load_config(repo)
+      cfg = cli_env.load_project_config(repo, ce, http_get=_http_get)
       adapters = cli_env.build_runtime_adapters(cfg, ce, http_get=_http_get)
       try:
         self.assertEqual(len(adapters.reviewers), 2)
@@ -1039,6 +1137,7 @@ for line in sys.stdin:
       )
       main_p.write_bytes(script)
       man = json.loads(man_p.read_text("utf-8"))
+      man["run_last"] = run_last
       man["files"]["main.py"] = _sha(script)
       man_b = _jb(man)
       man_p.write_bytes(man_b)
@@ -1056,22 +1155,22 @@ for line in sys.stdin:
       _install_rev(home, "rev-owner", "NEEDS_OWNER", "needs owner", True)
       _install_rev(home, "rev-findings", "FINDINGS", "fix bug", False)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "gates": {
-              "ci_required": False,
-              "linter_required": False,
-              "reviewers": [{"kind": "rev-owner"}, {"kind": "rev-findings"}],
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "owner_rev": {"app": "rev-owner"},
+              "find_rev": {"app": "rev-findings"},
           },
       }), encoding="utf-8")
       ce = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")})
-      cfg = cfg_mod.load_config(repo)
+      cfg = cli_env.load_project_config(repo, ce)
       adapters = cli_env.build_runtime_adapters(cfg, ce)
       try:
-        self.assertTrue(adapters.reviewers[0].run_last)
-        self.assertFalse(adapters.reviewers[1].run_last)
+        self.assertFalse(adapters.reviewers[0].run_last)
+        self.assertTrue(adapters.reviewers[1].run_last)
         pr = PRSnapshot(
             repo="acme/example", number=42, state="OPEN", is_draft=False, mergeable="MERGEABLE",
             head_ref="feat/t1", head_sha="a" * 40, base_ref="main", base_sha="b" * 40,
@@ -1104,6 +1203,30 @@ for line in sys.stdin:
     res = {"ok": True}
   print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)
 """
+    policy_script = r"""import json, sys
+for line in sys.stdin:
+  line = line.strip()
+  if not line:
+    continue
+  req = json.loads(line)
+  rid, m = req["id"], req["method"]
+  if m == "initialize":
+    res = {"name": "pr-policy", "version": "1.0.0", "provides": ["reviewer"], "run_last": True, "evaluates_on_findings": True}
+  elif m == "shutdown":
+    print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"ok": True}}), flush=True)
+    break
+  elif m == "reviewer.evaluate":
+    p = req["params"]
+    fcs = p["context"].get("finding_commits") or []
+    limit = int((p["context"].get("options") or {}).get("max_review_rejections", 3))
+    if len(fcs) >= limit:
+      res = {"status": "CIRCUIT_BREAKER", "reason": "max_review_rejections exceeded"}
+    else:
+      res = {"status": "CLEAN", "reason": "ok"}
+  else:
+    res = {"ok": True}
+  print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)
+""".encode("utf-8")
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home = root / "home"
@@ -1111,6 +1234,19 @@ for line in sys.stdin:
       (repo / ".delivery-gate").mkdir(parents=True)
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
       _install_fake_app(home, "github", ["forge"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      pad = home / "apps" / "pr-policy"
+      pmp, pjp = pad / "main.py", pad / "app.json"
+      trust.clear_readonly(pmp); trust.clear_readonly(pjp)
+      pmp.write_bytes(policy_script)
+      pman = json.loads(pjp.read_text("utf-8"))
+      pman["run_last"] = True
+      pman["evaluates_on_findings"] = True
+      pman["files"]["main.py"] = _sha(policy_script)
+      pmb = _jb(pman)
+      pjp.write_bytes(pmb)
+      trust.set_readonly(pmp, executable=True); trust.set_readonly(pjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["pr-policy"].__setitem__("files", {"app.json": _sha(pmb), "main.py": _sha(policy_script)}))
       for name, ctb in (("rev-advisory", False), ("rev-breaker", True)):
         _install_fake_app(home, name, ["reviewer"])
         ad = home / "apps" / name
@@ -1119,6 +1255,7 @@ for line in sys.stdin:
         sc = rev_tpl.replace("__NAME__", name).replace("__CTB__", "True" if ctb else "False").encode("utf-8")
         mp.write_bytes(sc)
         man = json.loads(jp.read_text("utf-8"))
+        man["counts_toward_breaker"] = ctb
         man["files"]["main.py"] = _sha(sc)
         mb = _jb(man)
         jp.write_bytes(mb)
@@ -1127,18 +1264,22 @@ for line in sys.stdin:
 
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       cfg_in = {
-          "version": 2,
+          "version": 3,
           "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "gates": {"ci_required": False, "linter_required": False, "max_auto_review_rejections": 2, "reviewers": [{"kind": "rev-advisory"}]},
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "policy": {"app": "pr-policy", "options": {"max_review_rejections": 2}},
+              "rev": {"app": "rev-advisory"},
+          },
       }
       rc, out, _ = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--json"], env=env, stdin_text=json.dumps(cfg_in))
       self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(out)["config"]["gates"]["max_review_rejections"], 2)
+      self.assertEqual(json.loads(out)["config"]["apps"]["policy"]["options"]["max_review_rejections"], 2)
 
       ce = cli_env.resolve_cli_env(env)
-      cfg = cfg_mod.load_config(repo, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+      cfg = cli_env.load_project_config(repo, ce)
       adapters = cli_env.build_runtime_adapters(cfg, ce)
       try:
         self.assertFalse(adapters.reviewers[0].counts_toward_breaker)
@@ -1152,10 +1293,10 @@ for line in sys.stdin:
       finally:
         adapters.close()
 
-      cfg_in["gates"]["reviewers"] = [{"kind": "rev-breaker"}]
+      cfg_in["apps"]["rev"] = {"app": "rev-breaker"}
       rc, out, _ = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--json"], env=env, stdin_text=json.dumps(cfg_in))
       self.assertEqual(rc, 0, out)
-      cfg2 = cfg_mod.load_config(repo, gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES)
+      cfg2 = cli_env.load_project_config(repo, ce)
       adapters2 = cli_env.build_runtime_adapters(cfg2, ce)
       try:
         self.assertTrue(adapters2.reviewers[0].counts_toward_breaker)
@@ -1165,12 +1306,539 @@ for line in sys.stdin:
       finally:
         adapters2.close()
 
-      # doctor CLI passes on config containing max_auto_review_rejections.
-      (home / "bin").mkdir(parents=True, exist_ok=True)
-      (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
-      rc_doc, out_doc, _ = _run_cli(["doctor", "--project-root", str(repo), "--json"], env=env)
-      self.assertEqual(rc_doc, 0, out_doc)
-      self.assertTrue(json.loads(out_doc)["ok"])
+      rc_get, out_get, _ = _run_cli(["config", "get", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc_get, 0, out_get)
+      self.assertTrue(json.loads(out_get)["ok"])
+
+  def test_m2b_ordered_startup_and_guard_apps_and_branch_validator(self) -> None:
+    routes = _official_routes()
+    base = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/"
+    idx = json.loads(routes[base + "index.json"].decode("utf-8"))
+
+    custom_guard_code = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+        "  if m == 'initialize': res = {'name': 'guard-extra', 'version': '1.0', 'provides': ['guard'], 'actions': {'validate_staging_branch': {'read_only': True}}}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'guard.eval':\n"
+        "    toks = [str(x).lower() for x in (r['params'].get('tokens') or ())]\n"
+        "    res = {'decision': {'action': 'deny', 'reason': 'blocked by guard-extra'}} if 'danger-cmd' in toks else {'decision': None}\n"
+        "  elif m == 'action.run':\n"
+        "    b = str((r['params'].get('event') or {}).get('branch') or '')\n"
+        "    res = {'decision': 'tighten', 'reason': 'bad staging branch'} if 'bad' in b else {'decision': 'continue', 'reason': 'ok'}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    custom_guard_mf = _jb({
+        "schema": 1, "api_version": 1, "name": "guard-extra", "version": "1.0.0",
+        "provides": ["guard"], "summary": "Extra guard",
+        "entrypoint": "main.py", "files": {"main.py": _sha(custom_guard_code)},
+        "actions": {"validate_staging_branch": {"read_only": True, "mutating": False}},
+    })
+    routes[base + "apps/guard-extra/app.json"] = custom_guard_mf
+    routes[base + "apps/guard-extra/main.py"] = custom_guard_code
+    idx["apps"]["guard-extra"] = {
+        "version": "1.0.0", "provides": ["guard"], "summary": "Extra guard",
+        "manifest_url": base + "apps/guard-extra/app.json", "manifest_sha256": _sha(custom_guard_mf),
+    }
+    preset_bytes = _jb({"version": 3, "pr_gate_required": True, "apps": {"extra": {"app": "guard-extra"}}})
+    routes[base + "presets/guard-pack.json"] = preset_bytes
+    idx["presets"]["guard-pack"] = {"version": "1.0.0", "url": base + "presets/guard-pack.json", "sha256": _sha(preset_bytes)}
+    routes[base + "index.json"] = _jb(idx)
+
+    def _http_get(req, timeout=30.0):
+      url = req.full_url if hasattr(req, "full_url") else str(req)
+      if url not in routes:
+        raise RuntimeError(f"404 {url}")
+      return _FakeResp(routes[url])
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "presets": [{"app": "official", "name": "guard-pack"}],
+          "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}},
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      ce = cli_env.resolve_cli_env(env)
+      cfg = cli_env.load_project_config(repo, ce, http_get=_http_get)
+      self.assertTrue((home / "apps" / "guard-extra").is_dir())
+      adapters = cli_env.build_runtime_adapters(cfg, ce, http_get=_http_get)
+      try:
+        self.assertTrue(any(r.name == "guard-extra:guard" for r in adapters.guard_rules))
+        self.assertIsNotNone(adapters.branch_validator)
+        self.assertEqual(adapters.branch_validator("bad/branch"), "bad staging branch")
+        self.assertIsNone(adapters.branch_validator("feat/ok"))
+      finally:
+        adapters.close()
+
+      rc, out, _ = _run_cli(
+          ["guard", "check", "--stdin-json", "--json"],
+          env=env,
+          stdin_text=json.dumps({"project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "danger-cmd"}}),
+      )
+      self.assertEqual(rc, 0, out)
+      res = json.loads(out)
+      self.assertEqual(res["decision"], "deny")
+      self.assertIn("blocked by guard-extra", res["reason"])
+
+  def test_m2b_config_migrate_cli_and_guard_ask(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "github-issues", ["tracker"])
+      _install_fake_app(home, "check-run", ["reviewer"])
+      _install_fake_app(home, "diff-budget", ["reviewer"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
+      cfg_file = repo / ".delivery-gate" / "config.json"
+      legacy_raw = {
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
+          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+          "trackers": [{"kind": "github-issues"}],
+          "gates": {"pr_gate_required": True, "ci_required": True, "task_required": True},
+      }
+      cfg_file.write_text(json.dumps(legacy_raw), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+
+      # Guard allows read-only config migrate, asks on config migrate --write.
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "delivery-gate config migrate --project-root " + str(repo)}}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "allow")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "delivery-gate config migrate --write --project-root " + str(repo)}}))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "ask")
+
+      # Dry-run config migrate does not overwrite disk and materializes defaults.
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      pay = json.loads(out)
+      self.assertTrue(pay["ok"])
+      self.assertFalse(pay["written"])
+      self.assertEqual(pay["config"]["version"], 3)
+      self.assertIn("diff-budget", pay["config"]["apps"])
+      self.assertEqual(json.loads(cfg_file.read_text("utf-8"))["version"], 2)
+
+      # --write persists v3 config.json.
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--write", "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertTrue(json.loads(out)["written"])
+      self.assertEqual(json.loads(cfg_file.read_text("utf-8"))["version"], 3)
+
+      # --preset-file stays minimal without materializing repo defaults.
+      pf = root / "legacy-preset.json"
+      pf.write_text(json.dumps({"version": 2, "gates": {"ci_required": False}}), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--preset-file", str(pf), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      pm = json.loads(out)["config"]
+      self.assertEqual(pm["version"], 3)
+      self.assertNotIn("diff-budget", pm.get("apps", {}))
+
+      # Failure on task_required=true with empty trackers.
+      bad_cfg = root / "bad-repo"
+      (bad_cfg / ".delivery-gate").mkdir(parents=True)
+      (bad_cfg / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "gates": {"task_required": True},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(bad_cfg), "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
+
+      # Failure on missing app when manifest cannot be verified.
+      miss_cfg = root / "miss-repo"
+      (miss_cfg / ".delivery-gate").mkdir(parents=True)
+      (miss_cfg / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "workspace": {"kind": "missing-ws"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "trackers": [{"kind": "github-issues"}],
+          "gates": {"ci_required": False},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(miss_cfg), "--json"], env=env)
+      self.assertEqual(rc, 1)
+      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
+
+  def test_m2b_rules_sync_and_maybe_sync_hook(self) -> None:
+    import types
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      _install_fake_app(home, "github-issues", ["tracker"])
+      _install_fake_app(home, "check-run", ["reviewer"])
+      _install_fake_app(home, "diff-budget", ["reviewer"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2, "kind": "repo",
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
+          "forge": {"kind": "github", "repo": "acme/example"},
+          "trackers": [{"kind": "github-issues"}],
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+
+      # Without runtime.rules_sync, rules sync returns clean NOT_IMPLEMENTED.
+      with mock.patch.dict(sys.modules, {"runtime.rules_sync": None}):
+        rc, out, _ = _run_cli(["rules", "sync", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(json.loads(out)["code"], "NOT_IMPLEMENTED")
+
+      # When runtime.rules_sync is present, rules sync and config migrate --write invoke it.
+      calls: list[tuple[Path, Any]] = []
+      fake_mod = types.ModuleType("runtime.rules_sync")
+      fake_mod.sync_project_rules = lambda project_root, **kw: (calls.append((project_root, kw.get("env"))), {"synced": ["dg-github.md"]})[1]
+      with mock.patch.dict(sys.modules, {"runtime.rules_sync": fake_mod}):
+        rc, out, _ = _run_cli(["rules", "sync", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["synced"], ["dg-github.md"])
+        rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--write", "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["rules_sync"], {"synced": ["dg-github.md"]})
+      self.assertEqual(len(calls), 2)
+
+  def test_m2b_diff_check_standalone_and_delegation(self) -> None:
+    small_diff = (
+        "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -0,0 +1,2 @@\n+x = 1\n+y = 2\n"
+    )
+    large_diff = (
+        "diff --git a/src/big.py b/src/big.py\n--- a/src/big.py\n+++ b/src/big.py\n@@ -0,0 +1,4 @@\n"
+        + "+line = 1\n" * 4
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      v3_cfg = root / "dg.json"
+      v3_cfg.write_text(json.dumps({
+          "version": 3,
+          "apps": {"diff-budget": {"app": "diff-budget", "options": {"max_prod_lines": 3}}},
+      }), encoding="utf-8")
+
+      # Standalone fallback (diff-budget not installed).
+      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=small_diff)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["status"], "OK")
+      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=large_diff)
+      self.assertEqual(rc, 5, out)
+      self.assertEqual(json.loads(out)["status"], "PR_TOO_LARGE")
+
+      # Delegation to installed diff-budget action.run (action="check").
+      _install_fake_app(home, "diff-budget", ["reviewer"])
+      db_dir = home / "apps" / "diff-budget"
+      mp, jp = db_dir / "main.py", db_dir / "app.json"
+      trust.clear_readonly(mp); trust.clear_readonly(jp)
+      db_sc = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+          "  if m == 'initialize': res = {'name': 'diff-budget', 'version': '1.0', 'provides': ['reviewer'], 'actions': {'check': {'read_only': True}}}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'action.run':\n"
+          "    p = r['params']\n"
+          "    res = {'decision': 'tighten', 'exceeded_bucket': 'prod', 'verdict': {'exit_code': 5, 'status': 'PR_TOO_LARGE', 'reason': 'delegated check'}}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      mp.write_bytes(db_sc)
+      man = json.loads(jp.read_text("utf-8"))
+      man["actions"] = {"check": {"read_only": True, "mutating": False}}
+      man["files"]["main.py"] = _sha(db_sc)
+      mb = _jb(man)
+      jp.write_bytes(mb)
+      trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["diff-budget"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(db_sc)}))
+
+      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=small_diff)
+      self.assertEqual(rc, 5, out)
+      self.assertEqual(json.loads(out)["reason"], "delegated check")
+
+  def test_m2b_lb_gm_rules_dir_rule_hints_and_blocked_infra_recovery(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, st_dir, repo = root / "home", root / "st", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_fake_app(home, "guard-hint", ["guard"])
+      gh_dir = home / "apps" / "guard-hint"
+      gmp, gjp = gh_dir / "main.py", gh_dir / "app.json"
+      trust.clear_readonly(gmp); trust.clear_readonly(gjp)
+      gh_sc = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+          "  if m == 'initialize': res = {'name': 'guard-hint', 'version': '1.0', 'provides': ['guard']}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'guard.eval':\n"
+          "    toks = [str(x).lower() for x in (r['params'].get('tokens') or ())]\n"
+          "    res = {'decision': {'action': 'deny', 'reason': 'blocked by guard-hint'}} if 'trigger-hint-cmd' in toks else {'decision': None}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      gmp.write_bytes(gh_sc)
+      gman = json.loads(gjp.read_text("utf-8"))
+      gman["files"]["main.py"] = _sha(gh_sc)
+      gmb = _jb(gman)
+      gjp.write_bytes(gmb)
+      trust.set_readonly(gmp, executable=True); trust.set_readonly(gjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(gmb), "main.py": _sha(gh_sc)}))
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"], "protected_paths": [".agents/rules/dg-*.md"]})
+
+      # Add existing non-symlink .agents/rules/dg-guard-hint.md hint file.
+      rules_file = repo / ".agents" / "rules" / "dg-guard-hint.md"
+      rules_file.parent.mkdir(parents=True, exist_ok=True)
+      rules_file.write_text("# guard-hint rules\n", encoding="utf-8")
+
+      # Configure Tier 2 rules_dir in $DELIVERY_GATE_HOME/config.json.
+      t2_dir = root / "tier2-rules"
+      t2_dir.mkdir(parents=True)
+      (home / "config.json").write_text(json.dumps({"rules_dir": str(t2_dir)}), encoding="utf-8")
+
+      cfg_file = repo / ".delivery-gate" / "config.json"
+      cfg_file.write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "policy": {"app": "pr-policy", "options": {"merge_policy": "manual"}},
+              "hint": {"app": "guard-hint"},
+          },
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir)}
+      StateStore(st_dir).save_receipt(GateReceipt(schema=1, allow_release=True, status="OK", repo="acme/example", pr=42, head_sha="sha1", base_ref="main"))
+
+      # _lb_gm reads merge_policy=manual from active pr-policy binding options.
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo),
+          "tool_name": "gate_merge",
+          "args": {"repo": "acme/example", "pr": 42, "expected_head_sha": "sha1"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "ask")
+
+      # Tier 2 rules_dir write is denied via GuardContext.protected_paths.
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo),
+          "tool_name": "write_file",
+          "args": {"TargetFile": str(t2_dir / "custom.md")},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["decision"], "deny")
+
+      # Dynamic rule-file hint appended on guard-hint:guard deny when dg-guard-hint.md exists.
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo),
+          "tool_name": "run_command",
+          "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertIn(".agents/rules/dg-guard-hint.md", json.loads(out)["reason"])
+
+      # Missing rule file omits hint (unlink dg-guard-hint.md).
+      rules_file.unlink()
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo),
+          "tool_name": "run_command",
+          "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertNotIn("dg-guard-hint.md", json.loads(out)["reason"])
+
+      # BLOCKED_INFRA surfaces actionable recovery command.
+      offline_env = {**env, "DELIVERY_GATE_HOME": str(root / "empty-home"), "DELIVERY_GATE_OFFLINE": "1"}
+      rc, out, _ = _run_cli(["staging", "check", "feat/x", "--project-root", str(repo), "--json"], env=offline_env)
+      self.assertEqual(rc, 7, out)
+      err_txt = json.loads(out)["error"]
+      self.assertIn("delivery-gate doctor", err_txt)
+
+  def test_gate2_dynamic_rule_hint_paths_and_preset_migration_cli(self) -> None:
+    from runtime import rules_sync
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, st_dir, repo = root / "home", root / "st", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "github-issues", ["tracker"])
+      _install_fake_app(home, "check-run", ["reviewer"])
+      _install_fake_app(home, "diff-budget", ["reviewer"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_fake_app(home, "guard-hint", ["guard"])
+      gh_dir = home / "apps" / "guard-hint"
+      gmp, gjp = gh_dir / "main.py", gh_dir / "app.json"
+      trust.clear_readonly(gmp); trust.clear_readonly(gjp)
+      gh_sc = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+          "  if m == 'initialize': res = {'name': 'guard-hint', 'version': '1.0', 'provides': ['guard']}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'guard.eval':\n"
+          "    toks = [str(x).lower() for x in (r['params'].get('tokens') or ())]\n"
+          "    res = {'decision': {'action': 'deny', 'reason': 'blocked by guard-hint'}} if 'trigger-hint-cmd' in toks else {'decision': None}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      gmp.write_bytes(gh_sc)
+      gman = json.loads(gjp.read_text("utf-8"))
+      gman["files"]["main.py"] = _sha(gh_sc)
+      gmb = _jb(gman)
+      gjp.write_bytes(gmb)
+      trust.set_readonly(gmp, executable=True); trust.set_readonly(gjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(gmb), "main.py": _sha(gh_sc)}))
+
+      # Custom harness declares non-hardcoded project rule path pattern.
+      _install_fake_app(
+          home,
+          "custom-ide",
+          ["harness"],
+          guard={
+              "mutating_tools": ["write_file"],
+              "protected_paths": [".custom-ide/rules/dg-*.mdc", ".custom-ide/skills/dg-*/**"],
+          },
+      )
+
+      t2_dir = root / "tier2-rules"
+      t2_dir.mkdir(parents=True)
+      (home / "config.json").write_text(json.dumps({"rules_dir": str(t2_dir)}), encoding="utf-8")
+
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "issues": {"app": "github-issues"},
+              "hint": {"app": "guard-hint"},
+          },
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir)}
+
+      # Hardcoded .agents/rules/dg-guard-hint.md is NOT matched unless a harness declares it.
+      unowned_rule = repo / ".agents" / "rules" / "dg-guard-hint.md"
+      unowned_rule.parent.mkdir(parents=True, exist_ok=True)
+      unowned_rule.write_text("# unowned\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertNotIn(".agents/rules/dg-guard-hint.md", json.loads(out)["reason"])
+
+      # Dynamic project rule path derived from custom-ide guard.protected_paths IS matched.
+      custom_rule = repo / ".custom-ide" / "rules" / "dg-guard-hint.mdc"
+      custom_rule.parent.mkdir(parents=True, exist_ok=True)
+      custom_rule.write_text("# custom rule\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertIn(".custom-ide/rules/dg-guard-hint.mdc", json.loads(out)["reason"])
+      custom_rule.unlink()
+
+      # Tier 2 <rules_dir>/<project_slug>/dg-<app>.md fallback is checked next.
+      slug = rules_sync.project_slug(repo, repo="acme/example")
+      t2_rule = t2_dir / slug / "dg-guard-hint.md"
+      t2_rule.parent.mkdir(parents=True, exist_ok=True)
+      t2_rule.write_text("# tier2 rule\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertIn(str(t2_rule), json.loads(out)["reason"])
+
+      # Symlinked Tier 2 rule file is ignored; falls back to $DELIVERY_GATE_HOME/apps/<app>/AGENTS.md.
+      agents_doc = gh_dir / "AGENTS.md"
+      ab = b"# app AGENTS\n"
+      agents_doc.write_bytes(ab)
+      trust.set_readonly(agents_doc)
+      man = json.loads(gjp.read_text("utf-8"))
+      man["files"]["AGENTS.md"] = _sha(ab)
+      mb = _jb(man)
+      trust.clear_readonly(gjp)
+      gjp.write_bytes(mb)
+      trust.set_readonly(gjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(gh_sc), "AGENTS.md": _sha(ab)}))
+
+      if os.name != "nt":
+        t2_rule.unlink()
+        t2_rule.symlink_to(agents_doc)
+        rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+            "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+        }))
+        self.assertEqual(rc, 0, out)
+        rsn = json.loads(out)["reason"]
+        self.assertNotIn(str(t2_rule), rsn)
+        self.assertIn(str(agents_doc), rsn)
+
+      # CLI config migrate succeeds for preset-backed v2 repo config omitting trackers.
+      preset_dir = home / "presets" / "local"
+      preset_dir.mkdir(parents=True, exist_ok=True)
+      preset_file = preset_dir / "with-tracker.json"
+      preset_bytes = _jb({"version": 3, "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}, "issues": {"app": "github-issues"}}})
+      preset_file.write_bytes(preset_bytes)
+      trust.set_readonly(preset_file)
+      trust.update_apps_lock(home, lambda d: d["presets"].__setitem__("local/with-tracker", {
+          "version": "1.0.0", "source": "local", "path": "presets/local/with-tracker.json",
+          "sha256": _sha(preset_bytes), "installed_at": "2026-12-16T00:00:00Z",
+      }))
+      p_repo = root / "preset-mig-repo"
+      (p_repo / ".delivery-gate").mkdir(parents=True)
+      (p_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "presets": [{"app": "local", "name": "with-tracker"}],
+          "forge": {"repo": "acme/preset-mig"},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(p_repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["config"]["version"], 3)
+
+      # CLI config migrate succeeds for top-level docs_only: true without test-writer/executors installed.
+      d_repo = root / "docs-mig-repo"
+      (d_repo / ".delivery-gate").mkdir(parents=True)
+      (d_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
+          "forge": {"kind": "github", "repo": "acme/docs-mig"},
+          "trackers": [{"kind": "github-issues"}],
+          "gates": {"docs_only": True},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(d_repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      d_apps = json.loads(out)["config"]["apps"]
+      self.assertNotIn("test-writer", d_apps)
+      self.assertNotIn("executors", d_apps)
+      self.assertFalse(d_apps["ci"]["enabled"])
+
 
 if __name__ == "__main__":
   unittest.main()

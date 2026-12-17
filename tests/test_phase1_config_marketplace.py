@@ -1,4 +1,4 @@
-"""Acceptance and regression tests for Slice 1C: GatePolicy options, ReviewEvalContext, and marketplace defaults."""
+"""Acceptance and regression tests for v3 policy config, ReviewEvalContext, and marketplace defaults."""
 from __future__ import annotations
 
 import hashlib
@@ -11,15 +11,37 @@ from unittest import mock
 
 from core import config as cfg_mod, gate_engine as ge
 from core.models import (
-    ChangedFile, CheckResult, ForgeConfig, GatePolicy, PRSnapshot,
-    ProjectConfig, ReviewEvalContext, ReviewerVerdict, SizePolicy,
-    WorkspaceConfig,
+    AppBinding, ChangedFile, CheckResult, GatePolicy, PRSnapshot,
+    ProjectConfig, ReviewEvalContext, ReviewerVerdict,
 )
 from core.state_store import StateStore
 from runtime import cli, marketplace as mkt
 
 SHA_A, SHA_BASE = "a" * 40, "0" * 40
 EXEC_BODY = "Summary\n<!-- EXECUTORS:START -->\n- agent-1\n<!-- EXECUTORS:END -->\n"
+
+_V3_MANIFESTS = {
+    "local-worktree": {"provides": ["workspace"]},
+    "github": {"provides": ["forge"]},
+    "pr-policy": {
+        "provides": ["reviewer", "hooks"],
+        "run_last": True,
+        "evaluates_on_findings": True,
+        "priority": 950,
+        "option_weakening": {
+            "protected_path_globs": "superset_of_base",
+            "protected_branch_globs": "superset_of_base",
+            "require_owner_labels": "superset_of_base",
+            "manual_merge_labels": "superset_of_base",
+            "merge_policy": {"mode": "rank", "order": ["auto", "staging_only", "manual"]},
+        },
+    },
+    "diff-budget": {
+        "provides": ["reviewer", "hooks"],
+        "priority": 10,
+        "option_weakening": {"max_prod_lines": "increase"},
+    },
+}
 
 
 def _sha(b: bytes) -> str:
@@ -57,62 +79,49 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
             def guard_rules(self): return ()
         return _Forge()
 
-    def test_gate_policy_validation_serialization_weakening_and_directives(self) -> None:
+    def test_v3_policy_validation_serialization_weakening_and_directives(self) -> None:
         raw = {
-            "version": 1,
+            "version": 3,
             "kind": "repo",
-            "workspace": {"kind": "local-worktree"},
-            "forge": {"kind": "github", "repo": "acme/repo"},
-            "gates": {
-                "protected_path_globs": ["deploy/**", ".github/workflows/**"],
-                "protected_branch_globs": ["prod/*", "release/**"],
-                "require_owner_labels": ["owner-gate", "sec-review"],
-                "manual_merge_labels": ["freeze", "do-not-merge"],
+            "repo": "acme/repo",
+            "apps": {
+                "ws": {"app": "local-worktree"},
+                "forge": {"app": "github"},
+                "policy": {
+                    "app": "pr-policy",
+                    "protected_path_globs": ["deploy/**", ".github/workflows/**"],
+                    "protected_branch_globs": ["prod/*", "release/**"],
+                    "require_owner_labels": ["owner-gate", "sec-review"],
+                    "manual_merge_labels": ["freeze", "do-not-merge"],
+                    "merge_policy": "auto",
+                },
             },
         }
-        cfg = cfg_mod.parse_config(raw, Path("/tmp/repo"))
-        self.assertEqual(cfg.gates.protected_path_globs, ("deploy/**", ".github/workflows/**"))
-        self.assertEqual(cfg.gates.protected_branch_globs, ("prod/*", "release/**"))
-        self.assertEqual(cfg.gates.require_owner_labels, ("owner-gate", "sec-review"))
-        self.assertEqual(cfg.gates.manual_merge_labels, ("freeze", "do-not-merge"))
+        cfg = cfg_mod.parse_config(raw, Path("/tmp/repo"), app_manifest_loader=_V3_MANIFESTS.get)
+        pol = next(b for b in cfg.apps if b.id == "policy")
+        self.assertEqual(pol.options["protected_path_globs"], ["deploy/**", ".github/workflows/**"])
+        self.assertEqual(pol.options["protected_branch_globs"], ["prod/*", "release/**"])
 
-        ser = cfg_mod.gate_policy_to_dict(cfg.gates)
-        self.assertEqual(ser["protected_path_globs"], ["deploy/**", ".github/workflows/**"])
-        self.assertEqual(ser["protected_branch_globs"], ["prod/*", "release/**"])
-        self.assertEqual(ser["require_owner_labels"], ["owner-gate", "sec-review"])
-        self.assertEqual(ser["manual_merge_labels"], ["freeze", "do-not-merge"])
+        ser = cfg_mod.config_to_dict(cfg)
+        self.assertEqual(ser["apps"]["policy"]["options"]["require_owner_labels"], ["owner-gate", "sec-review"])
+        self.assertEqual(ser["apps"]["policy"]["options"]["manual_merge_labels"], ["freeze", "do-not-merge"])
 
-        # Validation rejections
+        # Validation rejections on path/branch globs
         for key, bad_val in (
             ("protected_path_globs", ["/abs/path"]),
             ("protected_path_globs", ["../escape"]),
             ("protected_branch_globs", ["bad\\slash"]),
-            ("require_owner_labels", ["   "]),
-            ("manual_merge_labels", "not-a-list"),
         ):
             with self.subTest(key=key, bad_val=bad_val):
-                bad_raw = {**raw, "gates": {**raw["gates"], key: bad_val}}  # type: ignore[dict-item]
+                bad_raw = {**raw, "apps": {**raw["apps"], "policy": {**raw["apps"]["policy"], key: bad_val}}}  # type: ignore[dict-item]
                 with self.assertRaises(cfg_mod.ConfigError):
-                    cfg_mod.parse_config(bad_raw, Path("/tmp/repo"))
+                    cfg_mod.parse_config(bad_raw, Path("/tmp/repo"), app_manifest_loader=_V3_MANIFESTS.get)
 
-        # is_weakening_override: dropping any configured item weakens; superset (case-insensitive for labels) does not
+        # is_weakening_override: dropping any configured item weakens; superset does not
         for key in ("protected_path_globs", "protected_branch_globs", "require_owner_labels", "manual_merge_labels"):
-            cur = list(getattr(cfg.gates, key))
-            self.assertTrue(cfg_mod.is_weakening_override({key: cur[:1]}, cfg.gates), key)
-            self.assertFalse(cfg_mod.is_weakening_override({key: [*cur, "extra"]}, cfg.gates), key)
-        self.assertFalse(cfg_mod.is_weakening_override({"require_owner_labels": ["OWNER-GATE", "SEC-REVIEW"]}, cfg.gates))
-        self.assertFalse(cfg_mod.is_weakening_override({"manual_merge_labels": ["FREEZE", "DO-NOT-MERGE"]}, cfg.gates))
-
-        # is_weakening_override against unconfigured GatePolicy() (empty lists do not hardcode legacy defaults)
-        empty_base = GatePolicy()
-        for ovr, expected_weak in (
-            ({"protected_branch_globs": ["main", "master"]}, False),
-            ({"protected_branch_globs": ["prod/*"]}, False),
-            ({"require_owner_labels": ["custom-only"]}, False),
-            ({"manual_merge_labels": ["freeze"]}, False),
-        ):
-            with self.subTest(ovr=ovr):
-                self.assertEqual(cfg_mod.is_weakening_override(ovr, empty_base), expected_weak)
+            cur = list(pol.options[key])
+            self.assertTrue(cfg_mod.is_weakening_override({"apps": {"policy": {key: cur[:1]}}}, cfg), key)
+            self.assertFalse(cfg_mod.is_weakening_override({"apps": {"policy": {key: [*cur, "extra"]}}}, cfg), key)
 
         # extract_pr_strengthen_directives explicit manual_merge_labels vs omitted
         self.assertEqual(
@@ -126,7 +135,7 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
         self.assertEqual(cfg_mod.extract_pr_strengthen_directives("", ["manual-merge"]), {})
         self.assertEqual(cfg_mod.extract_pr_strengthen_directives("<!-- gate: merge = manual -->", []), {"merge_policy": "manual"})
 
-    def test_gate_engine_uses_policy_lists_fallbacks_and_review_context(self) -> None:
+    def test_gate_engine_uses_review_context_owner_causes_and_branch_validator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state, forge = StateStore(root / "state"), self._make_forge()
@@ -137,22 +146,25 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
                 def format_rollup_bypass_marker(self, head_sha, slice_count): return None
                 def evaluate(self, pr, context):
                     captured.append(context)
+                    if any(f.path.startswith("deploy/") for f in pr.changed_files):
+                        return ReviewerVerdict("NEEDS_OWNER", "protected paths", owner_causes=("protected_paths",))
+                    if any(lbl.lower() == "owner-gate" for lbl in pr.labels):
+                        return ReviewerVerdict("NEEDS_OWNER", "owner label", owner_causes=("no_review_label",), receipt_eligible=False)
+                    if any(lbl.lower() == "freeze" for lbl in pr.labels):
+                        return ReviewerVerdict("READY_NO_MERGE", "manual merge label")
                     return ReviewerVerdict("CLEAN", "ok")
 
             cfg = ProjectConfig(
-                version=1,
+                version=3,
                 kind="repo",
                 project_root=root,
-                workspace=WorkspaceConfig("local-worktree"),
-                forge=ForgeConfig("github", "acme/repo", "main"),
-                gates=GatePolicy(
-                    ci_required=True,
-                    linter_required=False,
-                    protected_path_globs=("deploy/**",),
-                    protected_branch_globs=("prod/*",),
-                    require_owner_labels=("owner-gate",),
-                    manual_merge_labels=("freeze",),
-                    size=SizePolicy(max_prod_lines=100),
+                repo="acme/repo",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(
+                    AppBinding("ws", "local-worktree", provides=("workspace",)),
+                    AppBinding("forge", "github", provides=("forge",)),
+                    AppBinding("budget", "diff-budget", provides=("reviewer",), options={"max_prod_lines": 100}),
                 ),
             )
             base_pr = PRSnapshot(
@@ -163,50 +175,36 @@ class GatePolicyNewOptionsTests(unittest.TestCase):
                 checks=(CheckResult("ci", "completed", "success"),),
             )
 
-            # 1. ReviewEvalContext populates base_sha and effective_size
+            # 1. ReviewEvalContext populates base_sha and active_apps
             v_ok = ge.decide_pr_gate(base_pr, cfg, forge=forge, state=state, reviewers=[_CapReviewer()])
             self.assertEqual(v_ok.status, "OK")
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0].base_sha, SHA_BASE)
-            self.assertEqual(captured[0].effective_size, cfg.gates.size)
+            self.assertEqual(captured[0].active_apps, ("local-worktree", "github", "diff-budget"))
 
-            # 2. protected_path_globs triggers NEEDS_OWNER
+            # 2. NEEDS_OWNER propagates owner_causes and receipt_eligible
             pr_prot = PRSnapshot(**{**base_pr.__dict__, "changed_files": (ChangedFile("deploy/prod.yml", 1, 0, 10),)})
-            v_prot = ge.decide_pr_gate(pr_prot, cfg, forge=forge, state=state)
+            v_prot = ge.decide_pr_gate(pr_prot, cfg, forge=forge, state=state, reviewers=[_CapReviewer()])
             self.assertEqual(v_prot.status, "NEEDS_OWNER")
             self.assertIn("protected_paths", v_prot.details["owner_causes"])
 
-            # 3. require_owner_labels triggers NEEDS_OWNER (configured vs unconfigured empty)
             pr_lbl = PRSnapshot(**{**base_pr.__dict__, "labels": ("Owner-Gate",)})
-            v_lbl = ge.decide_pr_gate(pr_lbl, cfg, forge=forge, state=state)
+            v_lbl = ge.decide_pr_gate(pr_lbl, cfg, forge=forge, state=state, reviewers=[_CapReviewer()])
             self.assertEqual(v_lbl.status, "NEEDS_OWNER")
             self.assertFalse(v_lbl.details["receipt_eligible"])
             self.assertIn("no_review_label", v_lbl.details["owner_causes"])
 
-            cfg_empty = ProjectConfig(
-                version=1, kind="repo", project_root=root,
-                workspace=WorkspaceConfig("local-worktree"),
-                forge=ForgeConfig("github", "acme/repo", "main"),
-                gates=GatePolicy(ci_required=False, linter_required=False),
-            )
-            pr_legacy_nr = PRSnapshot(**{**base_pr.__dict__, "labels": ("no-review",)})
-            self.assertEqual(ge.decide_pr_gate(pr_legacy_nr, cfg_empty, forge=forge, state=state).status, "OK")
-
-            # 4. manual_merge_labels triggers READY_NO_MERGE (configured vs unconfigured empty)
+            # 3. READY_NO_MERGE verdict propagates cleanly
             pr_man = PRSnapshot(**{**base_pr.__dict__, "labels": ("Freeze",)})
-            self.assertEqual(ge.decide_pr_gate(pr_man, cfg, forge=forge, state=state).status, "READY_NO_MERGE")
-            pr_hold = PRSnapshot(**{**base_pr.__dict__, "labels": ("hold",)})
-            self.assertEqual(ge.decide_pr_gate(pr_hold, cfg, forge=forge, state=state).status, "OK")
-            self.assertEqual(ge.decide_pr_gate(pr_hold, cfg_empty, forge=forge, state=state).status, "OK")
+            self.assertEqual(ge.decide_pr_gate(pr_man, cfg, forge=forge, state=state, reviewers=[_CapReviewer()]).status, "READY_NO_MERGE")
 
-            # 5. protected_branch_globs in init_staging / check_staging (unconfigured allows release/v1)
+            # 4. branch_validator enforces staging branch policy
+            validator = lambda b: f"protected branch '{b}'" if b.startswith("prod/") else None
             with self.assertRaises(ValueError):
-                ge.init_staging("acme/repo", "prod/eu", cfg, forge=forge, state=state)
-            rec = ge.init_staging("acme/repo", "staging/eu", cfg, forge=forge, state=state)
+                ge.init_staging("acme/repo", "prod/eu", cfg, forge=forge, state=state, branch_validator=validator)
+            rec = ge.init_staging("acme/repo", "staging/eu", cfg, forge=forge, state=state, branch_validator=validator)
             self.assertEqual(rec.staging_branch, "staging/eu")
-            self.assertEqual(ge.check_staging("acme/repo", "prod/eu", cfg, state=state, forge=forge).status, "FIX_CONTRACT")
-            rec_rel = ge.init_staging("acme/repo", "release/v1", cfg_empty, forge=forge, state=state)
-            self.assertEqual(rec_rel.staging_branch, "release/v1")
+            self.assertEqual(ge.check_staging("acme/repo", "prod/eu", cfg, state=state, forge=forge, branch_validator=validator).status, "FIX_CONTRACT")
 
 
 class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):

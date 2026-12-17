@@ -6,10 +6,12 @@ import copy
 import json
 import re
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Literal, Mapping, Sequence, TextIO
 
 from core import __version__, config as _cg, gate_engine as _ge
+from core.config_migrate import MigrationSpec
 from core.models import AdapterMcpTool, ProjectConfig
 from core.ports import ForgePort, WorkspacePort
 from core.state_store import StateStore
@@ -136,13 +138,21 @@ class McpServer:
         adapter_tool_runner: Callable[[AdapterMcpTool, Mapping[str, Any], str | None], Mapping[str, Any]] | None = None,
         adapter_caller: Callable[[str, str, Mapping[str, Any], str], Any] | None = None,
         gate_key_aliases: Mapping[str, str] | None = None,
+        app_manifest_loader: _cg.AppManifestLoader | None = None,
+        migration_spec: MigrationSpec | None = None,
     ) -> None:
         if mode not in _MAPS:
             raise ValueError(mode)
         self.mode, self._cfg, self._ws, self._fg, self._st, self._pl = mode, config, workspace, forge, state, preset_loader
         self._gka = dict(gate_key_aliases) if gate_key_aliases else None
+        self._ml = app_manifest_loader
+        self._ms = migration_spec if migration_spec is not None else (MigrationSpec(gate_key_aliases=self._gka) if self._gka else None)
         self._root = Path(project_root) if project_root else (config and config.project_root)
-        self._ldr = config_loader or ((lambda _r: config) if config else (lambda r: _cg.load_config(r, preset_loader=preset_loader, gate_key_aliases=self._gka)))
+        self._ldr = config_loader or (
+            (lambda _r: config)
+            if config
+            else (lambda r: _cg.load_config(r, preset_loader=preset_loader, app_manifest_loader=self._ml, migration_spec=self._ms))
+        )
         self._fac, self.session_id, self._ar = adapter_factory, session_id, action_resolver
         self._sync = post_merge_sync
         self._sk = {str(k).strip().lower() for k in sensitive_keys if str(k).strip()}
@@ -190,8 +200,8 @@ class McpServer:
             except _cg.ConfigError:
                 if not rw:
                     raise
-        if c is not None and (rp := str(a.get("repo") or "").strip()) and c.forge.repo != rp:
-            raise _cg.ConfigError(f"repo mismatch: requested '{a['repo']}' but project_root '{rt}' is '{c.forge.repo}'", code="CONFIG_ERROR")
+        if c is not None and (rp := str(a.get("repo") or "").strip()) and c.repo != rp:
+            raise _cg.ConfigError(f"repo mismatch: requested '{a['repo']}' but project_root '{rt}' is '{c.repo}'", code="CONFIG_ERROR")
         return rt, c, (self._fac(c) if (c and self._fac) else None)
 
     def _resolve_sync(self) -> Callable[[Path, str], str | None] | None:
@@ -222,14 +232,28 @@ class McpServer:
                     _, c, rg = self._ctx(a)
                     assert c is not None
                     if name == "gate_config_get":
-                        eff, meta = _cg.resolve_effective_gates(
+                        eff, meta = _cg.resolve_effective_config(
                             c, changed_files=g("files"), pr_number=g("pr"), task_id=g("task"), session_id=sess
                         )
-                        h = rg.collect_reviewer_health(c) if callable(_ga(rg, "collect_reviewer_health")) else {}
-                        return {**_cout(c), "resolved": True, "effective_gates": _cg.gate_policy_to_dict(eff), **meta, "reviewer_health": h, **h}
+                        h = rg.collect_reviewer_health(eff) if callable(_ga(rg, "collect_reviewer_health")) else {}
+                        return {
+                            **_cout(c),
+                            "resolved": True,
+                            "version": eff.version,
+                            "kind": eff.kind,
+                            "repo": eff.repo,
+                            "default_branch": eff.default_branch,
+                            "pr_gate_required": eff.gates.pr_gate_required,
+                            "presets": [asdict(p) for p in eff.presets],
+                            "effective_apps": [_cg.app_binding_to_dict(b) for b in eff.apps],
+                            "effective_roles": _cg.effective_roles_dict(eff),
+                            **meta,
+                            "reviewer_health": h,
+                            **h,
+                        }
                     if (fg := self._fg or _ga(rg, "forge")) is None:
                         raise RuntimeError("no forge")
-                    rp = str(g("repo") or c.forge.repo)
+                    rp = str(g("repo") or c.repo)
                     pn = int(a["pr"] if g("pr") is not None else a["pr_number"])
                     ws, sb, wid = self._ws or _ga(rg, "workspace"), g("staging_base"), str(g("workspace_id") or "")
                     ar, tr, rv = self._ar or _ga(rg, "action_resolver"), _ga(rg, "trackers", ()), _ga(rg, "reviewers", ())
@@ -266,20 +290,11 @@ class McpServer:
                         raise RuntimeError("no state")
                     exp_sha = g("expected_head_sha")
                     pr_snap = fg.fetch_pr_snapshot(rp, pn)
-                    eff, _ = _cg.resolve_effective_gates(
-                        c,
-                        changed_files=[f.path for f in pr_snap.changed_files],
-                        pr_number=pn,
-                        session_id=sess,
-                        head_ref=pr_snap.head_ref,
-                        workspace=ws,
-                    )
                     if exp_sha is not None and pr_snap.head_sha.lower() != str(exp_sha).strip().lower():
                         return {
                             "ok": False,
                             "exit_code": 6,
                             "status": "HEAD_DRIFTED",
-                            "merge_policy": eff.merge_policy,
                             "allow_admin": False,
                             "reason": f"{exp_sha}->{pr_snap.head_sha}",
                             "details": {"expected_head_sha": str(exp_sha), "actual_head_sha": pr_snap.head_sha},
@@ -306,7 +321,6 @@ class McpServer:
                         "ok": v.exit_code == 0,
                         "exit_code": v.exit_code,
                         "status": v.status,
-                        "merge_policy": eff.merge_policy,
                         "allow_admin": v.allow_admin,
                         "reason": _red(v.reason, self._skr),
                         "details": details,
@@ -322,12 +336,30 @@ class McpServer:
             rt = self._req_root(a)
             if name == "gate_config_set":
                 raw_cfg = a["config"]
-                cfg = _cg.write_config(rt, raw_cfg, preset_loader=self._pl, gate_key_aliases=self._gka)
+                cfg = _cg.write_config(
+                    rt,
+                    raw_cfg,
+                    preset_loader=self._pl,
+                    app_manifest_loader=self._ml,
+                    migration_spec=self._ms,
+                )
                 out = _cout(cfg)
                 if cfg.kind == "workspace" and isinstance(raw_cfg, Mapping) and isinstance(raw_cfg.get("repos"), Mapping):
                     out["config"]["repos"] = copy.deepcopy(dict(raw_cfg["repos"]))
                 return out
-            return {"ok": True, "override": _cg.override_to_dict(_cg.add_override(rt, a["override"], session_id=sess, preset_loader=self._pl, gate_key_aliases=self._gka))}
+            return {
+                "ok": True,
+                "override": _cg.override_to_dict(
+                    _cg.add_override(
+                        rt,
+                        a["override"],
+                        session_id=sess,
+                        preset_loader=self._pl,
+                        app_manifest_loader=self._ml,
+                        migration_spec=self._ms,
+                    )
+                ),
+            }
         except Exception as err:
             return _er(getattr(err, "code", "ERROR"), _red(str(err), self._skr))
 

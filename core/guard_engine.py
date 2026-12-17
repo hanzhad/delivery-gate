@@ -1,5 +1,5 @@
 from __future__ import annotations
-import inspect, json, os, re, shlex, time
+import inspect, json, os, posixpath, re, shlex, time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,7 +9,11 @@ from core.diff_policy import match_glob
 from core.models import GuardAction, GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
 _SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?>>?|&>)\S")
-_DG = re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\'\"\s)]|$)")
+_DG_SUB = re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\]+([^'\"\s)]+)|(?=[/\\'\"\s)]|$))")
+_H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
+_RO_TOOLS = _s("read_file grep_search find_by_name list_dir view_file view_file_outline view_code_item")
+_SENS_FILES = frozenset({"agent.env", "lease_token", "signing_key", "signing.key", "auth_token", "auth.json", "lease.json", "signing.json"})
+_CODE_EXTS = (".py", ".pyi", ".md", ".rst", ".txt", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".toml", ".yaml", ".yml", ".html", ".css")
 _MCP_SFX = ("gate_override_set", "gate_config_set", "gate_config_get", "pr_gate_status", "gate_merge")
 _REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
 _MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
@@ -21,7 +25,7 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
- mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = ()
+ mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = (); read_only_tools: tuple[str, ...] = ()
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _er = lambda c: (c.root_session_id or "").strip() or c.session_id
 def _takes_ctx(fn) -> bool:
@@ -203,7 +207,49 @@ def _chome(ps, m, c):
   in_wt = ".." not in lo and bool(any(_in(rp, w) for w in wrs) or (env_hit and ew_hit))
   if not in_wt and (env_hit or _in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr(env_hit or "home_dir")
  return None
-def _cperim(ps, m, c, *, dg_action: GuardAction = "deny"):
+def _dg_decision(chk: str, dg_action: GuardAction) -> GuardDecision | None:
+ m = _DG_SUB.search(chk)
+ if not m: return None
+ raw_sub = m.group(1)
+ if raw_sub is None: return _gd("deny", "protected: .delivery-gate")
+ sub = posixpath.normpath(raw_sub.replace("\\", "/").strip("/").lower())
+ if sub in ("", "."): return _gd("deny", "protected: .delivery-gate")
+ if sub == ".." or sub.startswith("../"): return None
+ if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/"): return _gd("deny", f"protected: .delivery-gate/{sub}")
+ if sub == "config.json":
+  return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)")
+ return None
+def _is_test_cmd(tk: Sequence[str]) -> bool:
+ if not tk: return False
+ c = _cmd(tk[0])
+ if c == "pytest": return True
+ if _PY.match(c):
+  for i, t in enumerate(tk[1:-1], 1):
+   if t == "-m" and tk[i + 1] in ("unittest", "pytest"): return True
+ return False
+def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> GuardDecision | None:
+ b, sd, hd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir))
+ wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
+ for raw in ps:
+  if not raw or raw[:1] == "-": continue
+  lo = raw.replace("\\", "/").strip().lower(); bn = lo.rsplit("/", 1)[-1]
+  if bn == "agent.env" or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
+  if is_test and "/" not in lo: continue
+  if bn in _SENS_FILES: return _pr(bn)
+  if any(t in bn for t in ("lease", "signing", "auth")) and bn.endswith((".key", ".pem", ".token", ".env")): return _pr(bn)
+  rp = _rp(raw, b)
+  in_wt = ".." not in lo and any(_in(rp, w) for w in wrs)
+  if not in_wt and ((sd and _in(rp, sd)) or (hd and _in(rp, hd)) or rp.startswith(("/run/", "/var/run/"))):
+   if bn not in ("apps.lock.json", "sources.json", "config.json") and not bn.endswith(_CODE_EXTS) and any(t in bn for t in ("lease", "signing", "auth", "token", "secret")):
+    return _pr(bn)
+ return None
+def _redact_reason(reason: str, sk: set[str]) -> str:
+ out = _H64.sub("[REDACTED]", reason)
+ if sk:
+  rx = re.compile(r'(["\']?(?:' + "|".join(re.escape(k) for k in sorted(sk)) + r')["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)(["\']?)', re.I)
+  out = rx.sub(r"\1[REDACTED]\3", out)
+ return out
+def _cperim(ps, m, c, *, dg_action: GuardAction = "ask"):
  if not m: return None
  b, sd, hd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir))
  rts = [_ap(r, b) for r in (c.project_root, c.cwd, *c.writable_roots) if r and str(r).strip()]
@@ -218,8 +264,9 @@ def _cperim(ps, m, c, *, dg_action: GuardAction = "deny"):
   ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
   wr_hit = next((w for w in wrs if _in(rp, w)), None)
   in_wt = ".." not in lo and bool(wr_hit or (env_hit and ew_hit))
+  if not in_wt and c.home_dir is not None and (lo == "~/.delivery-gate" or lo.startswith("~/.delivery-gate/")): return _pr("home_dir")
   chk = (rp[len(wr_hit) + 1:] if wr_hit else (lo.split(f"/{ew_hit}/", 1)[1] if ew_hit and f"/{ew_hit}/" in lo else "")) if in_wt else lo
-  if _DG.search(chk): return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate")
+  if d := _dg_decision(chk, dg_action): return d
   if not in_wt and sd and (_in(rp, sd) or (len(sd) > 3 and sd in lo)): return _pr("state_dir")
   if not in_wt and hd and (_in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr("home_dir")
   if not in_wt and env_hit: return _pr(env_hit)
@@ -244,7 +291,7 @@ def _cblk(c, g):
  if not g or (g.gates.pr_gate_required and not eff): return True
  if not g.gates.pr_gate_required: return False
  ss, now = _cg.hash_session_id(eff), datetime.now(timezone.utc)
- return not any(o.session_sha256 == ss and o.gates.get("pr_gate_required") is False and (not o.expires_at or _cg.parse_utc_timestamp(o.expires_at) > now) and o.scope.get("repo", g.forge.repo) == g.forge.repo for o in g.overrides)
+ return not any(o.session_sha256 == ss and o.pr_gate_required is False and (not o.expires_at or _cg.parse_utc_timestamp(o.expires_at) > now) and o.scope.get("repo", g.repo) == g.repo for o in g.overrides)
 def _in_rw(ps, c, g):
  b = _base(c)
  rts = [_rp(x, b) for x in (c.project_root, *c.writable_roots) if x]
@@ -264,10 +311,11 @@ def _bind_dg_mcp(ts: str, args: Any, ctx: GuardContext) -> GuardDecision | None:
   if (os_ := sc.get("session")) is not None and str(os_).strip() and str(os_).strip() != eff: return _gd("deny", f"foreign session '{str(os_).strip()}'")
   if (oh := sc.get("session_sha256")) is not None and str(oh).strip() and str(oh).strip().lower() != _cg.hash_session_id(eff): return _gd("deny", "foreign session_sha256")
  return _gd("rewrite", "bind session", rewritten_args={"session": eff}) if not (rs is not None and str(rs).strip()) else None
-def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: GuardAction = "deny") -> GuardDecision:
+def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: GuardAction = "ask") -> GuardDecision:
  raw_args = args; ts, args, _ak, err = unwrap_mcp_call(tool_name, args, mcp_tool_suffixes=ctx.mcp_tool_suffixes)
  if err is not None: return err
- if (sk := {x.lower() for x in _s3(ctx.sensitive_keys)}) and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
+ sk = {x.lower() for x in _s3(ctx.sensitive_keys)}
+ if sk and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
   return _gd("deny", f"forbidden argument: {hit}")
  mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
@@ -286,6 +334,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if any((not q) and t in _OPS for t, q in kp): return [_ev(s) for s in _split_segs(kp)]
   if not kp: views.append(_Seg([t for t, _ in sp], False)); return
   ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
+  dec = _pk(dec, _sens_path(un[1:], ctx, is_test=_is_test_cmd(un)))
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(un[1:], _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
    if un != ke: dec = _pk(dec, _cperim(ke[1:], _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
@@ -294,6 +343,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
    if un != ke: dec = _pk(dec, _chome(ke[1:], _mut(ke, has_redirect=hr), ctx))
  [_ev(x) for x in segs]
  if ps:
+  dec = _pk(dec, _sens_path(ps, ctx))
   if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in mt, ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None: dec = _pk(dec, _chome(ps, ts in mt, ctx))
  for r in adapter_rules:
@@ -305,7 +355,8 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  if enforce_layer_b and ctx.is_coordinator and ((mw := ts in cbt) or ts in mt):
   g = _lcfg(ctx, config_loader)
   if (mw or _in_rw(ps, ctx, g)) and _cblk(ctx, g): dec = _pk(dec, _gd("deny", "coordinator barrier"))
- return _gd(dec.action, dec.reason, dec.rewritten_command, rwa) if dec.action != "deny" and rwa else dec
+ safe_reason = _redact_reason(dec.reason, sk) if dec.reason else dec.reason
+ return _gd(dec.action, safe_reason, dec.rewritten_command, rwa if (dec.action != "deny" and rwa) else None)
 def evaluate_stop(session_id: str, events: Sequence[Any], *, retry_counts: Mapping, head_sha: str = "", max_retries: int = 3) -> GuardDecision:
  op, ar = {}, ("acquire", "resume")
  for ev in events:

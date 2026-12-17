@@ -16,7 +16,7 @@ import hashlib
 from runtime import cli_env, trust
 from core import hook_engine as he
 from runtime import cli
-from core.models import ChangedFile, GateVerdict, HookSpec, PRSnapshot
+from core.models import AppBinding, ChangedFile, GatePolicy, GateVerdict, HookSpec, PRSnapshot, ProjectConfig
 
 
 class _ROWorkspace:
@@ -174,7 +174,15 @@ for line in sys.stdin:
             self.assertIn("self-review", apps)
             self.assertEqual(apps["self-review"]["actions"], ["run"])
             self.assertEqual(apps["self-review"]["roles"], ["hooks"])
-            cfg_obj = mock.MagicMock(project_root=home, workspace=mock.MagicMock(kind="local-worktree", options={}), forge=mock.MagicMock(kind="github", repo="a/b", default_branch="main", options={}), trackers=(), hooks=(), presets=(), gates=mock.MagicMock(reviewers=()))
+            cfg_obj = ProjectConfig(
+                version=3, kind="repo", project_root=home, repo="a/b", default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(
+                    AppBinding("ws", "local-worktree", provides=("workspace",)),
+                    AppBinding("forge", "github", provides=("forge",)),
+                    AppBinding("sr", "self-review", provides=("hooks",)),
+                ),
+            )
             reg = cli_env.build_runtime_adapters(cfg_obj, cli_env.CliEnv(home / "st", home, home / "apps", home / "presets"))
             try:
                 assert reg.action_resolver is not None
@@ -202,17 +210,22 @@ for line in sys.stdin:
 
     def test_mcp_pr_gate_status_runs_self_review_hook(self) -> None:
         from core import mcp_engine as mcp
-        from core.models import CheckResult, ForgeConfig, GatePolicy, ProjectConfig, WorkspaceConfig
+        from core.models import CheckResult
         from core.state_store import StateStore
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'repo'
             root.mkdir()
             cfg = ProjectConfig(
-                version=2, kind='repo', project_root=root,
-                workspace=WorkspaceConfig('local-worktree'),
-                forge=ForgeConfig('github', 'acme/api', 'main'),
-                gates=GatePolicy(ci_required=False, linter_required=False),
-                hooks=(HookSpec('sr', 'gate_evaluate', 'after', 'sync', 'self-review', 'run', options={'require_clean': True}),),
+                version=3, kind='repo', project_root=root, repo='acme/api', default_branch='main',
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(
+                    AppBinding('ws', 'local-worktree', provides=('workspace',)),
+                    AppBinding('forge', 'github', provides=('forge',)),
+                    AppBinding(
+                        'sr', 'self-review', provides=('hooks',),
+                        hooks=(HookSpec('sr', 'gate_evaluate', 'after', 'sync', 'self-review', 'run', options={'require_clean': True}),),
+                    ),
+                ),
             )
             pr = PRSnapshot('acme/api', 7, 'OPEN', False, 'MERGEABLE', 'feat/x', 'a' * 40, 'main', 'b' * 40, 't', '', 'u', changed_files=(
                 ChangedFile('core/x.py', 1, 0, patch='@@ -1 +1,2 @@\n x = 1\n+breakpoint()'),

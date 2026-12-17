@@ -25,9 +25,16 @@ _RPC_TL = threading.local()
 _PY_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.I)
 
 
+def _format_infra_error(msg: str, *, code: str, app_name: str = "", source: str = "") -> str:
+  if code not in ("TAMPER_DETECTED", "BLOCKED_INFRA") or "delivery-gate " in msg:
+    return msg
+  hint = trust.recovery_hint_for_app(app_name, source=source) if app_name else "Run 'delivery-gate setup'."
+  return msg if msg.endswith(hint) else f"{msg}. {hint}"
+
+
 class AppHostError(RuntimeError):
-  def __init__(self, msg: str, *, code: str = "BLOCKED_INFRA") -> None:
-    super().__init__(msg); self.code = code
+  def __init__(self, msg: str, *, code: str = "BLOCKED_INFRA", app_name: str = "", source: str = "") -> None:
+    super().__init__(_format_infra_error(msg, code=code, app_name=app_name, source=source)); self.code = code
 
 
 def _val_env(raw: Any, lbl: str) -> tuple[str, ...]:
@@ -64,20 +71,20 @@ def _python_exe() -> str:
   if not getattr(sys, "frozen", False) and Path(sys.executable).stem.lower().startswith("python"):
     return sys.executable
   if py := (shutil.which("python3") or shutil.which("python")): return py
-  raise AppHostError("python interpreter not found for script app", code="BLOCKED_INFRA")
+  raise AppHostError("python interpreter not found for script app. Run 'delivery-gate doctor' or install Python 3.", code="BLOCKED_INFRA")
 
 
 def _build_command(home_dir: Path, app_name: str, le: Map[str, Any]) -> tuple[list[str], Path, bool]:
-  app_dir, mf = home_dir / "apps" / app_name, _read_app_manifest(home_dir, app_name)
+  app_dir, mf, src = home_dir / "apps" / app_name, _read_app_manifest(home_dir, app_name), str(le.get("source") or "")
   rc = mf.get("command") if le.get("kind") == "script" else None
   if isinstance(rc, Seq) and not isinstance(rc, (str, bytes)) and rc:
     cmd = [str(x) for x in rc]
   else:
     ep = str(le.get("entrypoint") or "")
-    if not ep: raise AppHostError(f"missing entrypoint:{app_name}")
+    if not ep: raise AppHostError(f"missing entrypoint:{app_name}", app_name=app_name, source=src)
     tgt = (app_dir / ep).resolve(strict=False)
     if not tgt.is_file() or app_dir.resolve(strict=False) not in tgt.parents:
-      raise AppHostError(f"bad entrypoint:{app_name}:{ep}", code="TAMPER_DETECTED")
+      raise AppHostError(f"bad entrypoint:{app_name}:{ep}", code="TAMPER_DETECTED", app_name=app_name, source=src)
     cmd = [_python_exe(), str(tgt)] if tgt.suffix == ".py" else [str(tgt)]
   is_py = bool(cmd and _PY_RE.match(Path(cmd[0]).name))
   if is_py:
@@ -115,13 +122,13 @@ class AppProcess:
             try: p.close()
             except OSError: pass
       with self._rx_cond:
-        fail = err or AppHostError(f"{self.app_name} terminated")
+        fail = err or AppHostError(f"{self.app_name} terminated", app_name=self.app_name)
         for st in self._pending.values():
           if st["resp"] is _PENDING: st["resp"] = (False, fail)
         self._rx_cond.notify_all()
 
   def _abort_rpc(self, msg: str, *, code: str = "BLOCKED_INFRA", expected_gen: int | None = None) -> AppHostError:
-    err = AppHostError(msg, code=code)
+    err = AppHostError(msg, code=code, app_name=self.app_name)
     with self._lifecycle_lock:
       self._kill(expected_gen=expected_gen, err=err)
     return err
@@ -131,9 +138,9 @@ class AppProcess:
     with self._lock:
       proc = self._proc
       if proc is None or proc.stdin is None or proc.poll() is not None:
-        raise AppHostError(f"{self.app_name} not running")
+        raise AppHostError(f"{self.app_name} not running", app_name=self.app_name)
       try: proc.stdin.write(frame); proc.stdin.flush()
-      except OSError as err: raise AppHostError(f"write failed:{self.app_name}:{err}") from err
+      except OSError as err: raise AppHostError(f"write failed:{self.app_name}:{err}", app_name=self.app_name) from err
 
   def _match_cb_owner(self, cb_p: Map[str, Any], raw: Map[str, Any]) -> dict[str, Any] | None:
     pid = raw.get("parent_id") if "parent_id" in raw else cb_p.get("parent_id")
@@ -253,7 +260,7 @@ class AppProcess:
 
     if not val.get("ok"):
       eo = val.get("error") if isinstance(val.get("error"), Map) else {}
-      raise AppHostError(str(eo.get("message") or f"{method} failed"), code=str(eo.get("code") or "APP_ERROR"))
+      raise AppHostError(str(eo.get("message") or f"{method} failed"), code=str(eo.get("code") or "APP_ERROR"), app_name=self.app_name)
     return val.get("result")
 
   def start(self) -> dict:
@@ -270,11 +277,11 @@ class AppProcess:
         self._pending, self._pumping = {}, False
       try:
         self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
-      except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}") from err
+      except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}", app_name=self.app_name) from err
       try:
         threading.Thread(target=self._reader, args=(self._proc.stdout, q), daemon=True).start()
         res = self._rpc("initialize", self.init_params)
-        if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}")
+        if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}", app_name=self.app_name)
       except BaseException:
         self._kill(); raise
       self.metadata = dict(res); return self.metadata
@@ -323,6 +330,7 @@ def _ser_gctx(ctx: Any) -> dict:
     **{k: (str(v) if (v := getattr(ctx, k, None)) else None) for k in ("project_root", "state_dir", "cwd", "home_dir")},
     "root_session_id": getattr(ctx, "root_session_id", ""),
     "staging_branches": list(getattr(ctx, "staging_branches", ())), "protected_paths": list(getattr(ctx, "protected_paths", ())),
+    "writable_roots": list(getattr(ctx, "writable_roots", ())), "read_only_tools": list(getattr(ctx, "read_only_tools", ())),
   }
 def _guard_rules(proc: AppProcess, app_name: str) -> tuple:
   if "guard" not in (proc.start().get("provides") or ()): return ()
@@ -377,6 +385,19 @@ class SubprocessWorkspaceAdapter:
   def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return _to_lease(self._w("park", project_root, workspace_id, holder=holder, reason=reason))
   def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None: self._w("release", project_root, workspace_id, holder=holder, discard=discard)
   def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
+  def writable_roots(self, project_root: Path) -> tuple[Path, ...]:
+    try:
+      r = self._proc.call("workspace.writable_roots", {"project_root": str(project_root)})
+    except AppHostError as err:
+      if err.code in ("UNKNOWN_METHOD", "METHOD_NOT_FOUND", "NOT_IMPLEMENTED") or (
+        err.code == "APP_ERROR" and "unknown method" in str(err).lower()
+      ):
+        return ()
+      raise
+    raw = (r.get("writable_roots") if "writable_roots" in r else r.get("roots")) if isinstance(r, Map) else r
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Seq):
+      return ()
+    return tuple(Path(str(x)) for x in raw if str(x or "").strip())
 
 
 class SubprocessForgeAdapter:
@@ -471,39 +492,62 @@ def _hook_cb(ev: StageHookEvent, default_forge: Any) -> Callable[[str, Map[str, 
 
 
 class SubprocessReviewerAdapter:
-  def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, forge: Any = None, forge_provider: Callable[[], Any] | None = None) -> None:
+  def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, forge: Any = None, forge_provider: Callable[[], Any] | None = None, manifest: Map[str, Any] | None = None, binding_id: str | None = None) -> None:
     self._proc, self.kind, self.options = proc, app_name, dict(options)
     self._forge, self._forge_provider = forge, forge_provider
-  @property
-  def run_last(self) -> bool:
-    if "run_last" in self.options: return bool(self.options["run_last"])
+    self._manifest = dict(manifest or {})
+    self.id = binding_id or app_name
+  def _meta_val(self, key: str, default: Any) -> Any:
+    if key in self.options: return self.options[key]
+    if key in self._manifest: return self._manifest[key]
     meta = self._proc.start()
-    return bool(meta.get("run_last", False)) if isinstance(meta, Map) else False
+    if isinstance(meta, Map) and key in meta: return meta[key]
+    return default
   @property
-  def counts_toward_breaker(self) -> bool:
-    if "counts_toward_breaker" in self.options: return bool(self.options["counts_toward_breaker"])
-    meta = self._proc.start()
-    return bool(meta.get("counts_toward_breaker", False)) if isinstance(meta, Map) else False
+  def priority(self) -> int: return int(self._meta_val("priority", 100))
+  @property
+  def run_last(self) -> bool: return bool(self._meta_val("run_last", False))
+  @property
+  def evaluates_on_findings(self) -> bool: return bool(self._meta_val("evaluates_on_findings", False))
+  @property
+  def counts_toward_breaker(self) -> bool: return bool(self._meta_val("counts_toward_breaker", False))
   def evaluate(self, pr: PRSnapshot, context: ReviewEvalContext) -> ReviewerVerdict:
     base_sha = getattr(context, "base_sha", "") or pr.base_sha
-    eff_size = getattr(context, "effective_size", None) or context.config.gates.size
     ctx_p = {
-      "repo": context.repo, "pr_number": context.pr_number, "head_sha": context.head_sha, "base_sha": base_sha,
-      "docs_only": context.docs_only, "is_rollup": context.is_rollup, "options": dict(self.options),
-      "workspace": {"kind": context.config.workspace.kind, "options": dict(context.config.workspace.options)},
-      "gates": {
-        "allow_commit_status": context.config.gates.allow_commit_status, "base_sha": base_sha,
-        "size": asdict(eff_size), "reviewers": [{"kind": r.kind, "options": dict(r.options)} for r in context.config.gates.reviewers],
-      },
+      "repo": context.repo,
+      "pr_number": context.pr_number,
+      "head_sha": context.head_sha,
+      "base_sha": base_sha,
+      "is_rollup": context.is_rollup,
+      "finding_commits": list(getattr(context, "finding_commits", ()) or ()),
+      "active_apps": list(getattr(context, "active_apps", ()) or ()),
+      "options": dict(self.options),
     }
     fg = self._forge if self._forge is not None else (self._forge_provider() if self._forge_provider else None)
     r = self._proc.call("reviewer.evaluate", {"pr": _ser_pr(pr), "context": ctx_p}, callback_handler=_forge_compare_cb(fg, context.repo) if fg is not None else None)
-    return ReviewerVerdict(r["status"], str(r.get("reason") or ""), frozenset(str(x) for x in (r.get("finding_commits") or ())), dict(r.get("health") or {}))
+    rm = r if isinstance(r, Map) else {}
+    vs_raw = rm.get("verdict_status")
+    verdict_status = str(vs_raw).strip() if vs_raw is not None and str(vs_raw).strip() else None
+    owner_causes = tuple(str(x).strip() for x in (rm.get("owner_causes") or ()) if str(x).strip())
+    receipt_eligible = bool(rm.get("receipt_eligible", True))
+    details = dict(rm["details"]) if isinstance(rm.get("details"), Map) else {}
+    return ReviewerVerdict(
+      rm["status"],
+      str(rm.get("reason") or ""),
+      frozenset(str(x) for x in (rm.get("finding_commits") or ())),
+      dict(rm.get("health") or {}),
+      verdict_status=verdict_status,
+      owner_causes=owner_causes,
+      receipt_eligible=receipt_eligible,
+      details=details,
+    )
   def health(self, config: ProjectConfig) -> dict:
     r = self._proc.call("reviewer.health", {
-      "repo": config.forge.repo, "options": dict(self.options),
-      "workspace": {"kind": config.workspace.kind, "options": dict(config.workspace.options)},
-      "gates": {"allow_commit_status": config.gates.allow_commit_status},
+      "repo": config.repo,
+      "default_branch": config.default_branch,
+      "pr_gate_required": config.gates.pr_gate_required,
+      "options": dict(self.options),
+      "active_apps": [b.app for b in config.apps if b.enabled],
     })
     return dict(r) if isinstance(r, Map) else {}
   def format_rollup_bypass_marker(self, head_sha: str, slice_count: int) -> str | None:
@@ -522,7 +566,7 @@ class AppHost:
     with self._lock:
       if key in self._procs: return self._procs[key]
       try: le = trust.verify_installed_app(self.home_dir, app_name)
-      except trust.TrustError as e: raise AppHostError(str(e), code=e.code) from e
+      except trust.TrustError as e: raise AppHostError(str(e), code=e.code, app_name=app_name) from e
       mf = _read_app_manifest(self.home_dir, app_name)
       cmd, cwd, is_py = _build_command(self.home_dir, app_name, le)
       env = scrub_app_env(self.environ, is_python=is_py, env_allowlist=mf.get("env_allowlist"), env_prefixes=mf.get("env_prefixes"))
@@ -538,8 +582,26 @@ class AppHost:
   def forge_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessForgeAdapter:
     fg = SubprocessForgeAdapter(self.process(app_name, options), app_name); self._forge = fg; return fg
   def tracker_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessTrackerAdapter: return SubprocessTrackerAdapter(self.process(app_name, options), app_name)
-  def reviewer_adapter(self, app_name: str, options: Map[str, Any] = (), *, forge: Any = None) -> SubprocessReviewerAdapter:
-    return SubprocessReviewerAdapter(self.process(app_name, options), app_name, options, forge=forge, forge_provider=lambda: self._forge)
+  def reviewer_adapter(self, app_name: str, options: Map[str, Any] = (), *, forge: Any = None, binding_id: str | None = None) -> SubprocessReviewerAdapter:
+    proc = self.process(app_name, options)
+    mf = _read_app_manifest(self.home_dir, app_name)
+    return SubprocessReviewerAdapter(proc, app_name, options, forge=forge, forge_provider=lambda: self._forge, manifest=mf, binding_id=binding_id)
+  def guard_rules(self, app_name: str, options: Map[str, Any] = ()) -> tuple[CommandGuardRule, ...]:
+    return _guard_rules(self.process(app_name, options), app_name)
+  def collect_guard_rules(self, apps: Seq[Any]) -> tuple[CommandGuardRule, ...]:
+    out: list[CommandGuardRule] = []
+    for item in apps:
+      if isinstance(item, str):
+        app_name, opts = item, ()
+      elif isinstance(item, tuple) and len(item) == 2:
+        app_name, opts = item[0], item[1]
+      else:
+        if not getattr(item, "enabled", True): continue
+        prov = getattr(item, "provides", ())
+        if prov and "guard" not in prov: continue
+        app_name, opts = item.app, item.options
+      out.extend(self.guard_rules(app_name, opts))
+    return tuple(out)
 
   def action_resolver(self, app_name: str, action: str) -> Callable[[StageHookEvent], HookOutcome]:
     proc = self.process(app_name)
@@ -598,6 +660,27 @@ class AppHost:
   def harness_install(self, app_name: str, **kw: Any) -> dict: return self.harness_call(app_name, "install", **kw)
   def harness_check(self, app_name: str, **kw: Any) -> dict: return self.harness_call(app_name, "check", **kw)
   def harness_uninstall(self, app_name: str, **kw: Any) -> dict: return self.harness_call(app_name, "uninstall", **kw)
+  def harness_sync_rules(
+    self,
+    app_name: str,
+    *,
+    project_root: Path,
+    rules: Seq[Map[str, Any]] = (),
+    active_apps: Seq[str] = (),
+    delivery_gate_bin: str = "delivery-gate",
+    os_name: str | None = None,
+  ) -> dict:
+    r = self.process(app_name).call(
+      "harness.sync_rules",
+      {
+        "project_root": str(project_root),
+        "rules": [dict(x) for x in rules],
+        "active_apps": [str(x) for x in active_apps],
+        "delivery_gate_bin": delivery_gate_bin,
+        "os_name": os_name or os.name,
+      },
+    )
+    return dict(r) if isinstance(r, Map) else {"result": r}
 
   def close(self) -> None:
     with self._lock: procs = list(self._procs.values()); self._procs.clear()
