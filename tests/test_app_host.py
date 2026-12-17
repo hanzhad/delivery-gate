@@ -16,7 +16,6 @@ from core.models import (
     PRSnapshot,
     ProjectConfig,
     ReviewEvalContext,
-    TaskNode,
     TaskRef,
 )
 from core.ports import ForgePort, ReviewerPort, TrackerPort, WorkspacePort
@@ -60,8 +59,6 @@ while True:
     elif m == "shutdown":
         ok({"bye": True})
         break
-    elif m == "workspace.resolve_project_root":
-        ok({"project_root": p["raw_path"]})
     elif m == "workspace.writable_roots":
         ok({"writable_roots": [p["project_root"] + "/sandboxes"]})
     elif m == "workspace.acquire":
@@ -89,8 +86,6 @@ while True:
         ok({"exit_code": 0, "stdout": f"ran:{p.get('timeout')}", "stderr": ""})
     elif m == "workspace.fs_diff":
         ok({"diff": "diff --git a/x.py b/x.py\n+breakpoint()\n"})
-    elif m.startswith("workspace.fs_"):
-        ok({"ok": True, "method": m, "path": p.get("path", "")})
     elif m == "workspace.release":
         ok({"released": True})
     elif m == "forge.fetch_pr_snapshot":
@@ -118,8 +113,6 @@ while True:
         ok({"refs": [{"tracker_kind": "demo", "key": "ENG-1", "raw": "ENG-1"}]})
     elif m == "tracker.validate_open":
         ok({"valid": True, "state": "In Progress"})
-    elif m == "tracker.ensure_plan_tickets":
-        ok({"parent_id": "ENG-1", "slice_tickets": {"t1": "ENG-2"}, "mode": "sub_issues"})
     elif m == "reviewer.evaluate":
         c = p["context"]
         ok({
@@ -250,7 +243,6 @@ class AppHostTests(unittest.TestCase):
                 self.assertFalse((app_dir / "__pycache__").exists())
 
                 # WorkspacePort operations + writable_roots
-                self.assertEqual(ws.resolve_project_root(str(repo_dir)), repo_dir)
                 self.assertEqual(ws.writable_roots(repo_dir), (Path(str(repo_dir) + "/sandboxes"),))
                 lease = ws.acquire(repo_dir, "alice")
                 self.assertEqual(lease.workspace_id, "slot-1")
@@ -259,12 +251,7 @@ class AppHostTests(unittest.TestCase):
                 self.assertEqual(ws.status(repo_dir)[0].holder, "alice")
                 self.assertTrue(ws.verify_session_lease(repo_dir, "feat/x", "s-ok"))
                 self.assertEqual(ws.exec(repo_dir, "slot-1", ["echo"], timeout=12).stdout, "ran:12")
-                self.assertTrue(ws.fs_read(repo_dir, "slot-1", "a.py")["ok"])
-                self.assertTrue(ws.fs_grep(repo_dir, "slot-1", "x")["ok"])
-                self.assertTrue(ws.fs_glob(repo_dir, "slot-1", "*.py")["ok"])
                 self.assertIn("breakpoint()", ws.fs_diff(repo_dir, "slot-1")["diff"])
-                self.assertTrue(ws.fs_write(repo_dir, "slot-1", "a.py", "x")["ok"])
-                self.assertTrue(ws.fs_edit(repo_dir, "slot-1", "a.py", [{"old": "x", "new": "y"}])["ok"])
                 self.assertEqual(ws.park(repo_dir, "slot-1", "alice", "pause").state, "parked")
                 ws.release(repo_dir, "slot-1", "alice", discard=True)
                 ws_rules = ws.guard_rules()
@@ -292,10 +279,9 @@ class AppHostTests(unittest.TestCase):
                 refs = tr.extract_refs("fix ENG-1")
                 self.assertEqual(refs[0], TaskRef("demo", "ENG-1", "ENG-1"))
                 self.assertTrue(tr.validate_open(refs[0]).valid)
-                self.assertEqual(tr.ensure_plan_tickets((TaskNode("t1", "t", "feat/1"),), "feat/stg").parent_id, "ENG-1")
 
                 # ReviewerPort v3 operations: finding_commits, active_apps, verdict_status, owner_causes, receipt_eligible, details
-                rv_ctx = ReviewEvalContext("acme/example", 7, "a" * 40, False, False, cfg, finding_commits=("b" * 40,), active_apps=("demo-app",))
+                rv_ctx = ReviewEvalContext("acme/example", 7, "a" * 40, False, cfg, finding_commits=("b" * 40,), active_apps=("demo-app",))
                 rv_res = rv.evaluate(snap, rv_ctx)
                 self.assertEqual(rv_res.status, "NEEDS_OWNER")
                 self.assertEqual(rv_res.verdict_status, "CUSTOM_STATUS")
@@ -619,6 +605,26 @@ while True:
             with app_host.AppHost(home, timeout=2.0) as host:
                 ws = host.workspace_adapter("legacy-ws")
                 self.assertEqual(ws.writable_roots(Path(tmp)), ())
+
+    def test_pruned_port_methods_absent_from_adapters(self) -> None:
+        pruned_ws = (
+            "resolve_project_root",
+            "fs_read",
+            "fs_grep",
+            "fs_glob",
+            "fs_write",
+            "fs_edit",
+            "fetch",
+            "checkout",
+            "is_ancestor",
+            "rebase",
+            "push",
+        )
+        for name in pruned_ws:
+            self.assertFalse(hasattr(app_host.SubprocessWorkspaceAdapter, name), name)
+            self.assertFalse(hasattr(WorkspacePort, name), name)
+        self.assertFalse(hasattr(app_host.SubprocessTrackerAdapter, "ensure_plan_tickets"))
+        self.assertFalse(hasattr(TrackerPort, "ensure_plan_tickets"))
 
 
 if __name__ == "__main__":

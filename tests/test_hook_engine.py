@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import subprocess
@@ -248,6 +249,57 @@ for line in sys.stdin:
         tightened = he.enforce_monotonic_verdict(v_human, cand_err)
         self.assertEqual((tightened.exit_code, tightened.status), (1, 'ERROR'))
         self.assertEqual(tightened.details['owner_causes'], ['reviewer_owner'])
+
+    def test_stage_hook_event_pruned_fields_absent(self) -> None:
+        field_names = {f.name for f in dataclasses.fields(he.StageHookEvent)}
+        ev = he.StageHookEvent(stage='open_pr', when='before', repo='acme/api')
+        for removed in ('task', 'subagent_runner', 'implementer_session'):
+            self.assertNotIn(removed, field_names)
+            self.assertFalse(hasattr(ev, removed), f'unexpected field {removed}')
+
+    def test_dispatch_hooks_merges_binding_options_underneath_hook_options(self) -> None:
+        cfg = ProjectConfig(
+            version=3,
+            kind='repo',
+            project_root=Path('.'),
+            repo='acme/api',
+            default_branch='main',
+            gates=GatePolicy(pr_gate_required=True),
+            apps=(
+                AppBinding(
+                    'sr',
+                    'self-review',
+                    provides=('hooks',),
+                    options={'require_clean': True, 'max_files': 5},
+                    hooks=(
+                        HookSpec(
+                            'sr-open',
+                            'open_pr',
+                            'before',
+                            'sync',
+                            'self-review',
+                            'run',
+                            options={'max_files': 2, 'extra': 'hook'},
+                        ),
+                    ),
+                ),
+            ),
+        )
+        seen_options: list[dict[str, object]] = []
+
+        def _hook_fn(ev: he.StageHookEvent) -> he.HookOutcome:
+            seen_options.append(dict(ev.options))
+            return he.HookOutcome('continue')
+
+        res = he.dispatch_hooks(
+            cfg.hooks,
+            he.StageHookEvent(stage='open_pr', when='before', repo='acme/api'),
+            action_resolver=lambda _app, _act: _hook_fn,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.executed, ('sr-open',))
+        self.assertEqual(seen_options, [{'require_clean': True, 'max_files': 2, 'extra': 'hook'}])
+        self.assertEqual(dict(cfg.apps[0].hooks[0].options), {'max_files': 2, 'extra': 'hook'})
 
 
 if __name__ == '__main__':

@@ -9,7 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from core import models, ports
+from core import config, models, ports
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_DIR = REPO_ROOT / "core"
@@ -189,12 +189,12 @@ class CorePurityTests(unittest.TestCase):
             "PRSnapshot",
             "TaskRef",
             "TrackerValidation",
-            "PlanTicketMapping",
             "ReviewEvalContext",
             "ReviewerVerdict",
             "MergeOutcome",
             "GateVerdict",
             "GateReceipt",
+            "GateEvalRecord",
             "OwnerOverrideRecord",
             "StagingRecord",
             "CircuitBreakerRecord",
@@ -203,7 +203,6 @@ class CorePurityTests(unittest.TestCase):
             "GuardDecision",
             "CommandGuardRule",
             "AdapterMcpTool",
-            "TaskNode",
         )
         models_tree = ast.parse((CORE_DIR / "models.py").read_text(encoding="utf-8"), filename="core/models.py")
         defined_classes = {node.name for node in models_tree.body if isinstance(node, ast.ClassDef)}
@@ -220,7 +219,6 @@ class CorePurityTests(unittest.TestCase):
             "ForgePort",
             "TrackerPort",
             "ReviewerPort",
-            "SubagentRunner",
         )
         for name in expected:
             proto = getattr(ports, name)
@@ -229,6 +227,20 @@ class CorePurityTests(unittest.TestCase):
                 getattr(proto, "_is_runtime_protocol", False),
                 f"{name} must be @runtime_checkable",
             )
+
+    def test_dg2_pruned_symbols_and_updated_contracts(self) -> None:
+        self.assertFalse(hasattr(models, "PlanTicketMapping"))
+        self.assertFalse(hasattr(models, "TaskNode"))
+        self.assertFalse(hasattr(ports, "SubagentRunner"))
+        self.assertNotIn("docs_only", {f.name for f in dataclasses.fields(models.ReviewEvalContext)})
+        self.assertIn("status", {f.name for f in dataclasses.fields(models.TrackerValidation)})
+        self.assertTrue(dataclasses.is_dataclass(models.GateEvalRecord))
+        self.assertTrue(models.GateEvalRecord.__dataclass_params__.frozen)
+        self.assertEqual(
+            {f.name for f in dataclasses.fields(models.GateEvalRecord)},
+            {"schema", "repo", "pr", "head_sha", "status", "recorded_at"},
+        )
+        self.assertEqual(config.HOOK_STAGES, ("acquire", "open_pr", "release", "gate_evaluate", "merge"))
 
     def test_agents_md_documents_four_architectural_principles(self) -> None:
         agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
