@@ -648,10 +648,21 @@ class AppHost:
         chunks.append(f"diff --git a/{old_p} b/{f.path}\n--- a/{old_p}\n+++ b/{f.path}\n{patch}")
     return ("\n".join(chunks) + "\n") if chunks else None
 
+  @staticmethod
+  def _resolve_actions(proc: AppProcess, action: str) -> Map[str, Any]:
+    actions = proc.start().get("actions") or {}
+    if action not in actions:
+      try:
+        actions = (proc.call("action.describe", {}) or {}).get("actions") or {}
+      except AppHostError as err:
+        if err.code != "METHOD_NOT_FOUND":
+          raise
+        actions = {}
+    return actions
+
   def action_resolver(self, app_name: str, action: str, options: Map[str, Any] | None = None) -> Callable[[StageHookEvent], HookOutcome]:
     proc = self.process(app_name)
-    actions = proc.start().get("actions") or {}
-    if action not in actions: actions = (proc.call("action.describe", {}) or {}).get("actions") or {}
+    actions = self._resolve_actions(proc, action)
     if action not in actions: raise AppHostError(f"unknown action {app_name}:{action}", code="APP_ERROR")
     meta = actions[action] if isinstance(actions[action], Map) else {}
     base_opts = dict(options or {})
@@ -684,8 +695,7 @@ class AppHost:
   ) -> dict[str, Any]:
     if mode not in ("ro", "rw"): raise AppHostError(f"bad mode:{mode!r}", code="INVALID_ARGS")
     proc = self.process(app_name)
-    actions = proc.start().get("actions") or {}
-    if action not in actions: actions = (proc.call("action.describe", {}) or {}).get("actions") or {}
+    actions = self._resolve_actions(proc, action)
     if action not in actions: raise AppHostError(f"unknown action {app_name}:{action}", code="APP_ERROR")
     meta = actions[action] if isinstance(actions[action], Map) else {}
     if mode == "ro" and (meta.get("mutating") is True or meta.get("read_only") is False):

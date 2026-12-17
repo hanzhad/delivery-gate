@@ -251,7 +251,7 @@ def _build_branch_validator(
     if isinstance(actions, Mapping):
       if "validate_staging_branch" not in actions:
         continue
-    elif "hooks" not in b.provides and "reviewer" not in b.provides:
+    elif "hooks" not in b.provides:
       continue
     candidates.append((an, dict(b.options)))
   if not candidates:
