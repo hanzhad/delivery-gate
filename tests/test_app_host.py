@@ -904,6 +904,55 @@ while True:
             self.assertEqual(val_calls[0].get("options"), {"repos": ["acme/example"], "required": True})
             self.assertEqual(val_calls[1].get("options"), {"repos": ["acme/example"], "required": False})
 
+    def test_action_describe_method_not_found_raises_unknown_action(self) -> None:
+        reviewer_only_script = r"""import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    rid, m = req["id"], req["method"]
+    if m == "initialize":
+        sys.stdout.write(json.dumps({
+            "api_version": 1,
+            "id": rid,
+            "ok": True,
+            "result": {"name": "reviewer-only", "version": "1.0.0", "provides": ["reviewer"]},
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "shutdown":
+        sys.stdout.write(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"bye": True}}) + "\n")
+        sys.stdout.flush()
+        break
+    else:
+        sys.stdout.write(json.dumps({
+            "api_version": 1,
+            "id": rid,
+            "ok": False,
+            "error": {"code": "METHOD_NOT_FOUND", "message": f"unknown method: {m}"},
+        }) + "\n")
+        sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _install_fake_app(
+                home,
+                "reviewer-only",
+                script=reviewer_only_script,
+                extra_manifest={"provides": ["reviewer"]},
+            )
+            with app_host.AppHost(home, project_root=repo_dir, repo="acme/example", timeout=5.0) as host:
+                with self.assertRaises(app_host.AppHostError) as ctx_resolver:
+                    host.action_resolver("reviewer-only", "validate_staging_branch")
+                self.assertEqual(ctx_resolver.exception.code, "APP_ERROR")
+                self.assertIn("unknown action", str(ctx_resolver.exception))
+
+                with self.assertRaises(app_host.AppHostError) as ctx_mcp:
+                    host.run_mcp_action("reviewer-only", "validate_staging_branch", {})
+                self.assertEqual(ctx_mcp.exception.code, "APP_ERROR")
+                self.assertIn("unknown action", str(ctx_mcp.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
