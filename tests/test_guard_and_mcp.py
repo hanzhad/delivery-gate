@@ -1163,6 +1163,264 @@ for line in sys.stdin:
                     with self.subTest(tpl_tool=tool, tpl=tpl):
                         self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
 
+    def test_layer_a_protects_delivery_gate_env_and_gitignore_without_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state_dir = Path(tmp) / "state"
+            home_dir = Path(tmp) / "dg-home"
+            sandbox_root = Path(tmp) / "sandboxes" / "s1"
+            root.mkdir()
+            ctx = ge.GuardContext(
+                session_id="sess-1a",
+                project_root=root,
+                state_dir=state_dir,
+                home_dir=home_dir,
+                writable_roots=(str(sandbox_root),),
+                mutating_tools=("write_file", "edit_file", "slot_write", "slot_edit", "slot_put"),
+                exec_tools=("run_command", "slot_exec"),
+                read_only_tools=("read_file", "view_file", "grep_search", "find_by_name", "list_dir", "slot_read", "slot_grep", "slot_glob"),
+                mcp_tool_suffixes=("slot_read", "slot_grep", "slot_glob", "slot_write", "slot_edit", "slot_put", "slot_exec"),
+            )
+
+            dg_dir = str(root / ".delivery-gate")
+            dg_env = str(root / ".delivery-gate" / ".env")
+            dg_env_local = str(root / ".delivery-gate" / ".env.local")
+            dg_gi = str(root / ".delivery-gate" / ".gitignore")
+
+            deny_read_cases = (
+                ("read_file", {"TargetFile": dg_env}),
+                ("read_file", {"TargetFile": dg_env_local}),
+                ("read_file", {"TargetFile": dg_gi}),
+                ("view_file", {"AbsolutePath": dg_env}),
+                ("view_file", {"AbsolutePath": dg_env_local}),
+                ("view_file", {"AbsolutePath": dg_gi}),
+                ("grep_search", {"SearchPath": dg_env, "Query": "TOKEN"}),
+                ("grep_search", {"SearchPath": dg_gi, "Query": "*"}),
+                ("grep_search", {"SearchPath": dg_dir, "Query": "TOKEN"}),
+                ("grep_search", {"SearchPath": str(root), "Includes": [".delivery-gate/.env"], "Query": "TOKEN"}),
+                ("grep_search", {"SearchPath": str(root), "Includes": [".delivery-gate/.gitignore"], "Query": "*"}),
+                ("find_by_name", {"SearchDirectory": dg_dir, "Pattern": "*"}),
+                ("find_by_name", {"SearchDirectory": str(root), "Includes": [".delivery-gate/.env"]}),
+                ("find_by_name", {"SearchDirectory": str(root), "Includes": [".delivery-gate/.gitignore"]}),
+                ("list_dir", {"DirectoryPath": dg_dir}),
+                ("slot_read", {"path": ".delivery-gate/.env"}),
+                ("slot_read", {"path": ".delivery-gate/.env.local"}),
+                ("slot_read", {"path": ".delivery-gate/.gitignore"}),
+                ("slot_grep", {"path": ".delivery-gate/.env", "pattern": "TOKEN"}),
+                ("slot_grep", {"path": ".delivery-gate/.gitignore", "pattern": "*"}),
+                ("slot_grep", {"subdir": ".delivery-gate", "pattern": "TOKEN"}),
+                ("slot_glob", {"subdir": ".delivery-gate", "pattern": "*"}),
+                ("slot_glob", {"pattern": ".delivery-gate/.env"}),
+                ("slot_glob", {"pattern": ".delivery-gate/.gitignore"}),
+                ("call_mcp_tool", {"ToolName": "slot_read", "Arguments": {"path": ".delivery-gate/.gitignore"}}),
+                ("call_mcp_tool", {"ToolName": "slot_grep", "Arguments": {"subdir": ".delivery-gate", "pattern": "TOKEN"}}),
+                ("call_mcp_tool", {"ToolName": "slot_glob", "Arguments": {"pattern": ".delivery-gate/.env"}}),
+                ("run_command", {"CommandLine": "cat .delivery-gate/.env"}),
+                ("run_command", {"CommandLine": "cat .delivery-gate/.gitignore"}),
+                ("run_command", {"CommandLine": "Get-Content .delivery-gate/.env"}),
+                ("run_command", {"CommandLine": "Get-Content .delivery-gate/.gitignore"}),
+                ("run_command", {"CommandLine": "Get-Content -Path:.delivery-gate/.env"}),
+                ("run_command", {"CommandLine": "pwsh -NoProfile -Command 'Get-Content -Path:.delivery-gate/.env'"}),
+                ("run_command", {"CommandLine": "cat --file=.delivery-gate/.gitignore"}),
+                ("run_command", {"CommandLine": "python3 -c \"open('.delivery-gate/.env').read()\""}),
+                ("run_command", {"CommandLine": "python3 -c \"open('.delivery-gate/.gitignore').read()\""}),
+                ("slot_exec", {"slot_id": "slot-1", "command": ["python3", "-c", "open('.delivery-gate/.env')"]}),
+                ("slot_exec", {"slot_id": "slot-1", "command": ["Get-Content", "-Path:.delivery-gate/.env"]}),
+                ("slot_exec", {"slot_id": "slot-1", "command": ["cat", "--file=.delivery-gate/.gitignore"]}),
+            )
+
+            write_targets = (
+                ".delivery-gate/.env",
+                ".delivery-gate/.env.local",
+                ".delivery-gate/.gitignore",
+                dg_env,
+                dg_env_local,
+                dg_gi,
+                str(sandbox_root / ".delivery-gate" / ".env"),
+                str(sandbox_root / ".delivery-gate" / ".env.local"),
+                str(sandbox_root / ".delivery-gate" / ".gitignore"),
+            )
+            deny_write_cases = [
+                (tool, args)
+                for tgt in write_targets
+                for tool, args in (
+                    ("write_file", {"TargetFile": tgt}),
+                    ("edit_file", {"Path": tgt}),
+                    ("slot_write", {"path": tgt}),
+                    ("slot_edit", {"path": tgt}),
+                    ("slot_put", {"path": tgt}),
+                )
+            ] + [
+                ("run_command", {"CommandLine": "echo SECRET=1 > .delivery-gate/.env"}),
+                ("run_command", {"CommandLine": "echo SECRET=1 > .delivery-gate/.env.local"}),
+                ("run_command", {"CommandLine": "echo '*' > .delivery-gate/.gitignore"}),
+            ]
+
+            allow_cases = (
+                ("read_file", {"TargetFile": str(root / ".delivery-gate" / "config.json")}),
+                ("view_file", {"AbsolutePath": str(root / ".delivery-gate" / "config.json")}),
+                ("slot_read", {"path": ".delivery-gate/config.json"}),
+                ("grep_search", {"SearchPath": str(root / ".delivery-gate" / "config.json"), "Query": "apps"}),
+                ("run_command", {"CommandLine": "cat .delivery-gate/config.json"}),
+                ("run_command", {"CommandLine": "python3 -c \"from pathlib import Path; print(Path('.delivery-gate/config.json').read_text())\""}),
+                ("read_file", {"TargetFile": str(root / ".gitignore")}),
+                ("view_file", {"AbsolutePath": str(root / ".gitignore")}),
+                ("slot_read", {"path": ".gitignore"}),
+                ("write_file", {"TargetFile": str(root / ".gitignore")}),
+                ("edit_file", {"Path": str(root / ".gitignore")}),
+                ("slot_write", {"path": ".gitignore"}),
+                ("run_command", {"CommandLine": "cat .gitignore"}),
+                ("run_command", {"CommandLine": "echo '*.pyc' >> .gitignore"}),
+                ("grep_search", {"Query": ".delivery-gate/.env", "SearchPath": "core/"}),
+                ("grep_search", {"Query": ".delivery-gate/.gitignore", "SearchPath": str(root / "tests")}),
+                ("invoke_subagent", {"Prompt": "Protect .delivery-gate/.env and .delivery-gate/.gitignore in guard_engine.py"}),
+                ("run_command", {"CommandLine": 'git commit -m "protect .delivery-gate/.env"'}),
+                ("run_command", {"CommandLine": 'git commit --message="protect .delivery-gate/.gitignore"'}),
+                ("slot_exec", {"slot_id": "slot-1", "command": ["git", "commit", "-m", "protect .delivery-gate/.env"]}),
+                ("write_file", {"TargetFile": str(root / "tests" / "test_note.py"), "CodeContent": "# protects .delivery-gate/.env and .delivery-gate/.gitignore\n"}),
+                ("edit_file", {"TargetFile": str(root / "README.md"), "old_text": "old", "new_text": "protects .delivery-gate/.env"}),
+            )
+
+            for enforce_layer_b in (False, True):
+                for tool, args in (*deny_read_cases, *deny_write_cases):
+                    with self.subTest(enforce_layer_b=enforce_layer_b, deny_tool=tool, args=args):
+                        self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+
+                for tool, args in allow_cases:
+                    with self.subTest(enforce_layer_b=enforce_layer_b, allow_tool=tool, args=args):
+                        self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+
+            cfg_write_args = {"TargetFile": str(root / ".delivery-gate" / "config.json")}
+            dec_ask = ge.evaluate_pre_tool("write_file", cfg_write_args, ctx, enforce_layer_b=True)
+            self.assertEqual(dec_ask.action, "ask")
+            self.assertIn("gate_config_set", dec_ask.reason)
+            self.assertEqual(
+                ge.evaluate_pre_tool("write_file", cfg_write_args, ctx, enforce_layer_b=True, delivery_gate_action="deny").action,
+                "deny",
+            )
+            self.assertEqual(
+                ge.evaluate_pre_tool("write_file", cfg_write_args, ctx, enforce_layer_b=True, delivery_gate_action="allow").action,
+                "allow",
+            )
+
+            # Regression: .. traversal back into .delivery-gate and inline -m<msg> ending in 'm'.
+            trav_gi = str(root / ".delivery-gate" / ".." / ".delivery-gate" / ".gitignore")
+            trav_cfg = str(root / ".delivery-gate" / ".." / ".delivery-gate" / "config.json")
+            trav_root_gi = str(root / ".delivery-gate" / ".." / ".gitignore")
+            for enforce_layer_b in (False, True):
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": ".delivery-gate/../.delivery-gate/.gitignore"}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": ".delivery-gate/../.delivery-gate/.gitignore"}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_cfg}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_root_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_root_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": 'git commit -m"fix problem" .delivery-gate/.env'}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("slot_exec", {"slot_id": "slot-1", "command": ["git", "commit", "-mfix problem", ".delivery-gate/.env"]}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": 'git commit -m"fix problem"'}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_cfg}, ctx, enforce_layer_b=True).action, "ask")
+
+    def test_fr02_home_env_forbidden_and_guard_repo_env_isolation(self) -> None:
+        from runtime import cli_env
+        from tests._helpers import install_fake_app as _install_fake_app
+
+        guard_py = """import json, os, sys
+for line in sys.stdin:
+  if not line.strip():
+    continue
+  req = json.loads(line)
+  rid, m = req["id"], req["method"]
+  if m == "initialize":
+    res = {"name": "guard-env-app", "version": "1.0.0", "provides": ["guard"]}
+  elif m == "shutdown":
+    print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": {"ok": True}}), flush=True)
+    break
+  elif m == "guard.eval":
+    payload = {
+      "GH_TOKEN": os.environ.get("GH_TOKEN"),
+      "GUARD_APP_API_KEY": os.environ.get("GUARD_APP_API_KEY"),
+      "has_unlisted": "UNLISTED_SECRET" in os.environ,
+    }
+    res = {"decision": {"action": "ask", "reason": json.dumps(payload)}}
+  else:
+    res = {"ok": True}
+  print(json.dumps({"api_version": 1, "id": rid, "ok": True, "result": res}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            state_dir = home / "state"
+            repo_dir = Path(tmp) / "repo"
+            dg_dir = repo_dir / ".delivery-gate"
+            dg_dir.mkdir(parents=True)
+
+            _install_fake_app(home, "guard-env-app", ["guard"])
+            ad = home / "apps" / "guard-env-app"
+            trust.clear_readonly(ad / "main.py")
+            trust.clear_readonly(ad / "app.json")
+            sb = guard_py.encode("utf-8")
+            (ad / "main.py").write_bytes(sb)
+            man = json.loads((ad / "app.json").read_text(encoding="utf-8"))
+            man["env_allowlist"] = ["GH_TOKEN"]
+            man["env_prefixes"] = ["GUARD_APP_"]
+            man["files"]["main.py"] = hashlib.sha256(sb).hexdigest()
+            mb = json.dumps(man, sort_keys=True).encode("utf-8")
+            (ad / "app.json").write_bytes(mb)
+            trust.set_readonly(ad / "main.py", executable=True)
+            trust.set_readonly(ad / "app.json")
+            trust.update_apps_lock(
+                home,
+                lambda d: d["apps"]["guard-env-app"].__setitem__(
+                    "files", {"app.json": hashlib.sha256(mb).hexdigest(), "main.py": hashlib.sha256(sb).hexdigest()}
+                ),
+            )
+
+            (dg_dir / ".env").write_text(
+                "GH_TOKEN=repo-gh-secret\nGUARD_APP_API_KEY=repo-prefixed-secret\nUNLISTED_SECRET=must-not-leak\n",
+                encoding="utf-8",
+            )
+            cfg = ProjectConfig(
+                version=3,
+                kind="repo",
+                project_root=repo_dir,
+                repo="acme/example",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(AppBinding("guard-env", "guard-env-app", provides=("guard",)),),
+            )
+
+            home_env = home / ".env"
+            home_env.write_text("GH_TOKEN=global-leak\n", encoding="utf-8")
+            with self.assertRaises(trust.TrustError) as ctx_trust:
+                trust.verify_home_env_clean(home)
+            self.assertEqual(ctx_trust.exception.code, "CONFIG_ERROR")
+            self.assertIn("global .env forbidden", str(ctx_trust.exception))
+
+            with self.assertRaises(trust.TrustError) as ctx_build:
+                cli_env.build_runtime_adapters(cfg, env=cli_env.CliEnv(state_dir, home), ensure_apps=False)
+            self.assertEqual(ctx_build.exception.code, "CONFIG_ERROR")
+
+            with app_host.AppHost(home, project_root=repo_dir, state_dir=state_dir) as host:
+                with self.assertRaises(app_host.AppHostError) as ctx_host:
+                    host.guard_rules("guard-env-app")
+                self.assertEqual(ctx_host.exception.code, "CONFIG_ERROR")
+
+            home_env.unlink()
+            adapters = cli_env.build_runtime_adapters(cfg, env=cli_env.CliEnv(state_dir, home), ensure_apps=False)
+            try:
+                dec = ge.evaluate_pre_tool(
+                    "run_command",
+                    {"CommandLine": "echo check"},
+                    ge.GuardContext(session_id="sess-fr02", project_root=repo_dir, state_dir=state_dir, home_dir=home),
+                    adapter_rules=adapters.guard_rules,
+                )
+            finally:
+                adapters.close()
+            self.assertEqual(dec.action, "ask")
+            seen = json.loads(dec.reason)
+            self.assertEqual(seen["GH_TOKEN"], "repo-gh-secret")
+            self.assertEqual(seen["GUARD_APP_API_KEY"], "repo-prefixed-secret")
+            self.assertFalse(seen["has_unlisted"])
+
 
 
 class _V3Reviewer:

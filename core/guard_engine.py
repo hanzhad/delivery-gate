@@ -9,7 +9,9 @@ from core.diff_policy import match_glob
 from core.models import GuardAction, GuardDecision
 _s = lambda s: set(s.split()); _EXT = ".exe .cmd .bat .ps1 .sh .py".split()
 _SH, _PW, _PY, _RD = _s("bash sh dash zsh"), _s("pwsh powershell"), re.compile(r"^python(?:3(?:\.\d+)?)?$"), re.compile(r"^(?:[12]?>>?|&>)\S")
-_DG_SUB = re.compile(r"(?:^|[/\\'\"(\s=])\.delivery-gate(?:[/\\]+([^'\"\s)]+)|(?=[/\\'\"\s)]|$))")
+_DG_SUB = re.compile(r"(?:^|[/\\'\"(\s=:])\.delivery-gate(?:[/\\]+([^'\"\s),;]+)|(?=[/\\'\"\s),;]|$))")
+_QSTR = re.compile(r"""(['"])([^'"]+)\1""")
+_PKEYS = "TargetFile target_file AbsolutePath Path path file_path DirectoryPath SearchPath SearchDirectory subdir target_path destination dest source src".split()
 _H64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
 _RO_TOOLS = _s("read_file grep_search find_by_name list_dir view_file view_file_outline view_code_item")
 _SENS_FILES = frozenset({"agent.env", "lease_token", "signing_key", "signing.key", "auth_token", "auth.json", "lease.json", "signing.json"})
@@ -194,6 +196,42 @@ def _cpush(tk, c, *, allow_host_git=True):
   try: s = str(c.resolve_head_branch(gd_) or "").strip(); br = "" if s == "HEAD" else s
   except Exception: pass
  return _gd("deny", f"push staging '{br}'") if br in st else (_gd("ask", "unverified push") if not br else None)
+def _flag_val(raw: str) -> str | None:
+ if not raw: return None
+ if raw[:1] != "-": return raw
+ idxs = [i for sep in ("=", ":") if (i := raw.find(sep, 1)) != -1]
+ if not idxs: return None
+ return raw[min(idxs) + 1:].strip() or None
+def _cmd_sens_args(tk: Sequence[str]) -> list[str]:
+ if len(tk) < 2: return []
+ if _cmd(tk[0]) != "git": return list(tk[1:])
+ out, i, n, sub, seen_dd = [], 1, len(tk), "", False
+ msg_subs = ("commit", "tag", "notes", "merge", "revert", "am", "cherry-pick")
+ grep_subs = ("log", "rev-list", "show", "diff", "grep")
+ while i < n:
+  t = tk[i]
+  if seen_dd: out.append(t); i += 1; continue
+  if t == "--": seen_dd = True; i += 1; continue
+  if not sub:
+   if t in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path"):
+    out.append(t)
+    if i + 1 < n: out.append(tk[i + 1]); i += 2
+    else: i += 1
+   elif t[:1] == "-": out.append(t); i += 1
+   else: sub = t.lower(); out.append(t); i += 1
+   continue
+  if sub in msg_subs:
+   if t.startswith("--message=") or (t.startswith("-") and not t.startswith("--") and "m" in t[1:-1]):
+    i += 1; continue
+   if t == "--message" or (t.startswith("-") and not t.startswith("--") and len(t) >= 2 and t[-1] == "m"):
+    i += 2 if i + 1 < n else 1; continue
+  if sub in grep_subs:
+   if t.startswith("--grep=") or (t[:2] in ("-S", "-G") and len(t) > 2):
+    i += 1; continue
+   if t in ("--grep", "-S", "-G"):
+    i += 2 if i + 1 < n else 1; continue
+  out.append(t); i += 1
+ return out
 def _chome(ps, m, c):
  if not m or not c.home_dir: return None
  b, hd, sd = _base(c), _rp(c.home_dir), (c.state_dir and _rp(c.state_dir))
@@ -201,25 +239,27 @@ def _chome(ps, m, c):
  pevs = tuple(x.lower() for x in _s3(c.protected_env_vars))
  env_wrs = tuple(w[len(rb) + 1:] for w in wrs for rb in (hd, sd) if rb and _in(w, rb) and len(w) > len(rb) + 1)
  for raw in ps:
-  if not raw or raw[:1] == "-": continue
-  lo = raw.replace("\\", "/").lower(); rp = _rp(raw, b)
+  if not (val := _flag_val(raw)): continue
+  lo = val.replace("\\", "/").lower(); rp = _rp(val, b)
   env_hit = next((ev for ev in pevs if re.search(rf"(?<![a-z0-9_]){re.escape(ev)}(?![a-z0-9_])", lo)), None)
   ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
   in_wt = ".." not in lo and bool(any(_in(rp, w) for w in wrs) or (env_hit and ew_hit))
   if not in_wt and (env_hit or _in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr(env_hit or "home_dir")
  return None
 def _dg_decision(chk: str, dg_action: GuardAction) -> GuardDecision | None:
- m = _DG_SUB.search(chk)
- if not m: return None
- raw_sub = m.group(1)
- if raw_sub is None: return _gd("deny", "protected: .delivery-gate")
- sub = posixpath.normpath(raw_sub.replace("\\", "/").strip("/").lower())
- if sub in ("", "."): return _gd("deny", "protected: .delivery-gate")
- if sub == ".." or sub.startswith("../"): return None
- if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/") or sub == ".env" or (sub.startswith(".env.") and sub not in _ENV_TPL): return _gd("deny", f"protected: .delivery-gate/{sub}")
- if sub == "config.json":
-  return None if dg_action == "allow" else _gd(dg_action, "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)")
- return None
+ best: GuardDecision | None = None
+ for m in _DG_SUB.finditer(chk):
+  raw_sub = m.group(1)
+  if raw_sub is None: return _gd("deny", "protected: .delivery-gate")
+  sub = posixpath.normpath(raw_sub.replace("\\", "/").strip("/").lower())
+  if sub in ("", ".", "*", "**"): return _gd("deny", "protected: .delivery-gate")
+  if sub == ".." or sub.startswith("../"): continue
+  if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/") or (sub.startswith(".env") and sub not in _ENV_TPL):
+   return _gd("deny", f"protected: .delivery-gate/{sub}")
+  if sub == "config.json" and dg_action != "allow":
+   cand = _gd(dg_action, "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)")
+   best = cand if best is None else _pk(best, cand)
+ return best
 def _is_test_cmd(tk: Sequence[str]) -> bool:
  if not tk: return False
  c = _cmd(tk[0])
@@ -232,17 +272,25 @@ def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> 
  b, sd, hd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir))
  wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
  for raw in ps:
-  if not raw or raw[:1] == "-": continue
-  lo = raw.replace("\\", "/").strip().rstrip("/").lower(); bn = lo.rsplit("/", 1)[-1]
-  if bn == "agent.env" or bn == ".env" or (bn.startswith(".env.") and bn not in _ENV_TPL) or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
-  if is_test and "/" not in lo: continue
-  if bn in _SENS_FILES: return _pr(bn)
-  if any(t in bn for t in ("lease", "signing", "auth")) and bn.endswith((".key", ".pem", ".token", ".env")): return _pr(bn)
-  rp = _rp(raw, b)
-  in_wt = ".." not in lo and any(_in(rp, w) for w in wrs)
-  if not in_wt and ((sd and _in(rp, sd)) or (hd and _in(rp, hd)) or rp.startswith(("/run/", "/var/run/"))):
-   if bn not in ("apps.lock.json", "sources.json", "config.json") and not bn.endswith(_CODE_EXTS) and any(t in bn for t in ("lease", "signing", "auth", "token", "secret")):
-    return _pr(bn)
+  if not (val := _flag_val(raw)): continue
+  cands = [val]
+  if "'" in val or '"' in val:
+   cands.extend(m.group(2) for m in _QSTR.finditer(val) if m.group(2).strip())
+  for cand in cands:
+   lo = cand.replace("\\", "/").strip().rstrip("/").lower()
+   rp = _rp(cand, b)
+   bn = rp.rsplit("/", 1)[-1] if cand not in (".", "..") else lo
+   wr_hit = next((w for w in wrs if _in(rp, w)), None)
+   in_wt = ".." not in lo and bool(wr_hit)
+   chk = rp[len(wr_hit) + 1:] if wr_hit else rp
+   if d := _dg_decision(chk, "allow"): return d
+   if bn == "agent.env" or bn == ".env" or (bn.startswith(".env.") and bn not in _ENV_TPL) or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
+   if is_test and "/" not in lo: continue
+   if bn in _SENS_FILES: return _pr(bn)
+   if any(t in bn for t in ("lease", "signing", "auth")) and bn.endswith((".key", ".pem", ".token", ".env")): return _pr(bn)
+   if not in_wt and ((sd and _in(rp, sd)) or (hd and _in(rp, hd)) or rp.startswith(("/run/", "/var/run/"))):
+    if bn not in ("apps.lock.json", "sources.json", "config.json") and not bn.endswith(_CODE_EXTS) and any(t in bn for t in ("lease", "signing", "auth", "token", "secret")):
+     return _pr(bn)
  return None
 def _redact_reason(reason: str, sk: set[str]) -> str:
  out = _H64.sub("[REDACTED]", reason)
@@ -258,15 +306,15 @@ def _cperim(ps, m, c, *, dg_action: GuardAction = "ask"):
  pevs = tuple(x.lower() for x in _s3(c.protected_env_vars))
  env_wrs = tuple(w[len(rb) + 1:] for w in wrs for rb in (hd, sd) if rb and _in(w, rb) and len(w) > len(rb) + 1)
  for raw in ps:
-  if not raw or raw[:1] == "-": continue
-  lo = raw.replace("\\", "/").lower()
-  ap, np = _ap(raw, b), _np(raw); rp = ap.lower()
+  if not (val := _flag_val(raw)): continue
+  lo = val.replace("\\", "/").lower()
+  ap, np = _ap(val, b), _np(val); rp = ap.lower()
   env_hit = next((ev for ev in pevs if re.search(rf"(?<![a-z0-9_]){re.escape(ev)}(?![a-z0-9_])", lo)), None)
   ew_hit = next((ew for ew in env_wrs if f"/{ew}/" in lo or lo.endswith(f"/{ew}")), None)
   wr_hit = next((w for w in wrs if _in(rp, w)), None)
   in_wt = ".." not in lo and bool(wr_hit or (env_hit and ew_hit))
   if not in_wt and c.home_dir is not None and (lo == "~/.delivery-gate" or lo.startswith("~/.delivery-gate/")): return _pr("home_dir")
-  chk = (rp[len(wr_hit) + 1:] if wr_hit else (lo.split(f"/{ew_hit}/", 1)[1] if ew_hit and f"/{ew_hit}/" in lo else "")) if in_wt else lo
+  chk = rp[len(wr_hit) + 1:] if wr_hit else (posixpath.normpath(lo.split(f"/{ew_hit}/", 1)[1]) if in_wt and ew_hit and f"/{ew_hit}/" in lo else rp)
   if d := _dg_decision(chk, dg_action): return d
   if not in_wt and sd and (_in(rp, sd) or (len(sd) > 3 and sd in lo)): return _pr("state_dir")
   if not in_wt and hd and (_in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr("home_dir")
@@ -321,13 +369,18 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
  if enforce_layer_b: dec = _md(dec, _bind_dg_mcp(ts, args, ctx), rwa)
- if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
+ if _seq(args): rt = [str(a) for a in args]; ps = _cmd_sens_args(rt) if (ts in et or (rt and _cmd(rt[0]) == "git")) else list(rt)
  elif _is(args, Mapping):
   g = args.get
   rt = next(([str(a) for a in v] for k in ("argv", "command", "cmd") if _seq(v := g(k))), [])
   rc = "" if rt else next((v for k in ("CommandLine", "commandLine", "command", "cmd") if _is(v := g(k), str) and v.strip()), "")
-  ps = [v for k in "TargetFile target_file AbsolutePath Path path file_path DirectoryPath SearchPath target_path destination dest source src".split() if _is(v := g(k), str) and v.strip()]
-  if _seq(pa := g("paths")): ps.extend(str(p) for p in pa if p)
+  ps = [v for k in _PKEYS if _is(v := g(k), str) and v.strip()]
+  if "grep" not in ts.lower():
+   for pk in ("Pattern", "pattern"):
+    if _is(v := g(pk), str) and v.strip(): ps.append(v)
+  for lk in ("paths", "Includes", "includes"):
+   if _seq(pa := g(lk)): ps.extend(str(p) for p in pa if p)
+   elif _is(pa, str) and pa.strip(): ps.append(pa)
  segs, views = (_split_segs(_tokenize_shell(rc)) if rc else ([[(a, True) for a in rt]] if rt else [])), ([_Seg(rt, False)] if rt else ([ps] if ps else []))
  def _ev(sp):
   nonlocal dec
@@ -335,13 +388,14 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if any((not q) and t in _OPS for t, q in kp): return [_ev(s) for s in _split_segs(kp)]
   if not kp: views.append(_Seg([t for t, _ in sp], False)); return
   ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
-  dec = _pk(dec, _sens_path(un[1:], ctx, is_test=_is_test_cmd(un)))
+  sa = _cmd_sens_args(un)
+  dec = _pk(dec, _sens_path(sa, ctx, is_test=_is_test_cmd(un)))
   if enforce_layer_b:
-   dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(un[1:], _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
-   if un != ke: dec = _pk(dec, _cperim(ke[1:], _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
+   dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(sa, _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
+   if un != ke: dec = _pk(dec, _cperim(_cmd_sens_args(ke), _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None:
-   dec = _pk(dec, _chome(un[1:], _mut(un, has_redirect=hr), ctx))
-   if un != ke: dec = _pk(dec, _chome(ke[1:], _mut(ke, has_redirect=hr), ctx))
+   dec = _pk(dec, _chome(sa, _mut(un, has_redirect=hr), ctx))
+   if un != ke: dec = _pk(dec, _chome(_cmd_sens_args(ke), _mut(ke, has_redirect=hr), ctx))
  [_ev(x) for x in segs]
  if ps:
   dec = _pk(dec, _sens_path(ps, ctx))
