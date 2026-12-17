@@ -1127,6 +1127,20 @@ class AdversarialRegressionTests(unittest.TestCase):
             self.assertNotIn("echo okecho done", rw)
             self.assertIn("&& echo done", rw)
 
+            # Single inner segment (k == 1) inside shell/env wrapper alongside another outer segment preserves prefix.
+            for wrapped_cmd, expected_pfx in (
+                ("bash -c 'pr-gate 42' && echo done", "bash -c"),
+                ("env FOO=1 bash -c 'pr-gate 42' && echo done", "env FOO=1 bash -c"),
+            ):
+                with self.subTest(wrapped_cmd=wrapped_cmd):
+                    pl_s = ge.extract_guard_targets("run_command", {"CommandLine": wrapped_cmd}, cwd=repo_a)
+                    dec_s = ge.evaluate_pre_tool_by_targets("run_command", {"CommandLine": wrapped_cmd}, pl_s, _factory, cwd=repo_a)
+                    self.assertEqual(dec_s.action, "rewrite")
+                    rw_s = dec_s.rewritten_command or ""
+                    self.assertIn(expected_pfx, rw_s)
+                    self.assertIn("pr-gate 42 --session s1", rw_s)
+                    self.assertIn("&& echo done", rw_s)
+
     def test_attached_redirection_in_argv_and_no_space_input_redirection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

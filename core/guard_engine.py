@@ -726,7 +726,7 @@ def evaluate_pre_tool_by_targets(tool_name,args,plan,context_factory,*,cwd=None)
    _cos=lambda p:sum(_cos(sr)for sr,_ in _sj(kp))if(kp:=_uk_x(p,ma)[0])and _hop(kp)else 1
    for op,oj in _sj(_pq(ua)):
     k=_cos(op);grp=sdl[pos:pos+k];pos+=k
-    if any(_rw(d)for _,d in grp):it="".join((_rw(sd)or _fs(so.raw_pairs))+(_jf(so.joiner_after)if gi+1<len(grp)else"")for gi,(so,sd)in enumerate(grp));ot=shlex.join([*px,it])if k>1 and(px:=_uk_x(op,ma)[3])else it
+    if any(_rw(d)for _,d in grp):it="".join((_rw(sd)or _fs(so.raw_pairs))+(_jf(so.joiner_after)if gi+1<len(grp)else"")for gi,(so,sd)in enumerate(grp));ot=shlex.join([*px,it])if(px:=_uk_x(op,ma)[3])else it
     else:ot=_fs(op)
     oc+=[ot+(_jf(oj)if oj else"")]
    dec=_gd("rewrite",dec.reason,"".join(oc),dec.rewritten_args)
