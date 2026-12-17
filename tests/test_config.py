@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from core import config as cfg_mod
-from core.config_migrate import MigrationSpec, migrate_config_dict, migrate_preset_dict
 
 NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -669,136 +668,94 @@ class EffectiveResolutionAndOverrideTests(unittest.TestCase):
             self.assertEqual(err_ctx.exception.code, "NOT_FOUND")
 
 
-class ConfigMigrationTests(unittest.TestCase):
-    _SPEC = MigrationSpec(
-        ci_app="check-app",
-        size_app="budget-app",
-        policy_app="policy-app",
-        legacy_flag_disables={"docs_only": (("ci", "lint", "tw-app", "exec-app"), ("tracker",))},
-        app_aliases={"old-ws": "ws-app", "old-forge": "forge-app", "old-tracker": "tracker-app"},
-        gate_key_aliases={"lint_required": "linter_required"},
-    )
+class ConfigV3OnlyRejectionTests(unittest.TestCase):
+    def test_supported_versions_is_v3_only_and_rejects_v1_v2_configs(self) -> None:
+        self.assertEqual(cfg_mod.SUPPORTED_VERSIONS, (3,))
+        for legacy_ver in (1, 2):
+            v_repo = {
+                "version": legacy_ver,
+                "kind": "repo",
+                "workspace": {"kind": "ws-app"},
+                "forge": {"kind": "forge-app", "repo": "acme/app"},
+                "trackers": [{"kind": "tracker-app"}],
+            }
+            with self.assertRaises(cfg_mod.ConfigError) as err:
+                cfg_mod.parse_config(v_repo, Path("/tmp/demo"), now=NOW, app_manifest_loader=_manifest_loader)
+            self.assertEqual(err.exception.code, "CONFIG_ERROR")
 
-    def test_migrate_repo_materializes_v2_defaults_and_docs_only(self) -> None:
-        v2 = {
-            "version": 2,
-            "kind": "repo",
-            "workspace": {"kind": "old-ws"},
-            "forge": {"kind": "old-forge", "repo": "acme/app", "default_branch": "main", "approve_on_merge": True},
-            "trackers": [{"kind": "old-tracker", "repos": ["acme/app"]}],
-            "gates": {
-                "pr_gate_required": True,
-                "ci_required": True,
-                "lint_required": True,
-                "lint_check": "ruff",
-                "task_required": True,
-                "size": {"max_prod_lines": 700},
-            },
-            "hooks": [
-                {
-                    "id": "pre-pr-budget",
-                    "stage": "open_pr",
-                    "when": "before",
-                    "mode": "sync",
-                    "app": "budget-app",
-                    "action": "check",
-                }
-            ],
-            "path_rules": [
-                {"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"docs_only": True}}
-            ],
-            "overrides": [
-                {
-                    "id": "o1",
-                    "scope": {"repo": "acme/app", "pr": 7},
-                    "gates": {"ci_required": False},
-                    "reason": "temp",
-                    "expires_at": _iso(timedelta(hours=1)),
-                }
-            ],
-        }
-        v3 = migrate_config_dict(v2, spec=self._SPEC)
-        self.assertEqual(v3["version"], 3)
-        self.assertEqual(v3["repo"], "acme/app")
-        self.assertEqual(v3["apps"]["budget-app"]["max_prod_lines"], 700)
-        self.assertEqual(v3["apps"]["budget-app"]["max_prod_bytes"], 24576)
-        self.assertEqual(v3["apps"]["policy-app"]["merge_policy"], "auto")
-        self.assertEqual(v3["apps"]["policy-app"]["max_review_rejections"], 3)
-        self.assertEqual(v3["apps"]["ci"]["require_ci"], True)
-        self.assertEqual(v3["apps"]["lint"]["lint_check"], "ruff")
-        self.assertEqual(v3["apps"]["budget-app"]["hooks"][0]["id"], "pre-pr-budget")
-        doc_rule = v3["path_rules"][0]
-        self.assertEqual(doc_rule["apps"]["ci"], {"enabled": False})
-        self.assertEqual(doc_rule["apps"]["lint"], {"enabled": False})
-        self.assertEqual(doc_rule["apps"]["tw-app"], {"enabled": False})
-        self.assertEqual(doc_rule["apps"]["exec-app"], {"enabled": False})
-        self.assertEqual(doc_rule["roles"]["tracker"], {"enabled": False})
-        self.assertEqual(v3["overrides"][0]["apps"]["ci"]["require_ci"], False)
+            v_ws = {
+                "version": legacy_ver,
+                "kind": "workspace",
+                "workspace": {"kind": "ws-app"},
+                "forge": {"kind": "forge-app"},
+                "repos": {"repo-a": {"forge": {"repo": "acme/a"}}},
+            }
+            with self.assertRaises(cfg_mod.ConfigError) as ws_err:
+                cfg_mod.parse_config(v_ws, Path("/tmp/ws"), now=NOW, app_manifest_loader=_manifest_loader)
+            self.assertEqual(ws_err.exception.code, "CONFIG_ERROR")
 
-        # Migrated dict parses cleanly as v3
+    def test_v1_v2_presets_and_inherited_legacy_configs_rejected(self) -> None:
+        for legacy_ver in (1, 2):
+            bad_presets = {("org", "legacy"): {"version": legacy_ver, "gates": {"ci_required": False}}}
+            v3_raw = {
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/a",
+                "presets": [{"app": "org", "name": "legacy"}],
+                "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "forge-app"}},
+            }
+            with self.assertRaises(cfg_mod.ConfigError) as p_err:
+                cfg_mod.parse_config(
+                    v3_raw,
+                    Path("/tmp/demo"),
+                    now=NOW,
+                    preset_loader=lambda a, n, _p=bad_presets: _p[(a, n)],
+                    app_manifest_loader=_manifest_loader,
+                )
+            self.assertEqual(p_err.exception.code, "CONFIG_ERROR")
+
         with tempfile.TemporaryDirectory() as td:
-            parsed = cfg_mod.parse_config(v3, Path(td), now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
-            self.assertEqual(parsed.version, 3)
+            ws_root = Path(td) / "ws"
+            repo_root = ws_root / "repo-a"
+            repo_root.mkdir(parents=True)
+            (ws_root / ".delivery-gate").mkdir(parents=True)
+            (repo_root / ".delivery-gate").mkdir(parents=True)
+            (ws_root / ".delivery-gate" / "config.json").write_text(
+                json.dumps({
+                    "version": 2,
+                    "kind": "workspace",
+                    "workspace": {"kind": "ws-app"},
+                    "forge": {"kind": "forge-app"},
+                    "repos": {"repo-a": {"forge": {"repo": "acme/a"}}},
+                }),
+                encoding="utf-8",
+            )
+            (repo_root / ".delivery-gate" / "config.json").write_text(
+                json.dumps({"version": 2, "kind": "repo", "inherit": True}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(cfg_mod.ConfigError) as inh_err:
+                cfg_mod.load_config(repo_root, now=NOW, app_manifest_loader=_manifest_loader)
+            self.assertEqual(inh_err.exception.code, "CONFIG_ERROR")
 
-    def test_migrate_preset_is_minimal_without_implicit_defaults(self) -> None:
-        v2_preset = {
-            "version": 2,
-            "tags": ["python"],
-            "gates": {"size": {"max_prod_lines": 500}},
-        }
-        v3_preset = migrate_preset_dict(v2_preset, spec=self._SPEC)
-        self.assertEqual(v3_preset["version"], 3)
-        self.assertEqual(v3_preset["tags"], ["python"])
-        self.assertNotIn("pr_gate_required", v3_preset)
-        self.assertNotIn("ci", v3_preset["apps"])
-        self.assertNotIn("policy-app", v3_preset["apps"])
-        self.assertEqual(v3_preset["apps"]["budget-app"], {"max_prod_lines": 500})
-
-    def test_tracker_validation_and_empty_trackers_with_task_required_false(self) -> None:
-        no_task = {
-            "version": 2,
-            "kind": "repo",
-            "forge": {"kind": "forge-app", "repo": "acme/a"},
-            "trackers": [],
-            "gates": {"task_required": False},
-        }
-        migrated = migrate_config_dict(no_task, spec=self._SPEC)
-        self.assertEqual(migrated["roles"]["tracker"], {"enabled": False})
-
-        bad_empty = {
-            "version": 2,
-            "kind": "repo",
-            "forge": {"kind": "forge-app", "repo": "acme/a"},
-            "trackers": [],
-            "gates": {"task_required": True},
-        }
-        with self.assertRaises(cfg_mod.ConfigError):
-            migrate_config_dict(bad_empty, spec=self._SPEC)
-
-        bad_entry = {
-            "version": 2,
-            "kind": "repo",
-            "forge": {"kind": "forge-app", "repo": "acme/a"},
-            "trackers": [{"kind": ""}],
-            "gates": {"task_required": True},
-        }
-        with self.assertRaises(cfg_mod.ConfigError):
-            migrate_config_dict(bad_entry, spec=self._SPEC)
-
-    def test_runtime_v1_v2_auto_translation_and_fail_closed(self) -> None:
-        v2_presets = {
+    def test_v3_workspace_inheritance_works_without_migration_spec(self) -> None:
+        v3_presets = {
             ("org", "base"): {
-                "version": 2,
-                "hooks": [
-                    {
-                        "id": "pre-pr-budget",
-                        "stage": "open_pr",
-                        "when": "before",
-                        "mode": "sync",
-                        "app": "budget-app",
-                        "action": "check",
+                "version": 3,
+                "apps": {
+                    "budget-app": {
+                        "hooks": [
+                            {
+                                "id": "pre-pr-budget",
+                                "stage": "open_pr",
+                                "when": "before",
+                                "mode": "sync",
+                                "app": "budget-app",
+                                "action": "check",
+                            }
+                        ]
                     }
-                ],
+                },
             }
         }
         with tempfile.TemporaryDirectory() as td:
@@ -808,59 +765,33 @@ class ConfigMigrationTests(unittest.TestCase):
             (ws_root / ".delivery-gate").mkdir(parents=True)
             (repo_root / ".delivery-gate").mkdir(parents=True)
             (ws_root / ".delivery-gate" / "config.json").write_text(
-                json.dumps(
-                    {
-                        "version": 2,
-                        "kind": "workspace",
-                        "presets": [{"app": "org", "name": "base"}],
-                        "workspace": {"kind": "ws-app"},
-                        "forge": {"kind": "forge-app"},
-                        "trackers": [{"kind": "tracker-app"}],
-                        "repos": {"repo-a": {"forge": {"repo": "acme/a"}}},
-                    }
-                ),
+                json.dumps({
+                    "version": 3,
+                    "kind": "workspace",
+                    "presets": [{"app": "org", "name": "base"}],
+                    "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "forge-app"}, "issues": {"app": "tracker-app"}},
+                    "repos": {"repo-a": {"repo": "acme/a"}},
+                }),
                 encoding="utf-8",
             )
             (repo_root / ".delivery-gate" / "config.json").write_text(
-                json.dumps(
-                    {
-                        "version": 2,
-                        "kind": "repo",
-                        "inherit": True,
-                        "hooks": [{"id": "pre-pr-budget", "timeout_sec": 90}],
-                    }
-                ),
+                json.dumps({
+                    "version": 3,
+                    "kind": "repo",
+                    "inherit": True,
+                    "apps": {"budget-app": {"hooks": [{"id": "pre-pr-budget", "timeout_sec": 90}]}},
+                }),
                 encoding="utf-8",
             )
             cfg = cfg_mod.load_config(
                 repo_root,
                 now=NOW,
-                preset_loader=lambda a, n: v2_presets[(a, n)],
+                preset_loader=lambda a, n: v3_presets[(a, n)],
                 app_manifest_loader=_manifest_loader,
-                migration_spec=self._SPEC,
             )
             self.assertEqual(cfg.repo, "acme/a")
             budget = next(b for b in cfg.apps if b.id == "budget-app")
             self.assertEqual(budget.hooks[0].timeout_sec, 90)
-
-            # Fails closed when an implied app manifest is missing
-            with self.assertRaises(cfg_mod.ConfigError):
-                cfg_mod.load_config(
-                    repo_root,
-                    now=NOW,
-                    preset_loader=lambda a, n: v2_presets[(a, n)],
-                    app_manifest_loader=lambda name: None if name == "policy-app" else _manifest_loader(name),
-                    migration_spec=self._SPEC,
-                )
-
-            # Fails closed when migration_spec is missing for repo v2 config
-            with self.assertRaises(cfg_mod.ConfigError):
-                cfg_mod.load_config(
-                    repo_root,
-                    now=NOW,
-                    preset_loader=lambda a, n: v2_presets[(a, n)],
-                    app_manifest_loader=_manifest_loader,
-                )
 
     def test_gate2_preset_hooks_without_app_and_override_expiry_enforcement(self) -> None:
         manifests = {
@@ -956,142 +887,6 @@ class ConfigMigrationTests(unittest.TestCase):
             )
             ok_cfg = cfg_mod.parse_config(ok_raw, root, now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
             self.assertIsNone(ok_cfg.overrides[0].expires_at)
-
-    def test_gate2_migration_presets_docs_only_and_allow_commit_status(self) -> None:
-        presets = {
-            ("org", "with-tracker"): {
-                "version": 3,
-                "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "forge-app"}, "issues": {"app": "tracker-app"}},
-            }
-        }
-        # Preset-backed and inherited v2 repo configs with omitted trackers migrate without tracker error.
-        for extra in ({"presets": [{"app": "org", "name": "with-tracker"}]}, {"inherit": True}):
-            v2_preset_backed = {
-                "version": 2,
-                "kind": "repo",
-                "forge": {"repo": "acme/app"},
-                **extra,
-            }
-            v3 = migrate_config_dict(v2_preset_backed, spec=self._SPEC)
-            self.assertNotIn("roles", v3)
-
-        with tempfile.TemporaryDirectory() as td:
-            v3_p = migrate_config_dict(
-                {"version": 2, "kind": "repo", "presets": [{"app": "org", "name": "with-tracker"}], "forge": {"repo": "acme/app"}},
-                spec=self._SPEC,
-            )
-            parsed = cfg_mod.parse_config(v3_p, Path(td), now=NOW, preset_loader=lambda a, n: presets[(a, n)], app_manifest_loader=_manifest_loader)
-            self.assertTrue(any(b.id == "issues" and b.enabled for b in parsed.apps))
-
-            # Top-level docs_only: true does not inject uninstalled docs_disable_apps, but disables ci/lint cleanly.
-            v2_docs = {
-                "version": 2,
-                "kind": "repo",
-                "workspace": {"kind": "old-ws"},
-                "forge": {"kind": "old-forge", "repo": "acme/docs"},
-                "trackers": [{"kind": "old-tracker"}],
-                "gates": {"docs_only": True},
-            }
-            v3_docs = migrate_config_dict(v2_docs, spec=self._SPEC)
-            self.assertNotIn("tw-app", v3_docs["apps"])
-            self.assertNotIn("exec-app", v3_docs["apps"])
-            self.assertEqual(v3_docs["apps"]["ci"], {"app": "check-app", "enabled": False})
-            self.assertEqual(v3_docs["apps"]["lint"], {"app": "check-app", "enabled": False})
-            parsed_docs = cfg_mod.parse_config(v3_docs, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
-            self.assertFalse(next(b for b in parsed_docs.apps if b.id == "ci").enabled)
-
-            # Top-level docs_only: true disables configured apps when already present via hooks.
-            v2_docs_hooks = {
-                **v2_docs,
-                "hooks": [{"id": "tw-run", "stage": "open_pr", "when": "before", "mode": "sync", "app": "tw-app", "action": "run"}],
-            }
-            v3_docs_hooks = migrate_config_dict(v2_docs_hooks, spec=self._SPEC)
-            self.assertFalse(v3_docs_hooks["apps"]["tw-app"]["enabled"])
-            self.assertNotIn("exec-app", v3_docs_hooks["apps"])
-
-        # allow_commit_status in delta (path_rules / overrides) propagates to both ci and lint.
-        v2_delta = {
-            "version": 2,
-            "kind": "repo",
-            "workspace": {"kind": "old-ws"},
-            "forge": {"kind": "old-forge", "repo": "acme/app"},
-            "trackers": [{"kind": "old-tracker"}],
-            "path_rules": [{"name": "cs-rule", "when_all_files_match": ["docs/**"], "gates": {"allow_commit_status": True}}],
-            "overrides": [{"id": "cs-ovr", "scope": {"repo": "acme/app", "pr": 3}, "gates": {"allow_commit_status": True}, "reason": "cs", "expires_at": _iso(timedelta(hours=1))}],
-        }
-        v3_delta = migrate_config_dict(v2_delta, spec=self._SPEC)
-        self.assertEqual(v3_delta["path_rules"][0]["apps"]["ci"], {"allow_commit_status": True})
-        self.assertEqual(v3_delta["path_rules"][0]["apps"]["lint"], {"allow_commit_status": True})
-        self.assertEqual(v3_delta["overrides"][0]["apps"]["ci"], {"allow_commit_status": True})
-        self.assertEqual(v3_delta["overrides"][0]["apps"]["lint"], {"allow_commit_status": True})
-
-    def test_migration_spec_legacy_flag_disables_generic_and_no_hardcoded_docs_only(self) -> None:
-        self.assertEqual(MigrationSpec().legacy_flag_disables, {})
-
-        base_spec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app")
-        no_hardcode_v2 = {
-            "version": 2,
-            "kind": "repo",
-            "workspace": {"kind": "ws-app"},
-            "forge": {"kind": "forge-app", "repo": "acme/app"},
-            "trackers": [{"kind": "tracker-app"}],
-            "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"docs_only": True}}],
-        }
-        no_hardcode_v3 = migrate_config_dict(no_hardcode_v2, spec=base_spec)
-        self.assertNotIn("apps", no_hardcode_v3["path_rules"][0])
-        self.assertNotIn("roles", no_hardcode_v3["path_rules"][0])
-
-        gen_spec = MigrationSpec(
-            ci_app="check-app",
-            size_app="budget-app",
-            policy_app="policy-app",
-            legacy_flag_disables={"fast_track": (("ci", "sec-app"), ("tracker",))},
-        )
-        v2_gen = {
-            "version": 2,
-            "kind": "repo",
-            "workspace": {"kind": "ws-app"},
-            "forge": {"kind": "forge-app", "repo": "acme/app"},
-            "trackers": [{"kind": "tracker-app"}],
-            "gates": {"fast_track": True},
-            "path_rules": [
-                {"name": "fast-on", "when_all_files_match": ["docs/**"], "gates": {"fast_track": True}},
-                {"name": "fast-off", "when_all_files_match": ["src/**"], "gates": {"fast_track": False}},
-            ],
-            "overrides": [
-                {
-                    "id": "o-ft",
-                    "scope": {"repo": "acme/app", "pr": 5},
-                    "gates": {"fast_track": True},
-                    "reason": "fast",
-                    "expires_at": _iso(timedelta(hours=1)),
-                }
-            ],
-        }
-        v3_gen = migrate_config_dict(v2_gen, spec=gen_spec)
-        self.assertFalse(v3_gen["apps"]["ci"]["enabled"])
-        self.assertNotIn("sec-app", v3_gen["apps"])
-        self.assertEqual(v3_gen["roles"]["tracker"], {"enabled": False})
-        self.assertEqual(v3_gen["path_rules"][0]["apps"], {"ci": {"enabled": False}, "sec-app": {"enabled": False}})
-        self.assertEqual(v3_gen["path_rules"][0]["roles"], {"tracker": {"enabled": False}})
-        self.assertNotIn("apps", v3_gen["path_rules"][1])
-        self.assertNotIn("roles", v3_gen["path_rules"][1])
-        self.assertEqual(v3_gen["overrides"][0]["apps"], {"ci": {"enabled": False}, "sec-app": {"enabled": False}})
-        self.assertEqual(v3_gen["overrides"][0]["roles"], {"tracker": {"enabled": False}})
-
-        v2_gen_hooks = {
-            **v2_gen,
-            "hooks": [{"id": "sec-h", "stage": "open_pr", "when": "before", "mode": "sync", "app": "sec-app", "action": "scan"}],
-        }
-        v3_gen_hooks = migrate_config_dict(v2_gen_hooks, spec=gen_spec)
-        self.assertFalse(v3_gen_hooks["apps"]["sec-app"]["enabled"])
-
-        bad_flag_v2 = {
-            **no_hardcode_v2,
-            "gates": {"fast_track": "yes"},
-        }
-        with self.assertRaises(cfg_mod.ConfigError):
-            migrate_config_dict(bad_flag_v2, spec=gen_spec)
 
 
 if __name__ == "__main__":

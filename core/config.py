@@ -11,12 +11,11 @@ from core.state_store import is_path_link
 
 _M, _S, _Mp, _fs, _is, _dc = Mapping[str, Any], Sequence[Any], Mapping, lambda s: frozenset(s.split()), isinstance, asdict
 PresetLoader, AppManifestLoader = Callable[[str, str], _M], Callable[[str], _M | None]
-SUPPORTED_VERSIONS, CONFIG_VERSION, MAX_OVERRIDE_TTL, MAX_PRESET_DEPTH, MAX_INHERIT_DEPTH = (1, 2, 3), 3, timedelta(days=7), 3, 3
+SUPPORTED_VERSIONS, CONFIG_VERSION, MAX_OVERRIDE_TTL, MAX_PRESET_DEPTH, MAX_INHERIT_DEPTH = (3,), 3, timedelta(days=7), 3, 3
 HEX64_RE, PR_MANUAL_RE = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"<!--\s*gate:\s*merge\s*=\s*manual\s*-->", re.I)
 LEGACY_TOP_KEYS, MANIFEST_ONLY_KEYS = _fs("workspace forge trackers hooks gates"), _fs("provides priority run_last evaluates_on_findings singleton option_weakening default_hooks")
 TOP_KEYS_V3 = _fs("version kind inherit repo default_branch pr_gate_required presets roles apps path_rules overrides repos")
 PRESET_FORBIDDEN, PRESET_KEYS = ("overrides", "kind", "repos", "inherit"), _fs("version presets pr_gate_required roles apps path_rules tags")
-PRESET_KEYS_LEGACY = _fs("version presets workspace forge trackers gates path_rules hooks tags")
 FORBIDDEN_CONFIG_KEYS = _fs("sources command artifacts source_url download_url url rules_dir")
 APP_RES, ROLE_KEYS, VALID_ROLES = _fs("app enabled hooks options"), _fs("enabled options"), _fs("workspace forge tracker reviewer hooks guard harness")
 WEAK_MODES = _fs("increase decrease true false subset_of_base superset_of_base any_change never")
@@ -84,9 +83,8 @@ def _validate_tags(raw: Any, code: str = "CONFIG_ERROR") -> None:
     for item in raw:
         _str(item, "tags", code)
 def _validate_untrusted_fields(m: _M, c: str = "CONFIG_ERROR", *, lv: int | None = None) -> None:
-  v = m.get("version", lv); v3 = v == 3 or (v is None and any(k in m for k in ("apps", "roles", "pr_gate_required")))
-  if v3: [_req(lk not in m, lk, c) for lk in LEGACY_TOP_KEYS]
-  elif v in (1, 2): _req("apps" not in m, "apps", c)
+  v = m.get("version", lv)
+  [_req(lk not in m, lk, c) for lk in LEGACY_TOP_KEYS]
   "tags" in m and _validate_tags(m["tags"], c); m.get("repo") is not None and _slug(m["repo"], "repo", c); m.get("default_branch") is not None and _rel_slash(m["default_branch"], "dbr", c)
   "pr_gate_required" in m and _isb(m["pr_gate_required"], "pr", c); "roles" in m and _vr(m["roles"], "roles", c); "apps" in m and _va(m["apps"], "apps", c)
   if "presets" in m: _req(_is(m["presets"], list), "p", c); [(_ident(pm.get("name"), "p", c), pm.get("app") is not None and _ident(pm["app"], "p", c)) for pm in (_map(it, "p", c) for it in m["presets"])]
@@ -94,7 +92,7 @@ def _validate_untrusted_fields(m: _M, c: str = "CONFIG_ERROR", *, lv: int | None
     if k in m:
       _req(_is(m[k], list), k, c)
       for xm in (_map(x, k, c) for x in m[k]):
-        v3 and _req("gates" not in xm, "gates", c); "apps" in xm and _va(xm["apps"], k, c); "roles" in xm and _vr(xm["roles"], k, c)
+        _req("gates" not in xm, "gates", c); "apps" in xm and _va(xm["apps"], k, c); "roles" in xm and _vr(xm["roles"], k, c)
         if "when_all_files_match" in xm: _req(_is(xm["when_all_files_match"], list), "gl", c); [_rel_slash(g, "gl", c) for g in xm["when_all_files_match"]]
         xm.get("pr_gate_required") is not None and _isb(xm["pr_gate_required"], "pr", c)
   if _is(m.get("repos"), _Mp): [_repo_key(rk, "rk", c) and (_is(rv, _Mp) and _validate_untrusted_fields(rv, c, lv=v if _is(v, int) else None)) for rk, rv in m["repos"].items()]
@@ -298,13 +296,9 @@ def _resolve_parent_root(root: Path, depth: int, code: str = "CONFIG_ERROR") -> 
 def _lookup_workspace_repo(repos: Mapping[str, Any], root: Path, parent_root: Path) -> tuple[str, Any]:
     rel = root.relative_to(parent_root).as_posix()
     return rel, (repos[rel] if rel in repos else repos.get(root.name))
-def _translate_legacy(raw: _M, project_root: Path, **kw: Any) -> ProjectConfig:
-  from core.config_migrate import merge_and_translate_legacy
-  return merge_and_translate_legacy(raw, project_root, **kw)
-def parse_config(raw: _M, project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, app_manifest_loader: AppManifestLoader | None = None, **kw: Any) -> ProjectConfig:
+def parse_config(raw: _M, project_root: Path, *, now: datetime | None = None, require_unexpired: bool = False, preset_loader: PresetLoader | None = None, app_manifest_loader: AppManifestLoader | None = None) -> ProjectConfig:
   m = _validate_untrusted_raw(raw); ver, kind = m.get("version"), m.get("kind", "repo"); _req(type(ver) is int and ver in SUPPORTED_VERSIONS and kind in ("repo", "workspace"), "hdr")
   if "inherit" in m and _parse_inherit_depth(m["inherit"]) and kind == "workspace": raise ConfigError("ws inherit")
-  if ver in (1, 2): return _translate_legacy(m, project_root, now=now, require_unexpired=require_unexpired, preset_loader=preset_loader, app_manifest_loader=app_manifest_loader, **kw)
   _req(not (set(m) - TOP_KEYS_V3), "hdr"); kind == "workspace" and _map(m.get("repos"), "repos")
   pls, refs = _expand_presets(m["presets"], preset_loader) if "presets" in m else ([], [])
   return _parse_v3([*pls, ({k: v for k, v in m.items() if k not in ("presets", "repos", "inherit", "kind")}, False)], project_root, kind=kind, refs=tuple(refs), now=now, req_u=require_unexpired, mf_l=app_manifest_loader, p_l=preset_loader, p_lys=pls, p_raw=m if kind == "workspace" else None)
@@ -315,7 +309,6 @@ def _resolve_raw(root: Path, raw: _M, **kw: Any) -> ProjectConfig:
   _req(parent.get("inherit", False) is False and parent.get("kind") == "workspace", "inherit"); pv = parent.get("version"); _req(type(pv) is int and pv in SUPPORTED_VERSIONS, "hdr")
   rel, raw_e = _lookup_workspace_repo(_map(parent.get("repos"), "repos"), root, pr_root); ent = _map(raw_e, f"repo '{rel}'"); _validate_untrusted_fields(ent, lv=pv)
   cv = m.get("version", pv); _req(type(cv) is int and cv in SUPPORTED_VERSIONS, "hdr")
-  if pv in (1, 2) or cv in (1, 2): _req(pv in (1, 2) and cv in (1, 2), "mixed"); return _translate_legacy(raw, root, parent=parent, entry=ent, **kw)
   _req(not (set(parent) - TOP_KEYS_V3) and not (set(ent) - TOP_KEYS_V3) and not (set(m) - TOP_KEYS_V3), "hdr")
   lys, refs, p_ldr = [], [], kw.get("preset_loader")
   for src in (parent, ent, m):

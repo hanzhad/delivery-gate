@@ -663,9 +663,8 @@ class CliV2Tests(unittest.TestCase):
       root, home, st = Path(tmp) / "repo", Path(tmp) / "home", Path(tmp) / "state"
       (root / ".delivery-gate").mkdir(parents=True)
       (root / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2, "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/app", "default_branch": "main"},
+          "version": 3, "kind": "repo", "repo": "acme/app", "default_branch": "main",
+          "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}},
       }), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st), "DELIVERY_GATE_OFFLINE": "1"}
       rc_pr, out_pr, _ = _run_cli(["42", "--project-root", str(root), "--json"], env=env)
@@ -1412,7 +1411,7 @@ for line in sys.stdin:
       self.assertEqual(res["decision"], "deny")
       self.assertIn("blocked by guard-extra", res["reason"])
 
-  def test_m2b_config_migrate_cli_and_guard_ask(self) -> None:
+  def test_config_migrate_subcommand_removed_and_legacy_rejected(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
       home, repo = root / "home", root / "repo"
@@ -1420,79 +1419,26 @@ for line in sys.stdin:
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "guard"])
       _install_fake_app(home, "github-issues", ["tracker"])
-      _install_migration_apps(home)
-      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
       cfg_file = repo / ".delivery-gate" / "config.json"
-      legacy_raw = {
-          "version": 2,
-          "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
-          "trackers": [{"kind": "github-issues"}],
-          "gates": {"pr_gate_required": True, "ci_required": True, "task_required": True},
-      }
-      cfg_file.write_text(json.dumps(legacy_raw), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
-      # Guard allows read-only config migrate, asks on config migrate --write.
-      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "delivery-gate config migrate --project-root " + str(repo)}}))
-      self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(out)["decision"], "allow")
-      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({"project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "delivery-gate config migrate --write --project-root " + str(repo)}}))
-      self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(out)["decision"], "ask")
-
-      # Dry-run config migrate does not overwrite disk and materializes defaults.
+      # `config migrate` subcommand is removed and rejected as an unknown action.
       rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--json"], env=env)
-      self.assertEqual(rc, 0, out)
-      pay = json.loads(out)
-      self.assertTrue(pay["ok"])
-      self.assertFalse(pay["written"])
-      self.assertEqual(pay["config"]["version"], 3)
-      self.assertIn("diff-budget", pay["config"]["apps"])
-      self.assertEqual(json.loads(cfg_file.read_text("utf-8"))["version"], 2)
+      self.assertEqual(rc, 2, out)
+      self.assertEqual(json.loads(out)["code"], "INVALID_ARGS")
 
-      # --write persists v3 config.json.
-      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--write", "--json"], env=env)
-      self.assertEqual(rc, 0, out)
-      self.assertTrue(json.loads(out)["written"])
-      self.assertEqual(json.loads(cfg_file.read_text("utf-8"))["version"], 3)
-
-      # --preset-file stays minimal without materializing repo defaults.
-      pf = root / "legacy-preset.json"
-      pf.write_text(json.dumps({"version": 2, "gates": {"ci_required": False}}), encoding="utf-8")
-      rc, out, _ = _run_cli(["config", "migrate", "--preset-file", str(pf), "--json"], env=env)
-      self.assertEqual(rc, 0, out)
-      pm = json.loads(out)["config"]
-      self.assertEqual(pm["version"], 3)
-      self.assertNotIn("diff-budget", pm.get("apps", {}))
-
-      # Failure on task_required=true with empty trackers.
-      bad_cfg = root / "bad-repo"
-      (bad_cfg / ".delivery-gate").mkdir(parents=True)
-      (bad_cfg / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2, "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "gates": {"task_required": True},
-      }), encoding="utf-8")
-      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(bad_cfg), "--json"], env=env)
-      self.assertEqual(rc, 1)
-      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
-
-      # Failure on missing app when manifest cannot be verified.
-      miss_cfg = root / "miss-repo"
-      (miss_cfg / ".delivery-gate").mkdir(parents=True)
-      (miss_cfg / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2, "kind": "repo",
-          "workspace": {"kind": "missing-ws"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "trackers": [{"kind": "github-issues"}],
-          "gates": {"ci_required": False},
-      }), encoding="utf-8")
-      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(miss_cfg), "--json"], env=env)
-      self.assertEqual(rc, 1)
-      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
+      # Legacy v1 and v2 configs are rejected with CONFIG_ERROR on config get.
+      for legacy_ver in (1, 2):
+        cfg_file.write_text(json.dumps({
+            "version": legacy_ver,
+            "kind": "repo",
+            "workspace": {"kind": "agent-devcontainers-orchestrator"},
+            "forge": {"kind": "github", "repo": "acme/example", "default_branch": "main"},
+            "trackers": [{"kind": "github-issues"}],
+        }), encoding="utf-8")
+        rc, out, _ = _run_cli(["config", "get", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
 
   def test_m2b_rules_sync_and_maybe_sync_hook(self) -> None:
     import types
@@ -1504,13 +1450,15 @@ for line in sys.stdin:
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
       _install_fake_app(home, "github", ["forge"])
       _install_fake_app(home, "github-issues", ["tracker"])
-      _install_migration_apps(home)
-      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2, "kind": "repo",
-          "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/example"},
-          "trackers": [{"kind": "github-issues"}],
-      }), encoding="utf-8")
+      v3_cfg = {
+          "version": 3, "kind": "repo", "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "issues": {"app": "github-issues"},
+          },
+      }
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps(v3_cfg), encoding="utf-8")
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       # Without runtime.rules_sync, rules sync returns clean NOT_IMPLEMENTED.
@@ -1519,7 +1467,7 @@ for line in sys.stdin:
         self.assertEqual(rc, 1, out)
         self.assertEqual(json.loads(out)["code"], "NOT_IMPLEMENTED")
 
-      # When runtime.rules_sync is present, rules sync and config migrate --write invoke it.
+      # When runtime.rules_sync is present, rules sync and config set invoke it.
       calls: list[tuple[Path, Any]] = []
       fake_mod = types.ModuleType("runtime.rules_sync")
       fake_mod.sync_project_rules = lambda project_root, **kw: (calls.append((project_root, kw.get("env"))), {"synced": ["dg-github.md"]})[1]
@@ -1527,9 +1475,8 @@ for line in sys.stdin:
         rc, out, _ = _run_cli(["rules", "sync", "--project-root", str(repo), "--json"], env=env)
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)["synced"], ["dg-github.md"])
-        rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(repo), "--write", "--json"], env=env)
+        rc, out, _ = _run_cli(["config", "set", "--project-root", str(repo), "--stdin-json", "--json"], env=env, stdin_text=json.dumps(v3_cfg))
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(out)["rules_sync"], {"synced": ["dg-github.md"]})
       self.assertEqual(len(calls), 2)
 
   def test_m2b_diff_check_standalone_and_delegation(self) -> None:
@@ -1873,7 +1820,7 @@ for line in sys.stdin:
         self.assertNotIn(str(t2_rule), rsn)
         self.assertIn(str(agents_doc), rsn)
 
-      # CLI config migrate succeeds for preset-backed v2 repo config omitting trackers.
+      # Preset-backed v3 repo config loads cleanly on config get, while v2 config is rejected.
       preset_dir = home / "presets" / "local"
       preset_dir.mkdir(parents=True, exist_ok=True)
       preset_file = preset_dir / "with-tracker.json"
@@ -1884,35 +1831,30 @@ for line in sys.stdin:
           "version": "1.0.0", "source": "local", "path": "presets/local/with-tracker.json",
           "sha256": _sha(preset_bytes), "installed_at": "2026-12-16T00:00:00Z",
       }))
-      p_repo = root / "preset-mig-repo"
+      p_repo = root / "preset-v3-repo"
       (p_repo / ".delivery-gate").mkdir(parents=True)
       (p_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
-          "version": 2,
+          "version": 3,
           "kind": "repo",
+          "repo": "acme/preset-v3",
           "presets": [{"app": "local", "name": "with-tracker"}],
-          "forge": {"repo": "acme/preset-mig"},
       }), encoding="utf-8")
-      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(p_repo), "--json"], env=env)
+      rc, out, _ = _run_cli(["config", "get", "--project-root", str(p_repo), "--json"], env=env)
       self.assertEqual(rc, 0, out)
       self.assertEqual(json.loads(out)["config"]["version"], 3)
 
-      # CLI config migrate succeeds for top-level docs_only: true without test-writer/executors installed.
-      d_repo = root / "docs-mig-repo"
-      (d_repo / ".delivery-gate").mkdir(parents=True)
-      (d_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+      v2_repo = root / "legacy-v2-repo"
+      (v2_repo / ".delivery-gate").mkdir(parents=True)
+      (v2_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
           "version": 2,
           "kind": "repo",
           "workspace": {"kind": "agent-devcontainers-orchestrator"},
-          "forge": {"kind": "github", "repo": "acme/docs-mig"},
+          "forge": {"kind": "github", "repo": "acme/legacy-v2"},
           "trackers": [{"kind": "github-issues"}],
-          "gates": {"docs_only": True},
       }), encoding="utf-8")
-      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(d_repo), "--json"], env=env)
-      self.assertEqual(rc, 0, out)
-      d_apps = json.loads(out)["config"]["apps"]
-      self.assertNotIn("test-writer", d_apps)
-      self.assertNotIn("executors", d_apps)
-      self.assertFalse(d_apps["ci"]["enabled"])
+      rc, out, _ = _run_cli(["config", "get", "--project-root", str(v2_repo), "--json"], env=env)
+      self.assertEqual(rc, 1, out)
+      self.assertEqual(json.loads(out)["code"], "CONFIG_ERROR")
 
   def test_dg5_generic_merge_policy_and_lb_gm_eval_receipt(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:

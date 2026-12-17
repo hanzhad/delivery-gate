@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
-from core.config_migrate import migrate_config_dict, migrate_preset_dict
 from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
@@ -378,11 +377,10 @@ def _cli_cmd(t: str) -> str:
 def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: g_e.GuardAction = "ask", extra_rules: Sequence[CGR] = ()) -> CGR:
   def _ev(_ts: str, tk: Sequence[str], ctx: Any = None) -> GD | None:
     if not tk or _cli_cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None
-    r, pos, sess, has_src, has_write, i = list(tk[1:]), [], None, False, False, 0
+    r, pos, sess, has_src, i = list(tk[1:]), [], None, False, 0
     while i < len(r) and (t := r[i]) != "--":
       if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
       if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
-      if t == "--write": has_write = True; i += 1; continue
       if t in _CLI_VF and i + 1 < len(r): i += 2; continue
       if t[:10] == "--session=": sess = t[10:]
       elif t[:9] == "--source=": has_src = True
@@ -392,7 +390,7 @@ def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = T
     if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
     sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
     trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
-    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or (f"{sub}:{act}" == "config:migrate" and has_write) or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
+    if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
     if (sub, act) == ("workspace", "run") and "--" in tk and (inner := list(tk[tk.index("--") + 1:])) and ctx is not None:
       if enforce_layer_b and ctx.is_coordinator and g_e._mut(g_e._uk(inner, cli_module_aliases=ctx.cli_module_aliases), has_redirect=g_e._has_redir(g_e._uk_pairs(inner, cli_module_aliases=ctx.cli_module_aliases))) and g_e._cblk(ctx, g_e._lcfg(ctx, config_loader)):
         return GD("deny", "coordinator barrier")
@@ -577,23 +575,12 @@ def _run_guard(rem):
     if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
     ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
   finally: _cp(pts)
-def _atomic_write_json_file(path: Path, data: Mapping[str, Any]) -> None:
-    if is_path_link(path): raise cfg_mod.ConfigError(f"symlink: {path}", code="CONFIG_ERROR")
-    path.parent.mkdir(parents=True, exist_ok=True); tmp: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), prefix=".tmp-", delete=False) as fh:
-            tmp = fh.name; fh.write(json.dumps(data, indent=2) + "\n"); fh.flush()
-        Path(tmp).replace(path); tmp = None
-    finally:
-        if tmp:
-            with contextlib.suppress(OSError): Path(tmp).unlink(missing_ok=True)
 def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
     p = _AP(prog="pr-gate config"); sp = p.add_subparsers(dest="action", required=True)
-    pg, ps, pm = sp.add_parser("get"), sp.add_parser("set"), sp.add_parser("migrate")
+    pg, ps = sp.add_parser("get"), sp.add_parser("set")
     pg.add_argument("--project-root", type=Path); pg.add_argument("--repo")
     for fl, kw in (("--files-stdin", {"action": "store_true"}), ("--resolved", {"action": "store_true"}), ("--pr", {"type": int}), ("--task", {}), ("--session", {})): pg.add_argument(fl, **kw)
     ps.add_argument("--project-root", type=Path, required=True); ps.add_argument("--stdin-json", action="store_true", required=True)
-    pm.add_argument("--project-root", type=Path); pm.add_argument("--preset-file", type=Path); pm.add_argument("--write", action="store_true")
     ns, env = p.parse_args(rem), resolve_cli_env()
     if ns.action == "get":
         cfg = _lcfg(env, ns); reg = _reg_for(env, cfg.project_root)
@@ -603,27 +590,7 @@ def _run_config(rem: list[str]) -> tuple[dict[str, Any], str]:
         try: h = pts.collect_reviewer_health(eff)
         finally: _cp(pts)
         return {"ok": True, "resolved": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg), "effective_apps": [cfg_mod.app_binding_to_dict(b) for b in eff.apps], "effective_roles": cfg_mod.effective_roles_dict(eff), "pr_gate_required": eff.gates.pr_gate_required, **meta, "reviewer_health": h, **h}, f"repo={cfg.repo} pr_gate_required={eff.gates.pr_gate_required}"
-    if ns.action == "migrate":
-        ms = cli_env.build_migration_spec(env.home_dir)
-        if ns.preset_file is not None:
-            if ns.project_root is not None: raise ValueError("--preset-file cannot be combined with --project-root")
-            pf = Path(ns.preset_file).expanduser()
-            if is_path_link(pf): raise cfg_mod.ConfigError(f"symlink: {pf}", code="CONFIG_ERROR")
-            raw_p = cfg_mod._read_json(pf)
-            if "version" not in raw_p: raw_p = {"version": 3 if any(k in raw_p for k in ("apps", "roles")) else 2, **raw_p}
-            migrated_p = migrate_preset_dict(raw_p, spec=ms)
-            cfg_mod._walk_untrusted(migrated_p, "preset", "CONFIG_ERROR"); cfg_mod._validate_untrusted_fields(migrated_p, "CONFIG_ERROR", lv=3)
-            if any(k in migrated_p for k in cfg_mod.PRESET_FORBIDDEN) or (set(migrated_p) - cfg_mod.PRESET_KEYS): raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
-            if ns.write: _atomic_write_json_file(pf, migrated_p)
-            return {"ok": True, "kind": "preset", "path": str(pf), "written": bool(ns.write), "config": migrated_p}, json.dumps(migrated_p, indent=2, sort_keys=True)
-        rt = Path(ns.project_root).expanduser() if ns.project_root else (cfg_mod.find_project_root(Path.cwd()) or Path.cwd())
-        cfg_path = cfg_mod._check_symlinks(rt); raw_c = cfg_mod._read_json(cfg_path)
-        migrated_c = migrate_config_dict(raw_c, spec=ms, is_preset=False)
-        cfg = cfg_mod._resolve_raw(rt, migrated_c, preset_loader=_reg_for(env, rt).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), require_unexpired=False)
-        rs = None
-        if ns.write: cfg_mod._save_config(rt, migrated_c); rs = _maybe_sync_rules(env, rt)
-        return {"ok": True, "kind": cfg.kind, "project_root": str(rt), "path": str(cfg_path), "written": bool(ns.write), **({"rules_sync": rs} if rs is not None else {}), "config": migrated_c}, json.dumps(migrated_c, indent=2, sort_keys=True)
-    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), migration_spec=cli_env.build_migration_spec(env.home_dir))
+    cfg = cfg_mod.write_config(ns.project_root, json.loads(sys.stdin.read()), preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir))
     _maybe_sync_rules(env, cfg.project_root)
     return {"ok": True, "project_root": str(cfg.project_root), "config": cfg_mod.config_to_dict(cfg)}, f"wrote {cfg.project_root / '.delivery-gate' / 'config.json'}"
 
@@ -635,7 +602,7 @@ def _run_override(rem: list[str]) -> tuple[dict[str, Any], str]:
     ns = p.parse_args(rem)
     if ns.action == "add":
         env = resolve_cli_env()
-        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir), migration_spec=cli_env.build_migration_spec(env.home_dir))
+        ovr = cfg_mod.add_override(ns.project_root, json.loads(sys.stdin.read()), session_id=ns.session, preset_loader=_reg_for(env, ns.project_root).load_preset, app_manifest_loader=cli_env.build_manifest_loader(env.home_dir))
         return {"ok": True, "override": cfg_mod.override_to_dict(ovr)}, f"added {ovr.id}"
     return {"ok": True, "cleared_id": cfg_mod.clear_override(ns.project_root, ns.id)}, f"cleared {ns.id}"
 
@@ -915,7 +882,6 @@ def _handle_mcp(args: argparse.Namespace) -> int:
     from core.mcp_engine import McpServer, serve_stdio
     env = resolve_cli_env(); reg = _reg_for(env); sync_local_checkout = local_sync.sync_local_checkout
     mf_ldr = cli_env.build_manifest_loader(env.home_dir)
-    mspec = cli_env.build_migration_spec(env.home_dir)
     try:
         gm, tools = _load_gm(env.home_dir), _load_mcp_tools(env.home_dir)
     except trust.TrustError as err:
@@ -923,7 +889,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         return 1
     def _run_adapter_tool(tool: AdapterMcpTool, tool_args: Mapping[str, Any], sess: str | None) -> Mapping[str, Any]:
         prp = Path(pr_raw).expanduser() if (pr_raw := str(tool_args.get("project_root") or "").strip()) else None
-        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset, app_manifest_loader=mf_ldr, migration_spec=mspec) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
+        cfg = cfg_mod.load_config(prp, preset_loader=reg.load_preset, app_manifest_loader=mf_ldr) if prp and (is_path_link(prp / ".delivery-gate") or (prp / ".delivery-gate" / "config.json").exists()) else None
         with app_host.AppHost(
             env.home_dir,
             project_root=cfg.project_root if cfg else prp,
@@ -941,9 +907,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         sensitive_keys=tuple(gm["sensitive_keys"]),
         adapter_tools=tools,
         adapter_tool_runner=_run_adapter_tool,
-        gate_key_aliases=mspec.gate_key_aliases,
         app_manifest_loader=mf_ldr,
-        migration_spec=mspec,
     )
     orig_call_tool = server.call_tool
     def _wrapped_call_tool(tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:

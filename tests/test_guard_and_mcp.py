@@ -13,7 +13,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from core.config_migrate import MigrationSpec
 from runtime import app_host, cli as _cli, marketplace as mkt, trust
 from core import config as cfg_mod, guard_engine as ge, mcp_engine as mcp
 from core.models import (
@@ -1791,7 +1790,6 @@ class McpEngineTests(unittest.TestCase):
                 checks=(CheckResult("unit", "completed", "success"),),
             )
             fg = _FakeForge(snap)
-            mspec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app", gate_key_aliases={"max_auto_review_rejections": "max_review_rejections"})
             rw = mcp.McpServer(
                 mode="rw",
                 project_root=root,
@@ -1799,7 +1797,6 @@ class McpEngineTests(unittest.TestCase):
                 state=st,
                 session_id="sess-cb",
                 app_manifest_loader=_v3_manifest_loader,
-                migration_spec=mspec,
             )
             ro = mcp.McpServer(
                 mode="ro",
@@ -1808,7 +1805,6 @@ class McpEngineTests(unittest.TestCase):
                 state=st,
                 session_id="sess-cb",
                 app_manifest_loader=_v3_manifest_loader,
-                migration_spec=mspec,
             )
 
             set_res = rw.call_tool(
@@ -1823,16 +1819,16 @@ class McpEngineTests(unittest.TestCase):
                     }
                 },
             )
-            self.assertTrue(set_res["ok"], set_res)
-            self.assertEqual(set_res["config"]["apps"]["policy-app"]["options"]["max_review_rejections"], 4)
+            self.assertFalse(set_res["ok"], set_res)
+            self.assertEqual(set_res["code"], "CONFIG_ERROR")
 
+            cfg_v3 = _v3_config()
+            self.assertTrue(rw.call_tool("gate_config_set", {"config": cfg_v3})["ok"])
             get_res = ro.call_tool("gate_config_get", {})
             self.assertTrue(get_res["ok"], get_res)
             self.assertNotIn("effective_gates", get_res)
             self.assertIn("effective_apps", get_res)
 
-            cfg_v3 = _v3_config()
-            self.assertTrue(rw.call_tool("gate_config_set", {"config": cfg_v3})["ok"])
             ovr_res = rw.call_tool(
                 "gate_override_set",
                 {"override": {"id": "ovr-cb", "scope": {"pr": 9}, "expires_at": _future_iso(), "apps": {"policy": {"options": {"max_review_rejections": 5}}}, "reason": "more rounds"}},

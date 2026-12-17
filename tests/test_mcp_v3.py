@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from core import config as cfg_mod, mcp_engine as mcp
-from core.config_migrate import MigrationSpec
 from core.models import (
     ChangedFile,
     CheckResult,
@@ -333,30 +332,29 @@ class McpV3Tests(unittest.TestCase):
             self.assertTrue(ws_res["ok"], ws_res)
             self.assertIn("svc/a", ws_res["config"]["repos"])
 
-            # Legacy v2 config auto-translation uses injected migration_spec.
+            # Legacy v1/v2 configs are rejected with CONFIG_ERROR without migration_spec.
             v2_root = Path(tmp) / "v2_repo"
             v2_root.mkdir()
-            spec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app")
             rw_v2 = mcp.McpServer(
                 mode="rw",
                 project_root=v2_root,
                 app_manifest_loader=_manifest_loader,
-                migration_spec=spec,
             )
-            v2_res = rw_v2.call_tool(
-                "gate_config_set",
-                {
-                    "config": {
-                        "version": 2,
-                        "kind": "repo",
-                        "workspace": {"kind": "ws-app"},
-                        "forge": {"kind": "forge-app", "repo": "acme/v2"},
-                        "gates": {"ci_required": False, "linter_required": False, "task_required": False},
-                    }
-                },
-            )
-            self.assertTrue(v2_res["ok"], v2_res)
-            self.assertEqual(v2_res["config"]["version"], 3)
+            for legacy_ver in (1, 2):
+                v2_res = rw_v2.call_tool(
+                    "gate_config_set",
+                    {
+                        "config": {
+                            "version": legacy_ver,
+                            "kind": "repo",
+                            "workspace": {"kind": "ws-app"},
+                            "forge": {"kind": "forge-app", "repo": "acme/v2"},
+                            "gates": {"ci_required": False, "linter_required": False, "task_required": False},
+                        }
+                    },
+                )
+                self.assertFalse(v2_res["ok"], v2_res)
+                self.assertEqual(v2_res["code"], "CONFIG_ERROR")
 
     def test_gate_merge_removes_merge_policy_and_pr_gate_status_uses_two_phase(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
