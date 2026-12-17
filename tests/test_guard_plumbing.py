@@ -8,7 +8,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -755,7 +754,6 @@ class RunGuardPlumbingTests(unittest.TestCase):
 
                 def get_tickets(self, refs: Sequence[TaskRef], options: Mapping[str, Any] | None = None) -> TrackerValidation:
                     calls["get_tickets"] += 1
-                    time.sleep(0.03)
                     return TrackerValidation(True, "open", status="VALID", tickets=({"key": "42", "title": "Fast", "body": "B", "state": "open", "parent": None},))
 
                 def health(self, config: ProjectConfig) -> dict[str, Any]:
@@ -781,13 +779,19 @@ class RunGuardPlumbingTests(unittest.TestCase):
                 self.assertEqual(rc1, 0, out1)
                 self.assertEqual(calls["get_tickets"], 1)
 
-                t0 = time.perf_counter()
+                cache_files = list((state_dir / "tracker-tickets").glob("*.json"))
+                self.assertEqual(len(cache_files), 1)
+                cached = json.loads(cache_files[0].read_text(encoding="utf-8"))
+                self.assertEqual(cached["workspace_id"], "slot-77")
+                self.assertEqual(cached["branch"], "feat/42-fast")
+                self.assertEqual(cached["task_id"], "42")
+                self.assertEqual(cached["tickets"][0]["key"], "42")
+
                 rc2, out2, _ = _run_cli(["guard", "check", "--stdin-json"], env=env, stdin_text=pay)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self.assertEqual(rc2, 0, out2)
                 self.assertEqual(calls["get_tickets"], 1)
-                self.assertLess(elapsed_ms, 25.0)
                 self.assertEqual(len(seen_ctxs), 2)
+                self.assertEqual(seen_ctxs[1].task_id, "42")
                 self.assertEqual(seen_ctxs[1].tickets[0]["key"], "42")
 
 
