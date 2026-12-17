@@ -1473,9 +1473,10 @@ for line in sys.stdin:
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
 
       # Without runtime.rules_sync, rules sync returns clean NOT_IMPLEMENTED.
-      rc, out, _ = _run_cli(["rules", "sync", "--project-root", str(repo), "--json"], env=env)
-      self.assertEqual(rc, 1, out)
-      self.assertEqual(json.loads(out)["code"], "NOT_IMPLEMENTED")
+      with mock.patch.dict(sys.modules, {"runtime.rules_sync": None}):
+        rc, out, _ = _run_cli(["rules", "sync", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(json.loads(out)["code"], "NOT_IMPLEMENTED")
 
       # When runtime.rules_sync is present, rules sync and config migrate --write invoke it.
       calls: list[tuple[Path, Any]] = []

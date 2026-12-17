@@ -256,7 +256,8 @@ def _run_doctor(rem):
     return ({**r, "_rc": 1} if not r["ok"] else r), "ok"
 _run_upgrade = lambda r: (mkt.upgrade_core_and_apps(resolve_cli_env(), check_only=(n := _ns("upgrade", ("--check!", "--offline!"), r)).check, offline=n.offline), "ok")
 def _call_rules_sync(env: cli_env.CliEnv, project_root: Path) -> Any:
-    from runtime import rules_sync
+    import importlib
+    rules_sync = importlib.import_module("runtime.rules_sync")
     fn = rules_sync.sync_project_rules
     params = list(inspect.signature(fn).parameters)
     if params and params[0] in ("project_root", "root", "repo_root"):
@@ -445,12 +446,20 @@ def _wrap_guard_rule_with_hint(rule: CGR, project_root: Path | None, home_dir: P
     mcp_matcher=(lambda ts, a, ctx=None: _add(mmo(ts, a, ctx) if g_e._takes_ctx(mmo) else mmo(ts, a))) if mmo is not None else None,
   )
 def _home_rules_dir(home_dir: Path) -> str | None:
-  hc = home_dir / "config.json"
-  if is_path_link(home_dir) or is_path_link(hc) or not hc.is_file(): return None
-  with contextlib.suppress(OSError, json.JSONDecodeError):
-    if isinstance(raw := json.loads(hc.read_text(encoding="utf-8")), Mapping) and isinstance(rd := raw.get("rules_dir"), str) and rd.strip():
-      return str(Path(rd.strip()).expanduser())
-  return None
+  try:
+    from runtime import rules_sync
+    rd = rules_sync.load_home_config(home_dir).get("rules_dir")
+    return str(rd) if isinstance(rd, str) and rd else None
+  except ImportError:
+    hc = home_dir / "config.json"
+    trust._no_sym(home_dir)
+    trust._no_sym(hc)
+    if not hc.exists(): return None
+    trust.assert_trusted_path(hc, home_dir=home_dir)
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+      if isinstance(raw := json.loads(hc.read_text(encoding="utf-8")), Mapping) and isinstance(rd := raw.get("rules_dir"), str) and rd.strip():
+        return str(Path(rd.strip()).expanduser())
+    return None
 def _run_guard(rem):
   ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
   if not isinstance(pay, dict): raise ValueError("object required")
@@ -786,6 +795,13 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         app_manifest_loader=mf_ldr,
         migration_spec=mspec,
     )
+    orig_call_tool = server.call_tool
+    def _wrapped_call_tool(tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        res = orig_call_tool(tool_name, arguments)
+        if tool_name == "gate_config_set" and res.get("ok") and res.get("project_root"):
+            _maybe_sync_rules(env, Path(str(res["project_root"])))
+        return res
+    server.call_tool = _wrapped_call_tool  # type: ignore[method-assign]
     return serve_stdio(args.mode, server=server)
 
 
