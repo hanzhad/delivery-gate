@@ -525,6 +525,20 @@ def _home_rules_dir(home_dir: Path) -> str | None:
       if isinstance(raw := json.loads(hc.read_text(encoding="utf-8")), Mapping) and isinstance(rd := raw.get("rules_dir"), str) and rd.strip():
         return str(Path(rd.strip()).expanduser())
     return None
+_GUARD_STOP_STATUS_TIMEOUT = 3.5
+
+
+def _workspace_status_with_timeout(ws: Any, project_root: Path, timeout: float) -> list[Any]:
+  fn = ws.status
+  try:
+    params = inspect.signature(fn).parameters
+  except (TypeError, ValueError):
+    params = {}
+  if "timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+    return list(fn(project_root, timeout=timeout))
+  return list(fn(project_root))
+
+
 def _run_guard(rem):
   ns, pay = _mkp("delivery-gate guard", (("check", ("--stdin-json!",)), ("stop", ("--stdin-json!",)))).parse_args(rem), json.loads(sys.stdin.read() or "{}")
   if not isinstance(pay, dict): raise ValueError("object required")
@@ -532,8 +546,17 @@ def _run_guard(rem):
   gm = _load_gm(env.home_dir); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
   rt = _find_root(pay, cwd)
   has_cfg = bool(rt and (is_path_link(rt / ".delivery-gate") or (rt / ".delivery-gate" / "config.json").exists()))
-  lc = cli_env.load_project_config(rt, env) if has_cfg and rt is not None else None
-  pts, st = (cli_env.build_runtime_adapters(lc, env) if lc else None), StateStore(env.state_dir)
+  is_stop = ns.action == "stop"
+  has_events = is_stop and isinstance(g("events"), list)
+  if has_events:
+    lc, pts = None, None
+  elif is_stop:
+    lc = cli_env.load_project_config(rt, env, offline=True) if has_cfg and rt is not None else None
+    pts = cli_env.build_runtime_adapters(lc, env, offline=True, workspace_only=True) if lc else None
+  else:
+    lc = cli_env.load_project_config(rt, env) if has_cfg and rt is not None else None
+    pts = cli_env.build_runtime_adapters(lc, env) if lc else None
+  st = StateStore(env.state_dir)
   def _rhead(gd: Path | None) -> str:
     if gd is None: return ""
     with contextlib.suppress(Exception):
@@ -568,7 +591,17 @@ def _run_guard(rem):
       d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     eff, sha = rsid or sid, str(g("head_sha") or "")
-    evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)] if isinstance(g("events"), list) else ([g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in pts.workspace.status(rt) if l.state not in ("parked", "released") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())] if pts and pts.workspace else [])
+    if has_events:
+      evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)]
+    elif pts and pts.workspace and rt is not None:
+      try:
+        leases = _workspace_status_with_timeout(pts.workspace, rt, _GUARD_STOP_STATUS_TIMEOUT)
+      except (app_host.AppHostError, TimeoutError, OSError) as err:
+        ds = _mdec("allow", "stop", gm["response_mapping"])
+        return {"ok": True, "action": "allow", "decision": ds, "reason": f"warning: workspace status unavailable ({err})"}, ds
+      evs = [g_e.SessionLeaseEvent(l.workspace_id, "acquire", "") for l in leases if l.state not in ("parked", "released") and (not eff or l.holder == eff or l.session_sha256.lower() == hashlib.sha256(eff.encode()).hexdigest())]
+    else:
+      evs = []
     rp = st.state_dir / "stop-retries" / f"{_slug(eff or 'anon')}.json"
     cnts = {(e.workspace_id, sha): int((((st._r(rp) or {}).get("counts") or {}) if rp.is_file() else {}).get(f"{e.workspace_id}|{sha}", 0)) for e in evs}
     d = g_e.evaluate_stop(eff, evs, retry_counts=cnts, head_sha=sha, max_retries=int(g("max_retries", 3)))

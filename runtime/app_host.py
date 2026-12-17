@@ -297,7 +297,7 @@ class AppProcess:
   def start(self) -> dict:
     with self._lifecycle_lock: return self._ensure()
 
-  def _ensure(self) -> dict:
+  def _ensure(self, *, timeout: float | None = None) -> dict:
     with self._lifecycle_lock:
       if self._proc is not None and self._proc.poll() is None: return self.metadata
       self._kill()
@@ -311,7 +311,7 @@ class AppProcess:
       except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}", app_name=self.app_name) from err
       try:
         threading.Thread(target=self._reader, args=(self._proc.stdout, q), daemon=True).start()
-        res = self._rpc("initialize", self.init_params)
+        res = self._rpc("initialize", self.init_params, timeout=timeout)
         if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}", app_name=self.app_name)
       except BaseException:
         self._kill(); raise
@@ -327,7 +327,7 @@ class AppProcess:
     max_callbacks: int = 16,
     callback_scope: Map[str, Any] | None = None,
   ) -> Any:
-    self._ensure()
+    self._ensure(timeout=timeout)
     return self._rpc(method, dict(params or {}), timeout=timeout, callback_handler=callback_handler, max_callbacks=max_callbacks, callback_scope=callback_scope)
 
   def close(self) -> None:
@@ -381,8 +381,8 @@ class SubprocessWorkspaceAdapter:
     return _to_lease(self._proc.call("workspace.acquire", {"project_root": str(project_root), "holder": holder, "session_id": session_id, **options}))
   def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WorkspaceLease:
     return _to_lease(self._w("resume", project_root, workspace_id, holder=holder, session_id=session_id))
-  def status(self, project_root: Path, workspace_id: str | None = None) -> list:
-    r = self._proc.call("workspace.status", {"project_root": str(project_root), "workspace_id": workspace_id})
+  def status(self, project_root: Path, workspace_id: str | None = None, *, timeout: float | None = None) -> list:
+    r = self._proc.call("workspace.status", {"project_root": str(project_root), "workspace_id": workspace_id}, timeout=timeout)
     return [_to_lease(x) for x in (r.get("workspaces") or r.get("leases") or [] if isinstance(r, Map) else r)]
   def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
     r = self._proc.call("workspace.verify_session_lease", {"project_root": str(project_root), "head_ref": head_ref, "session_id": session_id})

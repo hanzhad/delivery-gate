@@ -297,13 +297,18 @@ def build_runtime_adapters(
     http_get=None,
     runner=None,
     ensure_apps: bool = True,
+    workspace_only: bool = False,
 ):
   c, ce = config, env or resolve_cli_env()
   trust.verify_home_env_clean(Path(ce.home_dir))
   if ensure_apps:
-    needed_apps = [b.app for b in c.apps]
-    needed_apps.extend(h.app for b in c.apps for h in b.hooks if h.enabled)
-    needed_presets = [{"app": p.app, "name": p.name} for p in c.presets]
+    if workspace_only:
+      needed_apps = [b.app for b in c.apps if b.enabled and "workspace" in b.provides]
+      needed_presets: list[dict[str, str]] = []
+    else:
+      needed_apps = [b.app for b in c.apps]
+      needed_apps.extend(h.app for b in c.apps for h in b.hooks if h.enabled)
+      needed_presets = [{"app": p.app, "name": p.name} for p in c.presets]
     _ensure_apps_payload(
         ce,
         needed_apps,
@@ -321,8 +326,21 @@ def build_runtime_adapters(
 
   active = [b for b in c.apps if b.enabled]
   ws_b = next((b for b in active if "workspace" in b.provides and r(b.app) in am), None)
-  fg_b = next((b for b in active if "forge" in b.provides and r(b.app) in am), None)
   ws = h.workspace_adapter(r(ws_b.app), ws_b.options) if ws_b else None
+  if workspace_only:
+    return RuntimeAdapters(
+        workspace=ws,
+        forge=None,
+        trackers=(),
+        reviewers=(),
+        protected_path_globs=(),
+        action_resolver=lambda a, act, options=None: h.action_resolver(r(a), act, options),
+        app_host=h,
+        guard_rules=(),
+        branch_validator=None,
+    )
+
+  fg_b = next((b for b in active if "forge" in b.provides and r(b.app) in am), None)
   fg = h.forge_adapter(r(fg_b.app), fg_b.options) if fg_b else None
   trs = tuple(h.tracker_adapter(r(b.app), b.options, binding_id=b.id) for b in active if "tracker" in b.provides and r(b.app) in am)
 
