@@ -130,6 +130,14 @@ def handle_req(req):
                 "decision": "continue",
                 "reason": json.dumps({"fc": fc, "wc": wc, "wl": wl}),
             }})
+        elif mode == "forge_assign":
+            fa = rpc_cb("host.forge_assign", {"repo": ev["repo"], "pr_number": ev["pr_number"], "assignees": opts.get("assignees", ["alice"])})
+            send({"api_version": 1, "id": rid, "ok": True, "result": {"decision": "continue", "reason": json.dumps(fa)}})
+        elif mode == "echo_ctx":
+            send({"api_version": 1, "id": rid, "ok": True, "result": {
+                "decision": "continue",
+                "reason": json.dumps({"options": opts, "diff_text": p.get("diff_text")}),
+            }})
         else:
             send({"api_version": 1, "id": rid, "ok": True, "result": {"decision": "continue", "reason": "ok"}})
     else:
@@ -302,6 +310,10 @@ class _FakeWorkspace:
 class _FakeForge:
     def __init__(self, *, pr_open: bool = False) -> None:
         self.pr_open = pr_open
+        self.assigned: list[tuple[str, int, list[str]]] = []
+
+    def assign_pr(self, repo: str, pr_number: int, assignees: Sequence[str]) -> None:
+        self.assigned.append((repo, pr_number, list(assignees)))
 
     def find_open_prs_by_head(self, repo: str, head_ref: str) -> tuple[PRSnapshot, ...]:
         if not self.pr_open:
@@ -884,6 +896,166 @@ for line in sys.stdin:
                 self.assertIs(proc._proc, gen2_proc)
                 self.assertEqual(proc._gen, 2)
                 self.assertGreaterEqual(len(gen1_errs), 1)
+
+    def test_forge_assign_callback_and_read_only_enforcement(self) -> None:
+        self.assertIn("host.forge_assign", app_host._ALLOWED_CALLBACKS)
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _install_app(home, "hook-app")
+            fg = _FakeForge()
+            with app_host.AppHost(home, project_root=repo, repo="acme/example", timeout=5.0) as host:
+                fn = host.action_resolver("hook-app", "review")
+                out_ok = fn(
+                    StageHookEvent(
+                        stage="open_pr",
+                        when="after",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="slot-1",
+                        pr_number=7,
+                        read_only=False,
+                        forge=fg,
+                        options={"mode": "forge_assign", "assignees": ["alice", "bob"]},
+                    )
+                )
+                ok_frame = json.loads(out_ok.reason)
+                self.assertTrue(ok_frame["ok"], ok_frame)
+                self.assertEqual(fg.assigned, [("acme/example", 7, ["alice", "bob"])])
+
+                out_ro = fn(
+                    StageHookEvent(
+                        stage="open_pr",
+                        when="after",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="slot-1",
+                        pr_number=7,
+                        read_only=True,
+                        forge=fg,
+                        options={"mode": "forge_assign", "assignees": ["carol"]},
+                    )
+                )
+                ro_frame = json.loads(out_ro.reason)
+                self.assertFalse(ro_frame["ok"])
+                self.assertEqual(ro_frame["error"]["code"], "FORBIDDEN_CALLBACK")
+                self.assertEqual(fg.assigned, [("acme/example", 7, ["alice", "bob"])])
+
+                out_nofg = fn(
+                    StageHookEvent(
+                        stage="open_pr",
+                        when="after",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="slot-1",
+                        pr_number=7,
+                        read_only=False,
+                        forge=None,
+                        options={"mode": "forge_assign", "assignees": ["carol"]},
+                    )
+                )
+                nofg_frame = json.loads(out_nofg.reason)
+                self.assertFalse(nofg_frame["ok"])
+                self.assertEqual(nofg_frame["error"]["code"], "FORBIDDEN_CALLBACK")
+
+    def test_action_resolver_merges_binding_options_and_synthesizes_pr_diff_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg"
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _install_app(home, "hook-app")
+            ws = _FakeWorkspace()
+            pr = PRSnapshot(
+                repo="acme/example",
+                number=7,
+                state="OPEN",
+                is_draft=False,
+                mergeable="MERGEABLE",
+                head_ref="feat/t1",
+                head_sha="a" * 40,
+                base_ref="main",
+                base_sha="b" * 40,
+                title="Task 1",
+                body="summary",
+                author="alice",
+                changed_files=(
+                    ChangedFile("a.py", 1, 0, patch="@@ -1 +1 @@\n+x = 1\n"),
+                    ChangedFile("b.py", 1, 0, patch="@@ -1 +1 @@\n+y = 2\n"),
+                    ChangedFile("c.py", 0, 0, patch=""),
+                ),
+            )
+            empty_pr = PRSnapshot(
+                repo="acme/example",
+                number=8,
+                state="OPEN",
+                is_draft=False,
+                mergeable="MERGEABLE",
+                head_ref="feat/t2",
+                head_sha="c" * 40,
+                base_ref="main",
+                base_sha="b" * 40,
+                title="Task 2",
+                body="summary",
+                author="alice",
+                changed_files=(ChangedFile("empty.py", 0, 0, patch=""),),
+            )
+            with app_host.AppHost(home, project_root=repo, repo="acme/example", timeout=5.0) as host:
+                fn = host.action_resolver("hook-app", "scan", {"assignees": ["alice"], "limit": 10})
+
+                # Empty workspace_id synthesizes diff_text from ev.pr.changed_files patches and merges binding options.
+                out_pr = fn(
+                    StageHookEvent(
+                        stage="gate_evaluate",
+                        when="before",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="",
+                        workspace=ws,
+                        pr=pr,
+                        options={"mode": "echo_ctx", "limit": 5},
+                    )
+                )
+                self.assertEqual(ws.diff_calls, [])
+                pr_payload = json.loads(out_pr.reason)
+                self.assertEqual(pr_payload["options"], {"assignees": ["alice"], "limit": 5, "mode": "echo_ctx"})
+                self.assertIsInstance(pr_payload["diff_text"], str)
+                self.assertIn("+x = 1", pr_payload["diff_text"])
+                self.assertIn("+y = 2", pr_payload["diff_text"])
+
+                # Non-empty workspace_id uses workspace.fs_diff instead of pr.changed_files.
+                out_ws = fn(
+                    StageHookEvent(
+                        stage="open_pr",
+                        when="before",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="slot-1",
+                        base_branch="main",
+                        workspace=ws,
+                        pr=pr,
+                        options={"mode": "echo_ctx"},
+                    )
+                )
+                self.assertEqual(ws.diff_calls, [("slot-1", "main")])
+                ws_payload = json.loads(out_ws.reason)
+                self.assertEqual(ws_payload["diff_text"], "diff:main")
+                self.assertEqual(ws_payload["options"], {"assignees": ["alice"], "limit": 10, "mode": "echo_ctx"})
+
+                # Empty patches produce no synthetic diff_text.
+                out_empty = fn(
+                    StageHookEvent(
+                        stage="gate_evaluate",
+                        when="before",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="",
+                        pr=empty_pr,
+                        options={"mode": "echo_ctx"},
+                    )
+                )
+                empty_payload = json.loads(out_empty.reason)
+                self.assertFalse(empty_payload["diff_text"])
 
 
 if __name__ == "__main__":

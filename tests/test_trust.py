@@ -429,6 +429,174 @@ class LockfileAndIntegrityTests(unittest.TestCase):
             self.assertEqual(ctx_pl.exception.code, "BLOCKED_INFRA")
             self.assertIn("delivery-gate preset import", str(ctx_pl.exception))
 
+    def test_hook_stages_narrowed_and_legacy_stages_rejected(self) -> None:
+        expected = frozenset({"acquire", "open_pr", "release", "gate_evaluate", "merge"})
+        self.assertEqual(trust._HOOK_STAGES, expected)
+
+        for stage in sorted(expected):
+            with self.subTest(valid_stage=stage):
+                mf = {
+                    "schema": 1,
+                    "api_version": 1,
+                    "name": "hook-app",
+                    "provides": ["hooks"],
+                    "default_hooks": [
+                        {"stage": stage, "when": "before", "mode": "sync", "action": "check"},
+                    ],
+                }
+                validated = trust.validate_app_manifest(mf, app_name="hook-app")
+                self.assertEqual(validated["default_hooks"][0]["stage"], stage)
+
+        for bad_stage in ("implement", "fix", "triage"):
+            with self.subTest(rejected_stage=bad_stage):
+                mf = {
+                    "schema": 1,
+                    "api_version": 1,
+                    "name": "hook-app",
+                    "provides": ["hooks"],
+                    "default_hooks": [
+                        {"stage": bad_stage, "when": "before", "mode": "sync", "action": "check"},
+                    ],
+                }
+                with self.assertRaises(trust.TrustError):
+                    trust.validate_app_manifest(mf, app_name="hook-app")
+
+    def test_verify_home_env_clean_rejects_file_dir_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_home = Path(tmp) / "missing-home"
+            trust.verify_home_env_clean(missing_home)
+
+            home = Path(tmp) / "dg-home"
+            home.mkdir()
+            trust.verify_home_env_clean(home)
+
+            env_path = home / ".env"
+            env_path.write_text("GH_TOKEN=secret\n", encoding="utf-8")
+            with self.assertRaises(trust.TrustError) as ctx_file:
+                trust.verify_home_env_clean(home)
+            self.assertEqual(ctx_file.exception.code, "CONFIG_ERROR")
+            env_path.unlink()
+
+            env_path.mkdir()
+            with self.assertRaises(trust.TrustError) as ctx_dir:
+                trust.verify_home_env_clean(home)
+            self.assertEqual(ctx_dir.exception.code, "CONFIG_ERROR")
+            env_path.rmdir()
+
+            if os.name != "nt":
+                env_path.symlink_to(Path(tmp) / "nonexistent.env")
+                with self.assertRaises(trust.TrustError) as ctx_sym:
+                    trust.verify_home_env_clean(home)
+                self.assertEqual(ctx_sym.exception.code, "CONFIG_ERROR")
+
+    def test_validate_app_manifest_migration_and_capabilities(self) -> None:
+        valid_cases = (
+            {
+                "schema": 1,
+                "api_version": 1,
+                "name": "policy-app",
+                "provides": ["reviewer"],
+                "capabilities": ["diff_check", "plan_sync"],
+                "migration": {
+                    "legacy_role": "reviewer",
+                    "gate_keys": ["merge_policy"],
+                    "gate_key_aliases": {"max_auto_review_rejections": "max_review_rejections"},
+                    "flag_disables": {"docs_only": ["ci", "lint"]},
+                },
+            },
+            {
+                "schema": 1,
+                "api_version": 1,
+                "name": "exec-app",
+                "provides": ["hooks"],
+                "capabilities": [],
+                "migration": {"gate_keys": ["executors"]},
+            },
+        )
+        for mf in valid_cases:
+            with self.subTest(name=mf["name"]):
+                validated = trust.validate_app_manifest(mf, app_name=str(mf["name"]))
+                self.assertEqual(validated["capabilities"], mf["capabilities"])
+                self.assertEqual(validated["migration"], mf["migration"])
+
+        invalid_cases = (
+            {"capabilities": "diff_check"},
+            {"capabilities": [123]},
+            {"capabilities": [""]},
+            {"capabilities": ["   "]},
+            {"capabilities": {"diff_check": True}},
+            {"migration": "bad"},
+            {"migration": {"legacy_role": 123}},
+            {"migration": {"legacy_role": ""}},
+            {"migration": {"gate_keys": "ci"}},
+            {"migration": {"gate_keys": [123]}},
+            {"migration": {"gate_keys": [""]}},
+            {"migration": {"gate_key_aliases": ["a"]}},
+            {"migration": {"gate_key_aliases": {"": "b"}}},
+            {"migration": {"gate_key_aliases": {"a": 123}}},
+            {"migration": {"flag_disables": ["docs_only"]}},
+            {"migration": {"flag_disables": {"docs_only": "ci"}}},
+            {"migration": {"flag_disables": {"docs_only": [123]}}},
+            {"migration": {"flag_disables": {"": ["ci"]}}},
+        )
+        for bad in invalid_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(trust.TrustError):
+                    trust.validate_app_manifest(
+                        {"schema": 1, "api_version": 1, "name": "bad-app", **bad},
+                        app_name="bad-app",
+                    )
+
+    def test_verify_installed_app_validates_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            for idx, (key, val) in enumerate((
+                ("extends", "base-app"),
+                ("dependencies", ["base-app"]),
+                ("requires_apps", ["base-app"]),
+            )):
+                with self.subTest(forbidden=key):
+                    app_name = f"bad-inh-{idx}"
+                    mf = json.dumps({
+                        "schema": 1,
+                        "api_version": 1,
+                        "name": app_name,
+                        "provides": ["hooks"],
+                        key: val,
+                    }).encode("utf-8")
+                    self._write_locked_app(home, app_name, {"app.json": mf})
+                    with self.assertRaises(trust.TrustError) as ctx:
+                        trust.verify_installed_app(home, app_name)
+                    self.assertEqual(ctx.exception.code, "CONFIG_ERROR")
+
+            for app_name, bad_field in (
+                ("bad-caps", {"capabilities": [123]}),
+                ("bad-mig", {"migration": "invalid"}),
+            ):
+                with self.subTest(bad_field=bad_field):
+                    mf = json.dumps({
+                        "schema": 1,
+                        "api_version": 1,
+                        "name": app_name,
+                        "provides": ["reviewer"],
+                        **bad_field,
+                    }).encode("utf-8")
+                    self._write_locked_app(home, app_name, {"app.json": mf})
+                    with self.assertRaises(trust.TrustError):
+                        trust.verify_installed_app(home, app_name)
+
+            good_mf = json.dumps({
+                "schema": 1,
+                "api_version": 1,
+                "name": "good-app",
+                "provides": ["reviewer"],
+                "capabilities": ["diff_check"],
+                "migration": {"legacy_role": "reviewer", "gate_keys": ["size"]},
+            }).encode("utf-8")
+            self._write_locked_app(home, "good-app", {"app.json": good_mf})
+            verified = trust.verify_installed_app(home, "good-app")
+            self.assertEqual(verified["version"], "1.0.0")
+
 
 class SafeArchiveExtractionTests(unittest.TestCase):
     def test_zip_extraction_and_malicious_member_rejection(self) -> None:

@@ -103,6 +103,8 @@ while True:
         ok({"oid": "c" * 40})
     elif m == "forge.create_pr":
         ok({"number": 42})
+    elif m == "forge.assign_pr":
+        ok({"ok": True})
     elif m in ("forge.post_comment", "forge.approve_pr"):
         ok({"ok": True})
     elif m == "forge.current_actor":
@@ -112,7 +114,19 @@ while True:
     elif m == "tracker.extract_refs":
         ok({"refs": [{"tracker_kind": "demo", "key": "ENG-1", "raw": "ENG-1"}]})
     elif m == "tracker.validate_open":
-        ok({"valid": True, "state": "In Progress"})
+        key = (p.get("ref") or {}).get("key")
+        if key == "BAD-1":
+            ok({"valid": False, "state": "closed", "error": "issue closed", "status": "INVALID"})
+        elif key == "INFRA-1":
+            ok({"valid": False, "state": "infra_error", "error": "auth missing", "status": "BLOCKED_INFRA"})
+        elif key == "LEGACY-1":
+            ok({"valid": True, "state": "In Progress"})
+        else:
+            ok({"valid": True, "state": "In Progress", "status": "VALID"})
+    elif m == "tracker.health":
+        ok({"demo": {"ok": True, "repo": p["repo"], "pr_gate": p["pr_gate_required"], "options": p.get("options"), "apps": p["active_apps"]}})
+    elif m == "test.calls":
+        ok({"calls": calls})
     elif m == "reviewer.evaluate":
         c = p["context"]
         ok({
@@ -146,7 +160,14 @@ while True:
 """
 
 
-def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = FAKE_APP_SCRIPT, priority: int | None = 25) -> Path:
+def _install_fake_app(
+    home: Path,
+    app_name: str = "demo-app",
+    *,
+    script: str = FAKE_APP_SCRIPT,
+    priority: int | None = 25,
+    extra_manifest: dict[str, object] | None = None,
+) -> Path:
     app_dir = home / "apps" / app_name
     app_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, object] = {
@@ -161,6 +182,8 @@ def _install_fake_app(home: Path, app_name: str = "demo-app", *, script: str = F
     }
     if priority is not None:
         manifest["priority"] = priority
+    if extra_manifest:
+        manifest.update(extra_manifest)
     (app_dir / "app.json").write_text(json.dumps(manifest), encoding="utf-8")
     (app_dir / "server.py").write_text(script, encoding="utf-8")
     files = {
@@ -625,6 +648,261 @@ while True:
             self.assertFalse(hasattr(WorkspacePort, name), name)
         self.assertFalse(hasattr(app_host.SubprocessTrackerAdapter, "ensure_plan_tickets"))
         self.assertFalse(hasattr(TrackerPort, "ensure_plan_tickets"))
+
+    def test_read_app_manifest_and_process_reject_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            for idx, (key, val) in enumerate((
+                ("extends", "base-app"),
+                ("dependencies", ["base-app"]),
+                ("requires_apps", ["base-app"]),
+            )):
+                with self.subTest(forbidden=key):
+                    app_name = f"bad-inh-{idx}"
+                    _install_fake_app(home, app_name, extra_manifest={key: val})
+                    with self.assertRaises((trust.TrustError, app_host.AppHostError)) as ctx_read:
+                        app_host._read_app_manifest(home, app_name)
+                    self.assertEqual(ctx_read.exception.code, "CONFIG_ERROR")
+                    with app_host.AppHost(home, timeout=2.0) as host:
+                        with self.assertRaises(app_host.AppHostError) as ctx_proc:
+                            host.process(app_name)
+                        self.assertEqual(ctx_proc.exception.code, "CONFIG_ERROR")
+
+    def test_app_host_rejects_global_home_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            _install_fake_app(home)
+            home_env = home / ".env"
+            home_env.write_text("GH_TOKEN=global-leak\n", encoding="utf-8")
+            with app_host.AppHost(home, timeout=2.0) as host:
+                with self.assertRaises(app_host.AppHostError) as ctx_file:
+                    host.process("demo-app")
+                self.assertEqual(ctx_file.exception.code, "CONFIG_ERROR")
+            home_env.unlink()
+
+            if os.name != "nt":
+                ext_env = Path(tmp) / "ext.env"
+                ext_env.write_text("GH_TOKEN=sym-leak\n", encoding="utf-8")
+                home_env.symlink_to(ext_env)
+                with app_host.AppHost(home, timeout=2.0) as host:
+                    with self.assertRaises(app_host.AppHostError) as ctx_sym:
+                        host.process("demo-app")
+                    self.assertEqual(ctx_sym.exception.code, "CONFIG_ERROR")
+
+    def test_app_host_repo_env_isolation_and_symlink_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            repo_dir = Path(tmp) / "repo"
+            dg_dir = repo_dir / ".delivery-gate"
+            dg_dir.mkdir(parents=True)
+            _install_fake_app(
+                home,
+                extra_manifest={
+                    "env_allowlist": [
+                        "GH_TOKEN",
+                        "PATH",
+                        "HOME",
+                        "TMPDIR",
+                        "DELIVERY_GATE_HOME",
+                        "PR_GATE_STATE_DIR",
+                        "SSH_AUTH_SOCK",
+                        "GIT_EXEC_PATH",
+                    ],
+                    "env_prefixes": ["AGENT_DEVCONTAINERS_", "GIT_"],
+                },
+            )
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin"),
+                "HOME": "/home/user",
+                "TMPDIR": "/tmp/host-tmp",
+                "DELIVERY_GATE_HOME": str(home),
+                "PR_GATE_STATE_DIR": str(home / "state"),
+                "SSH_AUTH_SOCK": "/tmp/host-ssh.sock",
+                "GIT_EXEC_PATH": "/usr/lib/git-core",
+            }
+            (dg_dir / ".env").write_text(
+                "\n".join((
+                    "# repo secrets",
+                    "",
+                    "GH_TOKEN=repo-gh-tok",
+                    "AGENT_DEVCONTAINERS_MODE=docker",
+                    "UNALLOWED_SECRET=must-not-leak",
+                    "PATH=/evil/bin",
+                    "HOME=/evil/home",
+                    "TMPDIR=/evil/tmp",
+                    "DELIVERY_GATE_HOME=/evil/dgh",
+                    "PR_GATE_STATE_DIR=/evil/state",
+                    "SSH_AUTH_SOCK=/evil/ssh.sock",
+                    "GIT_EXEC_PATH=/evil/git",
+                    "GIT_SSH_COMMAND=evil-cmd",
+                ))
+                + "\n",
+                encoding="utf-8",
+            )
+            with app_host.AppHost(home, project_root=repo_dir, environ=base_env, timeout=5.0) as host:
+                env_seen = host.process("demo-app").call(
+                    "workspace.acquire", {"project_root": str(repo_dir), "holder": "alice"}
+                )["env_seen"]
+            self.assertEqual(env_seen.get("GH_TOKEN"), "repo-gh-tok")
+            self.assertEqual(env_seen.get("AGENT_DEVCONTAINERS_MODE"), "docker")
+            self.assertNotIn("UNALLOWED_SECRET", env_seen)
+            self.assertNotIn("GIT_SSH_COMMAND", env_seen)
+            for key, expected in base_env.items():
+                self.assertEqual(env_seen.get(key), expected, key)
+
+            # Non-regular .env directory must not load secrets.
+            (dg_dir / ".env").unlink()
+            (dg_dir / ".env").mkdir()
+            with app_host.AppHost(home, project_root=repo_dir, environ=base_env, timeout=5.0) as host:
+                try:
+                    proc = host.process("demo-app")
+                except app_host.AppHostError as err:
+                    self.assertEqual(err.code, "CONFIG_ERROR")
+                else:
+                    env_dir = proc.call("workspace.acquire", {"project_root": str(repo_dir), "holder": "alice"})["env_seen"]
+                    self.assertNotIn("GH_TOKEN", env_dir)
+            (dg_dir / ".env").rmdir()
+
+            if os.name != "nt":
+                ext_env = Path(tmp) / "ext.env"
+                ext_env.write_text("GH_TOKEN=sym-leak\n", encoding="utf-8")
+                (dg_dir / ".env").symlink_to(ext_env)
+                with app_host.AppHost(home, project_root=repo_dir, environ=base_env, timeout=5.0) as host:
+                    try:
+                        proc = host.process("demo-app")
+                    except app_host.AppHostError as err:
+                        self.assertEqual(err.code, "CONFIG_ERROR")
+                    else:
+                        env_sym = proc.call("workspace.acquire", {"project_root": str(repo_dir), "holder": "alice"})["env_seen"]
+                        self.assertNotIn("GH_TOKEN", env_sym)
+
+                (dg_dir / ".env").unlink()
+                dg_dir.rmdir()
+                ext_dir = Path(tmp) / "ext-dg"
+                ext_dir.mkdir()
+                (ext_dir / ".env").write_text("GH_TOKEN=dir-sym-leak\n", encoding="utf-8")
+                dg_dir.symlink_to(ext_dir)
+                with app_host.AppHost(home, project_root=repo_dir, environ=base_env, timeout=5.0) as host:
+                    try:
+                        proc = host.process("demo-app")
+                    except app_host.AppHostError as err:
+                        self.assertEqual(err.code, "CONFIG_ERROR")
+                    else:
+                        env_dsym = proc.call("workspace.acquire", {"project_root": str(repo_dir), "holder": "alice"})["env_seen"]
+                        self.assertNotIn("GH_TOKEN", env_dsym)
+
+    def test_workspace_release_forwards_receipt_verified_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            state_dir = home / "state"
+            _install_fake_app(home)
+            with app_host.AppHost(home, project_root=repo_dir, state_dir=state_dir, timeout=5.0) as host:
+                ws = host.workspace_adapter("demo-app")
+                proc = host.process("demo-app")
+                ws.release(
+                    repo_dir,
+                    "slot-1",
+                    "alice",
+                    discard=False,
+                    receipt_verified=True,
+                    repo="acme/example",
+                    branch="feat/x",
+                    state_dir=state_dir,
+                )
+                ws.release(repo_dir, "slot-2", "bob")
+                rel_calls = [p for m, p in proc.call("test.calls", {})["calls"] if m == "workspace.release"]
+            self.assertEqual(len(rel_calls), 2)
+            self.assertEqual(
+                rel_calls[0],
+                {
+                    "project_root": str(repo_dir),
+                    "workspace_id": "slot-1",
+                    "holder": "alice",
+                    "discard": False,
+                    "receipt_verified": True,
+                    "repo": "acme/example",
+                    "branch": "feat/x",
+                    "state_dir": str(state_dir),
+                },
+            )
+            self.assertEqual(
+                rel_calls[1],
+                {
+                    "project_root": str(repo_dir),
+                    "workspace_id": "slot-2",
+                    "holder": "bob",
+                    "discard": False,
+                    "receipt_verified": False,
+                    "repo": "",
+                    "branch": "",
+                    "state_dir": None,
+                },
+            )
+
+    def test_forge_assign_pr_and_tracker_adapter_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "dg-home"
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            _install_fake_app(home)
+            cfg = ProjectConfig(
+                version=3,
+                kind="repo",
+                project_root=repo_dir,
+                repo="acme/example",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(AppBinding("gh-issues", "demo-app", provides=("tracker",)),),
+            )
+            with app_host.AppHost(home, project_root=repo_dir, repo="acme/example", timeout=5.0) as host:
+                fg = host.forge_adapter("demo-app")
+                fg.assign_pr("acme/example", 7, ("alice", "bob"))
+
+                tr_default = host.tracker_adapter("demo-app")
+                self.assertEqual(tr_default.id, "demo-app")
+                self.assertEqual(tr_default.options, {})
+
+                tr = host.tracker_adapter("demo-app", {"repos": ["acme/example"], "required": False}, binding_id="gh-issues")
+                self.assertEqual(tr.id, "gh-issues")
+                self.assertEqual(tr.options, {"repos": ["acme/example"], "required": False})
+                hl = tr.health(cfg)["demo"]
+                self.assertTrue(hl["ok"])
+                self.assertEqual(hl["repo"], "acme/example")
+                self.assertEqual(hl["options"], {"repos": ["acme/example"], "required": False})
+                self.assertEqual(hl["apps"], ["demo-app"])
+
+                refs = tr.extract_refs("fix ENG-1", options={"strict": True})
+                self.assertEqual(refs, [TaskRef("demo", "ENG-1", "ENG-1")])
+
+                v_ok = tr.validate_open(TaskRef("demo", "ENG-1", "ENG-1"), options={"required": True})
+                self.assertTrue(v_ok.valid)
+                self.assertEqual(v_ok.status, "VALID")
+
+                v_inv = tr.validate_open(TaskRef("demo", "BAD-1", "BAD-1"))
+                self.assertFalse(v_inv.valid)
+                self.assertEqual(v_inv.status, "INVALID")
+
+                v_inf = tr.validate_open(TaskRef("demo", "INFRA-1", "INFRA-1"))
+                self.assertFalse(v_inf.valid)
+                self.assertEqual(v_inf.status, "BLOCKED_INFRA")
+
+                v_leg = tr.validate_open(TaskRef("demo", "LEGACY-1", "LEGACY-1"))
+                self.assertTrue(v_leg.valid)
+                self.assertIsNone(v_leg.status)
+
+                fg_calls = host.process("demo-app").call("test.calls", {})["calls"]
+                tr_calls = host.process(
+                    "demo-app", {"repos": ["acme/example"], "required": False}
+                ).call("test.calls", {})["calls"]
+            assign_calls = [p for m, p in fg_calls if m == "forge.assign_pr"]
+            self.assertEqual(assign_calls, [{"repo": "acme/example", "pr_number": 7, "assignees": ["alice", "bob"]}])
+            ext_calls = [p for m, p in tr_calls if m == "tracker.extract_refs"]
+            self.assertEqual(ext_calls[0].get("options"), {"repos": ["acme/example"], "required": False, "strict": True})
+            val_calls = [p for m, p in tr_calls if m == "tracker.validate_open"]
+            self.assertEqual(val_calls[0].get("options"), {"repos": ["acme/example"], "required": True})
+            self.assertEqual(val_calls[1].get("options"), {"repos": ["acme/example"], "required": False})
 
 
 if __name__ == "__main__":

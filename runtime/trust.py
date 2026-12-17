@@ -108,11 +108,18 @@ _GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_b
 RESERVED_MCP_TOOLS = frozenset({"pr_gate_status", "gate_config_get", "gate_merge", "gate_config_set", "gate_override_set"})
 _MCP_KEYS = frozenset({"name", "mode", "description", "inputSchema", "action"})
 _WEAK_MODES = frozenset({"increase", "decrease", "true", "false", "subset_of_base", "superset_of_base", "any_change", "never"})
-_HOOK_STAGES = frozenset({"acquire", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge"})
+_HOOK_STAGES = frozenset({"acquire", "open_pr", "release", "gate_evaluate", "merge"})
 _HOOK_REQ = frozenset({"stage", "when", "mode", "action"})
 _HOOK_KEYS = _HOOK_REQ | {"id", "app", "timeout_sec", "enabled", "options"}
+_MIG_KEYS = frozenset({"legacy_role", "gate_keys", "gate_key_aliases", "flag_disables"})
 _DOC_FILES = ("AGENTS.md", "SKILL.md")
 _is_seq = lambda v: isinstance(v, Sequence) and not isinstance(v, (str, bytes, bytearray))
+
+
+def verify_home_env_clean(home_dir: Path) -> None:
+  env_path = home_dir / ".env"
+  if is_path_link(env_path) or env_path.exists():
+    raise TrustError(f"global .env forbidden:{env_path}", code="CONFIG_ERROR")
 
 
 def recovery_hint_for_app(app_name: str, *, source: str = "") -> str:
@@ -205,6 +212,30 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
       _req(isinstance(ds := it["description"], str) and bool(ds.strip()), f"{l}bad mcp_tools.description")
       _id(it["action"], "mcp_tools.action")
       validate_mcp_input_schema(it["inputSchema"], label=f"{l}mcp_tools[{tn}].inputSchema")
+  if "capabilities" in manifest:
+    _req(_is_seq(caps := manifest["capabilities"]), f"{l}bad capabilities")
+    for cap in caps:
+      _req(isinstance(cap, str) and bool(cap.strip()) and "\x00" not in cap, f"{l}bad capabilities:{cap!r}")
+  if "migration" in manifest:
+    _req(isinstance(mig := manifest["migration"], Mapping) and set(mig) <= _MIG_KEYS, f"{l}bad migration")
+    if "legacy_role" in mig:
+      _req(isinstance(lr := mig["legacy_role"], str) and bool(lr.strip()) and "\x00" not in lr, f"{l}bad migration.legacy_role")
+    if "gate_keys" in mig:
+      _req(_is_seq(gks := mig["gate_keys"]), f"{l}bad migration.gate_keys")
+      for gk in gks:
+        _req(isinstance(gk, str) and bool(gk.strip()) and "\x00" not in gk, f"{l}bad migration.gate_keys:{gk!r}")
+    if "gate_key_aliases" in mig:
+      _req(isinstance(gka := mig["gate_key_aliases"], Mapping), f"{l}bad migration.gate_key_aliases")
+      for ak, av in gka.items():
+        _req(isinstance(ak, str) and bool(ak.strip()) and "\x00" not in ak, f"{l}bad migration.gate_key_aliases key:{ak!r}")
+        _req(isinstance(av, str) and bool(av.strip()) and "\x00" not in av, f"{l}bad migration.gate_key_aliases val:{av!r}")
+    if "flag_disables" in mig:
+      _req(isinstance(fd := mig["flag_disables"], Mapping), f"{l}bad migration.flag_disables")
+      for fk, fv in fd.items():
+        _req(isinstance(fk, str) and bool(fk.strip()) and "\x00" not in fk, f"{l}bad migration.flag_disables key:{fk!r}")
+        _req(_is_seq(fv), f"{l}bad migration.flag_disables[{fk!r}]")
+        for item in fv:
+          _req(isinstance(item, str) and bool(item.strip()) and "\x00" not in item, f"{l}bad migration.flag_disables[{fk!r}]:{item!r}")
   return dict(manifest)
 def load_verified_app_manifest(home_dir: Path, app_name: str, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, Any]:
   an = _id(app_name, "app"); ent = verify_installed_app(home_dir, an, lock_data=lock_data); mp = home_dir / "apps" / an / "app.json"
@@ -392,8 +423,9 @@ def verify_installed_app(home_dir: Path, app_name: str, *, lock_data: Mapping[st
     for rel, sh in exp.items(): _tamper(sha256_file(act[rel]) == sh, f"sha256 mismatch:{an}/{rel}")
     if (mp := ad / "app.json").is_file():
       try: mf = json.loads(mp.read_text(encoding="utf-8"))
-      except (OSError, json.JSONDecodeError): mf = None
-      if isinstance(mf, Mapping) and isinstance(mf_files := mf.get("files"), Mapping):
+      except (OSError, json.JSONDecodeError) as err: raise TrustError(f"bad app.json:{an}:{err}", code="TAMPER_DETECTED") from err
+      mf = validate_app_manifest(mf, app_name=an)
+      if isinstance(mf_files := mf.get("files"), Mapping):
         for doc in _DOC_FILES:
           if doc in mf_files:
             dsh = _hex64(mf_files[doc], f"{an}/{doc}")
