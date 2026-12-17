@@ -2417,6 +2417,25 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
         self.assertEqual(set(res_env["env_prefixes"]), {"WS_", "TR_", "SHARED_"})
         self.assertEqual(len(res_env["env_prefixes"]), 3)
 
+        # v3 config with roles preserves roles while omitting inherit and overrides.
+        roles_src = root / "v3-roles.json"
+        roles_src.write_text(json.dumps({
+            "version": 3,
+            "kind": "repo",
+            "repo": "acme/old",
+            "default_branch": "develop",
+            "inherit": "..",
+            "roles": {"tracker": {"enabled": False}},
+            "apps": {"ws": {"app": "ws-env"}, "forge": {"app": "fg-app"}},
+            "overrides": [{"id": "ovr-r", "scope": {"repo": "acme/old", "pr": 1}, "pr_gate_required": False, "reason": "x", "expires_at": "2099-01-01T00:00:00Z"}],
+        }), encoding="utf-8")
+        tgt_roles = root / "target-roles"
+        tgt_roles.mkdir()
+        res_roles = mkt.init_project_config(tgt_roles, from_path=roles_src, runner=_git_runner, env=pop_home)
+        self.assertEqual(res_roles["config"]["roles"], {"tracker": {"enabled": False}})
+        self.assertNotIn("inherit", res_roles["config"])
+        self.assertNotIn("overrides", res_roles["config"])
+
   def test_init_from_rejections_v1_v2_migration_and_default_branch_detection(self) -> None:
     def _runner_for(remote_url: str, *, sym_ref: str | None = None, show_head: str | None = None):
       def _r(cmd, **_kwargs):

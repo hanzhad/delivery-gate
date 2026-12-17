@@ -2411,6 +2411,7 @@ for line in sys.stdin:
       self.assertEqual(rc_v2, 0, out_v2)
       pay_v2 = json.loads(out_v2)
       self.assertEqual(pay_v2["config"]["version"], 3)
+      self.assertEqual(pay_v2["config"]["roles"], {"tracker": {"enabled": False}})
       self.assertEqual(pay_v2["config"]["apps"]["diff-budget"]["max_prod_lines"], 450)
       self.assertNotIn("overrides", pay_v2["config"])
       self.assertEqual(pay_v2["required_env"], ["CUSTOM_API_TOKEN"])

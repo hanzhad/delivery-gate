@@ -1385,7 +1385,7 @@ def init_project_config(
   dbr = default_branch.strip() if isinstance(default_branch, str) and default_branch.strip() else _infer_default_branch(project_root, net)
   raw: dict[str, Any] = {"version": 3, "kind": "repo", "repo": r, "default_branch": dbr}
   if src_v3 is not None:
-    for key in ("presets", "apps", "path_rules", "pr_gate_required"):
+    for key in ("presets", "roles", "apps", "path_rules", "pr_gate_required"):
       if key in src_v3:
         raw[key] = json.loads(json.dumps(src_v3[key]))
   else:
