@@ -1103,6 +1103,67 @@ for line in sys.stdin:
                 with self.subTest(allow_cmd=allow_cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": allow_cmd}, ctx, adapter_rules=cli_rules, enforce_layer_b=False).action, "allow")
 
+    def test_blocks_dotenv_and_delivery_gate_env_but_allows_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            state_dir = Path(tmp) / "state"
+            home_dir = Path(tmp) / "dg-home"
+            sandbox_root = Path(tmp) / "sandboxes" / "s1"
+            root.mkdir()
+            ctx = ge.GuardContext(
+                session_id="sess-env",
+                project_root=root,
+                state_dir=state_dir,
+                home_dir=home_dir,
+                writable_roots=(str(sandbox_root),),
+                mutating_tools=("write_file", "edit_file", "slot_write"),
+                read_only_tools=("read_file", "view_file", "slot_read"),
+            )
+
+            denied_paths = (
+                ".env",
+                str(root / ".env"),
+                ".env.local",
+                ".env.production",
+                str(root / ".env.test"),
+                ".delivery-gate/.env",
+                str(root / ".delivery-gate" / ".env"),
+                str(sandbox_root / ".delivery-gate" / ".env"),
+                str(home_dir / ".env"),
+            )
+            for enforce_layer_b in (True, False):
+                for target in denied_paths:
+                    for tool, args in (
+                        ("read_file", {"TargetFile": target}),
+                        ("view_file", {"AbsolutePath": target}),
+                        ("slot_read", {"path": target}),
+                        ("write_file", {"TargetFile": target}),
+                        ("edit_file", {"Path": target}),
+                        ("slot_write", {"path": target}),
+                    ):
+                        with self.subTest(enforce_layer_b=enforce_layer_b, tool=tool, target=target):
+                            dec = ge.evaluate_pre_tool(tool, args, ctx, enforce_layer_b=enforce_layer_b)
+                            self.assertEqual(dec.action, "deny")
+
+                for cmd_tool, cmd_args in (
+                    ("run_command", {"CommandLine": "cat .env"}),
+                    ("run_command", {"CommandLine": "echo SECRET=1 > .env.local"}),
+                    ("run_command", {"CommandLine": "cat .delivery-gate/.env"}),
+                    ("slot_exec", {"slot": "s1", "command": ["cat", ".delivery-gate/.env"]}),
+                ):
+                    with self.subTest(enforce_layer_b=enforce_layer_b, cmd=cmd_args):
+                        self.assertEqual(ge.evaluate_pre_tool(cmd_tool, cmd_args, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+
+            for tpl in (".env.example", ".env.sample", ".env.template", str(root / ".env.example"), str(root / ".env.sample"), str(root / ".env.template")):
+                for tool, args in (
+                    ("read_file", {"TargetFile": tpl}),
+                    ("slot_read", {"path": tpl}),
+                    ("write_file", {"TargetFile": tpl}),
+                    ("slot_write", {"path": tpl}),
+                ):
+                    with self.subTest(tpl_tool=tool, tpl=tpl):
+                        self.assertEqual(ge.evaluate_pre_tool(tool, args, ctx).action, "allow")
+
 
 
 class _V3Reviewer:
@@ -1749,6 +1810,127 @@ class McpEngineTests(unittest.TestCase):
             self.assertEqual((mg_cb["exit_code"], mg_cb["status"]), (5, "CIRCUIT_BREAKER"))
             self.assertEqual(mg_cb["details"]["classification_required"], ["implementation_bug", "requirements_gap"])
             self.assertEqual(fg.merge_calls, [])
+
+    def test_mcp_enforces_session_binding_and_confirms_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            st = StateStore(Path(tmp) / "state")
+            cfg = cfg_mod.write_config(
+                root,
+                {
+                    "version": 3,
+                    "kind": "repo",
+                    "repo": "acme/example",
+                    "default_branch": "main",
+                    "pr_gate_required": True,
+                    "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
+                },
+                app_manifest_loader=_v3_manifest_loader,
+            )
+            snap = PRSnapshot(
+                repo="acme/example",
+                number=7,
+                state="OPEN",
+                is_draft=False,
+                mergeable="MERGEABLE",
+                head_ref="feat/sb",
+                head_sha=SHA_40,
+                base_ref="main",
+                base_sha="0" * 40,
+                title="sb",
+                body="summary",
+                author="alice",
+                changed_files=(ChangedFile("src/app.py", 1, 0, 8),),
+                checks=(CheckResult("unit", "completed", "success"),),
+            )
+            owner_rev = _V3Reviewer(ReviewerVerdict("NEEDS_OWNER", "protected src", owner_causes=("protected_paths",)))
+            fg = _FakeForge(snap)
+            rw_bound = mcp.McpServer(
+                mode="rw",
+                project_root=root,
+                config=cfg,
+                adapter_factory=lambda _c: _bundle(fg, owner_rev),
+                state=st,
+                session_id="sess-owner",
+            )
+
+            # Foreign arguments["session"] is rejected directly in mcp_engine without merging or saving overrides.
+            for gm_args in (
+                {"pr": 7, "expected_head_sha": SHA_40, "session": "foreign-sess"},
+                {"pr": 7, "expected_head_sha": SHA_40, "session": "foreign-sess", "confirm_owner": True},
+            ):
+                with self.subTest(gm_args=gm_args):
+                    res = rw_bound.call_tool("gate_merge", gm_args)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(fg.merge_calls, [])
+                    self.assertFalse(st.owner_overrides_dir.exists())
+
+            for ovr_args in (
+                {"session": "foreign-sess", "override": {"id": "o1", "scope": {"pr": 7}, "pr_gate_required": False, "reason": "x", "expires_at": _future_iso()}},
+                {"override": {"id": "o2", "scope": {"session": "foreign-sess"}, "pr_gate_required": False, "reason": "x", "expires_at": _future_iso()}},
+                {"override": {"id": "o3", "scope": {"session_sha256": _sha256("foreign-sess")}, "pr_gate_required": False, "reason": "x", "expires_at": _future_iso()}},
+            ):
+                with self.subTest(ovr_args=ovr_args):
+                    res = rw_bound.call_tool("gate_override_set", ovr_args)
+                    self.assertFalse(res["ok"])
+                    self.assertNotEqual(res.get("code"), "CONFIG_ERROR")
+            self.assertEqual(cfg_mod.load_config(root, app_manifest_loader=_v3_manifest_loader).overrides, ())
+
+            # Missing self.session_id and missing arguments["session"] fails confirm_owner check.
+            rw_unbound = mcp.McpServer(mode="rw", project_root=root, config=cfg, adapter_factory=lambda _c: _bundle(fg, owner_rev), state=st)
+            res_nosess = rw_unbound.call_tool("gate_merge", {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True})
+            self.assertFalse(res_nosess["ok"])
+            self.assertEqual(res_nosess["code"], "MISSING_SESSION")
+            self.assertEqual(fg.merge_calls, [])
+
+            # Omitted or matching session binds to self.session_id and succeeds.
+            for match_args in (
+                {"pr": 7, "expected_head_sha": SHA_40, "confirm_owner": True},
+                {"pr": 7, "expected_head_sha": SHA_40, "session": "sess-owner", "confirm_owner": True},
+            ):
+                with self.subTest(match_args=match_args):
+                    res_ok = rw_bound.call_tool("gate_merge", match_args)
+                    self.assertTrue(res_ok["ok"], res_ok)
+                    self.assertEqual(res_ok["status"], "MERGED")
+            rcpt = st.read_receipt("acme/example", SHA_40)
+            assert rcpt is not None
+            self.assertEqual(rcpt.override_session_sha256, _sha256("sess-owner"))
+
+    def test_gate_config_get_exposes_tracker_health_alongside_reviewer_health(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            cfg = _make_config(root)
+
+            class _HealthBundle:
+                workspace = None
+                forge = None
+                trackers = ()
+                reviewers = ()
+                action_resolver = None
+
+                def collect_reviewer_health(self, _c: object) -> dict[str, object]:
+                    return {"ci": {"ok": True}}
+
+                def collect_tracker_health(self, _c: object) -> dict[str, object]:
+                    return {"issues": {"ok": True, "repos": ["acme/example"]}}
+
+                def close(self) -> None:
+                    pass
+
+            ro_with_bundle = mcp.McpServer(mode="ro", project_root=root, config=cfg, adapter_factory=lambda _c: _HealthBundle())
+            res = ro_with_bundle.call_tool("gate_config_get", {})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["reviewer_health"], {"ci": {"ok": True}})
+            self.assertEqual(res["tracker_health"], {"issues": {"ok": True, "repos": ["acme/example"]}})
+
+            ro_no_bundle = mcp.McpServer(mode="ro", project_root=root, config=cfg)
+            res_empty = ro_no_bundle.call_tool("gate_config_get", {})
+            self.assertTrue(res_empty["ok"], res_empty)
+            self.assertEqual(res_empty["reviewer_health"], {})
+            self.assertEqual(res_empty["tracker_health"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

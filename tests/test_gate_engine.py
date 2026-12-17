@@ -18,15 +18,16 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 from unittest import mock
 
 from core import config as cfg_mod, gate_engine as ge, hook_engine as he
 from core.models import (
     AppBinding, ChangedFile, CheckResult, CircuitBreakerRecord, CommitInfo,
-    GateOverride, GatePolicy, GateReceipt, GateVerdict, HookSpec, MergeOutcome,
+    GateEvalRecord, GateOverride, GatePolicy, GateReceipt, GateVerdict, HookSpec, MergeOutcome,
     PRSnapshot, PathRule, ProjectConfig, ReviewEvalContext, ReviewRecord,
     ReviewerVerdict, RoleOverride, StagingRecord, TaskRef, TrackerValidation,
+    WorkspaceLease,
 )
 from core.state_store import StateStore, StateStoreError
 
@@ -50,6 +51,8 @@ class FakeForge:
         fetch_errors: list[Exception | None] | None = None,
         actor: str = "bot-approver",
         fail_approve: bool = False,
+        protected_path_globs: Sequence[str] = (),
+        next_pr_number: int = 101,
     ) -> None:
         self._snaps = snapshots if isinstance(snapshots, dict) else {}
         self._seq = list(snapshots) if isinstance(snapshots, list) else []
@@ -59,10 +62,13 @@ class FakeForge:
         self._fetch_errors = list(fetch_errors or [])
         self._actor = actor
         self._fail_approve = fail_approve
+        self.protected_path_globs = tuple(protected_path_globs)
+        self._next_pr_number = next_pr_number
         self.comments: list[tuple[str, int, str]] = []
         self.merge_calls: list[tuple[str, int, str]] = []
         self.events: list[tuple[str, Any]] = []
         self.created_branches: list[tuple[str, str, str]] = []
+        self.created_prs: list[tuple[str, str, str, str, str]] = []
 
     def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot:
         if self._fetch_errors:
@@ -82,6 +88,15 @@ class FakeForge:
     def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str:
         self.created_branches.append((repo, branch, from_ref))
         return SHA_BASE
+
+    def create_pr(self, repo: str, head: str, base: str, title: str, body: str = "") -> int:
+        self.created_prs.append((repo, head, base, title, body))
+        num = self._next_pr_number
+        self._next_pr_number += 1
+        return num
+
+    def assign_pr(self, repo: str, pr_number: int, assignees: Sequence[str]) -> None:
+        self.events.append(("assign", (repo, pr_number, tuple(assignees))))
 
     def post_comment(self, repo: str, pr_number: int, body: str) -> None:
         self.comments.append((repo, pr_number, body))
@@ -104,18 +119,36 @@ class FakeForge:
 
 
 class FakeTracker:
-    def __init__(self, open_keys: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        open_keys: set[str] | None = None,
+        *,
+        id: str = "",
+        pattern: str = r"\bENG-\d+\b",
+        validations: Mapping[str, TrackerValidation] | None = None,
+        options: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.id = id
         self.open_keys = open_keys or set()
+        self._pattern = pattern
+        self._validations = dict(validations or {})
+        self.options = dict(options or {})
+        self.extract_calls: list[tuple[str, dict[str, Any] | None]] = []
+        self.validate_calls: list[tuple[str, dict[str, Any] | None]] = []
 
-    def extract_refs(self, text: str) -> list[TaskRef]:
-        return [TaskRef("fake", m.group(0), m.group(0)) for m in re.finditer(r"\bENG-\d+\b", text)]
+    def health(self, config: ProjectConfig) -> Mapping[str, Any]:
+        return {self.id or "fake": {"ok": True}}
 
-    def validate_open(self, ref: TaskRef) -> TrackerValidation:
+    def extract_refs(self, text: str, options: Mapping[str, Any] | None = None) -> list[TaskRef]:
+        self.extract_calls.append((text, dict(options) if options is not None else None))
+        return [TaskRef(self.id or "fake", m.group(0), m.group(0)) for m in re.finditer(self._pattern, text)]
+
+    def validate_open(self, ref: TaskRef, options: Mapping[str, Any] | None = None) -> TrackerValidation:
+        self.validate_calls.append((ref.key, dict(options) if options is not None else None))
+        if ref.key in self._validations:
+            return self._validations[ref.key]
         ok = ref.key in self.open_keys
-        return TrackerValidation(ok, "open" if ok else "closed", None if ok else "not open")
-
-    def ensure_plan_tickets(self, plan: Sequence[Any], staging_branch: str) -> Any:
-        raise NotImplementedError
+        return TrackerValidation(ok, "open" if ok else "closed", None if ok else "not open", status="VALID" if ok else "INVALID")
 
 
 class FakeReviewer:
@@ -156,10 +189,55 @@ class FakeReviewer:
 
 
 class FakeWorkspace:
-    def __init__(self, valid_leases: set[tuple[str, str]] | None = None, *, park_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        valid_leases: set[tuple[str, str]] | None = None,
+        *,
+        park_error: Exception | None = None,
+        leases: Sequence[WorkspaceLease] = (),
+        commits: Sequence[CommitInfo] = (),
+        acquire_branch: str = "feat/demo",
+    ) -> None:
         self.valid_leases = valid_leases or set()
         self.park_error = park_error
+        self._leases = list(leases)
+        self._commits = list(commits)
+        self._acquire_branch = acquire_branch
         self.park_calls: list[tuple[Path, str, str, str | None]] = []
+        self.acquire_calls: list[tuple[Path, str, str | None, dict[str, Any]]] = []
+        self.status_calls: list[tuple[Path, str | None]] = []
+        self.commit_log_calls: list[tuple[Path, str, str | None]] = []
+        self.release_calls: list[dict[str, Any]] = []
+
+    def acquire(
+        self,
+        project_root: Path,
+        holder: str,
+        session_id: str | None = None,
+        **options: Any,
+    ) -> WorkspaceLease:
+        self.acquire_calls.append((project_root, holder, session_id, dict(options)))
+        lease = WorkspaceLease(
+            workspace_id="slot-acq",
+            project_root=project_root,
+            holder=holder,
+            branch=self._acquire_branch,
+            state="active",
+        )
+        self._leases.append(lease)
+        return lease
+
+    def status(self, project_root: Path, workspace_id: str | None = None) -> Sequence[WorkspaceLease]:
+        self.status_calls.append((project_root, workspace_id))
+        if workspace_id is None:
+            return tuple(self._leases)
+        return tuple(l for l in self._leases if l.workspace_id == workspace_id)
+
+    def commit_log(
+        self, project_root: Path, workspace_id: str, *, base_ref: str | None = None, **_kw: Any
+    ) -> Sequence[CommitInfo]:
+        self.commit_log_calls.append((project_root, workspace_id, base_ref))
+        return tuple(self._commits)
 
     def verify_session_lease(self, project_root: Path, head_ref: str, session_id: str) -> bool:
         return (head_ref, session_id) in self.valid_leases
@@ -168,6 +246,30 @@ class FakeWorkspace:
         self.park_calls.append((project_root, workspace_id, holder, reason))
         if self.park_error is not None:
             raise self.park_error
+
+    def release(
+        self,
+        project_root: Path,
+        workspace_id: str,
+        holder: str,
+        discard: bool = False,
+        receipt_verified: bool = False,
+        repo: str = "",
+        branch: str = "",
+        state_dir: Path | None = None,
+    ) -> None:
+        self.release_calls.append(
+            {
+                "project_root": project_root,
+                "workspace_id": workspace_id,
+                "holder": holder,
+                "discard": discard,
+                "receipt_verified": receipt_verified,
+                "repo": repo,
+                "branch": branch,
+                "state_dir": state_dir,
+            }
+        )
 
 
 def _make_config(
@@ -631,8 +733,16 @@ class WatchMergeReceiptTests(unittest.TestCase):
         self.assertEqual((v.exit_code, v.status), (5, "CIRCUIT_BREAKER"))
         self.assertFalse(v.details["workspace_parked"])
         self.assertEqual(ws.park_calls, [])
-        ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(), state=self.state, read_only=True)
         self.assertFalse(self.state_dir.exists())
+        v_ok = ge.decide_pr_gate(_make_pr(), cfg, forge=FakeForge(), state=self.state, read_only=True)
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        eval_rec = self.state.read_eval_receipt("acme/example", 42, SHA_A)
+        self.assertIsNotNone(eval_rec)
+        assert eval_rec is not None
+        self.assertEqual(eval_rec.status, "OK")
+        self.assertFalse(self.state.receipts_dir.exists())
+        self.assertFalse(self.state.breakers_dir.exists())
+        self.assertFalse(self.state.locks_dir.exists())
 
     def test_merge_drift_staging_error_and_override_audit_receipt(self) -> None:
         future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
@@ -870,6 +980,381 @@ class V4HookAndLatticeGateTests(unittest.TestCase):
         vm = ge.merge_pr("acme/example", 42, cfg, forge=fg, state=self.state, action_resolver=lambda _a, _k: count_act)
         self.assertEqual((vm.exit_code, vm.status), (0, "MERGED"))
         self.assertEqual(calls, [("gate_evaluate", "before", False), ("gate_evaluate", "after", False), ("merge", "before", False), ("merge", "after", False)])
+
+
+class Dg3GateHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "repo"
+        self.root.mkdir()
+        self.state = StateStore(Path(self._tmp.name) / "state")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_pre_hook_effective_config_and_merged_options_across_decide_watch_merge(self) -> None:
+        calls: list[tuple[str, str, dict[str, Any]]] = []
+        tighten_before = [False]
+
+        def act(ev: he.StageHookEvent) -> he.HookOutcome:
+            calls.append((ev.stage, ev.when, dict(ev.options)))
+            if tighten_before[0] and ev.stage == "gate_evaluate" and ev.when == "before":
+                return he.HookOutcome("tighten", GateVerdict(3, "FIX_FINDINGS", False, "tight"))
+            return he.HookOutcome("continue")
+
+        hooks = (
+            HookSpec("ge-b", "gate_evaluate", "before", "sync", "ext-app", "act", options={"shared": "hook", "hook_opt": "hook"}),
+            HookSpec("ge-a", "gate_evaluate", "after", "sync", "ext-app", "act", options={"shared": "hook", "hook_opt": "hook"}),
+            HookSpec("mg-b", "merge", "before", "sync", "ext-app", "act", options={"shared": "hook", "hook_opt": "hook"}),
+            HookSpec("mg-a", "merge", "after", "sync", "ext-app", "act", options={"shared": "hook", "hook_opt": "hook"}),
+        )
+        cfg = _make_config(
+            self.root,
+            apps=(
+                AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True),
+                AppBinding("ext", "ext-app", True, {"mode": "binding", "shared": "binding"}, hooks, ("hooks",), 100),
+            ),
+            path_rules=(
+                PathRule("docs-only", ("docs/**",), apps={"ext": {"enabled": False}}),
+                PathRule("core-opts", ("core/**",), apps={"ext": {"options": {"mode": "rule"}}}),
+            ),
+        )
+        expected_opts = {"mode": "rule", "shared": "hook", "hook_opt": "hook"}
+        pr_core = _make_pr(head_sha=SHA_A, changed_files=(ChangedFile("core/demo.py", 1, 0),))
+        pr_docs = _make_pr(head_sha=SHA_B, changed_files=(ChangedFile("docs/readme.md", 1, 0),))
+        resolver = lambda _a, _k: act
+
+        v_core = ge.decide_pr_gate(pr_core, cfg, forge=FakeForge({42: pr_core}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_core.exit_code, v_core.status), (0, "OK"))
+        self.assertEqual(calls, [("gate_evaluate", "before", expected_opts), ("gate_evaluate", "after", expected_opts)])
+
+        calls.clear()
+        tighten_before[0] = True
+        v_docs = ge.decide_pr_gate(pr_docs, cfg, forge=FakeForge({42: pr_docs}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual((v_docs.exit_code, v_docs.status), (0, "OK"))
+        self.assertEqual(calls, [])
+        tighten_before[0] = False
+
+        # PathRule disabling only ge-b suppresses before hook while keeping after hook active.
+        cfg_partial = replace(
+            cfg,
+            path_rules=(PathRule("skip-ge-b", ("docs/**",), apps={"ext": {"hooks": [{"id": "ge-b", "enabled": False}]}}),),
+        )
+        calls.clear()
+        ge.decide_pr_gate(pr_docs, cfg_partial, forge=FakeForge({42: pr_docs}), state=self.state, read_only=False, action_resolver=resolver)
+        self.assertEqual(calls, [("gate_evaluate", "after", {"mode": "binding", "shared": "hook", "hook_opt": "hook"})])
+
+        # watch_pr uses effective hooks & merged options.
+        calls.clear()
+        vw_core = ge.watch_pr("acme/example", 42, cfg, forge=FakeForge({42: pr_core}), state=self.state, poll_interval=0.0, sleep_fn=lambda _: None, action_resolver=resolver)
+        self.assertEqual((vw_core.exit_code, vw_core.status), (0, "OK"))
+        self.assertEqual(calls, [("gate_evaluate", "before", expected_opts), ("gate_evaluate", "after", expected_opts)])
+
+        calls.clear()
+        vw_docs = ge.watch_pr("acme/example", 42, cfg, forge=FakeForge({42: pr_docs}), state=self.state, poll_interval=0.0, sleep_fn=lambda _: None, action_resolver=resolver)
+        self.assertEqual((vw_docs.exit_code, vw_docs.status), (0, "OK"))
+        self.assertEqual(calls, [])
+
+        # merge_pr uses effective hooks & merged options for gate_evaluate and merge stages.
+        calls.clear()
+        pr_merge_core = _make_pr(head_sha=SHA_C, changed_files=(ChangedFile("core/demo.py", 1, 0),))
+        vm_core = ge.merge_pr("acme/example", 42, cfg, forge=FakeForge({42: pr_merge_core}), state=self.state, action_resolver=resolver)
+        self.assertEqual((vm_core.exit_code, vm_core.status), (0, "MERGED"))
+        self.assertEqual(
+            calls,
+            [
+                ("gate_evaluate", "before", expected_opts),
+                ("gate_evaluate", "after", expected_opts),
+                ("merge", "before", expected_opts),
+                ("merge", "after", expected_opts),
+            ],
+        )
+
+        calls.clear()
+        pr_merge_docs = _make_pr(head_sha=SHA_D, changed_files=(ChangedFile("docs/readme.md", 1, 0),))
+        vm_docs = ge.merge_pr("acme/example", 42, cfg, forge=FakeForge({42: pr_merge_docs}), state=self.state, action_resolver=resolver)
+        self.assertEqual((vm_docs.exit_code, vm_docs.status), (0, "MERGED"))
+        self.assertEqual(calls, [])
+
+    def test_skips_disabled_reviewer_bindings_and_disabled_reviewer_role(self) -> None:
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+00:00", "Z")
+        sess_sha = cfg_mod.hash_session_id("sess-rev")
+        b_forge = AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True)
+        b_ci = AppBinding("ci", "check-app", True, {}, (), ("reviewer",), 20)
+        b_pol = AppBinding("policy", "policy-app", True, {}, (), ("reviewer",), 90)
+        cfg_pr = _make_config(
+            self.root,
+            apps=(b_forge, b_ci, b_pol),
+            path_rules=(PathRule("docs-only", ("docs/**",), apps={"ci": {"enabled": False}}),),
+        )
+        log: list[str] = []
+        r_ci = FakeReviewer(ReviewerVerdict("FINDINGS", "ci failed"), id="ci", priority=20, call_log=log)
+        r_pol = FakeReviewer(ReviewerVerdict("CLEAN", "ok"), id="policy", priority=90, call_log=log)
+
+        # Enabled ci runs and fails on code change.
+        v_code = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("core/x.py", 1, 0),)), cfg_pr, forge=FakeForge(), state=self.state, reviewers=(r_ci, r_pol))
+        self.assertEqual((v_code.exit_code, v_code.status), (3, "FIX_FINDINGS"))
+        self.assertEqual(log, ["ci"])
+
+        # PathRule disabling ci skips ci reviewer while keeping policy active.
+        log.clear()
+        v_docs = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("docs/a.md", 1, 0),)), cfg_pr, forge=FakeForge(), state=self.state, reviewers=(r_ci, r_pol))
+        self.assertEqual((v_docs.exit_code, v_docs.status), (0, "OK"))
+        self.assertEqual(log, ["policy"])
+
+        # Direct binding enabled=False skips ci reviewer.
+        log.clear()
+        cfg_dis = _make_config(self.root, apps=(b_forge, replace(b_ci, enabled=False), b_pol))
+        v_dis = ge.decide_pr_gate(_make_pr(), cfg_dis, forge=FakeForge(), state=self.state, reviewers=(r_ci, r_pol))
+        self.assertEqual((v_dis.exit_code, v_dis.status), (0, "OK"))
+        self.assertEqual(log, ["policy"])
+
+        # GateOverride disabling ci skips ci reviewer when lease is valid.
+        log.clear()
+        ovr = GateOverride("ovr-ci", {"session_sha256": sess_sha}, apps={"ci": {"enabled": False}}, reason="skip", expires_at=future, session_sha256=sess_sha)
+        cfg_ovr = _make_config(self.root, apps=(b_forge, b_ci, b_pol), overrides=(ovr,))
+        v_ovr = ge.decide_pr_gate(_make_pr(), cfg_ovr, forge=FakeForge(), state=self.state, reviewers=(r_ci, r_pol), workspace=FakeWorkspace({("feat/demo", "sess-rev")}), session_id="sess-rev")
+        self.assertEqual((v_ovr.exit_code, v_ovr.status), (0, "OK"))
+        self.assertEqual(log, ["policy"])
+
+        # roles["reviewer"].enabled == False skips all reviewers (direct and via PathRule).
+        for cfg_off, pr_off in (
+            (_make_config(self.root, apps=(b_forge, b_ci, b_pol), roles={"reviewer": RoleOverride("reviewer", enabled=False)}), _make_pr()),
+            (_make_config(self.root, apps=(b_forge, b_ci, b_pol), path_rules=(PathRule("no-rev", ("docs/**",), roles={"reviewer": {"enabled": False}}),)), _make_pr(changed_files=(ChangedFile("docs/a.md", 1, 0),))),
+        ):
+            log.clear()
+            v_off = ge.decide_pr_gate(pr_off, cfg_off, forge=FakeForge(), state=self.state, reviewers=(r_ci, r_pol))
+            self.assertEqual((v_off.exit_code, v_off.status), (0, "OK"))
+            self.assertEqual(log, [])
+
+    def test_forge_protected_path_globs_triggers_needs_owner(self) -> None:
+        cfg = _make_config(self.root, apps=(AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True), AppBinding("rev", "rev-app", True, {}, (), ("reviewer",), 20)))
+        clean_rev = FakeReviewer(ReviewerVerdict("CLEAN", "ok"), id="rev")
+        fg = FakeForge({42: _make_pr(changed_files=(ChangedFile("deploy/prod.yml", 1, 0),))}, protected_path_globs=("deploy/**", "infra/*.yml"))
+
+        v_ok = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("core/demo.py", 1, 0),)), cfg, forge=fg, state=self.state, reviewers=(clean_rev,))
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+
+        v_prot = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("deploy/prod.yml", 1, 0),)), cfg, forge=fg, state=self.state, reviewers=(clean_rev,))
+        self.assertEqual((v_prot.exit_code, v_prot.status), (5, "NEEDS_OWNER"))
+        self.assertIn("protected_paths", v_prot.details["owner_causes"])
+        self.assertTrue(v_prot.details["receipt_eligible"])
+
+        own_rev = FakeReviewer(ReviewerVerdict("NEEDS_OWNER", "human", owner_causes=("reviewer_owner", "protected_paths")), id="rev")
+        v_merged_causes = ge.decide_pr_gate(_make_pr(changed_files=(ChangedFile("infra/net.yml", 1, 0),)), cfg, forge=fg, state=self.state, reviewers=(own_rev,))
+        self.assertEqual((v_merged_causes.exit_code, v_merged_causes.status), (5, "NEEDS_OWNER"))
+        self.assertEqual(v_merged_causes.details["owner_causes"], ["reviewer_owner", "protected_paths"])
+
+        vm = ge.merge_pr("acme/example", 42, cfg, forge=fg, state=self.state, reviewers=(clean_rev,), session_id="sess-owner", confirm_owner=True)
+        self.assertEqual((vm.exit_code, vm.status), (0, "MERGED"))
+
+    def test_multi_tracker_policy_options_required_and_blocked_infra_precedence(self) -> None:
+        b_fg = AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True)
+        b_a = AppBinding("tr_a", "tracker-a", True, {"repos": ["acme/a"], "extra": "base"}, (), ("tracker",), 80)
+        b_b_req = AppBinding("tr_b", "tracker-b", True, {"teams": ["ENG"], "required": True}, (), ("tracker",), 85)
+        b_b_opt = AppBinding("tr_b", "tracker-b", True, {"teams": ["ENG"], "required": False}, (), ("tracker",), 85)
+        b_c_dis = AppBinding("tr_c", "tracker-c", False, {}, (), ("tracker",), 90)
+        rule = PathRule("core-tr", ("core/**",), apps={"tr_a": {"options": {"extra": "rule"}}})
+        cfg_req = _make_config(self.root, apps=(b_fg, b_a, b_b_req, b_c_dis), path_rules=(rule,))
+        cfg_opt = _make_config(self.root, apps=(b_fg, b_a, b_b_opt, b_c_dis), path_rules=(rule,))
+
+        tr_a_ok = FakeTracker({"A-1"}, id="tr_a", pattern=r"\bA-\d+\b")
+        tr_b_ok = FakeTracker({"B-2"}, id="tr_b", pattern=r"\bB-\d+\b")
+        tr_c_dis = FakeTracker(set(), id="tr_c", pattern=r"\bC-\d+\b")
+        forge = FakeForge()
+
+        # Passes when all required trackers validate at least one open ref, receives merged options, skips disabled tracker.
+        v_ok = ge.decide_pr_gate(_make_pr(title="A-1 and B-2"), cfg_req, forge=forge, state=self.state, trackers=(tr_a_ok, tr_b_ok, tr_c_dis))
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        self.assertEqual(tr_a_ok.extract_calls[0][1], {"repos": ["acme/a"], "extra": "rule"})
+        self.assertEqual(tr_a_ok.validate_calls[0][1], {"repos": ["acme/a"], "extra": "rule"})
+        self.assertEqual(tr_b_ok.extract_calls[0][1], {"teams": ["ENG"], "required": True})
+        self.assertEqual(tr_c_dis.extract_calls, [])
+
+        # Missing or closed ref on second required tracker fails with 3|FIX_CONTRACT.
+        self.assertEqual(ge.decide_pr_gate(_make_pr(title="A-1 only"), cfg_req, forge=forge, state=self.state, trackers=(tr_a_ok, tr_b_ok)).exit_code, 3)
+        self.assertEqual(ge.decide_pr_gate(_make_pr(title="A-1 B-99"), cfg_req, forge=forge, state=self.state, trackers=(tr_a_ok, tr_b_ok)).status, "FIX_CONTRACT")
+
+        # Required tracker BLOCKED_INFRA (explicit status or legacy state="infra_error") returns 7|BLOCKED_INFRA BEFORE 3|FIX_CONTRACT.
+        tr_a_infra = FakeTracker(id="tr_a", pattern=r"\bA-\d+\b", validations={"A-1": TrackerValidation(False, "error", "cli offline", status="BLOCKED_INFRA")})
+        v_bi1 = ge.decide_pr_gate(_make_pr(title="A-1 missing-b"), cfg_req, forge=forge, state=self.state, trackers=(tr_a_infra, tr_b_ok))
+        self.assertEqual((v_bi1.exit_code, v_bi1.status), (7, "BLOCKED_INFRA"))
+
+        tr_a_legacy_infra = FakeTracker(id="tr_a", pattern=r"\bA-\d+\b", validations={"A-1": TrackerValidation(False, "infra_error", "timeout", status=None)})
+        v_bi2 = ge.decide_pr_gate(_make_pr(title="A-1 B-99"), cfg_req, forge=forge, state=self.state, trackers=(tr_a_legacy_infra, tr_b_ok))
+        self.assertEqual((v_bi2.exit_code, v_bi2.status), (7, "BLOCKED_INFRA"))
+
+        # Optional tracker (required=False) skips failing on missing ref, invalid ref, infra_error, or missing adapter.
+        tr_b_infra = FakeTracker(id="tr_b", pattern=r"\bB-\d+\b", validations={"B-1": TrackerValidation(False, "error", "rate limit", status="BLOCKED_INFRA")})
+        for title, trs in (
+            ("A-1 only", (tr_a_ok, tr_b_ok)),
+            ("A-1 B-99", (tr_a_ok, tr_b_ok)),
+            ("A-1 B-1", (tr_a_ok, tr_b_infra)),
+            ("A-1 only", (tr_a_ok,)),
+        ):
+            with self.subTest(title=title, n=len(trs)):
+                vo = ge.decide_pr_gate(_make_pr(title=title), cfg_opt, forge=forge, state=self.state, trackers=trs)
+                self.assertEqual((vo.exit_code, vo.status), (0, "OK"))
+
+        # Missing required tracker adapter still fails closed.
+        self.assertEqual(ge.decide_pr_gate(_make_pr(title="A-1"), cfg_opt, forge=forge, state=self.state, trackers=(tr_b_ok,)).status, "FIX_CONTRACT")
+
+    def test_eval_receipt_store_and_gate_evals_persistence(self) -> None:
+        rec = GateEvalRecord(1, "acme/example", 42, SHA_A, "OK", "2026-12-17T00:00:00Z")
+        ep = self.state.eval_receipt_path("acme/example", 42, SHA_A)
+        self.assertEqual(ep.parent, self.state.state_dir / "gate-evals")
+        saved = self.state.save_eval_receipt(rec)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertEqual(self.state.read_eval_receipt("acme/example", 42, SHA_A), rec)
+        saved.write_text("{bad", encoding="utf-8")
+        with self.assertRaises(StateStoreError):
+            self.state.read_eval_receipt("acme/example", 42, SHA_A)
+        saved.unlink()
+        target = Path(self._tmp.name) / "outside.json"
+        target.write_text("{}", encoding="utf-8")
+        saved.symlink_to(target)
+        with self.assertRaises(StateStoreError):
+            self.state.read_eval_receipt("acme/example", 42, SHA_A)
+
+        st2 = StateStore(Path(self._tmp.name) / "state2")
+        cfg = _make_config(self.root, apps=(AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True), AppBinding("ext", "ext-app", True, {}, (HookSpec("tight", "gate_evaluate", "after", "sync", "ext-app", "t"),), ("hooks",), 100)))
+        for bad_rv in (
+            ReviewerVerdict("FINDINGS", "f"),
+            ReviewerVerdict("NEEDS_OWNER", "o"),
+            ReviewerVerdict("READY_NO_MERGE", "r"),
+            ReviewerVerdict("WAIT", "w"),
+        ):
+            cfg_r = _make_config(self.root, apps=(AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True), AppBinding("rev", "rev-app", True, {}, (), ("reviewer",), 20)))
+            ge.decide_pr_gate(_make_pr(head_sha=SHA_B), cfg_r, forge=FakeForge(), state=st2, reviewers=(FakeReviewer(bad_rv, id="rev"),), read_only=True)
+            self.assertIsNone(st2.read_eval_receipt("acme/example", 42, SHA_B))
+
+        # after hook tightening from 0|OK -> 3|FIX_FINDINGS must not save OK GateEvalRecord.
+        v_tight = ge.decide_pr_gate(
+            _make_pr(head_sha=SHA_C),
+            cfg,
+            forge=FakeForge(),
+            state=st2,
+            read_only=True,
+            action_resolver=lambda _a, _k: (lambda _e: he.HookOutcome("tighten", GateVerdict(3, "FIX_FINDINGS", False, "no"))),
+        )
+        self.assertEqual((v_tight.exit_code, v_tight.status), (3, "FIX_FINDINGS"))
+        self.assertIsNone(st2.read_eval_receipt("acme/example", 42, SHA_C))
+
+        # state=None works cleanly; watch_pr settling to 0|OK saves gate-evals without gate-receipts.
+        cfg_plain = _make_config(self.root, apps=(AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True),))
+        self.assertEqual(ge.decide_pr_gate(_make_pr(head_sha=SHA_D), cfg_plain, forge=FakeForge(), state=None, read_only=True).status, "OK")  # type: ignore[arg-type]
+        vw = ge.watch_pr("acme/example", 42, cfg_plain, forge=FakeForge({42: _make_pr(head_sha=SHA_D)}), state=st2, poll_interval=0.0, sleep_fn=lambda _: None)
+        self.assertEqual((vw.exit_code, vw.status), (0, "OK"))
+        self.assertIsNotNone(st2.read_eval_receipt("acme/example", 42, SHA_D))
+        self.assertIsNone(st2.read_receipt("acme/example", SHA_D))
+
+    def test_acquire_workspace_release_workspace_and_open_pr(self) -> None:
+        hook_calls: list[tuple[str, str, str, int | None]] = []
+        tighten_stage: list[str] = []
+
+        def hook_fn(ev: he.StageHookEvent) -> he.HookOutcome:
+            hook_calls.append((ev.stage, ev.when, ev.workspace_id, ev.pr_number))
+            if ev.stage in tighten_stage and ev.when == "before":
+                return he.HookOutcome("tighten", GateVerdict(3, "FIX_FINDINGS", False, f"blocked {ev.stage}"))
+            return he.HookOutcome("continue")
+
+        hooks = (
+            HookSpec("acq-b", "acquire", "before", "sync", "ext-app", "h"),
+            HookSpec("acq-a", "acquire", "after", "sync", "ext-app", "h"),
+            HookSpec("rel-b", "release", "before", "sync", "ext-app", "h"),
+            HookSpec("rel-a", "release", "after", "sync", "ext-app", "h"),
+            HookSpec("opr-b", "open_pr", "before", "sync", "ext-app", "h"),
+            HookSpec("opr-a", "open_pr", "after", "sync", "ext-app", "h"),
+        )
+        cfg = _make_config(
+            self.root,
+            apps=(
+                AppBinding("ws", "ws-app", True, {}, (), ("workspace",), 50, singleton=True),
+                AppBinding("forge", "forge-app", True, {}, (), ("forge",), 60, singleton=True),
+                AppBinding("issues", "tr-app", True, {}, (), ("tracker",), 80),
+                AppBinding("ext", "ext-app", True, {}, hooks, ("hooks",), 100),
+            ),
+        )
+        resolver = lambda _a, _k: hook_fn
+
+        # acquire_workspace fires hooks and delegates to ws.acquire; before-hook tighten prevents acquire.
+        ws = FakeWorkspace(
+            leases=(WorkspaceLease("slot-1", self.root, "dev", branch="feat/demo", state="active"),),
+            commits=(CommitInfo(SHA_A, "feat: demo", (SHA_BASE,)),),
+        )
+        lease = ge.acquire_workspace(cfg, workspace=ws, holder="dev", session_id="sess-1", action_resolver=resolver)
+        self.assertEqual(lease.workspace_id, "slot-acq")
+        self.assertEqual(len(ws.acquire_calls), 1)
+        self.assertEqual([c[:2] for c in hook_calls], [("acquire", "before"), ("acquire", "after")])
+
+        hook_calls.clear()
+        tighten_stage.append("acquire")
+        with self.assertRaises(Exception):
+            ge.acquire_workspace(cfg, workspace=ws, holder="dev", session_id="sess-1", action_resolver=resolver)
+        self.assertEqual(len(ws.acquire_calls), 1)
+        tighten_stage.clear()
+
+        # release_workspace without receipt blocks ws.release; with receipt resolves branch+head_sha and passes receipt_verified=True.
+        hook_calls.clear()
+        v_no_rcpt = ge.release_workspace(cfg, workspace=ws, workspace_id="slot-1", holder="dev", state=self.state, action_resolver=resolver)
+        self.assertIsInstance(v_no_rcpt, GateVerdict)
+        assert isinstance(v_no_rcpt, GateVerdict)
+        self.assertEqual((v_no_rcpt.exit_code, v_no_rcpt.status), (3, "RECEIPT_MISSING"))
+        self.assertEqual(ws.release_calls, [])
+
+        self.state.save_receipt(GateReceipt(1, True, "MERGED", "acme/example", 42, SHA_A, "main", SHA_MERGE))
+        hook_calls.clear()
+        v_rel = ge.release_workspace(cfg, workspace=ws, workspace_id="slot-1", holder="dev", state=self.state, action_resolver=resolver)
+        self.assertEqual((v_rel.exit_code, v_rel.status), (0, "OK"))
+        self.assertEqual(len(ws.release_calls), 1)
+        self.assertEqual(
+            ws.release_calls[0],
+            {
+                "project_root": self.root,
+                "workspace_id": "slot-1",
+                "holder": "dev",
+                "discard": False,
+                "receipt_verified": True,
+                "repo": "acme/example",
+                "branch": "feat/demo",
+                "state_dir": self.state.state_dir,
+            },
+        )
+        self.assertEqual([(s, w, wid) for s, w, wid, _ in hook_calls], [("release", "before", "slot-1"), ("release", "after", "slot-1")])
+
+        # release_workspace(discard=True) skips receipt check and passes discard=True, receipt_verified=False.
+        hook_calls.clear()
+        ws2 = FakeWorkspace()
+        v_disc = ge.release_workspace(cfg, workspace=ws2, workspace_id="slot-2", holder="dev", state=self.state, discard=True, action_resolver=resolver)
+        self.assertEqual((v_disc.exit_code, v_disc.status), (0, "OK"))
+        self.assertTrue(ws2.release_calls[0]["discard"])
+        self.assertFalse(ws2.release_calls[0]["receipt_verified"])
+
+        # release:before tighten blocks ws.release.
+        tighten_stage.append("release")
+        v_rel_t = ge.release_workspace(cfg, workspace=ws2, workspace_id="slot-2", holder="dev", state=self.state, discard=True, action_resolver=resolver)
+        self.assertEqual((v_rel_t.exit_code, v_rel_t.status), (3, "FIX_FINDINGS"))
+        self.assertEqual(len(ws2.release_calls), 1)
+        tighten_stage.clear()
+
+        # open_pr runs open_pr:before/after hooks + tracker check + forge.create_pr.
+        hook_calls.clear()
+        fg = FakeForge()
+        tr = FakeTracker({"ENG-1"}, id="issues")
+        v_opr = ge.open_pr(cfg, forge=fg, head="feat/demo", base="main", title="ENG-1 add feature", body="summary", trackers=(tr,), workspace=ws, workspace_id="slot-1", session_id="sess-1", action_resolver=resolver)
+        self.assertEqual((v_opr.exit_code, v_opr.status), (0, "OK"))
+        self.assertEqual(v_opr.details.get("pr_number"), 101)
+        self.assertEqual(fg.created_prs, [("acme/example", "feat/demo", "main", "ENG-1 add feature", "summary")])
+        self.assertEqual(hook_calls, [("open_pr", "before", "slot-1", None), ("open_pr", "after", "slot-1", 101)])
+
+        # Missing open tracker ref or tightened open_pr:before prevents forge.create_pr.
+        v_no_ref = ge.open_pr(cfg, forge=fg, head="feat/demo", base="main", title="no ref", body="summary", trackers=(tr,), action_resolver=resolver)
+        self.assertEqual((v_no_ref.exit_code, v_no_ref.status), (3, "FIX_CONTRACT"))
+        tighten_stage.append("open_pr")
+        v_opr_t = ge.open_pr(cfg, forge=fg, head="feat/demo", base="main", title="ENG-1 feat", body="summary", trackers=(tr,), action_resolver=resolver)
+        self.assertEqual((v_opr_t.exit_code, v_opr_t.status), (3, "FIX_FINDINGS"))
+        self.assertEqual(len(fg.created_prs), 1)
 
 
 if __name__ == "__main__":
