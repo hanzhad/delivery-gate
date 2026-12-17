@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -106,6 +107,12 @@ class V3OnlyConfigTests(unittest.TestCase):
             ok_get = ro.call_tool("gate_config_get", {})
             self.assertTrue(ok_get["ok"])
             self.assertEqual(ok_get["config"]["version"], 3)
+
+    def test_config_migrate_module_deleted(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertFalse((repo_root / "core" / "config_migrate.py").exists())
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("core.config_migrate")
 
 
 if __name__ == "__main__":
