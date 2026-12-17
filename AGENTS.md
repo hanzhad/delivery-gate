@@ -2,30 +2,28 @@
 
 Merge gate and policy engine for pull requests in isolated workspaces.
 
-## Architecture Boundaries
+## Architectural Principles
 
-Keep the repository separated into two layers plus external stdio apps:
-
-- `core/`: Pure stdlib domain logic (`models.py`, `ports.py`, `config.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
-  - Never import `runtime`, `tests`, `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, or vendor tokens into `core/`.
-  - Verify boundaries with `tests/test_core_purity.py`.
-- `runtime/`: Stdlib host layer (`trust.py`, `marketplace.py`, `app_host.py`, `cli_env.py`, `local_sync.py`, `cli.py`).
-  - Execute external workspace, forge, tracker, reviewer, hook, and harness apps as `api_version: 1` JSON-over-stdio subprocesses.
-  - Verify every installed app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
-  - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`).
-- External apps & presets (`hanzhad/delivery-gate-apps`, owner `sources.json`, and `local` disk snapshots):
-  - Never ship built-in adapters or built-in presets in `hanzhad/delivery-gate`.
-
-## App Isolation and Preset Composition
-
-- **App isolation:** Each app owns only its own domain.
-  - Never reference other apps, foreign kinds, or external domains inside an app.
-- **Preset-only composition:** Combine workspace, forge, tracker, reviewer, and hook apps only through `presets[]` and `.delivery-gate/config.json`.
-- **Preset inheritance:** Presets can inherit other presets through `presets[]` up to depth `3`.
-  - Keep reusable base blocks in `delivery-gate-apps`.
-  - Keep personal compositions in `delivery-gate-personal-presets`.
-- **App-inheritance ban:** Never add `extends`, `dependencies`, or `requires_apps` in `app.json`.
-  - Install and run each app standalone under `$DELIVERY_GATE_HOME/apps/<name>/` and `apps.lock.json`.
+1. **Pure Core (`core/`):** Keep `core/` strictly stdlib-only without vendor, IDE, forge, tracker, or app names.
+   - Maintain pure domain logic in `core/` (`models.py`, `ports.py`, `config.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
+   - Never import `runtime`, `tests`, `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, or vendor tokens into `core/`.
+   - Never introduce domain concepts (`docs_only`, `.github/workflows/**`, `[test-writer] `, `Acceptance Criteria`, `EXECUTORS`, `gitlab`, `sentry`, `task-spec`) into `core/`.
+   - Declare only live `HOOK_STAGES` and `Protocol` methods invoked by production code.
+   - Verify core purity with `tests/test_core_purity.py`.
+2. **Pure Adapters (`runtime/` + external apps):** Keep `runtime/` a generic `api_version: 1` host, trust, and CLI layer without app names, vendor tokens, or domain logic.
+   - Maintain the stdlib host layer in `runtime/` (`trust.py`, `marketplace.py`, `app_host.py`, `cli_env.py`, `local_sync.py`, `cli.py`).
+   - Execute external workspace, forge, tracker, reviewer, hook, and harness apps as `api_version: 1` JSON-over-stdio subprocesses.
+   - Verify every installed app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
+   - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`).
+   - Ship zero built-in adapters, fallback evaluators, or presets in `hanzhad/delivery-gate`.
+   - Separate infrastructure failures (`BLOCKED_INFRA`) from invalid contracts or findings (`INVALID` / `FINDINGS`) at every adapter boundary.
+   - Reject `https://` URLs in repository configs and presets.
+   - Reject global `$DELIVERY_GATE_HOME/.env`, and inject secrets only from `<repo>/.delivery-gate/.env` through manifest `env_allowlist` or `env_prefixes`.
+3. **Segregated Apps:** Each external app owns one domain and installs standalone under `$DELIVERY_GATE_HOME/apps/<name>/` and `apps.lock.json`.
+   - Never add `extends`, `dependencies`, or `requires_apps` in `app.json`.
+   - Never reference sibling apps, foreign kinds, or external domains inside an app.
+4. **Composition Only via Presets & Config:** Combine `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, and `guard` apps exclusively through `presets[]` (depth `<= 3`) and `.delivery-gate/config.json`.
+   - Keep reusable base blocks in `delivery-gate-apps` and personal compositions in `delivery-gate-personal-presets`.
 
 ## App and Preset Sources
 

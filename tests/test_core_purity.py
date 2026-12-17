@@ -230,6 +230,17 @@ class CorePurityTests(unittest.TestCase):
                 f"{name} must be @runtime_checkable",
             )
 
+    def test_agents_md_documents_four_architectural_principles(self) -> None:
+        agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        for marker in (
+            "## Architectural Principles",
+            "Pure Core",
+            "Pure Adapters",
+            "Segregated Apps",
+            "Composition Only via Presets & Config",
+        ):
+            self.assertIn(marker, agents_text)
+
 
 if __name__ == "__main__":
     unittest.main()
