@@ -166,6 +166,72 @@ class BuildNuitkaTests(unittest.TestCase):
         self.assertTrue(callable(catalog.search_catalog))
         self.assertTrue(callable(marketplace.init_project_config))
 
+    def test_core_version_is_v3_release(self) -> None:
+        self.assertEqual(__version__, "3.0.0")
+        self.assertNotEqual(__version__, "2.2.0")
+
+    def test_build_standalone_injects_version_and_restores_on_success_and_failure(self) -> None:
+        init_path = REPO_ROOT / "core" / "__init__.py"
+        original_bytes = init_path.read_bytes()
+        plat = bn.detect_platform()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            fake_dist = tmp_p / "cli.dist"
+            fake_dist.mkdir()
+            exe = fake_dist / bn.exe_name(plat)
+            exe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if '--json' in sys.argv:\n"
+                "    print(json.dumps({'ok': True, 'version': '3.4.5'}))\n"
+                "else:\n"
+                "    print('pr-gate 3.4.5')\n",
+                encoding="utf-8",
+            )
+            if os.name != "nt":
+                exe.chmod(0o755)
+
+            seen_during_build: list[str] = []
+
+            def _capture_build(_entry: Path, _out: Path, _plat: str) -> Path:
+                seen_during_build.append(init_path.read_text(encoding="utf-8"))
+                return fake_dist
+
+            out_dir = tmp_p / "dist"
+            with mock.patch.object(bn, "_run_nuitka", side_effect=_capture_build):
+                bn.build_standalone("v3.4.5", plat, out_dir, skip_smoke=(os.name == "nt"))
+
+            self.assertEqual(len(seen_during_build), 1)
+            self.assertIn('__version__ = "3.4.5"', seen_during_build[0])
+            self.assertEqual(init_path.read_bytes(), original_bytes)
+
+            def _failing_build(_entry: Path, _out: Path, _plat: str) -> Path:
+                seen_during_build.append(init_path.read_text(encoding="utf-8"))
+                raise RuntimeError("simulated nuitka failure")
+
+            with mock.patch.object(bn, "_run_nuitka", side_effect=_failing_build):
+                with self.assertRaisesRegex(RuntimeError, "simulated nuitka failure"):
+                    bn.build_standalone("3.9.9", plat, out_dir, skip_smoke=True)
+
+            self.assertEqual(len(seen_during_build), 2)
+            self.assertIn('__version__ = "3.9.9"', seen_during_build[1])
+            self.assertEqual(init_path.read_bytes(), original_bytes)
+
+    def test_smoke_test_binary_rejects_version_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "cli.dist"
+            dist.mkdir()
+            (dist / "delivery-gate").write_bytes(b"bin")
+
+            def _stale_run(cmd: list[str], **_kw: object) -> mock.MagicMock:
+                out = '{"ok": true, "version": "2.2.0"}' if "--json" in cmd else "pr-gate 2.2.0"
+                return mock.MagicMock(returncode=0, stdout=out, stderr="")
+
+            with mock.patch("subprocess.run", side_effect=_stale_run):
+                with self.assertRaises(RuntimeError):
+                    bn.smoke_test_binary(dist, "linux-amd64", expected_version="3.0.0")
+
 
 if __name__ == "__main__":
     unittest.main()
