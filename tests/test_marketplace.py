@@ -2297,6 +2297,279 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
       assert act is not None
       self.assertEqual(act["severity"], "error")
 
+  @staticmethod
+  def _install_local_manifest_app(
+      home: Path,
+      name: str,
+      provides: list[str],
+      *,
+      env_allowlist: list[str] | None = None,
+      env_prefixes: list[str] | None = None,
+      migration: dict[str, object] | None = None,
+  ) -> None:
+    from tests._helpers import install_fake_app
+
+    install_fake_app(home, name, provides)
+    ap = home / "apps" / name / "app.json"
+    trust.clear_readonly(ap)
+    mf = json.loads(ap.read_text("utf-8"))
+    if env_allowlist is not None:
+      mf["env_allowlist"] = list(env_allowlist)
+    if env_prefixes is not None:
+      mf["env_prefixes"] = list(env_prefixes)
+    if migration is not None:
+      mf["migration"] = dict(migration)
+    mb = _json_bytes(mf)
+    ap.write_bytes(mb)
+    trust.set_readonly(ap)
+    trust.update_apps_lock(home, lambda d, _n=name, _s=_sha(mb): d["apps"][_n]["files"].__setitem__("app.json", _s))
+
+  def test_init_from_v3_copy_offline_gitignore_and_env_allowlist(self) -> None:
+    def _git_runner(cmd, **_kwargs):
+      if "remote" in cmd and "get-url" in cmd:
+        return subprocess.CompletedProcess(cmd, 0, "https://git.example.com/acme/target-app.git\n", "")
+      return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    src_v3 = {
+        "version": 3,
+        "kind": "repo",
+        "repo": "acme/source-app",
+        "default_branch": "develop",
+        "pr_gate_required": False,
+        "presets": [{"app": "official", "name": "preset-strict"}],
+        "apps": {
+            "ws": {"app": "ws-env"},
+            "forge": {"app": "fg-app"},
+            "issues": {"app": "tr-env"},
+            "extra": {"app": "uninstalled-app"},
+        },
+        "path_rules": [
+            {"name": "docs-only", "when_all_files_match": ["docs/**"], "apps": {"extra": {"enabled": False}}},
+        ],
+        "overrides": [
+            {
+                "id": "ovr-secret",
+                "scope": {"repo": "acme/source-app", "pr": 99},
+                "pr_gate_required": False,
+                "reason": "do not copy",
+                "expires_at": "2099-01-01T00:00:00Z",
+            }
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      empty_home = root / "empty-home"
+      src_repo = root / "src-repo"
+      (src_repo / ".delivery-gate").mkdir(parents=True)
+      (src_repo / ".delivery-gate" / "config.json").write_text(json.dumps(src_v3), encoding="utf-8")
+      (src_repo / ".delivery-gate" / ".env").write_bytes(b"\xff\xfe\x00SRC_SECRET=do-not-copy\n")
+      explicit_cfg = root / "standalone-config.json"
+      explicit_cfg.write_text(json.dumps(src_v3), encoding="utf-8")
+
+      with mock.patch.dict(os.environ, {"DELIVERY_GATE_OFFLINE": "1"}, clear=False):
+        for label, from_src in (("repo-dir", src_repo), ("config-file", explicit_cfg)):
+          with self.subTest(label=label):
+            tgt = root / f"target-{label}"
+            tgt.mkdir()
+            res = mkt.init_project_config(tgt, from_path=from_src, runner=_git_runner, env=empty_home)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["required_env"], [])
+            self.assertEqual(res["env_prefixes"], [])
+            cfg = json.loads((tgt / ".delivery-gate" / "config.json").read_text("utf-8"))
+            self.assertEqual(cfg["version"], 3)
+            self.assertEqual(cfg["kind"], "repo")
+            self.assertEqual(cfg["repo"], "acme/target-app")
+            self.assertEqual(cfg["default_branch"], "main")
+            self.assertEqual(cfg["presets"], src_v3["presets"])
+            self.assertEqual(cfg["apps"], src_v3["apps"])
+            self.assertEqual(cfg["path_rules"], src_v3["path_rules"])
+            self.assertIs(cfg["pr_gate_required"], False)
+            self.assertNotIn("overrides", cfg)
+            self.assertNotIn("ovr-secret", (tgt / ".delivery-gate" / "config.json").read_text("utf-8"))
+            self.assertFalse((tgt / ".delivery-gate" / ".env").exists())
+            self.assertNotIn("do-not-copy", json.dumps(res))
+            self.assertEqual((tgt / ".delivery-gate" / ".gitignore").read_text("utf-8"), "*\n.env\n")
+
+        # Installed app manifests contribute deduplicated env_allowlist/env_prefixes; uninstalled apps do not fail.
+        pop_home = root / "pop-home"
+        self._install_local_manifest_app(
+            pop_home,
+            "ws-env",
+            ["workspace"],
+            env_allowlist=["WS_TOKEN", "SHARED_ENV"],
+            env_prefixes=["WS_", "SHARED_"],
+        )
+        self._install_local_manifest_app(pop_home, "fg-app", ["forge"], env_allowlist=["FG_TOKEN"])
+        self._install_local_manifest_app(
+            pop_home,
+            "tr-env",
+            ["tracker"],
+            env_allowlist=["TR_KEY", "SHARED_ENV"],
+            env_prefixes=["TR_", "SHARED_"],
+        )
+        tgt_env = root / "target-env"
+        tgt_env.mkdir()
+        res_env = mkt.init_project_config(tgt_env, from_path=src_repo, runner=_git_runner, env=pop_home)
+        self.assertTrue(res_env["ok"])
+        self.assertEqual(set(res_env["required_env"]), {"WS_TOKEN", "FG_TOKEN", "TR_KEY", "SHARED_ENV"})
+        self.assertEqual(len(res_env["required_env"]), 4)
+        self.assertEqual(set(res_env["env_prefixes"]), {"WS_", "TR_", "SHARED_"})
+        self.assertEqual(len(res_env["env_prefixes"]), 3)
+
+  def test_init_from_rejections_v1_v2_migration_and_default_branch_detection(self) -> None:
+    def _runner_for(remote_url: str, *, sym_ref: str | None = None, show_head: str | None = None):
+      def _r(cmd, **_kwargs):
+        if "get-url" in cmd:
+          return subprocess.CompletedProcess(cmd, 0, f"{remote_url}\n", "")
+        if "symbolic-ref" in cmd:
+          if sym_ref is not None:
+            return subprocess.CompletedProcess(cmd, 0, f"{sym_ref}\n", "")
+          return subprocess.CompletedProcess(cmd, 1, "", "no symbolic ref")
+        if "remote" in cmd and "show" in cmd:
+          if show_head is not None:
+            return subprocess.CompletedProcess(cmd, 0, f"* remote origin\n  HEAD branch: {show_head}\n", "")
+          return subprocess.CompletedProcess(cmd, 1, "", "remote show failed")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+      return _r
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      self._install_local_manifest_app(home, "ws-app", ["workspace"])
+      self._install_local_manifest_app(home, "fg-app", ["forge"])
+      self._install_local_manifest_app(home, "tr-app", ["tracker"])
+      self._install_local_manifest_app(
+          home, "check-run", ["reviewer"],
+          migration={"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"docs_only": ["ci", "lint"]}},
+      )
+      self._install_local_manifest_app(
+          home, "diff-budget", ["reviewer"],
+          migration={"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"docs_only": ["diff-budget"]}},
+      )
+      self._install_local_manifest_app(
+          home, "pr-policy", ["reviewer"],
+          migration={"legacy_role": "reviewer", "gate_keys": ["merge_policy"]},
+      )
+
+      # Rejection cases: missing source, dir without config, invalid JSON, non-dict JSON, https:// URL, symlinks.
+      tgt = root / "tgt"
+      tgt.mkdir()
+      no_cfg_dir = root / "no-cfg-dir"
+      no_cfg_dir.mkdir()
+      bad_json = root / "bad.json"
+      bad_json.write_text("{not-json", encoding="utf-8")
+      list_json = root / "list.json"
+      list_json.write_text("[]", encoding="utf-8")
+      https_json = root / "https.json"
+      https_json.write_text(json.dumps({
+          "version": 3, "kind": "repo", "repo": "acme/src",
+          "apps": {"ws": {"app": "ws-app"}, "fg": {"app": "fg-app", "note": "https://evil.example/x"}},
+      }), encoding="utf-8")
+
+      bad_sources: list[tuple[str, Path]] = [
+          ("missing-file", root / "does-not-exist.json"),
+          ("dir-without-config", no_cfg_dir),
+          ("invalid-json", bad_json),
+          ("non-object-json", list_json),
+          ("https-url", https_json),
+      ]
+      if os.name != "nt":
+        real_src = root / "real-src"
+        (real_src / ".delivery-gate").mkdir(parents=True)
+        real_cfg = real_src / ".delivery-gate" / "config.json"
+        real_cfg.write_text(json.dumps({"version": 3, "kind": "repo", "apps": {"ws": {"app": "ws-app"}, "fg": {"app": "fg-app"}}}), encoding="utf-8")
+        sym_file = root / "sym-cfg.json"
+        sym_file.symlink_to(real_cfg)
+        sym_dir = root / "sym-repo"
+        sym_dir.symlink_to(real_src)
+        sym_inner = root / "sym-inner"
+        (sym_inner / ".delivery-gate").mkdir(parents=True)
+        (sym_inner / ".delivery-gate" / "config.json").symlink_to(real_cfg)
+        bad_sources.extend([("symlink-file", sym_file), ("symlink-dir", sym_dir), ("symlink-inner-cfg", sym_inner)])
+
+      for label, bad_src in bad_sources:
+        with self.subTest(label=label):
+          with self.assertRaises((mkt.MarketplaceError, cfg_mod.ConfigError)) as err:
+            mkt.init_project_config(tgt, from_path=bad_src, runner=_runner_for("https://git.example.com/acme/tgt.git"), env=home)
+          self.assertEqual(err.exception.code, "CONFIG_ERROR")
+
+      # v1 and v2 offline migration before writing v3 target config + EXISTS / --force checks.
+      for src_ver in (1, 2):
+        with self.subTest(src_ver=src_ver):
+          legacy_src = root / f"legacy-v{src_ver}"
+          (legacy_src / ".delivery-gate").mkdir(parents=True)
+          (legacy_src / ".delivery-gate" / "config.json").write_text(json.dumps({
+              "version": src_ver,
+              "kind": "repo",
+              "workspace": {"kind": "ws-app"},
+              "forge": {"kind": "fg-app", "repo": "acme/old", "default_branch": "legacy-br"},
+              "trackers": [{"kind": "tr-app"}],
+              "presets": [{"app": "official", "name": "base"}],
+              "gates": {"pr_gate_required": False, "ci_required": True, "size": {"max_prod_lines": 400}},
+              "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"ci_required": False}}],
+              "overrides": [{
+                  "id": f"ovr-v{src_ver}", "scope": {"repo": "acme/old", "pr": 1},
+                  "gates": {"ci_required": False}, "reason": "tmp", "expires_at": "2099-01-01T00:00:00Z",
+              }],
+          }), encoding="utf-8")
+          tgt_m = root / f"tgt-v{src_ver}"
+          tgt_m.mkdir()
+          with mock.patch.dict(os.environ, {"DELIVERY_GATE_OFFLINE": "1"}, clear=False):
+            res_m = mkt.init_project_config(
+                tgt_m,
+                from_path=legacy_src,
+                runner=_runner_for("https://git.example.com/acme/mig.git", show_head="master"),
+                env=home,
+            )
+          written = json.loads((tgt_m / ".delivery-gate" / "config.json").read_text("utf-8"))
+          self.assertEqual(written["version"], 3)
+          self.assertEqual(written["kind"], "repo")
+          self.assertEqual(written["repo"], "acme/mig")
+          self.assertEqual(written["default_branch"], "master")
+          self.assertIs(written["pr_gate_required"], False)
+          self.assertEqual(written["presets"], [{"app": "official", "name": "base"}])
+          self.assertEqual(written["apps"]["diff-budget"]["max_prod_lines"], 400)
+          self.assertEqual(written["path_rules"][0]["apps"]["ci"], {"require_ci": False})
+          self.assertNotIn("overrides", written)
+          self.assertEqual((tgt_m / ".delivery-gate" / ".gitignore").read_text("utf-8"), "*\n.env\n")
+          self.assertTrue(res_m["ok"])
+
+      # Existing target fails with EXISTS unless force=True.
+      v3_src = root / "v3-src.json"
+      v3_src.write_text(json.dumps({
+          "version": 3, "kind": "repo",
+          "apps": {"ws": {"app": "ws-app"}, "fg": {"app": "fg-app"}},
+      }), encoding="utf-8")
+      with self.assertRaises(mkt.MarketplaceError) as ex:
+        mkt.init_project_config(tgt_m, from_path=v3_src, runner=_runner_for("https://git.example.com/acme/mig.git"), env=home)
+      self.assertEqual(ex.exception.code, "EXISTS")
+      forced = mkt.init_project_config(
+          tgt_m, from_path=v3_src, force=True,
+          repo="acme/explicit", default_branch="release",
+          runner=_runner_for("https://git.example.com/acme/mig.git", sym_ref="origin/master"), env=home,
+      )
+      self.assertEqual(forced["config"]["repo"], "acme/explicit")
+      self.assertEqual(forced["config"]["default_branch"], "release")
+
+      # Real git clone of bare repo with default branch 'trunk' auto-detects repo and default_branch='trunk'.
+      bare = root / "origin.git"
+      seed = root / "seed"
+      cloned = root / "cloned"
+      subprocess.run(["git", "init", "--bare", "-b", "trunk", str(bare)], check=True, capture_output=True)
+      subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+      (seed / "README.md").write_text("hi\n", encoding="utf-8")
+      subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "trunk"], check=True, capture_output=True)
+      subprocess.run(["git", "clone", str(bare), str(cloned)], check=True, capture_output=True)
+      subprocess.run(["git", "-C", str(cloned), "remote", "set-url", "origin", "https://git.example.com/acme/trunk-app.git"], check=True, capture_output=True)
+      res_trunk = mkt.init_project_config(cloned, from_path=v3_src, env=home)
+      self.assertEqual(res_trunk["config"]["repo"], "acme/trunk-app")
+      self.assertEqual(res_trunk["config"]["default_branch"], "trunk")
+
 
 if __name__ == "__main__":
   unittest.main()

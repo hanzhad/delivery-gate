@@ -106,6 +106,52 @@ class CliSmokeTests(unittest.TestCase):
                 cli.main(["config", "--format", "yaml"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_init_from_subprocess_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, st = root / "home", root / "state"
+            bare, seed, target = root / "origin.git", root / "seed", root / "target"
+            subprocess.run(["git", "init", "--bare", "-b", "trunk", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+            (seed / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "trunk"], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(target)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(target), "remote", "set-url", "origin", "https://git.example.com/acme/smoke.git"], check=True, capture_output=True)
+
+            src = root / "src"
+            (src / ".delivery-gate").mkdir(parents=True)
+            (src / ".delivery-gate" / "config.json").write_text(json.dumps({
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/old",
+                "pr_gate_required": True,
+                "presets": [{"app": "official", "name": "preset-strict"}],
+                "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "fg-app"}},
+                "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**"], "apps": {"ws": {"enabled": False}}}],
+                "overrides": [{"id": "ovr-smoke", "scope": {"repo": "acme/old", "pr": 1}, "pr_gate_required": False, "reason": "x", "expires_at": "2099-01-01T00:00:00Z"}],
+            }), encoding="utf-8")
+            (src / ".delivery-gate" / ".env").write_text("SMOKE_SECRET=nope\n", encoding="utf-8")
+
+            proc_env = {**os.environ, "DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st), "DELIVERY_GATE_OFFLINE": "1"}
+            proc = subprocess.run(
+                [*self._cli_cmd("delivery-gate"), "init", "--from", str(src), "--project-root", str(target), "--json"],
+                capture_output=True, text=True, env=proc_env, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            pay = json.loads(proc.stdout)
+            self.assertTrue(pay["ok"])
+            self.assertIn("required_env", pay)
+            self.assertIn("env_prefixes", pay)
+            self.assertEqual(pay["config"]["default_branch"], "trunk")
+            self.assertEqual(pay["config"]["repo"], "acme/smoke")
+            self.assertNotIn("overrides", pay["config"])
+            self.assertFalse((target / ".delivery-gate" / ".env").exists())
+            self.assertEqual((target / ".delivery-gate" / ".gitignore").read_text(encoding="utf-8"), "*\n.env\n")
+
 
 if __name__ == "__main__":
     unittest.main()
