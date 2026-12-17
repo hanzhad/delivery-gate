@@ -289,7 +289,8 @@ def _run_rules(rem: list[str]) -> tuple[dict[str, Any], str]:
     pay = dict(res) if isinstance(res, Mapping) else {"ok": True}; pay.setdefault("ok", True)
     return pay, f"synced rules for {rt}"
 def _run_init(rem):
-    n = _ns("init", ("--project-root^", "--repo", "--workspace", "--forge", "--default-branch=main", "--preset*", "--force!"), rem)
+    n = _ns("init", ("--project-root^", "--repo", "--workspace", "--forge", "--default-branch", "--from", "--preset*", "--force!"), rem)
+    env = resolve_cli_env()
     root = (n.project_root or Path(".")).resolve()
     res = mkt.init_project_config(
         root,
@@ -299,9 +300,28 @@ def _run_init(rem):
         default_branch=n.default_branch,
         presets=tuple(n.preset),
         force=n.force,
+        from_path=getattr(n, "from", None),
+        env=env,
+        sync_rules=False,
     )
-    _maybe_sync_rules(resolve_cli_env(), root, allow_missing_apps=True)
-    return res, "ok"
+    _maybe_sync_rules(env, root, allow_missing_apps=True)
+    env_path = root / ".delivery-gate" / ".env"
+    req_env = res.get("required_env") or []
+    env_pfx = res.get("env_prefixes") or []
+    uninstalled = res.get("uninstalled_apps") or []
+    lines = [
+        f"Initialized {res['path']}",
+        f"Create {env_path} for project secrets (gitignored; never commit secrets).",
+    ]
+    if req_env:
+        lines.append(f"Required env vars: {', '.join(req_env)}")
+    if env_pfx:
+        lines.append(f"Allowed env prefixes: {', '.join(env_pfx)}")
+    if not req_env and not env_pfx:
+        lines.append("No app env vars required by currently installed manifests.")
+    if uninstalled:
+        lines.append(f"Uninstalled apps (install to inspect env requirements): {', '.join(uninstalled)}")
+    return res, "\n".join(lines)
 def _find_root(req, cwd=None):
     if pr := str(req.get("project_root") or "").strip(): return Path(pr).expanduser()
     return cfg_mod.find_project_root(cwd) if cwd is not None else None
@@ -370,7 +390,7 @@ def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
   if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
   if pk and (ep := [str(o[k]) for k in pk if isinstance(o.get(k), str) and o[k].strip()]): o["paths"] = [*(list(o["paths"]) if isinstance(o.get("paths"), list) else []), *ep]
   return o
-_CLI_VF = frozenset("--format --source --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config --head --base --title --body".split())
+_CLI_VF = frozenset("--format --source --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body".split())
 _CLI_SS = frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
 def _cli_cmd(t: str) -> str:
   b = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
