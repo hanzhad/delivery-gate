@@ -1304,6 +1304,23 @@ for line in sys.stdin:
                 "allow",
             )
 
+            # Regression: .. traversal back into .delivery-gate and inline -m<msg> ending in 'm'.
+            trav_gi = str(root / ".delivery-gate" / ".." / ".delivery-gate" / ".gitignore")
+            trav_cfg = str(root / ".delivery-gate" / ".." / ".delivery-gate" / "config.json")
+            trav_root_gi = str(root / ".delivery-gate" / ".." / ".gitignore")
+            for enforce_layer_b in (False, True):
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": ".delivery-gate/../.delivery-gate/.gitignore"}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": ".delivery-gate/../.delivery-gate/.gitignore"}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_cfg}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("read_file", {"TargetFile": trav_root_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_root_gi}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": 'git commit -m"fix problem" .delivery-gate/.env'}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("slot_exec", {"slot_id": "slot-1", "command": ["git", "commit", "-mfix problem", ".delivery-gate/.env"]}, ctx, enforce_layer_b=enforce_layer_b).action, "deny")
+                self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": 'git commit -m"fix problem"'}, ctx, enforce_layer_b=enforce_layer_b).action, "allow")
+            self.assertEqual(ge.evaluate_pre_tool("write_file", {"TargetFile": trav_cfg}, ctx, enforce_layer_b=True).action, "ask")
+
     def test_fr02_home_env_forbidden_and_guard_repo_env_isolation(self) -> None:
         from runtime import cli_env
         from tests._helpers import install_fake_app as _install_fake_app

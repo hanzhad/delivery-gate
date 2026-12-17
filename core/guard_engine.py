@@ -220,14 +220,16 @@ def _cmd_sens_args(tk: Sequence[str]) -> list[str]:
    elif t[:1] == "-": out.append(t); i += 1
    else: sub = t.lower(); out.append(t); i += 1
    continue
-  if sub in msg_subs and (t == "--message" or (t.startswith("-") and not t.startswith("--") and len(t) >= 2 and t[-1] == "m")):
-   i += 2 if i + 1 < n else 1; continue
-  if sub in msg_subs and (t.startswith("--message=") or (t.startswith("-m") and len(t) > 2)):
-   i += 1; continue
-  if sub in grep_subs and t in ("--grep", "-S", "-G"):
-   i += 2 if i + 1 < n else 1; continue
-  if sub in grep_subs and t.startswith("--grep="):
-   i += 1; continue
+  if sub in msg_subs:
+   if t.startswith("--message=") or (t.startswith("-") and not t.startswith("--") and "m" in t[1:-1]):
+    i += 1; continue
+   if t == "--message" or (t.startswith("-") and not t.startswith("--") and len(t) >= 2 and t[-1] == "m"):
+    i += 2 if i + 1 < n else 1; continue
+  if sub in grep_subs:
+   if t.startswith("--grep=") or (t[:2] in ("-S", "-G") and len(t) > 2):
+    i += 1; continue
+   if t in ("--grep", "-S", "-G"):
+    i += 2 if i + 1 < n else 1; continue
   out.append(t); i += 1
  return out
 def _chome(ps, m, c):
@@ -275,11 +277,12 @@ def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> 
   if "'" in val or '"' in val:
    cands.extend(m.group(2) for m in _QSTR.finditer(val) if m.group(2).strip())
   for cand in cands:
-   lo = cand.replace("\\", "/").strip().rstrip("/").lower(); bn = lo.rsplit("/", 1)[-1]
+   lo = cand.replace("\\", "/").strip().rstrip("/").lower()
    rp = _rp(cand, b)
+   bn = rp.rsplit("/", 1)[-1] if cand not in (".", "..") else lo
    wr_hit = next((w for w in wrs if _in(rp, w)), None)
    in_wt = ".." not in lo and bool(wr_hit)
-   chk = rp[len(wr_hit) + 1:] if in_wt and wr_hit else lo
+   chk = rp[len(wr_hit) + 1:] if wr_hit else rp
    if d := _dg_decision(chk, "allow"): return d
    if bn == "agent.env" or bn == ".env" or (bn.startswith(".env.") and bn not in _ENV_TPL) or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
    if is_test and "/" not in lo: continue
@@ -311,7 +314,7 @@ def _cperim(ps, m, c, *, dg_action: GuardAction = "ask"):
   wr_hit = next((w for w in wrs if _in(rp, w)), None)
   in_wt = ".." not in lo and bool(wr_hit or (env_hit and ew_hit))
   if not in_wt and c.home_dir is not None and (lo == "~/.delivery-gate" or lo.startswith("~/.delivery-gate/")): return _pr("home_dir")
-  chk = (rp[len(wr_hit) + 1:] if wr_hit else (lo.split(f"/{ew_hit}/", 1)[1] if ew_hit and f"/{ew_hit}/" in lo else "")) if in_wt else lo
+  chk = rp[len(wr_hit) + 1:] if wr_hit else (posixpath.normpath(lo.split(f"/{ew_hit}/", 1)[1]) if in_wt and ew_hit and f"/{ew_hit}/" in lo else rp)
   if d := _dg_decision(chk, dg_action): return d
   if not in_wt and sd and (_in(rp, sd) or (len(sd) > 3 and sd in lo)): return _pr("state_dir")
   if not in_wt and hd and (_in(rp, hd) or (len(hd) > 3 and hd in lo)): return _pr("home_dir")
