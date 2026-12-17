@@ -356,17 +356,47 @@ _to_lease = lambda d: WorkspaceLease(_s(d["workspace_id"]), Path(_s(d.get("proje
 _ser_pr = asdict
 def _ser_gctx(ctx: Any) -> dict:
   if ctx is None: return {}
+  roles = getattr(ctx, "active_roles", None) or {}
+  tks = getattr(ctx, "tickets", None) or ()
   return {
     "session_id": getattr(ctx, "session_id", ""), "is_coordinator": bool(getattr(ctx, "is_coordinator", False)),
     **{k: (str(v) if (v := getattr(ctx, k, None)) else None) for k in ("project_root", "state_dir", "cwd", "home_dir")},
     "root_session_id": getattr(ctx, "root_session_id", ""),
     "staging_branches": list(getattr(ctx, "staging_branches", ())), "protected_paths": list(getattr(ctx, "protected_paths", ())),
     "writable_roots": list(getattr(ctx, "writable_roots", ())), "read_only_tools": list(getattr(ctx, "read_only_tools", ())),
+    "workspace_id": str(getattr(ctx, "workspace_id", "") or ""),
+    "branch": str(getattr(ctx, "branch", "") or ""),
+    "task_id": str(getattr(ctx, "task_id", "") or ""),
+    "active_roles": {str(k): dict(v) if isinstance(v, Map) else v for k, v in roles.items()} if isinstance(roles, Map) else {},
+    "tickets": [dict(t) if isinstance(t, Map) else t for t in tks],
   }
-def _guard_rules(proc: AppProcess, app_name: str) -> tuple:
+def _guard_cb(ws: Any, project_root: Path | None, workspace_id: str, default_branch: str) -> Callable[[str, Map[str, Any], float], Any]:
+  def _cb(method: str, params: Map[str, Any], _rem: float) -> Any:
+    if method not in ("host.workspace_compare", "host.workspace_commit_log"):
+      raise AppHostError(f"forbidden:{method}", code="FORBIDDEN_CALLBACK")
+    if ws is None or not project_root or not workspace_id:
+      raise AppHostError("workspace unavailable", code="FORBIDDEN_CALLBACK")
+    wid = str(params.get("workspace_id") or workspace_id)
+    if wid != workspace_id:
+      raise AppHostError("workspace_id mismatch", code="FORBIDDEN_CALLBACK")
+    if method == "host.workspace_compare":
+      b, h = str(params.get("base_oid") or ""), str(params.get("head_oid") or "")
+      if not (b and h):
+        raise AppHostError("missing base_oid/head_oid", code="INVALID_PARAMS")
+      return {"files": [asdict(f) for f in ws.compare_commits(project_root, wid, b, h)]}
+    br = params.get("base_ref") or default_branch or None
+    return {"commits": [asdict(c) for c in ws.commit_log(project_root, wid, base_ref=br)]}
+  return _cb
+def _guard_rules(proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, workspace_provider: Callable[[], Any] | None = None, default_branch: str = "main", project_root: Path | None = None) -> tuple:
   if "guard" not in (proc.start().get("provides") or ()): return ()
+  opts = dict(options or {})
   def _eval(tn: str, toks: Seq[str], args: Any, ctx: Any) -> GuardDecision | None:
-    res = proc.call("guard.eval", {"tool_name": tn, "tokens": list(toks), "args": dict(args) if isinstance(args, Map) else args, "context": _ser_gctx(ctx)})
+    pr_root = getattr(ctx, "project_root", None) or project_root
+    wid = str(getattr(ctx, "workspace_id", "") or "")
+    ws = workspace_provider() if workspace_provider is not None else None
+    cb = _guard_cb(ws, pr_root, wid, default_branch)
+    cb_scope = {"workspace_id": wid} if wid else None
+    res = proc.call("guard.eval", {"tool_name": tn, "tokens": list(toks), "args": dict(args) if isinstance(args, Map) else args, "context": _ser_gctx(ctx), "options": dict(opts)}, callback_handler=cb, callback_scope=cb_scope)
     dec = res.get("decision") if isinstance(res, Map) else None
     if not isinstance(dec, Map): return None
     return GuardDecision(dec["action"], str(dec.get("reason") or ""), dec.get("rewritten_command"), dict(dec["rewritten_args"]) if isinstance(dec.get("rewritten_args"), Map) else None)
@@ -406,7 +436,7 @@ class SubprocessWorkspaceAdapter:
       repo=repo, branch=branch,
       state_dir=str(state_dir) if state_dir is not None else None,
     )
-  def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
+  def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind, workspace_provider=lambda: self)
   def writable_roots(self, project_root: Path) -> tuple[Path, ...]:
     try:
       r = self._proc.call("workspace.writable_roots", {"project_root": str(project_root)})
@@ -450,6 +480,16 @@ class SubprocessForgeAdapter:
   def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
 
 
+def _to_tracker_val(r: Any) -> TrackerValidation:
+  rm = r if isinstance(r, Map) else {}
+  st = rm.get("status")
+  norm_st = st if st in ("VALID", "INVALID", "BLOCKED_INFRA") else None
+  valid = bool(rm["valid"]) if "valid" in rm else (norm_st == "VALID")
+  raw_tks = rm.get("tickets")
+  tks = tuple(dict(x) for x in raw_tks if isinstance(x, Map)) if isinstance(raw_tks, Seq) and not isinstance(raw_tks, (str, bytes)) else ()
+  return TrackerValidation(valid, str(rm.get("state") or ""), rm.get("error"), status=norm_st, tickets=tks)
+
+
 class SubprocessTrackerAdapter:
   def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, binding_id: str | None = None) -> None:
     self._proc, self.kind, self.options = proc, app_name, dict(options)
@@ -461,10 +501,10 @@ class SubprocessTrackerAdapter:
     return [TaskRef(str(x.get("tracker_kind") or self.kind), str(x["key"]), str(x.get("raw") or x["key"])) for x in (r.get("refs") or [] if isinstance(r, Map) else r)]
   def validate_open(self, ref: TaskRef, options: Map[str, Any] | None = None) -> TrackerValidation:
     r = self._proc.call("tracker.validate_open", {"ref": asdict(ref), "options": self._merged_opts(options)})
-    st = r.get("status")
-    norm_st = st if st in ("VALID", "INVALID", "BLOCKED_INFRA") else None
-    valid = bool(r["valid"]) if "valid" in r else (norm_st == "VALID")
-    return TrackerValidation(valid, str(r.get("state") or ""), r.get("error"), status=norm_st)
+    return _to_tracker_val(r)
+  def get_tickets(self, refs: Seq[TaskRef], options: Map[str, Any] | None = None) -> TrackerValidation:
+    r = self._proc.call("tracker.get_tickets", {"refs": [asdict(x) for x in refs], "options": self._merged_opts(options)})
+    return _to_tracker_val(r)
   def health(self, config: ProjectConfig) -> dict:
     r = self._proc.call("tracker.health", {
       "repo": config.repo,
@@ -541,6 +581,8 @@ class SubprocessReviewerAdapter:
   def counts_toward_breaker(self) -> bool: return bool(self._meta_val("counts_toward_breaker", False))
   def evaluate(self, pr: PRSnapshot, context: ReviewEvalContext) -> ReviewerVerdict:
     base_sha = getattr(context, "base_sha", "") or pr.base_sha
+    tks = getattr(context, "tickets", ()) or ()
+    roles = getattr(context, "active_roles", None) or {}
     ctx_p = {
       "repo": context.repo,
       "pr_number": context.pr_number,
@@ -549,6 +591,8 @@ class SubprocessReviewerAdapter:
       "is_rollup": context.is_rollup,
       "finding_commits": list(getattr(context, "finding_commits", ()) or ()),
       "active_apps": list(getattr(context, "active_apps", ()) or ()),
+      "tickets": [dict(t) if isinstance(t, Map) else t for t in tks],
+      "active_roles": {str(k): dict(v) if isinstance(v, Map) else v for k, v in roles.items()} if isinstance(roles, Map) else {},
       "options": dict(self.options),
     }
     fg = self._forge if self._forge is not None else (self._forge_provider() if self._forge_provider else None)
@@ -584,10 +628,10 @@ class SubprocessReviewerAdapter:
 
 
 class AppHost:
-  def __init__(self, home_dir: Path, *, project_root: Path | None = None, repo: str = "", default_branch: str = "main", state_dir: Path | None = None, timeout: float = 30.0, environ: Map[str, str] | None = None) -> None:
+  def __init__(self, home_dir: Path, *, project_root: Path | None = None, repo: str = "", default_branch: str = "main", state_dir: Path | None = None, timeout: float = 30.0, environ: Map[str, str] | None = None, workspace: Any = None) -> None:
     self.home_dir, self.project_root, self.repo, self.default_branch = Path(home_dir), project_root, repo, default_branch
     self.state_dir = state_dir or (self.home_dir / "state")
-    self.timeout, self.environ, self._procs, self._lock, self._forge = float(timeout), environ, {}, threading.Lock(), None
+    self.timeout, self.environ, self._procs, self._lock, self._forge, self._workspace = float(timeout), environ, {}, threading.Lock(), None, workspace
 
   def process(self, app_name: str, options: Map[str, Any] = ()) -> AppProcess:
     opts = dict(options or {}); key = (app_name, json.dumps(opts, sort_keys=True))
@@ -609,7 +653,8 @@ class AppHost:
       proc = AppProcess(app_name, cmd, env=env, cwd=cwd, init_params=init_p, timeout=self.timeout)
       self._procs[key] = proc; return proc
 
-  def workspace_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessWorkspaceAdapter: return SubprocessWorkspaceAdapter(self.process(app_name, options), app_name)
+  def workspace_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessWorkspaceAdapter:
+    ws = SubprocessWorkspaceAdapter(self.process(app_name, options), app_name); self._workspace = ws; return ws
   def forge_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessForgeAdapter:
     fg = SubprocessForgeAdapter(self.process(app_name, options), app_name); self._forge = fg; return fg
   def tracker_adapter(self, app_name: str, options: Map[str, Any] = (), *, binding_id: str | None = None) -> SubprocessTrackerAdapter: return SubprocessTrackerAdapter(self.process(app_name, options), app_name, options, binding_id=binding_id)
@@ -618,7 +663,7 @@ class AppHost:
     mf = _read_app_manifest(self.home_dir, app_name)
     return SubprocessReviewerAdapter(proc, app_name, options, forge=forge, forge_provider=lambda: self._forge, manifest=mf, binding_id=binding_id)
   def guard_rules(self, app_name: str, options: Map[str, Any] = ()) -> tuple[CommandGuardRule, ...]:
-    return _guard_rules(self.process(app_name, options), app_name)
+    return _guard_rules(self.process(app_name, options), app_name, options, workspace_provider=lambda: self._workspace, default_branch=self.default_branch, project_root=self.project_root)
   def collect_guard_rules(self, apps: Seq[Any]) -> tuple[CommandGuardRule, ...]:
     out: list[CommandGuardRule] = []
     for item in apps:

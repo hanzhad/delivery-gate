@@ -155,6 +155,10 @@ class TrackerPort(Protocol):
         self, ref: TaskRef, options: Mapping[str, Any] | None = None
     ) -> TrackerValidation: ...
 
+    def get_tickets(
+        self, refs: Sequence[TaskRef], options: Mapping[str, Any] | None = None
+    ) -> TrackerValidation: ...
+
 
 @runtime_checkable
 class ReviewerPort(Protocol):

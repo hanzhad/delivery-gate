@@ -81,11 +81,15 @@ def load_preset(env, app, name):
   return dict(d)
 
 
-def _aliases(h: Path, *, lock_data: Mapping[str, Any] | None = None) -> dict[str, str]:
+def _aliases(h: Path, *, lock_data: Mapping[str, Any] | None = None, manifests: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, str]:
   lk = lock_data if lock_data is not None else trust.read_apps_lock(h)
   names = sorted(lk.get("apps") or {})
   am = {nm: nm for nm in names}
   for nm in names:
+    if manifests and nm in manifests:
+      for al in manifests[nm].get("aliases") or ():
+        am.setdefault(str(al), nm)
+      continue
     with suppress(OSError, json.JSONDecodeError):
       for al in json.loads((h / "apps" / nm / "app.json").read_text("utf-8")).get("aliases") or ():
         am.setdefault(str(al), nm)
@@ -189,6 +193,7 @@ def load_project_config(
     official_index_url: str | None = None,
     http_get: Any = None,
     runner: Any = None,
+    verified_manifests: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Any:
   ce = env or resolve_cli_env()
   trust.verify_home_env_clean(Path(ce.home_dir))
@@ -213,8 +218,15 @@ def load_project_config(
   for ly in raw_layers:
     _scan_raw_layer(ly, apps_out=direct_apps, presets_out=seed_presets, known_bindings=known_bindings)
 
+  lock_data = trust.read_apps_lock(ce.home_dir)
+  am = _aliases(ce.home_dir, lock_data=lock_data, manifests=verified_manifests)
   if ensure_apps:
-    _ensure_apps_payload(ce, direct_apps, seed_presets, offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
+    miss_apps = [a for a in dict.fromkeys(direct_apps) if am.get(a, a) not in lock_data["apps"]]
+    miss_presets = [p for p in seed_presets if f"{p['app']}/{p['name']}" not in lock_data["presets"]]
+    if miss_apps or miss_presets:
+      _ensure_apps_payload(ce, direct_apps, seed_presets, offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
+      lock_data = trust.read_apps_lock(ce.home_dir)
+      am = _aliases(ce.home_dir, lock_data=lock_data, manifests=verified_manifests)
 
   preset_layers = _expand_raw_presets(ce, seed_presets)
   extra_apps: list[str] = []
@@ -223,13 +235,27 @@ def load_project_config(
     _scan_raw_layer(ply, apps_out=extra_apps, presets_out=extra_presets, known_bindings=known_bindings)
 
   new_apps = [a for a in dict.fromkeys(extra_apps) if a not in set(direct_apps)]
-  if ensure_apps and new_apps:
+  if ensure_apps and any(am.get(a, a) not in lock_data["apps"] for a in new_apps):
     _ensure_apps_payload(ce, new_apps, (), offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
+    lock_data = trust.read_apps_lock(ce.home_dir)
+    am = _aliases(ce.home_dir, lock_data=lock_data, manifests=verified_manifests)
 
+  mf_cache: dict[str, Mapping[str, Any]] = dict(verified_manifests) if verified_manifests else {}
+  def _mf_load(app_name: str) -> Mapping[str, Any] | None:
+    canon = am.get(app_name, app_name)
+    if canon in mf_cache:
+      return mf_cache[canon]
+    if canon not in lock_data["apps"]:
+      return None
+    mf = trust.load_verified_app_manifest(ce.home_dir, canon, lock_data=lock_data)
+    mf_cache[canon] = mf
+    return mf
+  for a in dict.fromkeys((*direct_apps, *extra_apps)):
+    _mf_load(a)
   return cfg_mod.load_config(
       project_root,
       preset_loader=lambda a, n: load_preset(ce, a, n),
-      app_manifest_loader=build_manifest_loader(ce.home_dir),
+      app_manifest_loader=_mf_load,
   )
 
 
