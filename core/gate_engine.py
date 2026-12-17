@@ -130,7 +130,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     p1 = [rev for rev in revs if not bool(getattr(rev, "evaluates_on_findings", False))]
     p2 = [rev for rev in revs if bool(getattr(rev, "evaluates_on_findings", False))]
     fcs, first_stop, cb_rv, own_rvs, rnm_rvs = set(), None, None, [], []
-    ctx1 = M.ReviewEvalContext(r, n, sha, False, rollup, eff, base_sha=pr.base_sha, finding_commits=(), active_apps=active_apps)
+    ctx1 = M.ReviewEvalContext(r, n, sha, rollup, eff, base_sha=pr.base_sha, finding_commits=(), active_apps=active_apps)
     for rev in p1:
       if rollup and not bool(getattr(rev, "run_last", False)) and (mk := rev.format_rollup_bypass_marker(sha, slices)) is not None:
         if not read_only and not any(mk in c.body for c in pr.comments): forge.post_comment(r, n, mk)

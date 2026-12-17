@@ -56,7 +56,7 @@ class MigrationSpec:
     size_id: str | None = None
     policy_app: str | None = None
     policy_id: str | None = None
-    docs_disable_apps: tuple[str, ...] = ()
+    legacy_flag_disables: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]] = field(default_factory=dict)
     app_aliases: Mapping[str, str] = field(default_factory=dict)
     tracker_kind_aliases: Mapping[str, str] = field(default_factory=dict)
     gate_key_aliases: Mapping[str, str] = field(default_factory=dict)
@@ -107,19 +107,26 @@ def _translate_gates_section(
     apps: dict[str, dict[str, Any]] = {}
     roles: dict[str, dict[str, Any]] = {}
     known_apps = existing_apps or {}
-    docs_only = g.get("docs_only")
-    if docs_only is not None:
-        _req(type(docs_only) is bool, "bad docs_only")
-        if docs_only is True:
-            for aid in (spec.ci_id, spec.lint_id):
+    disabled_apps: set[str] = set()
+    for flag, (flag_apps, flag_roles) in spec.legacy_flag_disables.items():
+        if flag not in g:
+            continue
+        flag_val = g[flag]
+        _req(type(flag_val) is bool, f"bad {flag}")
+        if flag_val is True:
+            disabled_apps.update(flag_apps)
+            for aid in flag_apps:
                 if is_delta:
                     apps[aid] = {"enabled": False}
-                elif spec.ci_app or aid in known_apps:
-                    _put_app(apps, aid, spec.ci_app, {}, enabled=False)
-            for aid in spec.docs_disable_apps:
-                if is_delta or aid in known_apps:
+                elif aid in (spec.ci_id, spec.lint_id):
+                    if spec.ci_app or aid in known_apps:
+                        _put_app(apps, aid, spec.ci_app, {}, enabled=False)
+                elif aid in known_apps:
                     apps[aid] = {"enabled": False}
-            roles["tracker"] = {"enabled": False}
+            for rname in flag_roles:
+                roles[rname] = {"enabled": False}
+    ci_disabled = spec.ci_id in disabled_apps
+    lint_disabled = spec.lint_id in disabled_apps
     if "task_required" in g:
         _req(type(g["task_required"]) is bool, "bad task_required")
     task_req = g.get("task_required", True if materialize_defaults else None)
@@ -128,9 +135,9 @@ def _translate_gates_section(
     if task_req is False or has_trackers is False:
         roles.setdefault("tracker", {})["enabled"] = False
     if materialize_defaults or any(k in g for k in ("ci_required", "allow_commit_status")):
-        if not is_delta and docs_only is not True:
+        if not is_delta and not ci_disabled:
             _req(bool(spec.ci_app), "missing migration ci_app")
-        if docs_only is not True or any(k in g for k in ("ci_required", "allow_commit_status")):
+        if not ci_disabled or any(k in g for k in ("ci_required", "allow_commit_status")):
             ci_opts: dict[str, Any] = {}
             if "ci_required" in g:
                 _req(type(g["ci_required"]) is bool, "bad ci_required")
@@ -145,9 +152,9 @@ def _translate_gates_section(
             if ci_opts:
                 _put_app(apps, spec.ci_id, None if is_delta else spec.ci_app, ci_opts)
     if materialize_defaults or any(k in g for k in ("linter_required", "lint_check", "allow_commit_status")):
-        if not is_delta and docs_only is not True:
+        if not is_delta and not lint_disabled:
             _req(bool(spec.ci_app), "missing migration ci_app")
-        if docs_only is not True or any(k in g for k in ("linter_required", "lint_check", "allow_commit_status")):
+        if not lint_disabled or any(k in g for k in ("linter_required", "lint_check", "allow_commit_status")):
             lint_opts: dict[str, Any] = {}
             if "linter_required" in g:
                 _req(type(g["linter_required"]) is bool, "bad linter_required")
@@ -289,10 +296,13 @@ def migrate_config_dict(
         roles.setdefault("tracker", {})["enabled"] = False
     if "hooks" in m:
         _attach_hooks(apps, m["hooks"], ms)
-    if raw_gates is not None and _normalize_gates(raw_gates, ms.gate_key_aliases).get("docs_only") is True:
-        for aid in ms.docs_disable_apps:
-            if aid in apps:
-                apps[aid]["enabled"] = False
+    if raw_gates is not None:
+        ng = _normalize_gates(raw_gates, ms.gate_key_aliases)
+        for flag, (flag_apps, _flag_roles) in ms.legacy_flag_disables.items():
+            if ng.get(flag) is True:
+                for aid in flag_apps:
+                    if aid in apps:
+                        apps[aid]["enabled"] = False
     if roles:
         out["roles"] = roles
     if apps:

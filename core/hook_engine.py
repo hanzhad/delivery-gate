@@ -22,7 +22,6 @@ class StageHookEvent:
     head_sha: str = ''; task_id: str = ''; session_id: str = ''; read_only: bool = False
     verdict: GateVerdict | None = None; workspace: Any = None; forge: Any = None; pr: Any = None
     options: Mapping[str, Any] = field(default_factory=dict)
-    task: Any = None; subagent_runner: Any = None; implementer_session: str = ''
 
 
 @dataclass(frozen=True)
@@ -156,20 +155,23 @@ def _run_sync(label: str, fn: Any, ev: StageHookEvent, timeout_sec: float) -> tu
     return True, res_b[0], ''
 
 
-def dispatch_hooks(hooks: Sequence[HookSpec], event: StageHookEvent, *, action_resolver: Callable[[str, str], Any] | None = None, base_verdict: GateVerdict | None = None) -> HookDispatchResult:
+def dispatch_hooks(hooks: Sequence[HookSpec], event: StageHookEvent, *, action_resolver: Callable[[str, str], Any] | None = None, base_verdict: GateVerdict | None = None, binding_options: Mapping[str, Mapping[str, Any]] | None = None) -> HookDispatchResult:
     matching = [h for h in hooks if h.enabled and h.stage == event.stage and h.when == event.when]
     if not matching: return HookDispatchResult(True, HookOutcome('continue'))
     ex, sup, rej, hdls, cur, final = [], [], [], [], base_verdict, HookOutcome('continue')
     for h in matching:
         lbl = h.id or f'{h.app}:{h.action}'
-        if event.read_only and (h.mode == 'async' or h.options.get('mutating') is True or h.options.get('read_only') is False): sup.append(lbl); continue
+        b_opts = binding_options.get(h.app, {}) if binding_options else {}
+        merged_opts = {**dict(event.options), **dict(b_opts), **dict(h.options)}
+        mh = replace(h, options=merged_opts)
+        if event.read_only and (h.mode == 'async' or merged_opts.get('mutating') is True or merged_opts.get('read_only') is False): sup.append(lbl); continue
         if action_resolver is None: return HookDispatchResult(False, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls), f'hook {lbl} missing action_resolver')
         try: fn = action_resolver(h.app, h.action)
         except Exception as exc:
             if h.mode == 'async': sup.append(lbl); continue
             return HookDispatchResult(False, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls), f'hook {lbl} resolve failed: {exc}')
-        if event.read_only and _is_mutating(h, fn): sup.append(lbl); continue
-        ev = replace(event, options=dict(h.options), verdict=cur or event.verdict)
+        if event.read_only and _is_mutating(mh, fn): sup.append(lbl); continue
+        ev = replace(event, options=merged_opts, verdict=cur or event.verdict)
         if h.mode == 'async': hdls.append(_spawn_async(lbl, fn, ev, float(h.timeout_sec))); ex.append(lbl); continue
         ok, out, err = _run_sync(lbl, fn, ev, float(h.timeout_sec))
         if not ok or out is None: return HookDispatchResult(False, final, tuple(ex), tuple(sup), tuple(rej), tuple(hdls), err)

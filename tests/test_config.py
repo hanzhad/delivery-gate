@@ -324,6 +324,39 @@ class ConfigV3SchemaAndManifestTests(unittest.TestCase):
             self.assertTrue(override_issues.enabled)
             self.assertEqual(override_issues.options, {"team": "ENG", "strict": False, "extra": 1})
 
+    def test_rejects_removed_hook_stages_and_accepts_live_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for bad_stage in ("implement", "fix", "triage"):
+                raw = _v3_repo_config()
+                raw["apps"]["budget"]["hooks"] = [
+                    {
+                        "id": f"h-{bad_stage}",
+                        "stage": bad_stage,
+                        "when": "before",
+                        "mode": "sync",
+                        "action": "check",
+                    }
+                ]
+                with self.subTest(bad_stage=bad_stage), self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config(raw, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
+
+            for good_stage in ("acquire", "open_pr", "release", "gate_evaluate", "merge"):
+                raw = _v3_repo_config()
+                raw["apps"]["budget"]["hooks"] = [
+                    {
+                        "id": f"h-{good_stage}",
+                        "stage": good_stage,
+                        "when": "before",
+                        "mode": "sync",
+                        "action": "check",
+                    }
+                ]
+                with self.subTest(good_stage=good_stage):
+                    cfg = cfg_mod.parse_config(raw, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
+                    budget = next(b for b in cfg.apps if b.id == "budget")
+                    hook = next(h for h in budget.hooks if h.id == f"h-{good_stage}")
+                    self.assertEqual(hook.stage, good_stage)
+
 
 class UntrustedGuardrailsPresetsAndInheritTests(unittest.TestCase):
     def test_untrusted_rejects_legacy_manifest_and_dangerous_keys(self) -> None:
@@ -641,7 +674,7 @@ class ConfigMigrationTests(unittest.TestCase):
         ci_app="check-app",
         size_app="budget-app",
         policy_app="policy-app",
-        docs_disable_apps=("tw-app", "exec-app"),
+        legacy_flag_disables={"docs_only": (("ci", "lint", "tw-app", "exec-app"), ("tracker",))},
         app_aliases={"old-ws": "ws-app", "old-forge": "forge-app", "old-tracker": "tracker-app"},
         gate_key_aliases={"lint_required": "linter_required"},
     )
@@ -853,8 +886,8 @@ class ConfigMigrationTests(unittest.TestCase):
                     "pr-policy": {"app": "policy-app", "merge_policy": "auto", "max_review_rejections": 3},
                     "test-writer": {
                         "hooks": [
-                            {"id": "test-writer-run", "stage": "implement", "when": "before", "mode": "sync", "action": "run"},
-                            {"id": "test-writer-verify", "stage": "implement", "when": "after", "mode": "sync", "action": "verify"},
+                            {"id": "test-writer-run", "stage": "open_pr", "when": "before", "mode": "sync", "action": "run"},
+                            {"id": "test-writer-verify", "stage": "open_pr", "when": "after", "mode": "sync", "action": "verify"},
                         ]
                     },
                 },
@@ -967,10 +1000,10 @@ class ConfigMigrationTests(unittest.TestCase):
             parsed_docs = cfg_mod.parse_config(v3_docs, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
             self.assertFalse(next(b for b in parsed_docs.apps if b.id == "ci").enabled)
 
-            # Top-level docs_only: true disables docs_disable_apps when already present via hooks.
+            # Top-level docs_only: true disables configured apps when already present via hooks.
             v2_docs_hooks = {
                 **v2_docs,
-                "hooks": [{"id": "tw-run", "stage": "implement", "when": "before", "mode": "sync", "app": "tw-app", "action": "run"}],
+                "hooks": [{"id": "tw-run", "stage": "open_pr", "when": "before", "mode": "sync", "app": "tw-app", "action": "run"}],
             }
             v3_docs_hooks = migrate_config_dict(v2_docs_hooks, spec=self._SPEC)
             self.assertFalse(v3_docs_hooks["apps"]["tw-app"]["enabled"])
@@ -991,6 +1024,74 @@ class ConfigMigrationTests(unittest.TestCase):
         self.assertEqual(v3_delta["path_rules"][0]["apps"]["lint"], {"allow_commit_status": True})
         self.assertEqual(v3_delta["overrides"][0]["apps"]["ci"], {"allow_commit_status": True})
         self.assertEqual(v3_delta["overrides"][0]["apps"]["lint"], {"allow_commit_status": True})
+
+    def test_migration_spec_legacy_flag_disables_generic_and_no_hardcoded_docs_only(self) -> None:
+        self.assertEqual(MigrationSpec().legacy_flag_disables, {})
+
+        base_spec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app")
+        no_hardcode_v2 = {
+            "version": 2,
+            "kind": "repo",
+            "workspace": {"kind": "ws-app"},
+            "forge": {"kind": "forge-app", "repo": "acme/app"},
+            "trackers": [{"kind": "tracker-app"}],
+            "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"docs_only": True}}],
+        }
+        no_hardcode_v3 = migrate_config_dict(no_hardcode_v2, spec=base_spec)
+        self.assertNotIn("apps", no_hardcode_v3["path_rules"][0])
+        self.assertNotIn("roles", no_hardcode_v3["path_rules"][0])
+
+        gen_spec = MigrationSpec(
+            ci_app="check-app",
+            size_app="budget-app",
+            policy_app="policy-app",
+            legacy_flag_disables={"fast_track": (("ci", "sec-app"), ("tracker",))},
+        )
+        v2_gen = {
+            "version": 2,
+            "kind": "repo",
+            "workspace": {"kind": "ws-app"},
+            "forge": {"kind": "forge-app", "repo": "acme/app"},
+            "trackers": [{"kind": "tracker-app"}],
+            "gates": {"fast_track": True},
+            "path_rules": [
+                {"name": "fast-on", "when_all_files_match": ["docs/**"], "gates": {"fast_track": True}},
+                {"name": "fast-off", "when_all_files_match": ["src/**"], "gates": {"fast_track": False}},
+            ],
+            "overrides": [
+                {
+                    "id": "o-ft",
+                    "scope": {"repo": "acme/app", "pr": 5},
+                    "gates": {"fast_track": True},
+                    "reason": "fast",
+                    "expires_at": _iso(timedelta(hours=1)),
+                }
+            ],
+        }
+        v3_gen = migrate_config_dict(v2_gen, spec=gen_spec)
+        self.assertFalse(v3_gen["apps"]["ci"]["enabled"])
+        self.assertNotIn("sec-app", v3_gen["apps"])
+        self.assertEqual(v3_gen["roles"]["tracker"], {"enabled": False})
+        self.assertEqual(v3_gen["path_rules"][0]["apps"], {"ci": {"enabled": False}, "sec-app": {"enabled": False}})
+        self.assertEqual(v3_gen["path_rules"][0]["roles"], {"tracker": {"enabled": False}})
+        self.assertNotIn("apps", v3_gen["path_rules"][1])
+        self.assertNotIn("roles", v3_gen["path_rules"][1])
+        self.assertEqual(v3_gen["overrides"][0]["apps"], {"ci": {"enabled": False}, "sec-app": {"enabled": False}})
+        self.assertEqual(v3_gen["overrides"][0]["roles"], {"tracker": {"enabled": False}})
+
+        v2_gen_hooks = {
+            **v2_gen,
+            "hooks": [{"id": "sec-h", "stage": "open_pr", "when": "before", "mode": "sync", "app": "sec-app", "action": "scan"}],
+        }
+        v3_gen_hooks = migrate_config_dict(v2_gen_hooks, spec=gen_spec)
+        self.assertFalse(v3_gen_hooks["apps"]["sec-app"]["enabled"])
+
+        bad_flag_v2 = {
+            **no_hardcode_v2,
+            "gates": {"fast_track": "yes"},
+        }
+        with self.assertRaises(cfg_mod.ConfigError):
+            migrate_config_dict(bad_flag_v2, spec=gen_spec)
 
 
 if __name__ == "__main__":

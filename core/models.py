@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
@@ -103,7 +103,12 @@ class ProjectConfig:
 
     @property
     def hooks(self) -> tuple[HookSpec, ...]:
-        return tuple(h for a in self.apps if a.enabled for h in a.hooks)
+        return tuple(
+            replace(h, options={**a.options, **h.options}) if a.options else h
+            for a in self.apps
+            if a.enabled
+            for h in a.hooks
+        )
 
 
 @dataclass(frozen=True)
@@ -187,13 +192,7 @@ class TrackerValidation:
     valid: bool
     state: str = ""
     error: str | None = None
-
-
-@dataclass(frozen=True)
-class PlanTicketMapping:
-    parent_id: str
-    slice_tickets: Mapping[str, str]
-    mode: str
+    status: Literal["VALID", "INVALID", "BLOCKED_INFRA"] | None = None
 
 
 @dataclass(frozen=True)
@@ -201,7 +200,6 @@ class ReviewEvalContext:
     repo: str
     pr_number: int
     head_sha: str
-    docs_only: bool
     is_rollup: bool
     config: ProjectConfig
     base_sha: str = ""
@@ -250,6 +248,16 @@ class GateReceipt:
     merge_commit_oid: str | None = None
     override_id: str | None = None
     override_session_sha256: str | None = None
+    recorded_at: str = ""
+
+
+@dataclass(frozen=True)
+class GateEvalRecord:
+    schema: int = 1
+    repo: str = ""
+    pr: int = 0
+    head_sha: str = ""
+    status: str = "OK"
     recorded_at: str = ""
 
 
@@ -335,15 +343,3 @@ class AdapterMcpTool:
     @property
     def app_name(self) -> str:
         return self.app
-
-
-@dataclass(frozen=True)
-class TaskNode:
-    task_id: str
-    title: str
-    branch: str
-    depends_on: tuple[str, ...] = ()
-    problem: str = ""
-    boundaries: tuple[str, ...] = ()
-    acceptance_criteria: tuple[str, ...] = ()
-    test_command: str = ""

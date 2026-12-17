@@ -1,15 +1,15 @@
 """JSON-over-stdio (api_version: 1) subprocess app host and port adapters."""
 from __future__ import annotations
 
-import json, os, queue, re, secrets, shutil, subprocess, sys, threading, time
+import json, os, queue, re, shutil, subprocess, sys, threading, time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Mapping as Map, Sequence as Seq
 from core.hook_engine import HookOutcome, StageHookEvent
 from core.models import (
   ChangedFile, CheckResult, CommandGuardRule, CommentRecord, CommitInfo, ExecResult, GateVerdict,
-  GuardDecision, MergeOutcome, PRSnapshot, PlanTicketMapping, ProjectConfig, ReviewEvalContext,
-  ReviewRecord, ReviewerVerdict, TaskNode, TaskRef, TrackerValidation, WorkspaceLease,
+  GuardDecision, MergeOutcome, PRSnapshot, ProjectConfig, ReviewEvalContext,
+  ReviewRecord, ReviewerVerdict, TaskRef, TrackerValidation, WorkspaceLease,
 )
 from runtime import trust
 
@@ -19,7 +19,7 @@ _OS_BASE_ENV = frozenset({
   "SSH_AUTH_SOCK", "SYSTEMROOT", "COMSPEC",
 })
 _OS_BASE_PREFIXES = ("GIT_",)
-_ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.workspace_compare", "host.workspace_commit_log", "host.run_subagent"})
+_ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.workspace_compare", "host.workspace_commit_log"})
 _PENDING = object()
 _RPC_TL = threading.local()
 _PY_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.I)
@@ -346,9 +346,6 @@ class SubprocessWorkspaceAdapter:
   def __init__(self, proc: AppProcess, app_name: str) -> None: self._proc, self.kind = proc, app_name
   def _w(self, m: str, pr: Path, wid: str, *, _rpc_timeout: float | None = None, **kw: Any) -> Any:
     return self._proc.call(f"workspace.{m}", {"project_root": str(pr), "workspace_id": wid, **kw}, timeout=_rpc_timeout)
-  def resolve_project_root(self, raw_path: str) -> Path:
-    r = self._proc.call("workspace.resolve_project_root", {"raw_path": raw_path})
-    return Path(str(r["project_root"] if isinstance(r, Map) else r))
   def acquire(self, project_root: Path, holder: str, session_id: str | None = None, **options: Any) -> WorkspaceLease:
     return _to_lease(self._proc.call("workspace.acquire", {"project_root": str(project_root), "holder": holder, "session_id": session_id, **options}))
   def resume(self, project_root: Path, workspace_id: str, holder: str, session_id: str | None = None) -> WorkspaceLease:
@@ -362,28 +359,17 @@ class SubprocessWorkspaceAdapter:
   def exec(self, project_root: Path, workspace_id: str, command: Seq[str], *, cwd: str | None = None, timeout: int | None = None) -> ExecResult:
     r = self._w("exec", project_root, workspace_id, _rpc_timeout=(float(timeout) + 5.0) if timeout else None, command=list(command), cwd=cwd, timeout=timeout)
     return ExecResult(int(r["exit_code"]), str(r.get("stdout") or ""), str(r.get("stderr") or ""))
-  def fs_read(self, pr: Path, wid: str, path: str, *, offset_line: int = 1, limit_lines: int = 400) -> dict: return dict(self._w("fs_read", pr, wid, path=path, offset_line=offset_line, limit_lines=limit_lines))
-  def fs_grep(self, pr: Path, wid: str, pattern: str, *, path: str | None = None) -> dict: return dict(self._w("fs_grep", pr, wid, pattern=pattern, path=path))
-  def fs_glob(self, pr: Path, wid: str, pattern: str) -> dict: return dict(self._w("fs_glob", pr, wid, pattern=pattern))
   def fs_diff(self, pr: Path, wid: str, *, base_ref: str | None = None) -> dict: return dict(self._w("fs_diff", pr, wid, base_ref=base_ref))
-  def fs_write(self, pr: Path, wid: str, path: str, content: str, *, expected_sha256: str | None = None) -> dict: return dict(self._w("fs_write", pr, wid, path=path, content=content, expected_sha256=expected_sha256))
-  def fs_edit(self, pr: Path, wid: str, path: str, edits: Seq[Map[str, str]], *, expected_sha256: str | None = None) -> dict: return dict(self._w("fs_edit", pr, wid, path=path, edits=[dict(e) for e in edits], expected_sha256=expected_sha256))
   def commit_log(self, pr: Path, wid: str, *, base_ref: str | None = None) -> tuple[CommitInfo, ...]:
     r = self._w("commit_log", pr, wid, base_ref=base_ref)
     return tuple(CommitInfo(_s(c["sha"]), _s(c.get("message")), tuple(_s(p) for p in (c.get("parents") or ()))) for c in (r.get("commits") or [] if isinstance(r, Map) else r))
   def compare_commits(self, pr: Path, wid: str, base_oid: str, head_oid: str) -> tuple[ChangedFile, ...]:
     r = self._w("compare_commits", pr, wid, base_oid=base_oid, head_oid=head_oid)
     return tuple(_to_cf(x) for x in (r.get("files") or [] if isinstance(r, Map) else r))
-  def fetch(self, pr: Path, wid: str, ref: str, *, remote: str = "origin") -> None: self._w("fetch", pr, wid, ref=ref, remote=remote)
-  def checkout(self, pr: Path, wid: str, branch: str, *, start_point: str | None = None, create: bool = False) -> None: self._w("checkout", pr, wid, branch=branch, start_point=start_point, create=create)
-  def is_ancestor(self, pr: Path, wid: str, ancestor_ref: str, descendant_ref: str = "HEAD") -> bool:
-    r = self._w("is_ancestor", pr, wid, ancestor_ref=ancestor_ref, descendant_ref=descendant_ref)
-    return bool(r["is_ancestor"] if "is_ancestor" in r else r.get("ancestor", False)) if isinstance(r, Map) else bool(r)
-  def rebase(self, pr: Path, wid: str, onto_ref: str) -> ExecResult:
-    r = self._w("rebase", pr, wid, onto_ref=onto_ref); return ExecResult(int(r["exit_code"]), str(r.get("stdout") or ""), str(r.get("stderr") or ""))
-  def push(self, pr: Path, wid: str, branch: str, *, remote: str = "origin", force_with_lease: bool = False) -> None: self._w("push", pr, wid, branch=branch, remote=remote, force_with_lease=force_with_lease)
   def park(self, project_root: Path, workspace_id: str, holder: str, reason: str | None = None) -> WorkspaceLease: return _to_lease(self._w("park", project_root, workspace_id, holder=holder, reason=reason))
-  def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False) -> None: self._w("release", project_root, workspace_id, holder=holder, discard=discard)
+  def release(self, project_root: Path, workspace_id: str, holder: str, discard: bool = False, receipt_verified: bool = False, repo: str = "", branch: str = "", state_dir: Path | None = None) -> None:
+    del receipt_verified, repo, branch, state_dir
+    self._w("release", project_root, workspace_id, holder=holder, discard=discard)
   def guard_rules(self) -> tuple: return _guard_rules(self._proc, self.kind)
   def writable_roots(self, project_root: Path) -> tuple[Path, ...]:
     try:
@@ -417,6 +403,8 @@ class SubprocessForgeAdapter:
     return str(r.get("oid") or r.get("sha") or "" if isinstance(r, Map) else r)
   def create_pr(self, repo: str, head: str, base: str, title: str, body: str = "") -> int:
     r = self._f("create_pr", repo=repo, head=head, base=base, title=title, body=body); return int(r["number"] if isinstance(r, Map) else r)
+  def assign_pr(self, repo: str, pr_number: int, assignees: Seq[str]) -> None:
+    self._f("assign_pr", repo=repo, pr_number=pr_number, assignees=list(assignees))
   def post_comment(self, repo: str, pr_number: int, body: str) -> None: self._f("post_comment", repo=repo, pr_number=pr_number, body=body)
   def current_actor(self) -> str: r = self._f("current_actor"); return str(r.get("actor") or "" if isinstance(r, Map) else r)
   def approve_pr(self, repo: str, pr_number: int, head_sha: str, body: str = "") -> None: self._f("approve_pr", repo=repo, pr_number=pr_number, head_sha=head_sha, body=body)
@@ -427,27 +415,27 @@ class SubprocessForgeAdapter:
 
 
 class SubprocessTrackerAdapter:
-  def __init__(self, proc: AppProcess, app_name: str) -> None: self._proc, self.kind = proc, app_name
-  def extract_refs(self, text: str) -> list:
+  def __init__(self, proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, binding_id: str | None = None) -> None:
+    self._proc, self.kind, self.options = proc, app_name, dict(options)
+    self.id = binding_id or app_name
+  def extract_refs(self, text: str, options: Map[str, Any] | None = None) -> list:
+    del options
     r = self._proc.call("tracker.extract_refs", {"text": text})
     return [TaskRef(str(x.get("tracker_kind") or self.kind), str(x["key"]), str(x.get("raw") or x["key"])) for x in (r.get("refs") or [] if isinstance(r, Map) else r)]
-  def validate_open(self, ref: TaskRef) -> TrackerValidation:
+  def validate_open(self, ref: TaskRef, options: Map[str, Any] | None = None) -> TrackerValidation:
+    del options
     r = self._proc.call("tracker.validate_open", {"ref": asdict(ref)})
-    return TrackerValidation(bool(r["valid"]), str(r.get("state") or ""), r.get("error"))
-  def ensure_plan_tickets(self, plan: Seq[TaskNode], staging_branch: str) -> PlanTicketMapping:
-    r = self._proc.call("tracker.ensure_plan_tickets", {"plan": [asdict(t) for t in plan], "staging_branch": staging_branch})
-    return PlanTicketMapping(str(r["parent_id"]), dict(r.get("slice_tickets") or {}), r["mode"])
-
-
-def _ser_task(task: Any) -> dict[str, Any] | None:
-  if task is None: return None
-  g = task.get if isinstance(task, Map) else (lambda k, d=None: getattr(task, k, d))
-  return {
-    "task_id": str(g("task_id", "") or ""), "title": str(g("title", "") or ""), "problem": str(g("problem", "") or ""),
-    "boundaries": [str(x) for x in (g("boundaries", ()) or ())],
-    "acceptance_criteria": [str(x) for x in (g("acceptance_criteria", ()) or ())],
-    "test_command": str(g("test_command", "") or ""),
-  }
+    st = r.get("status")
+    return TrackerValidation(bool(r["valid"]), str(r.get("state") or ""), r.get("error"), status=st if st in ("VALID", "INVALID", "BLOCKED_INFRA") else None)
+  def health(self, config: ProjectConfig) -> dict:
+    r = self._proc.call("tracker.health", {
+      "repo": config.repo,
+      "default_branch": config.default_branch,
+      "pr_gate_required": config.gates.pr_gate_required,
+      "options": dict(self.options),
+      "active_apps": [b.app for b in config.apps if b.enabled],
+    })
+    return dict(r) if isinstance(r, Map) else {}
 
 
 def _forge_compare_cb(forge: Any, default_repo: str) -> Callable[[str, Map[str, Any], float], Any]:
@@ -475,18 +463,6 @@ def _hook_cb(ev: StageHookEvent, default_forge: Any) -> Callable[[str, Map[str, 
         return {"files": [asdict(f) for f in ev.workspace.compare_commits(ev.project_root, wid, b, h)]}
       br = params["base_ref"] if "base_ref" in params else (ev.base_branch or None)
       return {"commits": [asdict(c) for c in ev.workspace.commit_log(ev.project_root, wid, base_ref=br)]}
-    if method == "host.run_subagent":
-      if (runner := getattr(ev, "subagent_runner", None)) is None: raise AppHostError("subagent_runner unavailable", code="FORBIDDEN_CALLBACK")
-      if (ro_raw := params.get("read_only")) is not None and not isinstance(ro_raw, bool): raise AppHostError("read_only must be bool", code="INVALID_PARAMS")
-      if ev.read_only and ro_raw is not True: raise AppHostError("read_only violation", code="FORBIDDEN_CALLBACK")
-      ro, role, prompt = bool(ro_raw) if ro_raw is not None else False, str(params.get("role") or "").strip(), str(params.get("prompt") or "")
-      if not (role and prompt): raise AppHostError("missing role/prompt", code="INVALID_PARAMS")
-      ctx = dict(params.get("context") or {}) if isinstance(params.get("context"), Map) else {}
-      imp_s = str(getattr(ev, "implementer_session", "") or "")
-      hs = str(params.get("hook_session") or params.get("session_id") or ctx.get("session_id") or "").strip() or f"hook-{secrets.token_hex(6)}"
-      if (imp_s and hs == imp_s) or (ev.session_id and hs == ev.session_id): raise AppHostError("session collision", code="SESSION_ISOLATION_ERROR")
-      ctx["session_id"] = hs
-      return {"output": str(runner.run_agent(role, prompt, read_only=ro, context=ctx)), "hook_session": hs}
     raise AppHostError(f"forbidden:{method}", code="FORBIDDEN_CALLBACK")
   return _cb
 
@@ -581,7 +557,7 @@ class AppHost:
   def workspace_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessWorkspaceAdapter: return SubprocessWorkspaceAdapter(self.process(app_name, options), app_name)
   def forge_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessForgeAdapter:
     fg = SubprocessForgeAdapter(self.process(app_name, options), app_name); self._forge = fg; return fg
-  def tracker_adapter(self, app_name: str, options: Map[str, Any] = ()) -> SubprocessTrackerAdapter: return SubprocessTrackerAdapter(self.process(app_name, options), app_name)
+  def tracker_adapter(self, app_name: str, options: Map[str, Any] = (), *, binding_id: str | None = None) -> SubprocessTrackerAdapter: return SubprocessTrackerAdapter(self.process(app_name, options), app_name, options, binding_id=binding_id)
   def reviewer_adapter(self, app_name: str, options: Map[str, Any] = (), *, forge: Any = None, binding_id: str | None = None) -> SubprocessReviewerAdapter:
     proc = self.process(app_name, options)
     mf = _read_app_manifest(self.home_dir, app_name)
@@ -614,7 +590,7 @@ class AppHost:
       if ev.workspace is not None and ev.workspace_id:
         rd = ev.workspace.fs_diff(ev.project_root, ev.workspace_id, base_ref=ev.base_branch or None)
         if isinstance(rd, Map) and rd.get("diff") is not None: diff_text = str(rd["diff"])
-      ev_p = {k: getattr(ev, k) for k in ("stage", "when", "repo", "workspace_id", "branch", "base_branch", "pr_number", "head_sha", "task_id", "session_id", "read_only")} | {"project_root": str(ev.project_root) if ev.project_root else None, "options": dict(ev.options), "verdict": asdict(ev.verdict) if ev.verdict is not None else None, "pr": _ser_pr(ev.pr) if isinstance(ev.pr, PRSnapshot) else None, "task": _ser_task(getattr(ev, "task", None))}
+      ev_p = {k: getattr(ev, k) for k in ("stage", "when", "repo", "workspace_id", "branch", "base_branch", "pr_number", "head_sha", "task_id", "session_id", "read_only")} | {"project_root": str(ev.project_root) if ev.project_root else None, "options": dict(ev.options), "verdict": asdict(ev.verdict) if ev.verdict is not None else None, "pr": _ser_pr(ev.pr) if isinstance(ev.pr, PRSnapshot) else None}
       r = proc.call("action.run", {"action": action, "event": ev_p, "diff_text": diff_text}, callback_handler=_hook_cb(ev, self._forge))
       vd = r.get("verdict") if isinstance(r, Map) else None
       gv = GateVerdict(int(vd["exit_code"]), str(vd["status"]), bool(vd.get("allow_admin", False)), str(vd.get("reason") or ""), dict(vd.get("details") or {})) if isinstance(vd, Map) else None

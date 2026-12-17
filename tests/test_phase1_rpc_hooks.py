@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from core.hook_engine import HookOutcome, StageHookEvent, dispatch_hooks
+from core.hook_engine import StageHookEvent
 from core.models import (
     AppBinding,
     ChangedFile,
@@ -19,12 +19,10 @@ from core.models import (
     CommitInfo,
     ExecResult,
     GatePolicy,
-    HookSpec,
     MergeOutcome,
     PRSnapshot,
     ProjectConfig,
     ReviewEvalContext,
-    TaskNode,
     WorkspaceLease,
 )
 from core.ports import WorkspacePort
@@ -81,19 +79,6 @@ def handle_req(req):
         send({"api_version": 1, "id": rid, "ok": True, "result": {"files": [
             {"path": "core/x.py", "additions": 3, "deletions": 1, "status": "modified", "patch": f"{p.get('base_oid')}..{p.get('head_oid')}"},
         ]}})
-    elif m == "workspace.fetch":
-        send({"api_version": 1, "id": rid, "ok": True, "result": {"fetched": f"{p.get('remote')}:{p.get('ref')}"}})
-    elif m == "workspace.checkout":
-        send({"api_version": 1, "id": rid, "ok": True, "result": {"branch": p.get("branch"), "start_point": p.get("start_point"), "create": p.get("create")}})
-    elif m == "workspace.is_ancestor":
-        send({"api_version": 1, "id": rid, "ok": True, "result": {"is_ancestor": p.get("ancestor_ref") == "origin/main"}})
-    elif m == "workspace.rebase":
-        if p.get("onto_ref") == "origin/conflict":
-            send({"api_version": 1, "id": rid, "ok": True, "result": {"exit_code": 1, "stdout": "CONFLICT", "stderr": "merge conflict"}})
-        else:
-            send({"api_version": 1, "id": rid, "ok": True, "result": {"exit_code": 0, "stdout": "ok", "stderr": ""}})
-    elif m == "workspace.push":
-        send({"api_version": 1, "id": rid, "ok": True, "result": {"pushed": p.get("branch"), "force_with_lease": p.get("force_with_lease")}})
     elif m == "workspace.fs_diff":
         send({"api_version": 1, "id": rid, "ok": True, "result": {"diff": f"diff:{p.get('base_ref')}"}})
     elif m == "workspace.exec":
@@ -126,10 +111,13 @@ def handle_req(req):
             log_r = rpc_cb("host.workspace_commit_log", {"workspace_id": ev["workspace_id"]})
             send({"api_version": 1, "id": rid, "ok": True, "result": {
                 "decision": "continue",
-                "reason": json.dumps({"cmp": cmp_r, "log": log_r, "task": ev.get("task"), "diff": p.get("diff_text")}),
+                "reason": json.dumps({"cmp": cmp_r, "log": log_r, "diff": p.get("diff_text")}),
             }})
         elif mode == "forbidden":
             bad_r = rpc_cb("host.evil_method", {})
+            send({"api_version": 1, "id": rid, "ok": True, "result": {"decision": "continue", "reason": json.dumps(bad_r)}})
+        elif mode == "run_subagent_forbidden":
+            bad_r = rpc_cb("host.run_subagent", {"role": "R", "prompt": "p", "read_only": True})
             send({"api_version": 1, "id": rid, "ok": True, "result": {"decision": "continue", "reason": json.dumps(bad_r)}})
         elif mode == "mismatch_wid":
             bad_r = rpc_cb("host.workspace_compare", {"workspace_id": "other-slot", "base_oid": "0" * 40, "head_oid": "1" * 40})
@@ -140,21 +128,7 @@ def handle_req(req):
             wl = rpc_cb("host.workspace_commit_log", {"workspace_id": ev["workspace_id"]})
             send({"api_version": 1, "id": rid, "ok": True, "result": {
                 "decision": "continue",
-                "reason": json.dumps({"fc": fc, "wc": wc, "wl": wl, "task": ev.get("task")}),
-            }})
-        elif mode == "subagent":
-            req_p = dict(opts.get("subagent_params") or {})
-            sub_r = rpc_cb("host.run_subagent", req_p)
-            send({"api_version": 1, "id": rid, "ok": True, "result": {
-                "decision": "continue",
-                "reason": json.dumps({"sub": sub_r, "task": ev.get("task")}),
-            }})
-        elif mode == "deliver_before":
-            wl = rpc_cb("host.workspace_commit_log", {"workspace_id": ev["workspace_id"]})
-            sub_r = rpc_cb("host.run_subagent", {"role": "HookAuditor", "prompt": "Audit task", "read_only": True})
-            send({"api_version": 1, "id": rid, "ok": True, "result": {
-                "decision": "continue",
-                "reason": json.dumps({"wl": wl, "sub": sub_r, "task": ev.get("task")}),
+                "reason": json.dumps({"fc": fc, "wc": wc, "wl": wl}),
             }})
         else:
             send({"api_version": 1, "id": rid, "ok": True, "result": {"decision": "continue", "reason": "ok"}})
@@ -362,25 +336,6 @@ class _FakeForge:
         return MergeOutcome(True, "d" * 40, False)
 
 
-class _RecordingRunner:
-    def __init__(self, forge: _FakeForge | None = None) -> None:
-        self.calls: list[dict[str, Any]] = []
-        self._forge = forge
-
-    def run_agent(
-        self,
-        role: str,
-        prompt: str,
-        *,
-        read_only: bool = False,
-        context: Mapping[str, Any] | None = None,
-    ) -> str:
-        self.calls.append({"role": role, "prompt": prompt, "read_only": read_only, "context": dict(context or {})})
-        if role == "Implementer" and self._forge is not None:
-            self._forge.pr_open = True
-        return f"ran:{role}"
-
-
 class Phase1RpcHooksTests(unittest.TestCase):
     def test_per_app_env_isolation_and_invalid_prefix_rejection(self) -> None:
         base_env = {
@@ -461,17 +416,8 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 self.assertEqual(files[0].path, "core/x.py")
                 self.assertIn("a" * 40, files[0].patch)
 
-                self.assertIsNone(ws.fetch(repo, "slot-1", "main", remote="upstream"))
-                self.assertIsNone(ws.checkout(repo, "slot-1", "feat/x", start_point="origin/main", create=True))
-                self.assertTrue(ws.is_ancestor(repo, "slot-1", "origin/main", "HEAD"))
-                self.assertFalse(ws.is_ancestor(repo, "slot-1", "origin/other", "HEAD"))
-
-                reb_ok = ws.rebase(repo, "slot-1", "origin/main")
-                self.assertEqual(reb_ok, ExecResult(0, "ok", ""))
-                reb_conflict = ws.rebase(repo, "slot-1", "origin/conflict")
-                self.assertEqual(reb_conflict, ExecResult(1, "CONFLICT", "merge conflict"))
-
-                self.assertIsNone(ws.push(repo, "slot-1", "feat/x", remote="origin", force_with_lease=True))
+                for removed in ("fetch", "checkout", "is_ancestor", "rebase", "push"):
+                    self.assertFalse(hasattr(ws, removed), removed)
 
     def test_reverse_rpc_reentrant_forbidden_budget_and_shared_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -589,7 +535,7 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 verdict = rv.evaluate(
                     pr,
                     ReviewEvalContext(
-                        "acme/example", 7, pr.head_sha, False, False, cfg,
+                        "acme/example", 7, pr.head_sha, False, cfg,
                         finding_commits=("c" * 40,), active_apps=("rev-app",),
                     ),
                 )
@@ -603,7 +549,7 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 self.assertTrue(fc["ok"])
                 self.assertEqual(fc["result"]["files"][0]["path"], "runtime/a.py")
 
-    def test_action_resolver_base_ref_task_snapshot_callbacks_and_run_subagent(self) -> None:
+    def test_action_resolver_base_ref_and_callbacks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "dg"
             repo = Path(tmp) / "repo"
@@ -611,21 +557,11 @@ class Phase1RpcHooksTests(unittest.TestCase):
             _install_app(home, "hook-app")
             ws = _FakeWorkspace()
             fg = _FakeForge()
-            runner = _RecordingRunner()
-            task = TaskNode(
-                task_id="T-1",
-                title="Implement Slice",
-                branch="feat/t1",
-                problem="Need feature",
-                boundaries=("Stay in core/",),
-                acceptance_criteria=("Pass tests",),
-                test_command="python3 -m unittest",
-            )
             with app_host.AppHost(home, project_root=repo, repo="acme/example", timeout=5.0) as host:
                 fn = host.action_resolver("hook-app", "review")
                 out = fn(
                     StageHookEvent(
-                        stage="implement",
+                        stage="open_pr",
                         when="before",
                         repo="acme/example",
                         project_root=repo,
@@ -633,20 +569,11 @@ class Phase1RpcHooksTests(unittest.TestCase):
                         base_branch="main",
                         workspace=ws,
                         forge=fg,
-                        task=task,
                         options={"mode": "probe_callbacks"},
                     )
                 )
                 self.assertEqual(ws.diff_calls, [("slot-1", "main")])
                 probe = json.loads(out.reason)
-                self.assertEqual(probe["task"], {
-                    "task_id": "T-1",
-                    "title": "Implement Slice",
-                    "problem": "Need feature",
-                    "boundaries": ["Stay in core/"],
-                    "acceptance_criteria": ["Pass tests"],
-                    "test_command": "python3 -m unittest",
-                })
                 self.assertEqual(probe["fc"]["result"]["files"][0]["path"], "core/from_forge.py")
                 self.assertEqual(probe["wc"]["result"]["files"][0]["path"], "src/a.py")
                 self.assertEqual(probe["wl"]["result"]["commits"][0]["message"], "commit:main")
@@ -654,7 +581,7 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 # Empty base_branch passes None and workspace_id mismatch is rejected
                 out_mm = fn(
                     StageHookEvent(
-                        stage="implement",
+                        stage="open_pr",
                         when="before",
                         repo="acme/example",
                         project_root=repo,
@@ -669,89 +596,21 @@ class Phase1RpcHooksTests(unittest.TestCase):
                 self.assertFalse(mm_frame["ok"])
                 self.assertEqual(mm_frame["error"]["code"], "FORBIDDEN_CALLBACK")
 
-                # host.run_subagent enforcement
-                cases = (
-                    ("ro_blocks_mutating", True, {"role": "R", "prompt": "p"}, False, "FORBIDDEN_CALLBACK"),
-                    ("ro_blocks_false", True, {"role": "R", "prompt": "p", "read_only": False}, False, "FORBIDDEN_CALLBACK"),
-                    ("ro_allows_ro", True, {"role": "R", "prompt": "p", "read_only": True}, True, None),
-                    ("rejects_impl_session", False, {"role": "R", "prompt": "p", "hook_session": "impl-1"}, False, "SESSION_ISOLATION_ERROR"),
-                    ("rejects_parent_session", False, {"role": "R", "prompt": "p", "hook_session": "coord-1"}, False, "SESSION_ISOLATION_ERROR"),
-                    ("generates_distinct_session", False, {"role": "R", "prompt": "p"}, True, None),
+                # Removed host.run_subagent callback is forbidden
+                self.assertNotIn("host.run_subagent", app_host._ALLOWED_CALLBACKS)
+                out_sub = fn(
+                    StageHookEvent(
+                        stage="open_pr",
+                        when="before",
+                        repo="acme/example",
+                        project_root=repo,
+                        workspace_id="slot-1",
+                        options={"mode": "run_subagent_forbidden"},
+                    )
                 )
-                for label, ev_ro, sub_params, expect_ok, expect_code in cases:
-                    with self.subTest(label=label):
-                        before_calls = len(runner.calls)
-                        res = fn(
-                            StageHookEvent(
-                                stage="implement",
-                                when="before",
-                                repo="acme/example",
-                                project_root=repo,
-                                workspace_id="slot-1",
-                                session_id="coord-1",
-                                implementer_session="impl-1",
-                                read_only=ev_ro,
-                                subagent_runner=runner,
-                                options={"mode": "subagent", "subagent_params": sub_params},
-                            )
-                        )
-                        sub_frame = json.loads(res.reason)["sub"]
-                        if expect_ok:
-                            self.assertTrue(sub_frame["ok"], sub_frame)
-                            gen_sid = sub_frame["result"]["hook_session"]
-                            self.assertTrue(gen_sid)
-                            self.assertNotIn(gen_sid, ("impl-1", "coord-1"))
-                            self.assertEqual(len(runner.calls), before_calls + 1)
-                            self.assertEqual(runner.calls[-1]["context"]["session_id"], gen_sid)
-                        else:
-                            self.assertFalse(sub_frame["ok"], sub_frame)
-                            self.assertEqual(sub_frame["error"]["code"], expect_code)
-                            self.assertEqual(len(runner.calls), before_calls)
-
-    def test_implement_before_hook_end_to_end(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "repo"
-            home = Path(tmp) / "dg"
-            root.mkdir()
-            _install_app(home, "hook-app")
-            ws = _FakeWorkspace()
-            fg = _FakeForge(pr_open=False)
-            runner = _RecordingRunner(forge=fg)
-            hooks = (HookSpec("hb", "implement", "before", "sync", "hook-app", "review", options={"mode": "deliver_before"}),)
-            task = TaskNode(
-                task_id="T-9",
-                title="End-to-end hook",
-                branch="feat/t1",
-                problem="Verify implement before hook",
-                boundaries=("Only tests",),
-                acceptance_criteria=("Hook runs first",),
-                test_command="",
-            )
-            with app_host.AppHost(home, project_root=root, repo="acme/example", timeout=5.0) as host:
-                ev = StageHookEvent(
-                    stage="implement",
-                    when="before",
-                    repo="acme/example",
-                    project_root=root,
-                    workspace_id="slot-1",
-                    branch="feat/t1",
-                    base_branch="main",
-                    task_id=task.task_id,
-                    session_id="coord-e2e",
-                    read_only=False,
-                    workspace=ws,
-                    forge=fg,
-                    task=task,
-                    subagent_runner=runner,
-                    implementer_session="impl-e2e",
-                )
-                dr = dispatch_hooks(hooks, ev, action_resolver=host.action_resolver)
-                self.assertTrue(dr.ok, dr.error)
-                self.assertEqual(dr.outcome.decision, "continue")
-                self.assertEqual([c["role"] for c in runner.calls], ["HookAuditor"])
-                hook_call = runner.calls[0]
-                self.assertTrue(hook_call["read_only"])
-                self.assertNotIn(hook_call["context"]["session_id"], ("impl-e2e", "coord-e2e"))
+                sub_frame = json.loads(out_sub.reason)
+                self.assertFalse(sub_frame["ok"])
+                self.assertEqual(sub_frame["error"]["code"], "FORBIDDEN_CALLBACK")
 
     def test_concurrent_calls_on_one_app_process_route_callbacks_without_hijack(self) -> None:
         class _SlotWorkspace(_FakeWorkspace):
