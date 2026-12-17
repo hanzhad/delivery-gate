@@ -1411,6 +1411,117 @@ for line in sys.stdin:
       self.assertEqual(res["decision"], "deny")
       self.assertIn("blocked by guard-extra", res["reason"])
 
+  def test_branch_validator_skips_pure_reviewer_returning_method_not_found(self) -> None:
+    pure_reviewer_code = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+        "  if m == 'initialize':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'name': 'pure-reviewer', 'version': '1.0.0', 'provides': ['reviewer']}}), flush=True)\n"
+        "  elif m == 'shutdown':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'reviewer.evaluate':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'status': 'CLEAN', 'reason': 'ok', 'findings': [], 'details': {}}}), flush=True)\n"
+        "  else:\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': False, 'error': {'code': 'METHOD_NOT_FOUND', 'message': f'unknown method: {m}'}}), flush=True)\n"
+    ).encode("utf-8")
+    branch_hooks_code = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+        "  if m == 'initialize':\n"
+        "    res = {'name': 'branch-hooks', 'version': '1.0.0', 'provides': ['hooks'], 'actions': {'validate_staging_branch': {'read_only': True, 'mutating': False}}}\n"
+        "  elif m == 'shutdown':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'action.run':\n"
+        "    b = str((r['params'].get('event') or {}).get('branch') or '')\n"
+        "    res = {'decision': 'tighten', 'reason': 'bad staging branch'} if 'bad' in b else {'decision': 'continue', 'reason': 'ok'}\n"
+        "  else:\n"
+        "    res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+
+    def _install_custom(home: Path, name: str, provides: list[str], code: bytes, actions: dict[str, object] | None = None) -> None:
+      app_dir = home / "apps" / name
+      app_dir.mkdir(parents=True, exist_ok=True)
+      mf_obj: dict[str, object] = {
+          "schema": 1,
+          "api_version": 1,
+          "name": name,
+          "version": "1.0.0",
+          "provides": provides,
+          "summary": f"Test {name}",
+          "entrypoint": "main.py",
+          "files": {"main.py": _sha(code)},
+      }
+      if actions is not None:
+        mf_obj["actions"] = actions
+      mf_bytes = _jb(mf_obj)
+      (app_dir / "main.py").write_bytes(code)
+      (app_dir / "app.json").write_bytes(mf_bytes)
+      trust.set_readonly(app_dir / "main.py", executable=True)
+      trust.set_readonly(app_dir / "app.json")
+      trust.update_apps_lock(
+          home,
+          lambda d: d["apps"].__setitem__(
+              name,
+              {
+                  "version": "1.0.0",
+                  "api_version": 1,
+                  "source": "official",
+                  "source_url": trust.OFFICIAL_INDEX_URL,
+                  "kind": "script",
+                  "platform": mkt.current_platform(),
+                  "entrypoint": "main.py",
+                  "files": {"app.json": _sha(mf_bytes), "main.py": _sha(code)},
+                  "installed_at": "2026-01-01T00:00:00Z",
+              },
+          ),
+      )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      _install_custom(home, "pure-reviewer", ["reviewer"], pure_reviewer_code)
+      _install_custom(
+          home,
+          "branch-hooks",
+          ["hooks"],
+          branch_hooks_code,
+          actions={"validate_staging_branch": {"read_only": True, "mutating": False}},
+      )
+      (repo / ".delivery-gate" / "config.json").write_text(
+          json.dumps({
+              "version": 3,
+              "kind": "repo",
+              "repo": "acme/example",
+              "apps": {
+                  "ws": {"app": "agent-devcontainers-orchestrator"},
+                  "forge": {"app": "github"},
+                  "a_reviewer": {"app": "pure-reviewer"},
+                  "b_hooks": {"app": "branch-hooks"},
+              },
+          }),
+          encoding="utf-8",
+      )
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
+      ce = cli_env.resolve_cli_env(env)
+      cfg = cli_env.load_project_config(repo, ce)
+      app_names = [b.app for b in cfg.apps]
+      self.assertLess(app_names.index("pure-reviewer"), app_names.index("branch-hooks"))
+      adapters = cli_env.build_runtime_adapters(cfg, ce, offline=True)
+      try:
+        self.assertIsNotNone(adapters.branch_validator)
+        self.assertEqual(adapters.branch_validator("bad/branch"), "bad staging branch")
+        self.assertIsNone(adapters.branch_validator("feat/ok"))
+      finally:
+        adapters.close()
+
   def test_config_migrate_subcommand_removed_and_legacy_rejected(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
