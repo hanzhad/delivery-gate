@@ -1,6 +1,6 @@
 from __future__ import annotations
 import inspect, json, os, posixpath, re, shlex, time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -31,6 +31,7 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
  mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = (); read_only_tools: tuple[str, ...] = (); workspace_rule_hint: str = ""
+ workspace_id: str = ""; branch: str = ""; task_id: str = ""; active_roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict); tickets: tuple[Mapping[str, Any], ...] = ()
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _er = lambda c: (c.root_session_id or "").strip() or c.session_id
 def _takes_ctx(fn) -> bool:

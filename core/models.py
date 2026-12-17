@@ -193,6 +193,7 @@ class TrackerValidation:
     state: str = ""
     error: str | None = None
     status: Literal["VALID", "INVALID", "BLOCKED_INFRA"] | None = None
+    tickets: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,8 @@ class ReviewEvalContext:
     base_sha: str = ""
     finding_commits: tuple[str, ...] = ()
     active_apps: tuple[str, ...] = ()
+    tickets: tuple[Mapping[str, Any], ...] = ()
+    active_roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

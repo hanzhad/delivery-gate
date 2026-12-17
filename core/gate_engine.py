@@ -4,7 +4,7 @@ import re, time
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from core import models as M
-from core.config import hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_config as _res_cfg
+from core.config import effective_roles_dict as _eff_roles, hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_config as _res_cfg
 from core.diff_policy import match_glob
 from core.hook_engine import HookLatticeError, StageHookEvent, dispatch_hooks, enforce_monotonic_verdict
 from core.state_store import StateStoreError
@@ -99,7 +99,7 @@ def _tracker_groups(eff, trackers):
       (by_id.setdefault(tid, []) if tid else untagged).append(tr)
     return [(b, by_id.get(b.id) or (untagged if len(en_bs) == 1 else [])) for b in en_bs]
   return [(None, list(trackers))] if trackers else []
-def _eval_trackers(eff, trackers, text):
+def _eval_trackers(eff, trackers, text, *, tickets_out=None):
   groups = _tracker_groups(eff, trackers)
   if not groups: return [], [], None, None
   all_refs, valid_refs, infra_err, contract_err = [], [], None, None
@@ -124,6 +124,8 @@ def _eval_trackers(eff, trackers, text):
       if stv == "BLOCKED_INFRA" or str(getattr(tv, "state", "") or "").strip().lower() == "infra_error":
         if got_infra is None: got_infra = tv.error or "tracker blocked infra"
         continue
+      if tickets_out is not None and (tks := getattr(tv, "tickets", ()) or ()):
+        tickets_out.extend(dict(t) if isinstance(t, dict) else t for t in tks)
       if (stv == "VALID") if stv is not None else bool(tv.valid):
         got_valid = True; valid_refs.append(ref); break
     if not got_valid:
@@ -181,7 +183,8 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if se := _st_reg(state, forge, r, staging_base, df, branch_validator)[1]: return _fc(se)
     if pr.files_status != "ok": return _er(f"files={pr.files_status}")
     eff, meta = _eff_meta if _eff_meta is not None else _resolve_pr_eff(pr, config, trackers=trackers, workspace=workspace, session_id=session_id, task_id=task_id, now=ts)
-    all_refs, valid_refs, tr_infra, tr_contract = _eval_trackers(eff, trackers, f"{pr.title}\n{pr.body}")
+    tickets: list[Any] = []
+    all_refs, valid_refs, tr_infra, tr_contract = _eval_trackers(eff, trackers, f"{pr.title}\n{pr.body}", tickets_out=tickets)
     tids = {ref.key for ref in all_refs} | base_tids
     if state is not None and (tids - base_tids) and (cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids)):
       return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
@@ -192,6 +195,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     if tr_contract is not None: return fc(tr_contract)
     vtask = task_id or (valid_refs[0].key if valid_refs else (all_refs[0].key if all_refs else ""))
     active_apps = tuple(dict.fromkeys(b.app for b in eff.apps if b.enabled))
+    active_roles = _eff_roles(eff)
     rev_ro = eff.roles.get("reviewer")
     if rev_ro is not None and rev_ro.enabled is False:
       revs = []
@@ -204,7 +208,7 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     p1 = [rev for rev in revs if not bool(getattr(rev, "evaluates_on_findings", False))]
     p2 = [rev for rev in revs if bool(getattr(rev, "evaluates_on_findings", False))]
     fcs, first_stop, cb_rv, own_rvs, rnm_rvs = set(), None, None, [], []
-    ctx1 = M.ReviewEvalContext(r, n, sha, rollup, eff, base_sha=pr.base_sha, finding_commits=(), active_apps=active_apps)
+    ctx1 = M.ReviewEvalContext(r, n, sha, rollup, eff, base_sha=pr.base_sha, finding_commits=(), active_apps=active_apps, tickets=tuple(tickets), active_roles=active_roles)
     for rev in p1:
       if rollup and not bool(getattr(rev, "run_last", False)) and (mk := rev.format_rollup_bypass_marker(sha, slices)) is not None:
         if not read_only and not any(mk in c.body for c in pr.comments): forge.post_comment(r, n, mk)
