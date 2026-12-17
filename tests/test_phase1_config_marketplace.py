@@ -414,11 +414,36 @@ class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):
                     "size": {"max_prod_lines": 250},
                     "max_custom_rejections": 2,
                 },
-                "path_rules": [
-                    {"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"fast_docs": True}},
-                ],
             }), encoding="utf-8")
             ce = cli_env.CliEnv(root / "state", home, home / "apps", home / "presets")
+            with self.assertRaises(cfg_mod.ConfigError) as v2_err:
+                cli_env.load_project_config(
+                    repo,
+                    ce,
+                    official_index_url=idx_url,
+                    http_get=lambda req, timeout=30.0: _FakeResp(routes[req.full_url]),
+                )
+            self.assertEqual(v2_err.exception.code, "CONFIG_ERROR")
+
+            (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/cold",
+                "apps": {
+                    "ws": {"app": "custom-ws"},
+                    "forge": {"app": "custom-forge"},
+                    "ci": {"app": "custom-ci", "require_ci": True},
+                    "custom-size": {"max_prod_lines": 250},
+                    "custom-policy": {"max_review_rejections": 2},
+                },
+                "path_rules": [
+                    {
+                        "name": "docs",
+                        "when_all_files_match": ["docs/**"],
+                        "apps": {"ci": {"enabled": False}, "custom-size": {"enabled": False}},
+                    },
+                ],
+            }), encoding="utf-8")
             cfg = cli_env.load_project_config(
                 repo,
                 ce,

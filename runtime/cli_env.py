@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from core import config as cfg_mod, config_migrate as cm_mod
+from core import config as cfg_mod
 from core.hook_engine import StageHookEvent
 from runtime import app_host as ah, marketplace as mkt, trust
 
@@ -72,11 +72,12 @@ def load_preset(env, app, name):
   if any(k in d for k in cfg_mod.PRESET_FORBIDDEN):
     raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
   ver = d.get("version")
-  allowed = cfg_mod.PRESET_KEYS_LEGACY if ver in (1, 2) else cfg_mod.PRESET_KEYS
-  if set(d) - allowed:
+  if ver is not None and (type(ver) is not int or ver not in cfg_mod.SUPPORTED_VERSIONS):
+    raise cfg_mod.ConfigError("unsupported preset version", code="CONFIG_ERROR")
+  if set(d) - cfg_mod.PRESET_KEYS:
     raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
   cfg_mod._walk_untrusted(d, "preset", "CONFIG_ERROR")
-  cfg_mod._validate_untrusted_fields(d, "CONFIG_ERROR", lv=ver if ver in (1, 2) else 3)
+  cfg_mod._validate_untrusted_fields(d, "CONFIG_ERROR", lv=3)
   return dict(d)
 
 
@@ -103,21 +104,6 @@ def build_manifest_loader(home_dir: Path) -> cfg_mod.AppManifestLoader:
   return _load
 
 
-def build_migration_spec(home_dir: Path | None = None) -> cm_mod.MigrationSpec:
-  if home_dir is None:
-    return cm_mod.MigrationSpec()
-  trust.verify_home_env_clean(Path(home_dir))
-  lock_data = trust.read_apps_lock(home_dir)
-  aliases = _aliases(home_dir, lock_data=lock_data)
-  entries: dict[str, dict[str, Any]] = {}
-  for nm in sorted(lock_data.get("apps") or {}):
-    with suppress(OSError, json.JSONDecodeError):
-      raw = json.loads((home_dir / "apps" / nm / "app.json").read_text("utf-8"))
-      if isinstance(raw, Mapping):
-        entries[nm] = dict(raw)
-  return mkt.migration_spec_from_entries(entries, aliases=aliases)
-
-
 def _scan_raw_layer(
     raw: Mapping[str, Any],
     *,
@@ -130,19 +116,6 @@ def _scan_raw_layer(
     if isinstance(pr, Mapping) and isinstance(pn := pr.get("name"), str) and pn.strip():
       pa = str(pr.get("app") or "local").strip() or "local"
       presets_out.append({"app": pa, "name": pn.strip()})
-  for sec in (raw.get("workspace"), raw.get("forge")):
-    if isinstance(sec, Mapping) and isinstance(k := sec.get("kind"), str) and k.strip():
-      apps_out.append(k.strip())
-  for t in raw.get("trackers") or ():
-    if isinstance(t, Mapping) and isinstance(k := t.get("kind"), str) and k.strip():
-      apps_out.append(k.strip())
-  if isinstance(gt := raw.get("gates"), Mapping):
-    for rv in gt.get("reviewers") or ():
-      if isinstance(rv, Mapping) and isinstance(k := rv.get("kind"), str) and k.strip():
-        apps_out.append(k.strip())
-  for h in raw.get("hooks") or ():
-    if isinstance(h, Mapping) and h.get("enabled", True) and isinstance(a := h.get("app"), str) and a.strip():
-      apps_out.append(a.strip())
   if isinstance(amap := raw.get("apps"), Mapping):
     for aid, av in amap.items():
       if isinstance(av, Mapping):
@@ -202,7 +175,7 @@ def _ensure_apps_payload(ce: CliEnv, apps: Sequence[str], presets: Sequence[Mapp
     return
   payload = {
       "presets": list(presets),
-      "hooks": [{"app": a, "action": "noop", "enabled": True} for a in dict.fromkeys(apps) if a],
+      "apps": {a: {"app": a} for a in dict.fromkeys(apps) if a},
   }
   mkt.ensure_apps_for_config(ce, payload, offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
 
@@ -249,37 +222,14 @@ def load_project_config(
   for ply in preset_layers:
     _scan_raw_layer(ply, apps_out=extra_apps, presets_out=extra_presets, known_bindings=known_bindings)
 
-  ver, pver = raw.get("version"), (parent.get("version") if parent is not None else None)
-  if ensure_apps and (ver in (1, 2) or pver in (1, 2) or any(ply.get("version") in (1, 2) for ply in preset_layers)):
-    mig_layers: list[tuple[Mapping[str, Any], bool]] = []
-    if parent is not None and pver in (1, 2):
-      mig_layers.append((parent, False))
-    if ent is not None and pver in (1, 2):
-      mig_layers.append(({**ent, "version": pver}, True))
-    if ver in (1, 2) or pver in (1, 2):
-      mig_layers.append(({**raw, "version": ver if ver in (1, 2) else pver}, False))
-    mig_layers.extend((ply, True) for ply in preset_layers if ply.get("version") in (1, 2))
-    extra_apps.extend(
-        mkt.discover_migration_apps(
-            ce,
-            mig_layers,
-            offline=offline,
-            official_index_url=official_index_url,
-            http_get=http_get,
-            runner=runner,
-        )
-    )
-
   new_apps = [a for a in dict.fromkeys(extra_apps) if a not in set(direct_apps)]
   if ensure_apps and new_apps:
     _ensure_apps_payload(ce, new_apps, (), offline=offline, official_index_url=official_index_url, http_get=http_get, runner=runner)
 
-  ms = build_migration_spec(ce.home_dir)
   return cfg_mod.load_config(
       project_root,
       preset_loader=lambda a, n: load_preset(ce, a, n),
       app_manifest_loader=build_manifest_loader(ce.home_dir),
-      migration_spec=ms,
   )
 
 

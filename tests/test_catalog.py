@@ -14,7 +14,6 @@ from pathlib import Path
 from unittest import mock
 
 from core import config as cfg_mod
-from core.config_migrate import MigrationSpec
 from runtime import catalog, cli, marketplace as mkt
 
 
@@ -240,7 +239,7 @@ class PresetTagsConfigTests(unittest.TestCase):
         self.assertTrue(any(b.id == "lint" and b.options.get("require_lint") for b in cfg.apps))
         self.assertNotIn("tags", cfg_mod.config_to_dict(cfg))
 
-        # Legacy v1/v2 presets with tags remain backward-compatible through migration.
+        # Legacy v1/v2 configs and presets are rejected with CONFIG_ERROR.
         legacy_presets = {("official", "legacy"): {"version": 1, "tags": ["legacy"], "gates": {"task_required": True}}}
         legacy_raw = {
             "version": 2,
@@ -250,14 +249,29 @@ class PresetTagsConfigTests(unittest.TestCase):
             "forge": {"kind": "github", "repo": "acme/demo"},
             "trackers": [{"kind": "github-issues"}],
         }
-        lcfg = cfg_mod.parse_config(
-            legacy_raw,
-            Path("/tmp/demo"),
-            preset_loader=lambda a, n: legacy_presets[(a, n)],
-            app_manifest_loader=manifests.get,
-            migration_spec=MigrationSpec(ci_app="check-run", size_app="diff-budget", policy_app="pr-policy"),
-        )
-        self.assertTrue(any("tracker" in b.provides and b.enabled for b in lcfg.apps))
+        with self.assertRaises(cfg_mod.ConfigError) as leg_err:
+            cfg_mod.parse_config(
+                legacy_raw,
+                Path("/tmp/demo"),
+                preset_loader=lambda a, n: legacy_presets[(a, n)],
+                app_manifest_loader=manifests.get,
+            )
+        self.assertEqual(leg_err.exception.code, "CONFIG_ERROR")
+        v3_with_v1_preset = {
+            "version": 3,
+            "kind": "repo",
+            "repo": "acme/demo",
+            "presets": [{"app": "official", "name": "legacy"}],
+            "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
+        }
+        with self.assertRaises(cfg_mod.ConfigError) as lp_err:
+            cfg_mod.parse_config(
+                v3_with_v1_preset,
+                Path("/tmp/demo"),
+                preset_loader=lambda a, n: legacy_presets[(a, n)],
+                app_manifest_loader=manifests.get,
+            )
+        self.assertEqual(lp_err.exception.code, "CONFIG_ERROR")
 
     def test_preset_tags_invalid_values_raise_config_error(self) -> None:
         bad_values = ("python", 123, {"a": "b"}, [""], ["   "], ["ok", 42], [None])

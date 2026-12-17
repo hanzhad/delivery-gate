@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib, io, json, os, platform, re, shutil as sh, stat, subprocess as sp, sys, tarfile, tempfile as tfm, time, urllib.parse as up, urllib.request as ur, uuid
 from pathlib import Path
 from typing import Any, Mapping as Map, Sequence
-from core import __version__, config as C, config_migrate as cm
+from core import __version__, config as C
 from core.state_store import is_path_link
 from runtime import app_host, trust as T
 
@@ -308,11 +308,11 @@ def _wb(p: Path, b: bytes, m: int = 0o444) -> Path:
 def _validate_preset_data(data: Map[str, Any]) -> None:
   if not _im(data) or any(k in data for k in C.PRESET_FORBIDDEN): raise _E("invalid preset keys", code=_CE)
   ver = data.get("version")
-  allowed = C.PRESET_KEYS_LEGACY if ver in (1, 2) else C.PRESET_KEYS
-  if set(data) - allowed: raise _E("invalid preset keys", code=_CE)
+  if ver is not None and (type(ver) is not int or ver not in C.SUPPORTED_VERSIONS): raise _E("unsupported preset version", code=_CE)
+  if set(data) - C.PRESET_KEYS: raise _E("invalid preset keys", code=_CE)
   try:
     C._walk_untrusted(data, "preset", _CE)
-    C._validate_untrusted_fields(data, _CE, lv=ver if ver in (1, 2) else 3)
+    C._validate_untrusted_fields(data, _CE, lv=3)
   except C.ConfigError as e: raise _E(str(e), code=_CE) from e
 
 
@@ -638,17 +638,6 @@ def _needed(raw, src_names=()):
         if canon not in ("local", "official") and canon not in src_names:
           apps.append(canon)
         prs.append((canon, str(pn)))
-    for sec in (m.get("workspace"), m.get("forge")):
-      if _im(sec) and (k := sec.get("kind")):
-        apps.append(str(k).strip())
-    for t in m.get("trackers") or ():
-      if _im(t) and (k := t.get("kind")):
-        apps.append(str(k).strip())
-    if _im(gt := m.get("gates")):
-      for rv in gt.get("reviewers") or ():
-        if _im(rv) and (k := rv.get("kind")):
-          apps.append(str(k).strip())
-    _collect_hooks(m.get("hooks"))
     if _im(amap := m.get("apps")):
       for aid, av in amap.items():
         if not _im(av):
@@ -669,10 +658,6 @@ def _needed(raw, src_names=()):
               if an := av.get("app"):
                 apps.append(str(an).strip())
               _collect_hooks(av.get("hooks"))
-        if _im(igt := item.get("gates")):
-          for rv in igt.get("reviewers") or ():
-            if _im(rv) and (k := rv.get("kind")):
-              apps.append(str(k).strip())
     if m.get("kind") == "workspace" and _im(repos := m.get("repos")):
       for rv in repos.values():
         _scan_map(rv)
@@ -710,160 +695,6 @@ def _alias_map(home: Path, lock) -> dict:
         for al in _rj(mp).get("aliases") or (): am.setdefault(str(al), an)
       except Exception: pass
   return am
-
-
-def migration_spec_from_entries(entries: Map[str, Map[str, Any]], *, aliases: Map[str, str] = {}) -> cm.MigrationSpec:
-  ci_app: str | None = None
-  size_app: str | None = None
-  policy_app: str | None = None
-  gate_key_aliases: dict[str, str] = {}
-  flag_apps: dict[str, list[str]] = {}
-  flag_roles: dict[str, list[str]] = {}
-  for nm in sorted(entries):
-    meta = entries[nm]
-    if not _im(meta) or not _im(mig := meta.get("migration")):
-      continue
-    gks = [str(k).strip() for k in (mig.get("gate_keys") or ()) if isinstance(k, str) and str(k).strip()]
-    if ci_app is None and any(k in ("ci", "lint") for k in gks):
-      ci_app = nm
-    if size_app is None and "size" in gks:
-      size_app = nm
-    if policy_app is None and "merge_policy" in gks:
-      policy_app = nm
-    if _im(gka := mig.get("gate_key_aliases")):
-      for ak, av in gka.items():
-        if isinstance(ak, str) and isinstance(av, str) and ak.strip() and av.strip():
-          gate_key_aliases.setdefault(ak.strip(), av.strip())
-    if _im(fd := mig.get("flag_disables")):
-      for fk, fv in fd.items():
-        if isinstance(fk, str) and fk.strip() and isinstance(fv, Sequence) and not isinstance(fv, (str, bytes)):
-          for item in fv:
-            if isinstance(item, str) and item.strip():
-              s = item.strip()
-              if s.startswith("role:"):
-                flag_roles.setdefault(fk.strip(), []).append(s[5:])
-              else:
-                flag_apps.setdefault(fk.strip(), []).append(s)
-  legacy_flag_disables = {
-      fk: (tuple(dict.fromkeys(flag_apps.get(fk, ()))), tuple(dict.fromkeys(flag_roles.get(fk, ()))))
-      for fk in sorted(set(flag_apps) | set(flag_roles))
-  }
-  am = dict(aliases)
-  return cm.MigrationSpec(
-      ci_app=ci_app,
-      size_app=size_app,
-      policy_app=policy_app,
-      legacy_flag_disables=legacy_flag_disables,
-      app_aliases=am,
-      tracker_kind_aliases=am,
-      gate_key_aliases=gate_key_aliases,
-      hook_app_aliases=am,
-  )
-
-
-def _installed_manifests(home: Path, lock_data: Map[str, Any]) -> dict[str, dict[str, Any]]:
-  out: dict[str, dict[str, Any]] = {}
-  for an in sorted(lock_data.get("apps") or {}):
-    mp = _mp(home, an)
-    if mp.is_file():
-      try:
-        if _im(raw := _rj(mp)):
-          out[an] = dict(raw)
-      except Exception:
-        pass
-  return out
-
-
-def _legacy_migration_apps(
-    home: Path,
-    layers: Sequence[tuple[Any, bool]],
-    sm: Map[str, Any],
-    net: _N,
-    *,
-    lock: Map[str, Any],
-    idx_cache: dict[str, dict[str, Any]],
-) -> list[str]:
-  need_ci = need_size = need_policy = False
-  used_keys: set[str] = set()
-
-  def _scan(m: Any, is_preset: bool) -> None:
-    nonlocal need_ci, need_size, need_policy
-    if not _im(m) or m.get("version") not in (1, 2):
-      return
-    if not is_preset and m.get("kind", "repo") == "repo":
-      need_ci = need_size = need_policy = True
-    gates_list: list[Any] = [m.get("gates")]
-    for key in ("path_rules", "overrides"):
-      for item in m.get(key) or ():
-        if _im(item):
-          gates_list.append(item.get("gates"))
-    for gt in gates_list:
-      if not _im(gt):
-        continue
-      used_keys.update(str(k) for k in gt)
-      if any(k in gt for k in ("ci_required", "linter_required", "lint_check", "allow_commit_status")):
-        need_ci = True
-      if "size" in gt:
-        need_size = True
-      if any(k in gt for k in cm._POLICY_KEYS):
-        need_policy = True
-    if not is_preset and m.get("kind") == "workspace" and _im(repos := m.get("repos")):
-      for rv in repos.values():
-        if _im(rv):
-          _scan({"version": m.get("version"), **rv}, True)
-
-  for ly, is_p in layers:
-    _scan(ly, is_p)
-  if not (need_ci or need_size or need_policy or used_keys):
-    return []
-
-  entries = _installed_manifests(home, lock)
-  def _needs_more(cur: Map[str, Map[str, Any]]) -> bool:
-    ms0 = migration_spec_from_entries(cur)
-    known = {"pr_gate_required", "task_required", "ci_required", "linter_required", "lint_check", "allow_commit_status", "size", "reviewers", *cm._POLICY_KEYS, *ms0.gate_key_aliases, *ms0.legacy_flag_disables}
-    for meta in cur.values():
-      if _im(meta) and _im(mig := meta.get("migration")):
-        known.update(str(k) for k in (mig.get("gate_keys") or ()))
-    return (need_ci and not ms0.ci_app) or (need_size and not ms0.size_app) or (need_policy and not ms0.policy_app) or bool(used_keys - known)
-
-  if _needs_more(entries) and not _is_off(net.offline):
-    sources_to_check: list[tuple[str, Any]] = [("official", None), *((sn, so) for sn, so in sm.items())]
-    for sl, so in sources_to_check:
-      if sl not in idx_cache:
-        try:
-          idx_cache[sl] = _li(so, net)
-        except _E:
-          if sl == "official":
-            raise
-          continue
-      for k, meta in (idx_cache[sl].get("apps") or {}).items():
-        if _im(meta) and k not in entries:
-          entries[str(k)] = dict(meta)
-      if not _needs_more(entries):
-        break
-
-  ms = migration_spec_from_entries(entries)
-  out: list[str] = []
-  if need_ci and ms.ci_app:
-    out.append(ms.ci_app)
-  if need_size and ms.size_app:
-    out.append(ms.size_app)
-  if need_policy and ms.policy_app:
-    out.append(ms.policy_app)
-  for nm in sorted(entries):
-    meta = entries[nm]
-    if _im(mig := meta.get("migration")):
-      gks = mig.get("gate_keys") or ()
-      gka = mig.get("gate_key_aliases") or {}
-      if any(k in used_keys for k in gks) or any(k in used_keys for k in gka):
-        out.append(nm)
-  return list(dict.fromkeys(out))
-
-
-def discover_migration_apps(env, layers: Sequence[tuple[Any, bool]], *, offline=False, official_index_url=None, http_get=None, runner=None) -> list[str]:
-  home, net = _home(env), _N(offline, official_index_url, http_get, runner)
-  sm = {s["name"]: s for s in _ls(home)}
-  return _legacy_migration_apps(home, layers, sm, net, lock=_rl(home), idx_cache={})
 
 
 def _resolve_presets(
@@ -937,13 +768,9 @@ def ensure_apps_for_config(env, raw_or_cfg, *, offline=False, official_index_url
   def _off():
     if "official" not in ic: ic["official"] = _li(None, net)
     return ic["official"]
-  p_layers: list[dict[str, Any]] = []
-  p_apps, _, lock = _resolve_presets(home, prs, sm, net, lock=lock, idx_cache=ic, preset_layers_out=p_layers)
+  p_apps, _, lock = _resolve_presets(home, prs, sm, net, lock=lock, idx_cache=ic)
   for a in p_apps:
     if a not in apps: apps.append(a)
-  mig_layers = [*( [(raw_or_cfg, False)] if _im(raw_or_cfg) else [] ), *((pl, True) for pl in p_layers)]
-  for ma in _legacy_migration_apps(home, mig_layers, sm, net, lock=lock, idx_cache=ic):
-    if ma not in apps: apps.append(ma)
   am = _alias_map(home, lock)
   for nm in apps:
     if cn := am.get(nm): _va(home, cn, lock_data=lock); continue
@@ -1100,14 +927,7 @@ def preset_import(env, src_path: Path, *, name=None) -> dict:
   if is_path_link(src_path) or not src_path.is_file(): raise _E(f"missing:{src_path}", code=_NF)
   try: data = _rj(src_path)
   except (OSError, json.JSONDecodeError) as e: raise _E(f"bad JSON:{e}", code=_CE) from e
-  if not _im(data) or any(k in data for k in C.PRESET_FORBIDDEN): raise _E("invalid preset keys", code=_CE)
-  ver = data.get("version")
-  allowed = C.PRESET_KEYS_LEGACY if ver in (1, 2) else C.PRESET_KEYS
-  if set(data) - allowed: raise _E("invalid preset keys", code=_CE)
-  try:
-    C._walk_untrusted(data, "preset", _CE)
-    C._validate_untrusted_fields(data, _CE, lv=ver if ver in (1, 2) else 3)
-  except C.ConfigError as e: raise _E(str(e), code=_CE) from e
+  _validate_preset_data(data)
   pn = T._id(name or src_path.stem, "preset", code=_CE); rel = f"presets/local/{pn}.json"
   dest = T._atomic_write_json(home / rel, data, mode=0o444)
   ent = {"version": "local", "source": "local", "path": rel, "sha256": T.sha256_file(dest), "installed_at": T._now()}
@@ -1290,10 +1110,6 @@ def _manifest_loader(home: Path, lock_data: Map[str, Any]) -> C.AppManifestLoade
   return _load
 
 
-def _migration_spec(home: Path, lock_data: Map[str, Any]) -> cm.MigrationSpec:
-  return migration_spec_from_entries(_installed_manifests(home, lock_data), aliases=_alias_map(home, lock_data))
-
-
 def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_name=None, runner=None) -> dict:
   del runner
   home, chks, acts = _home(env), [], []
@@ -1336,7 +1152,6 @@ def run_doctor(env, *, project_root=None, delivery_gate_bin="delivery-gate", os_
             project_root,
             preset_loader=lambda p, n: _rj(_vp(home, p, n, lock_data=lock)),
             app_manifest_loader=_manifest_loader(home, lock),
-            migration_spec=_migration_spec(home, lock),
         )
         missing = [a for a in _needed(cfg, src_names)[0] if a not in am]
         _add("repo_config", not missing, "repo config ok" if not missing else f"missing:{','.join(missing)}", cmd=f"delivery-gate app install {missing[0]}" if missing else "")
