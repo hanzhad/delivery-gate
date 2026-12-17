@@ -318,6 +318,7 @@ class CoreContextMatrixTests(unittest.TestCase):
                 coord_b: bool = False,
                 prot_a: tuple[str, ...] = (".github/workflows/**",),
                 prot_b: tuple[str, ...] = ("secrets/**",),
+                wr_b: tuple[str, ...] = (),
                 calls_log: list[Path | None] | None = None,
             ):
                 def _factory(rt: Path | None):
@@ -346,6 +347,7 @@ class CoreContextMatrixTests(unittest.TestCase):
                                 is_coordinator=coord_b,
                                 staging_branches=("main",),
                                 protected_paths=prot_b,
+                                writable_roots=wr_b,
                             ),
                             (),
                             lambda _p: cfg_b,
@@ -376,7 +378,7 @@ class CoreContextMatrixTests(unittest.TestCase):
                 "write_file",
                 {"TargetFile": wf_in_b},
                 plan2,
-                _factory_for(coord_a=True, coord_b=False, prot_a=(".github/workflows/**",), prot_b=("secrets/**",), calls_log=seen_roots),
+                _factory_for(coord_a=True, coord_b=False, prot_a=(".github/workflows/**",), prot_b=("secrets/**",), wr_b=(str(repo_b),), calls_log=seen_roots),
                 cwd=repo_a,
             )
             self.assertEqual(dec2.action, "allow")
@@ -491,7 +493,7 @@ class RequiredEdgeCasesAndLayerATests(unittest.TestCase):
             def _factory(rt: Path | None):
                 if rt == repo_a:
                     return (
-                        _make_ctx(repo_a, is_coordinator=True, staging_branches=("develop",), protected_paths=(".github/workflows/**",)),
+                        _make_ctx(repo_a, is_coordinator=True, staging_branches=("develop",), protected_paths=(".github/workflows/**",), writable_roots=(str(repo_a),)),
                         (CommandGuardRule("cli", lambda _t, tk: GuardDecision("rewrite", "--session", " ".join([*tk, "--session", "s1"])) if tk and tk[0] == "pr-gate" and "--session" not in tk else None),),
                         lambda _p: cfg_a,
                         True,
@@ -1008,9 +1010,9 @@ class CliGuardTargetResolutionTests(unittest.TestCase):
                 with mock.patch("runtime.cli_env.load_project_config", side_effect=orig_load) as load_spy:
                     pay_b = json.dumps(
                         {
-                            "cwd": str(scratch),
+                            "cwd": str(repo_b),
                             "tool_name": "write_file",
-                            "args": {"TargetFile": str(repo_b / "extra" / "f.py")},
+                            "args": {"TargetFile": str(wt_b / "extra" / "f.py")},
                         }
                     )
                     rc1, out1, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay_b)
@@ -1192,6 +1194,20 @@ class AdversarialRegressionTests(unittest.TestCase):
             plan = ge.extract_guard_targets("run_command", {"CommandLine": cmd}, cwd=scratch)
             dec = ge.evaluate_pre_tool_by_targets("run_command", {"CommandLine": cmd}, plan, _factory, cwd=scratch)
             self.assertEqual(dec.action, "deny")
+
+    def test_mk_rhead_falls_back_to_git_when_workspace_status_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            ws = mock.MagicMock()
+            ws.status.side_effect = RuntimeError("adapter down")
+            pts = mock.MagicMock(workspace=ws)
+            rhead = cli._mk_rhead(repo, pts)
+            fake_proc = cli.subprocess.CompletedProcess(["git"], 0, stdout="feat/fallback\n", stderr="")
+            with mock.patch.object(cli.subprocess, "run", return_value=fake_proc) as run_mock:
+                self.assertEqual(rhead(repo), "feat/fallback")
+            ws.status.assert_called_once_with(repo)
+            run_mock.assert_called_once()
 
 
 if __name__ == "__main__":
