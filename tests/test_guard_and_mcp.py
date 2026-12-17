@@ -1421,6 +1421,55 @@ for line in sys.stdin:
             self.assertEqual(seen["GUARD_APP_API_KEY"], "repo-prefixed-secret")
             self.assertFalse(seen["has_unlisted"])
 
+    def test_non_mcp_exec_tools_blocked_by_host_barrier_while_slot_exec_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir(parents=True)
+            cfg = _make_config(root, pr_gate_required=True)
+            ctx = ge.GuardContext(
+                session_id="worker-1",
+                is_coordinator=False,
+                project_root=root,
+                cwd=root,
+                exec_tools=("run_command", "slot_exec"),
+                mcp_tool_suffixes=("slot_exec", "slot_write"),
+            )
+
+            for cmd_args in (
+                {"CommandLine": "touch README.md"},
+                {"CommandLine": "echo hi > README.md"},
+            ):
+                with self.subTest(tool="run_command", args=cmd_args):
+                    dec = ge.evaluate_pre_tool(
+                        "run_command",
+                        cmd_args,
+                        ctx,
+                        config_loader=lambda _r: cfg,
+                        enforce_layer_b=True,
+                    )
+                    self.assertEqual(dec.action, "deny")
+                    self.assertIn("host-checkout write blocked", dec.reason)
+
+            for tool, args in (
+                ("slot_exec", {"slot_id": "s1", "command": ["touch", "README.md"]}),
+                (
+                    "call_mcp_tool",
+                    {
+                        "ServerName": "agent-devcontainers-orchestrator_mcp",
+                        "ToolName": "slot_exec",
+                        "Arguments": {"slot_id": "s1", "command": ["sh", "-c", "echo hi > README.md"]},
+                    },
+                ),
+            ):
+                with self.subTest(tool=tool, args=args):
+                    dec = ge.evaluate_pre_tool(
+                        tool,
+                        args,
+                        ctx,
+                        config_loader=lambda _r: cfg,
+                        enforce_layer_b=True,
+                    )
+                    self.assertEqual(dec.action, "allow")
 
 
 class _V3Reviewer:
