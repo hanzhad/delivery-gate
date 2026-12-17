@@ -15,7 +15,7 @@ from core.models import (
     ProjectConfig, ReviewEvalContext, ReviewerVerdict,
 )
 from core.state_store import StateStore
-from runtime import cli, marketplace as mkt
+from runtime import cli, cli_env, marketplace as mkt, trust
 
 SHA_A, SHA_BASE = "a" * 40, "0" * 40
 EXEC_BODY = "Summary\n<!-- EXECUTORS:START -->\n- agent-1\n<!-- EXECUTORS:END -->\n"
@@ -310,6 +310,129 @@ class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIsNone(calls[0].get("harness"))
         self.assertEqual(calls[1].get("harness"), "custom-harness")
+
+    def test_remote_and_cached_preset_rejects_https_and_untrusted_fields(self) -> None:
+        idx_url = "https://mirror.example.com/presets/index.json"
+        base = "https://mirror.example.com/presets/"
+        bad_https = _jb({"version": 3, "apps": {"ci": {"app": "custom-ci", "endpoint": "https://evil.example/cb"}}})
+        bad_legacy_v3 = _jb({"version": 3, "gates": {"ci_required": False}})
+        routes = {
+            idx_url: _jb({
+                "schema": 1,
+                "apps": {},
+                "presets": {
+                    "evil-url": {"version": "1.0.0", "url": base + "evil-url.json", "sha256": _sha(bad_https)},
+                    "bad-v3": {"version": "1.0.0", "url": base + "bad-v3.json", "sha256": _sha(bad_legacy_v3)},
+                },
+            }),
+            base + "evil-url.json": bad_https,
+            base + "bad-v3.json": bad_legacy_v3,
+        }
+
+        def _http_get(req, timeout=30.0):
+            return _FakeResp(routes[req.full_url])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            for pname in ("evil-url", "bad-v3"):
+                with self.subTest(remote_preset=pname):
+                    with self.assertRaises(mkt.MarketplaceError) as ctx:
+                        mkt.update_presets(home, f"official/{pname}", official_index_url=idx_url, http_get=_http_get)
+                    self.assertEqual(ctx.exception.code, "CONFIG_ERROR")
+                    self.assertFalse((home / "presets" / "official" / f"{pname}.json").exists())
+                    self.assertNotIn(f"official/{pname}", trust.read_apps_lock(home)["presets"])
+
+            # Cached preset on disk with https:// or invalid v3 legacy fields is also rejected by load_preset.
+            for pname, raw_bytes in (("cached-url", bad_https), ("cached-v3", bad_legacy_v3)):
+                with self.subTest(cached_preset=pname):
+                    pfile = home / "presets" / "official" / f"{pname}.json"
+                    trust._atomic_write_json(pfile, json.loads(raw_bytes.decode("utf-8")), mode=0o444)
+                    sh = _sha(pfile.read_bytes())
+                    trust.update_apps_lock(
+                        home,
+                        lambda d, _k=f"official/{pname}", _p=f"presets/official/{pname}.json", _s=sh: d["presets"].__setitem__(
+                            _k, {"version": "1.0.0", "source": "official", "path": _p, "sha256": _s, "installed_at": "2026-12-17T00:00:00Z"}
+                        ),
+                    )
+                    with self.assertRaises(cfg_mod.ConfigError) as l_ctx:
+                        cli_env.load_preset(home, "official", pname)
+                    self.assertEqual(l_ctx.exception.code, "CONFIG_ERROR")
+
+    def test_cold_start_v2_migration_driven_by_index_and_manifest_metadata(self) -> None:
+        self.assertFalse(hasattr(cli_env, "RUNTIME_GATE_KEY_ALIASES"))
+        idx_url = "https://mirror.example.com/cold/index.json"
+        base = "https://mirror.example.com/cold/"
+        app_code = b"import sys\n"
+        specs = (
+            ("custom-ws", ["workspace"], {}),
+            ("custom-forge", ["forge"], {}),
+            ("custom-ci", ["reviewer"], {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"fast_docs": ["ci", "lint"]}}),
+            ("custom-size", ["reviewer"], {"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"fast_docs": ["custom-size"]}}),
+            (
+                "custom-policy",
+                ["reviewer"],
+                {
+                    "legacy_role": "reviewer",
+                    "gate_keys": ["merge_policy"],
+                    "gate_key_aliases": {"max_custom_rejections": "max_review_rejections"},
+                },
+            ),
+        )
+        routes: dict[str, bytes] = {}
+        apps_meta: dict[str, dict[str, object]] = {}
+        for name, provs, mig in specs:
+            mf_obj: dict[str, object] = {
+                "schema": 1, "api_version": 1, "name": name, "version": "1.0.0",
+                "provides": provs, "entrypoint": "main.py", "files": {"main.py": _sha(app_code)},
+            }
+            if mig:
+                mf_obj["migration"] = mig
+            mf_b = _jb(mf_obj)
+            routes[base + f"apps/{name}/app.json"] = mf_b
+            routes[base + f"apps/{name}/main.py"] = app_code
+            entry: dict[str, object] = {
+                "version": "1.0.0", "provides": provs,
+                "manifest_url": base + f"apps/{name}/app.json", "manifest_sha256": _sha(mf_b),
+            }
+            if mig:
+                entry["migration"] = mig
+            apps_meta[name] = entry
+        routes[idx_url] = _jb({"schema": 1, "apps": apps_meta})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, repo = root / "home", root / "repo"
+            (repo / ".delivery-gate").mkdir(parents=True)
+            (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+                "version": 2,
+                "kind": "repo",
+                "workspace": {"kind": "custom-ws"},
+                "forge": {"kind": "custom-forge", "repo": "acme/cold"},
+                "gates": {
+                    "ci_required": True,
+                    "task_required": False,
+                    "size": {"max_prod_lines": 250},
+                    "max_custom_rejections": 2,
+                },
+                "path_rules": [
+                    {"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"fast_docs": True}},
+                ],
+            }), encoding="utf-8")
+            ce = cli_env.CliEnv(root / "state", home, home / "apps", home / "presets")
+            cfg = cli_env.load_project_config(
+                repo,
+                ce,
+                official_index_url=idx_url,
+                http_get=lambda req, timeout=30.0: _FakeResp(routes[req.full_url]),
+            )
+            by_id = {b.id: b for b in cfg.apps}
+            self.assertEqual(by_id["ci"].app, "custom-ci")
+            self.assertEqual(by_id["custom-size"].options["max_prod_lines"], 250)
+            self.assertEqual(by_id["custom-policy"].options["max_review_rejections"], 2)
+            eff_docs, _ = cfg_mod.resolve_effective_config(cfg, changed_files=["docs/a.md"])
+            eff_by_id = {b.id: b for b in eff_docs.apps}
+            self.assertFalse(eff_by_id["ci"].enabled)
+            self.assertFalse(eff_by_id["custom-size"].enabled)
 
 
 if __name__ == "__main__":
