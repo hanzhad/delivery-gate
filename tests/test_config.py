@@ -354,7 +354,8 @@ class ConfigV3SchemaAndManifestTests(unittest.TestCase):
                 with self.subTest(good_stage=good_stage):
                     cfg = cfg_mod.parse_config(raw, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
                     budget = next(b for b in cfg.apps if b.id == "budget")
-                    self.assertEqual(budget.hooks[0].stage, good_stage)
+                    hook = next(h for h in budget.hooks if h.id == f"h-{good_stage}")
+                    self.assertEqual(hook.stage, good_stage)
 
 
 class UntrustedGuardrailsPresetsAndInheritTests(unittest.TestCase):

@@ -1130,7 +1130,8 @@ def _migration_spec(home: Path, lock_data: Map[str, Any]) -> cm.MigrationSpec:
   am = _alias_map(home, lock_data)
   return cm.MigrationSpec(
       ci_app="check-run", ci_id="ci", lint_id="lint", size_app="diff-budget", size_id="diff-budget",
-      policy_app="pr-policy", policy_id="pr-policy", docs_disable_apps=("test-writer", "executors"),
+      policy_app="pr-policy", policy_id="pr-policy",
+      legacy_flag_disables={"docs_only": (("ci", "lint", "test-writer", "executors"), ("tracker",))},
       app_aliases=am, tracker_kind_aliases=am, gate_key_aliases=GATE_KEY_ALIASES, hook_app_aliases=am,
   )
 

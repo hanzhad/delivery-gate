@@ -1,8 +1,9 @@
-"""Protocol contracts for the five adapter axes and subagent runner."""
+"""Protocol contracts for the four adapter axes."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from core.models import (
@@ -12,10 +13,9 @@ from core.models import (
     ExecResult,
     MergeOutcome,
     PRSnapshot,
-    PlanTicketMapping,
+    ProjectConfig,
     ReviewEvalContext,
     ReviewerVerdict,
-    TaskNode,
     TaskRef,
     TrackerValidation,
     WorkspaceLease,
@@ -24,9 +24,7 @@ from core.models import (
 
 @runtime_checkable
 class WorkspacePort(Protocol):
-    """Isolated workspace lifecycle, filesystem access, and command execution."""
-
-    def resolve_project_root(self, raw_path: str) -> Path: ...
+    """Isolated workspace lifecycle, diff/log inspection, and command execution."""
 
     def acquire(
         self,
@@ -62,51 +60,8 @@ class WorkspacePort(Protocol):
         timeout: int | None = None,
     ) -> ExecResult: ...
 
-    def fs_read(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        path: str,
-        *,
-        offset_line: int = 1,
-        limit_lines: int = 400,
-    ) -> dict[str, Any]: ...
-
-    def fs_grep(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        pattern: str,
-        *,
-        path: str | None = None,
-    ) -> dict[str, Any]: ...
-
-    def fs_glob(
-        self, project_root: Path, workspace_id: str, pattern: str
-    ) -> dict[str, Any]: ...
-
     def fs_diff(
         self, project_root: Path, workspace_id: str, *, base_ref: str | None = None
-    ) -> dict[str, Any]: ...
-
-    def fs_write(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        path: str,
-        content: str,
-        *,
-        expected_sha256: str | None = None,
-    ) -> dict[str, Any]: ...
-
-    def fs_edit(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        path: str,
-        edits: Sequence[Mapping[str, str]],
-        *,
-        expected_sha256: str | None = None,
     ) -> dict[str, Any]: ...
 
     def commit_log(
@@ -116,42 +71,6 @@ class WorkspacePort(Protocol):
     def compare_commits(
         self, project_root: Path, workspace_id: str, base_oid: str, head_oid: str
     ) -> Sequence[ChangedFile]: ...
-
-    def fetch(
-        self, project_root: Path, workspace_id: str, ref: str, *, remote: str = "origin"
-    ) -> None: ...
-
-    def checkout(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        branch: str,
-        *,
-        start_point: str | None = None,
-        create: bool = False,
-    ) -> None: ...
-
-    def is_ancestor(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        ancestor_ref: str,
-        descendant_ref: str = "HEAD",
-    ) -> bool: ...
-
-    def rebase(
-        self, project_root: Path, workspace_id: str, onto_ref: str
-    ) -> ExecResult: ...
-
-    def push(
-        self,
-        project_root: Path,
-        workspace_id: str,
-        branch: str,
-        *,
-        remote: str = "origin",
-        force_with_lease: bool = False,
-    ) -> None: ...
 
     def park(
         self,
@@ -167,6 +86,10 @@ class WorkspacePort(Protocol):
         workspace_id: str,
         holder: str,
         discard: bool = False,
+        receipt_verified: bool = False,
+        repo: str = "",
+        branch: str = "",
+        state_dir: Path | None = None,
     ) -> None: ...
 
     def guard_rules(self) -> Sequence[CommandGuardRule]: ...
@@ -179,6 +102,9 @@ class WorkspacePort(Protocol):
 class ForgePort(Protocol):
     """Source forge metadata, branch management, and merge operations."""
 
+    @property
+    def protected_path_globs(self) -> Sequence[str]: ...
+
     def fetch_pr_snapshot(self, repo: str, pr_number: int) -> PRSnapshot: ...
 
     def find_open_prs_by_head(self, repo: str, head_ref: str) -> Sequence[PRSnapshot]: ...
@@ -188,6 +114,14 @@ class ForgePort(Protocol):
     ) -> Sequence[ChangedFile]: ...
 
     def ensure_remote_branch(self, repo: str, branch: str, from_ref: str) -> str: ...
+
+    def create_pr(
+        self, repo: str, head: str, base: str, title: str, body: str = ""
+    ) -> int: ...
+
+    def assign_pr(
+        self, repo: str, pr_number: int, assignees: Sequence[str]
+    ) -> None: ...
 
     def post_comment(self, repo: str, pr_number: int, body: str) -> None: ...
 
@@ -206,21 +140,28 @@ class ForgePort(Protocol):
 
 @runtime_checkable
 class TrackerPort(Protocol):
-    """Issue tracker reference extraction, validation, and plan sync."""
+    """Issue tracker reference extraction, validation, and health."""
 
-    def extract_refs(self, text: str) -> list[TaskRef]: ...
+    id: str = ""
+    options: Mapping[str, Any] = MappingProxyType({})
 
-    def validate_open(self, ref: TaskRef) -> TrackerValidation: ...
+    def health(self, config: ProjectConfig) -> Mapping[str, Any]: ...
 
-    def ensure_plan_tickets(
-        self, plan: Sequence[TaskNode], staging_branch: str
-    ) -> PlanTicketMapping: ...
+    def extract_refs(
+        self, text: str, options: Mapping[str, Any] | None = None
+    ) -> list[TaskRef]: ...
+
+    def validate_open(
+        self, ref: TaskRef, options: Mapping[str, Any] | None = None
+    ) -> TrackerValidation: ...
 
 
 @runtime_checkable
 class ReviewerPort(Protocol):
     """External or automated pull request reviewer contract."""
 
+    id: str = ""
+    options: Mapping[str, Any] = MappingProxyType({})
     evaluates_on_findings: bool = False
     priority: int = 100
     run_last: bool = False
@@ -230,20 +171,8 @@ class ReviewerPort(Protocol):
         self, pr: PRSnapshot, context: ReviewEvalContext
     ) -> ReviewerVerdict: ...
 
+    def health(self, config: ProjectConfig) -> Mapping[str, Any]: ...
+
     def format_rollup_bypass_marker(
         self, head_sha: str, slice_count: int
     ) -> str | None: ...
-
-
-@runtime_checkable
-class SubagentRunner(Protocol):
-    """Harness-provided callback to execute an isolated worker turn."""
-
-    def run_agent(
-        self,
-        role: str,
-        prompt: str,
-        *,
-        read_only: bool = False,
-        context: Mapping[str, Any] | None = None,
-    ) -> str: ...
