@@ -20,7 +20,7 @@ import contextlib, functools, hashlib, inspect, re, shlex, tempfile, threading
 
 SubcommandHandler = Callable[[argparse.Namespace], int]
 FORMAT_CHOICES, _JM = ("text", "json", "ndjson"), False
-SUBCOMMANDS = ("app", "breaker", "catalog", "config", "diff-check", "doctor", "guard", "init", "mcp", "override", "preset", "receipt", "rules", "setup", "staging", "upgrade", "workspace")
+SUBCOMMANDS = ("app", "breaker", "catalog", "config", "diff-check", "doctor", "guard", "init", "mcp", "override", "pr", "preset", "receipt", "rules", "setup", "staging", "upgrade", "workspace")
 class _CliErr(Exception): pass
 class _JAP(argparse.ArgumentParser):
     def __init__(self, *a, jm=None, **kw): self._jm = _JM if jm is None else jm; super().__init__(*a, **kw)
@@ -366,7 +366,7 @@ def _norm_args(d: Mapping[str, Any], pm: Mapping[str, Any]) -> dict[str, Any]:
   if ck and not any(k in o for k in ("CommandLine", "commandLine", "command", "cmd")) and (cv := _fv(o, ck)): o["command"] = cv
   if pk and (ep := [str(o[k]) for k in pk if isinstance(o.get(k), str) and o[k].strip()]): o["paths"] = [*(list(o["paths"]) if isinstance(o.get("paths"), list) else []), *ep]
   return o
-_CLI_VF = frozenset("--format --source --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config".split())
+_CLI_VF = frozenset("--format --source --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --preset --staging-base --range --config --head --base --title --body".split())
 _CLI_SS = frozenset({("config", "get"), ("override", "add"), ("workspace", "acquire"), ("workspace", "resume")})
 def _cli_cmd(t: str) -> str:
   b = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -807,7 +807,9 @@ def _run_workspace(args):
   if not ws:return _ev(fmt,"no workspace adapter")
   wid,act,pr=_ws(ns),ns.action,cfg.project_root
   if act in ("resume","run","park","release") and not wid:raise ValueError("--workspace-id required")
-  if act=="acquire":return okw(ws.acquire(pr,ns.holder,session_id=ns.session,ephemeral=ns.ephemeral,wait=ns.wait,timeout=ns.timeout))
+  if act=="acquire":
+   res=ge.acquire_workspace(cfg,workspace=ws,state=StateStore(env.state_dir),holder=ns.holder,session_id=ns.session,ephemeral=ns.ephemeral,wait=ns.wait,timeout=ns.timeout,action_resolver=pts.action_resolver,forge=pts.forge)
+   return _emit_v(fmt,res) if isinstance(res,GateVerdict) else okw(res)
   if act=="resume":return okw(ws.resume(pr,wid,ns.holder,session_id=ns.session))
   if act=="run":
    cmd=ns.cmd[1:] if ns.cmd and ns.cmd[0]=="--" else ns.cmd
@@ -817,11 +819,62 @@ def _run_workspace(args):
    else:sys.stdout.write(res.stdout);sys.stderr.write(res.stderr)
    return res.exit_code
   if act=="park":return okw(r:=ws.park(pr,wid,ns.holder,reason=ns.reason),f"parked {r.workspace_id}")
-  if act=="release":ws.release(pr,wid,ns.holder,discard=ns.discard);return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard},0,f"released {wid}")
+  if act=="release":
+   res=ge.release_workspace(cfg,workspace=ws,state=StateStore(env.state_dir),workspace_id=wid,holder=ns.holder,discard=ns.discard,action_resolver=pts.action_resolver,forge=pts.forge)
+   if res.exit_code!=0:return _emit_v(fmt,res)
+   return _emit(fmt,{"ok":True,"workspace_id":wid,"discard":ns.discard,"status":res.status,"details":dict(res.details)},0,f"released {wid}")
   ls=ws.status(pr,wid);return _emit(fmt,{"ok":True,"workspaces":[_ld(x) for x in ls]},0,"\n".join(f"{x.workspace_id}\t{x.state}\t{x.holder}" for x in ls) or "no workspaces")
  except (*_GERR,PermissionError,json.JSONDecodeError) as e:
   c=getattr(e,"code","ERROR");return _emit(fmt,{"ok":False,"code":c,"error":_format_cli_error(e)},7 if c=="BLOCKED_INFRA" else 1)
  finally:_cp(pts)
+
+
+def _run_pr(args: argparse.Namespace) -> int:
+    fmt, rem = _extract_trailing_format(getattr(args, "rest", ()), getattr(args, "format", None))
+    pts = None
+    try:
+        p = _AP(prog="pr-gate pr")
+        sp = p.add_subparsers(dest="action", required=True)
+        pc = sp.add_parser("create")
+        _lw(pc, 1, 1, ("--head", "--base", "--body", "--session"))
+        pc.add_argument("--title", required=True)
+        ns, env = p.parse_args(rem), resolve_cli_env()
+        cfg = _lcfg(env, ns)
+        pts = build_adapters(cfg, env)
+        if not pts.forge:
+            return _ev(fmt, "no forge")
+        wid = _ws(ns) or ""
+        head = (ns.head or "").strip()
+        if not head and pts.workspace and wid:
+            leases = pts.workspace.status(cfg.project_root, wid)
+            if leases:
+                head = str(getattr(leases[0], "branch", "") or "").strip()
+        if not head:
+            with contextlib.suppress(Exception):
+                b = _git_out(str(cfg.project_root), "rev-parse", "--abbrev-ref", "HEAD").strip()
+                if b and b != "HEAD":
+                    head = b
+        if not head:
+            raise ValueError("--head required")
+        v = ge.open_pr(
+            cfg,
+            forge=pts.forge,
+            head=head,
+            base=ns.base,
+            title=ns.title,
+            body=ns.body or "",
+            repo=ns.repo or cfg.repo,
+            trackers=pts.trackers,
+            workspace=pts.workspace,
+            workspace_id=wid,
+            session_id=ns.session,
+            action_resolver=pts.action_resolver,
+        )
+        return _emit_v(fmt, v)
+    except _GERR as e:
+        return _eb(fmt, e)
+    finally:
+        _cp(pts)
 
 
 def _handle_mcp(args: argparse.Namespace) -> int:
@@ -886,7 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", default=False)
     subparsers = parser.add_subparsers(dest="command")
-    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("rules", _run_rules), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
+    handlers = {**{k: (lambda f: lambda a: _dispatch(a, f))(fn) for k, fn in (("app", _run_app), ("catalog", _run_catalog), ("config", _run_config), ("doctor", _run_doctor), ("guard", _run_guard), ("init", _run_init), ("override", _run_override), ("preset", _run_preset), ("rules", _run_rules), ("setup", _run_setup), ("upgrade", _run_upgrade))}, "pr": _run_pr, "workspace": _run_workspace, **{c: _dispatch_rc(c) for c in ("staging", "breaker", "receipt")}}
     for name in SUBCOMMANDS:
         sub = subparsers.add_parser(name, help=f"Run {name} operations.")
         sub.add_argument(

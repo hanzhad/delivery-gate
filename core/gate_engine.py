@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from core import models as M
 from core.config import hash_session_id as _hsid, is_weakening_override as _is_wk, resolve_effective_config as _res_cfg
+from core.diff_policy import match_glob
 from core.hook_engine import HookLatticeError, StageHookEvent, dispatch_hooks, enforce_monotonic_verdict
 from core.state_store import StateStoreError
 
@@ -76,7 +77,7 @@ def _trip_cb(state, workspace, config, r, n, hr, wid, vtask, sid, rounds, reason
   ex = dict(extra or {}); rnd = rounds or int(ex.get("finding_rounds") or 0)
   rec = M.CircuitBreakerRecord(1, r, n, hr, wid, vtask, _hsid(sid) if sid else "", rnd, _iso(ts))
   parked = False
-  if not read_only:
+  if not read_only and state is not None:
     state.save_circuit_breaker(rec)
     if workspace is not None and wid:
       try:
@@ -85,17 +86,81 @@ def _trip_cb(state, workspace, config, r, n, hr, wid, vtask, sid, rounds, reason
       except Exception:  # noqa: BLE001
         parked = False
   return _v(5, "CIRCUIT_BREAKER", reason or f"{rnd} commits", **{**cm, **ex, "circuit_breaker": asdict(rec), "workspace_parked": parked, **_CB_DETAILS})
-def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, branch_validator=None, read_only=True, now=None, action_resolver=None, _run_hooks=True, _confirm_owner=False):
-  ar = action_resolver if (_run_hooks and config.hooks) else None
-  if _run_hooks and config.hooks:
-    dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only), action_resolver=ar)
+def _tracker_groups(eff, trackers):
+  ro = eff.roles.get("tracker")
+  if ro is not None and ro.enabled is False: return []
+  tr_bs = [b for b in eff.apps if "tracker" in b.provides]
+  if tr_bs:
+    en_bs = [b for b in tr_bs if b.enabled]
+    if not en_bs: return []
+    by_id, untagged = {}, []
+    for tr in trackers:
+      tid = str(getattr(tr, "id", "") or "").strip()
+      (by_id.setdefault(tid, []) if tid else untagged).append(tr)
+    return [(b, by_id.get(b.id) or (untagged if len(en_bs) == 1 else [])) for b in en_bs]
+  return [(None, list(trackers))] if trackers else []
+def _eval_trackers(eff, trackers, text):
+  groups = _tracker_groups(eff, trackers)
+  if not groups: return [], [], None, None
+  all_refs, valid_refs, infra_err, contract_err = [], [], None, None
+  for b, trs in groups:
+    req = bool(b.options.get("required", True)) if b is not None else True
+    if not trs:
+      if req and contract_err is None: contract_err = "no task"
+      continue
+    refs_b = []
+    for tr in trs:
+      base_o = dict(getattr(tr, "options", {}) or {})
+      opts = {**base_o, **dict(b.options)} if b is not None else (base_o or None)
+      for ref in tr.extract_refs(text, options=opts):
+        refs_b.append((tr, ref, opts)); all_refs.append(ref)
+    if not refs_b:
+      if req and contract_err is None: contract_err = "no task"
+      continue
+    got_valid, got_infra = False, None
+    for tr, ref, opts in refs_b:
+      tv = tr.validate_open(ref, options=opts)
+      stv = getattr(tv, "status", None)
+      if stv == "BLOCKED_INFRA" or str(getattr(tv, "state", "") or "").strip().lower() == "infra_error":
+        if got_infra is None: got_infra = tv.error or "tracker blocked infra"
+        continue
+      if (stv == "VALID") if stv is not None else bool(tv.valid):
+        got_valid = True; valid_refs.append(ref); break
+    if not got_valid:
+      if got_infra is not None:
+        if req and infra_err is None: infra_err = got_infra
+      elif req and contract_err is None: contract_err = "no OPEN task"
+  return all_refs, valid_refs, infra_err, contract_err
+def _resolve_pr_eff(pr, config, *, trackers=(), workspace=None, session_id=None, task_id=None, now=None):
+  ts = now or datetime.now(timezone.utc)
+  paths = [f.path for f in pr.changed_files] if pr.files_status == "ok" else None
+  ot = {o.scope["task"] for o in config.overrides if "task" in o.scope}
+  eff, meta = _res_cfg(config, changed_files=paths, pr_number=pr.number, task_id=task_id, session_id=session_id, head_ref=pr.head_ref, workspace=workspace, now=ts)
+  if ot and not task_id and trackers:
+    all_refs, _, _, _ = _eval_trackers(eff, trackers, f"{pr.title}\n{pr.body}")
+    tids = {ref.key for ref in all_refs}
+    if tid := next((t for t in sorted(tids) if t in ot), next(iter(sorted(tids)), None)):
+      eff, meta = _res_cfg(config, changed_files=paths, pr_number=pr.number, task_id=tid, session_id=session_id, head_ref=pr.head_ref, workspace=workspace, now=ts)
+  return eff, meta
+def _record_eval_ok(state, pr, v, ts):
+  if state is not None and v.exit_code == 0 and v.status == "OK":
+    if callable(fn := getattr(state, "save_eval_receipt", None)):
+      fn(M.GateEvalRecord(1, pr.repo, pr.number, pr.head_sha, "OK", _iso(ts)))
+def decide_pr_gate(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, branch_validator=None, read_only=True, now=None, action_resolver=None, _run_hooks=True, _confirm_owner=False, _save_eval=True):
+  ts = now or datetime.now(timezone.utc)
+  eff_meta = _resolve_pr_eff(pr, config, trackers=trackers, workspace=workspace, session_id=session_id, task_id=task_id, now=ts)
+  eff, _ = eff_meta
+  ar = action_resolver if (_run_hooks and eff.hooks) else None
+  if _run_hooks and eff.hooks:
+    dr0 = dispatch_hooks(eff.hooks, _hook_ev("gate_evaluate", "before", pr, eff, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only), action_resolver=ar)
     if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
-  v = _decide_core(pr, config, forge=forge, state=state, trackers=trackers, reviewers=reviewers, workspace=workspace, staging_base=staging_base, session_id=session_id, workspace_id=workspace_id, task_id=task_id, branch_validator=branch_validator, read_only=read_only, now=now, confirm_owner=_confirm_owner)
-  if _run_hooks and config.hooks:
-    dr1 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "after", pr, config, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only, verdict=v), action_resolver=ar, base_verdict=v)
+  v = _decide_core(pr, config, forge=forge, state=state, trackers=trackers, reviewers=reviewers, workspace=workspace, staging_base=staging_base, session_id=session_id, workspace_id=workspace_id, task_id=task_id, branch_validator=branch_validator, read_only=read_only, now=ts, confirm_owner=_confirm_owner, _eff_meta=eff_meta)
+  if _run_hooks and eff.hooks:
+    dr1 = dispatch_hooks(eff.hooks, _hook_ev("gate_evaluate", "after", pr, eff, forge=forge, workspace=workspace, session_id=session_id, workspace_id=workspace_id, task_id=task_id, read_only=read_only, verdict=v), action_resolver=ar, base_verdict=v)
     v = _apply_hook_res(v, dr1)
+  if _save_eval: _record_eval_ok(state, pr, v, ts)
   return v
-def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, branch_validator=None, read_only=True, now=None, confirm_owner=False):
+def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspace=None, staging_base=None, session_id=None, workspace_id="", task_id=None, branch_validator=None, read_only=True, now=None, confirm_owner=False, _eff_meta=None):
   ts, df, r, n, sha, hr, br = now or datetime.now(timezone.utc), config.default_branch, pr.repo, pr.number, pr.head_sha, pr.head_ref, pr.base_ref
   try:
     mg = (pr.mergeable or "").upper()
@@ -103,30 +168,39 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
     if pr.is_draft: return _v(3, "DRAFT", "draft")
     if mg in ("CONFLICTING", "DIRTY"): return _v(3, "FIX_CONFLICTS", "conflicts")
     if mg not in ("MERGEABLE", "CLEAN"): return _v(2, "WAIT_MERGEABLE", mg or "UNKNOWN")
-    ext = [(tr, ref) for tr in trackers for ref in tr.extract_refs(f"{pr.title}\n{pr.body}")]
-    tids = {ref.key for _, ref in ext} | ({task_id} if task_id else set())
-    if cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids): return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
+    base_tids = {task_id} if task_id else set()
+    if state is not None and (cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=base_tids)):
+      return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
     rollup, slices = False, 0
     if staging_base is None:
       if br != df: return _fc("base!=default")
-      rollup, slices = _is_rollup(pr, state.read_staging(r, hr), df)
+      rollup, slices = _is_rollup(pr, state.read_staging(r, hr) if state is not None else None, df)
     else:
       if br != staging_base: return _fc("base!=staging")
+      if state is None: return _fc("no state")
       if se := _st_reg(state, forge, r, staging_base, df, branch_validator)[1]: return _fc(se)
     if pr.files_status != "ok": return _er(f"files={pr.files_status}")
-    paths, ot = [f.path for f in pr.changed_files], {o.scope["task"] for o in config.overrides if "task" in o.scope}
-    eff, meta = _res_cfg(config, changed_files=paths, pr_number=n, task_id=next((t for t in sorted(tids) if t in ot), task_id or next(iter(sorted(tids)), None)), session_id=session_id, head_ref=hr, workspace=workspace, now=ts)
+    eff, meta = _eff_meta if _eff_meta is not None else _resolve_pr_eff(pr, config, trackers=trackers, workspace=workspace, session_id=session_id, task_id=task_id, now=ts)
+    all_refs, valid_refs, tr_infra, tr_contract = _eval_trackers(eff, trackers, f"{pr.title}\n{pr.body}")
+    tids = {ref.key for ref in all_refs} | base_tids
+    if state is not None and (tids - base_tids) and (cb := state.find_circuit_breaker(repo=r, pr=n, branch=hr, workspace_id=workspace_id or None, task_ids=tids)):
+      return _v(5, "CIRCUIT_BREAKER", f"pr={cb.pr}", circuit_breaker=asdict(cb), **_CB_DETAILS)
     wk = [o for o in meta["applied_overrides"] if _is_wk(o, config)]
     cm = {"is_rollup": rollup, "weakening_overrides": wk, "override_id": wk[0]["id"] if wk else None, "override_session_sha256": wk[0].get("session_sha256") if wk else None, **meta}
     ret, fc = (lambda c, s, m, **kw: _v(c, s, m, **cm, **kw)), (lambda m: _v(3, "FIX_CONTRACT", m, **cm))
-    vtask = task_id or (ext[0][1].key if ext else "")
-    has_tr, tr_off = any("tracker" in b.provides for b in eff.apps), ((ro := eff.roles.get("tracker")) is not None and ro.enabled is False)
-    if any(b.enabled and "tracker" in b.provides for b in eff.apps) if has_tr else (bool(trackers) and not tr_off):
-      if not trackers or not ext: return fc("no task")
-      if not (vr := next((ref for tr, ref in ext if tr.validate_open(ref).valid), None)): return fc("no OPEN task")
-      vtask = vr.key
+    if tr_infra is not None: return ret(7, "BLOCKED_INFRA", tr_infra)
+    if tr_contract is not None: return fc(tr_contract)
+    vtask = task_id or (valid_refs[0].key if valid_refs else (all_refs[0].key if all_refs else ""))
     active_apps = tuple(dict.fromkeys(b.app for b in eff.apps if b.enabled))
-    revs = [rev for _, rev in sorted(enumerate(reviewers), key=_rev_key)]
+    rev_ro = eff.roles.get("reviewer")
+    if rev_ro is not None and rev_ro.enabled is False:
+      revs = []
+    else:
+      rev_bs = {b.id: b for b in eff.apps if "reviewer" in b.provides}
+      revs = [
+          rev for _, rev in sorted(enumerate(reviewers), key=_rev_key)
+          if not (rid := str(getattr(rev, "id", "") or "").strip()) or rid not in rev_bs or rev_bs[rid].enabled
+      ]
     p1 = [rev for rev in revs if not bool(getattr(rev, "evaluates_on_findings", False))]
     p2 = [rev for rev in revs if bool(getattr(rev, "evaluates_on_findings", False))]
     fcs, first_stop, cb_rv, own_rvs, rnm_rvs = set(), None, None, [], []
@@ -164,6 +238,10 @@ def _decide_core(pr, config, *, forge, state, trackers=(), reviewers=(), workspa
       if rv.reason: crsns.append(rv.reason)
       if not rv.receipt_eligible or any(c == "no_review_label" for c in rcs): r_elig = False
       oext.update(rv.details)
+    prot_globs = tuple(str(g).strip() for g in (getattr(forge, "protected_path_globs", ()) or ()) if str(g).strip())
+    if prot_globs and any(match_glob(cf.path, pat) for cf in pr.changed_files for pat in prot_globs):
+      if "protected_paths" not in ckeys: ckeys.append("protected_paths")
+      crsns.append("protected paths")
     rd = (pr.review_decision or "").strip().upper()
     if rd == "ERROR": return ret(1, "ERROR", "review_decision=error")
     fb = next((b for b in eff.apps if b.enabled and "forge" in b.provides), None)
@@ -206,7 +284,7 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       pr = forge.fetch_pr_snapshot(repo, pr_number)
       if sha0 is None: sha0 = pr.head_sha
       elif pr.head_sha != sha0: return _v(6, "HEAD_DRIFTED", f"{sha0}->{pr.head_sha}")
-      v = _eval_rw(pr, config, forge, state, ts, {**opts, "_run_hooks": False})
+      v = _eval_rw(pr, config, forge, state, ts, {**opts, "_run_hooks": False, "_save_eval": False})
     except StateStoreError as err: return _er(str(err))
     except Exception as err: v = _v(7, "BLOCKED_INFRA", str(err))  # noqa: BLE001
     infra = (infra + 1) if v.exit_code == 7 else 0
@@ -215,15 +293,18 @@ def watch_pr(repo, pr_number, config, *, forge, state, poll_interval=15.0, max_p
       if on_tick: on_tick(v)
       if max_polls is not None and polls >= max_polls: return v
       sleep_fn(poll_interval); continue
-    if pr and config.hooks:
-      ar = opts.get("action_resolver"); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
-      dr0 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "before", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
-      v = _apply_hook_res(v, dr0)
-      if dr0.ok and dr0.outcome.decision == "continue":
-        dr1 = dispatch_hooks(config.hooks, _hook_ev("gate_evaluate", "after", pr, config, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
-        v = _apply_hook_res(v, dr1)
-      if len(_SETTLED_EVALS) >= 128: _SETTLED_EVALS.pop(next(iter(_SETTLED_EVALS)))
-      _SETTLED_EVALS[(id(state), repo, pr_number, pr.head_sha)] = state
+    if pr:
+      eff, _ = _resolve_pr_eff(pr, config, trackers=opts.get("trackers", ()), workspace=opts.get("workspace"), session_id=opts.get("session_id"), task_id=opts.get("task_id"), now=ts)
+      if eff.hooks:
+        ar = opts.get("action_resolver"); ws = opts.get("workspace"); sid = opts.get("session_id"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
+        dr0 = dispatch_hooks(eff.hooks, _hook_ev("gate_evaluate", "before", pr, eff, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
+        v = _apply_hook_res(v, dr0)
+        if dr0.ok and dr0.outcome.decision == "continue":
+          dr1 = dispatch_hooks(eff.hooks, _hook_ev("gate_evaluate", "after", pr, eff, forge=forge, workspace=ws, session_id=sid, workspace_id=wid, task_id=tid, read_only=False, verdict=v), action_resolver=ar, base_verdict=v)
+          v = _apply_hook_res(v, dr1)
+        if len(_SETTLED_EVALS) >= 128: _SETTLED_EVALS.pop(next(iter(_SETTLED_EVALS)))
+        _SETTLED_EVALS[(id(state), repo, pr_number, pr.head_sha)] = state
+      _record_eval_ok(state, pr, v, ts)
     if pr and (v.status == "READY_NO_MERGE" or (v.status == "NEEDS_OWNER" and v.details.get("receipt_eligible"))): _audit_rcpt(forge, state, pr, v.status, v, ts)
     return v
 def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_sha=None, confirm_owner=False, post_merge_sync=None, **opts):
@@ -237,12 +318,12 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
   already = _SETTLED_EVALS.pop(ek, None) is state
   run_eval = bool(opts.get("_run_eval_hooks", True)) and not already
   eopts = {k: val for k, val in opts.items() if k != "_run_eval_hooks"}
-  v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval})
+  v0 = _eval_rw(pr0, config, forge, state, ts, {**eopts, "_run_hooks": run_eval, "_save_eval": False})
   if (v0.exit_code or v0.status != "OK") and not (confirm_owner and v0.status == "NEEDS_OWNER" and v0.details.get("owner_causes")): return v0
-  ar = opts.get("action_resolver") if config.hooks else None
-  ws = opts.get("workspace"); wid = opts.get("workspace_id", ""); tid = opts.get("task_id")
-  if config.hooks:
-    dr0 = dispatch_hooks(config.hooks, _hook_ev("merge", "before", pr0, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
+  ar, ws, wid, tid = opts.get("action_resolver"), opts.get("workspace"), opts.get("workspace_id", ""), opts.get("task_id")
+  eff0, _ = _resolve_pr_eff(pr0, config, trackers=opts.get("trackers", ()), workspace=ws, session_id=sid or None, task_id=tid, now=ts)
+  if eff0.hooks:
+    dr0 = dispatch_hooks(eff0.hooks, _hook_ev("merge", "before", pr0, eff0, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=v0), action_resolver=ar, base_verdict=v0)
     if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(v0, dr0)
   with state.merge_lock(repo, sb or config.default_branch):
     pr = forge.fetch_pr_snapshot(repo, pr_number)
@@ -253,7 +334,7 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
       ovr_sha = _hsid(sid)
       state.save_owner_override(M.OwnerOverrideRecord(1, f"owner-confirm-pr-{pr_number}-{pr.head_sha[:12]}", repo, pr_number, pr.head_sha, ovr_sha, "confirm_owner", _iso(ts)))
     try:
-      v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False, "_confirm_owner": bool(confirm_owner)})
+      v = _eval_rw(pr, config, forge, state, ts, {**eopts, "_run_hooks": False, "_save_eval": False, "_confirm_owner": bool(confirm_owner)})
       if v.exit_code or v.status != "OK": return v
       if v.details.get("approve_on_merge"):
         try: forge.approve_pr(repo, pr_number, pr.head_sha)
@@ -267,8 +348,9 @@ def merge_pr(repo, pr_number, config, *, forge, state, now=None, expected_head_s
       mv = _v(0, "MERGED", f"merged #{pr.number}", merge_commit_oid=oid, **v.details)
     finally:
       if ovr_sha: state.delete_owner_override(repo, pr_number, pr.head_sha, ovr_sha)
-  if config.hooks:
-    dr1 = dispatch_hooks(config.hooks, _hook_ev("merge", "after", pr, config, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
+  eff_m, _ = _resolve_pr_eff(pr, config, trackers=opts.get("trackers", ()), workspace=ws, session_id=sid or None, task_id=tid, now=ts)
+  if eff_m.hooks:
+    dr1 = dispatch_hooks(eff_m.hooks, _hook_ev("merge", "after", pr, eff_m, forge=forge, workspace=ws, session_id=sid or None, workspace_id=wid, task_id=tid, read_only=False, verdict=mv), action_resolver=ar, base_verdict=mv)
     mv = _apply_hook_res(mv, dr1, preserve_status=True)
   if post_merge_sync is not None and pr.base_ref == config.default_branch:
     try: warn = post_merge_sync(config.project_root, config.default_branch)
@@ -302,3 +384,52 @@ def verify_receipt(config, *, state, workspace_id=None, branch=None, head_sha=No
     if not r.allow_release or r.repo != rp or r.head_sha.lower() != sh or r.status not in ("MERGED", "READY_NO_MERGE", "NEEDS_OWNER"): return _v(3, "RECEIPT_INVALID", "invalid")
     return _v(3, "SESSION_MISMATCH", "session mismatch") if r.override_session_sha256 and r.override_session_sha256 != hs else _v(0, "VERIFIED", r.status, receipt=asdict(r))
   except StateStoreError as err: return _er(str(err))
+def acquire_workspace(config, *, workspace, holder, session_id=None, task_id=None, action_resolver=None, state=None, forge=None, **options):
+  del state
+  eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, workspace=workspace)
+  if eff.hooks:
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="before", repo=config.repo, project_root=config.project_root, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
+    if not dr0.ok or dr0.outcome.decision == "tighten": raise RuntimeError(dr0.error or (dr0.outcome.verdict.reason if dr0.outcome.verdict else dr0.outcome.reason) or "acquire blocked")
+  lease = workspace.acquire(config.project_root, holder, session_id=session_id, **options)
+  if eff.hooks:
+    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="acquire", when="after", repo=config.repo, project_root=config.project_root, workspace_id=lease.workspace_id, branch=lease.branch, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
+    if not dr1.ok or dr1.outcome.decision == "tighten": raise RuntimeError(dr1.error or (dr1.outcome.verdict.reason if dr1.outcome.verdict else dr1.outcome.reason) or "acquire failed")
+  return lease
+def release_workspace(config, *, workspace, workspace_id, holder, state, discard=False, branch=None, head_sha=None, session_id=None, task_id=None, action_resolver=None, forge=None):
+  eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, head_ref=branch, workspace=workspace)
+  br, sha, repo = (branch or "").strip(), (head_sha or "").strip(), config.repo
+  if eff.hooks:
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="before", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
+    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
+  receipt_verified = False
+  if not discard:
+    if not br and callable(getattr(workspace, "status", None)):
+      leases = workspace.status(config.project_root, workspace_id)
+      if leases: br = str(getattr(leases[0], "branch", "") or "").strip()
+    if not sha and callable(getattr(workspace, "commit_log", None)):
+      commits = workspace.commit_log(config.project_root, workspace_id)
+      if commits: sha = str(getattr(commits[0], "sha", "") or "").strip()
+    vr = verify_receipt(config, state=state, workspace_id=workspace_id, branch=br or None, head_sha=sha or None, holder_session_sha256=_hsid(session_id) if session_id else None)
+    if vr.exit_code != 0: return vr
+    receipt_verified = True
+  workspace.release(config.project_root, workspace_id, holder, discard=discard, receipt_verified=receipt_verified, repo=repo, branch=br, state_dir=state.state_dir if state is not None else None)
+  v = _v(0, "OK", "released", workspace_id=workspace_id, branch=br, head_sha=sha)
+  if eff.hooks:
+    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="release", when="after", repo=repo, project_root=config.project_root, workspace_id=workspace_id, branch=br, head_sha=sha, task_id=task_id or "", session_id=session_id or "", read_only=False, verdict=v, workspace=workspace, forge=forge), action_resolver=action_resolver, base_verdict=v)
+    v = _apply_hook_res(v, dr1)
+  return v
+def open_pr(config, *, forge, head, base=None, title="", body="", repo=None, trackers=(), workspace=None, workspace_id="", session_id=None, task_id=None, action_resolver=None):
+  rp, base_br = (repo or config.repo).strip(), (base or config.default_branch).strip()
+  eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, head_ref=head, workspace=workspace)
+  if eff.hooks:
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="open_pr", when="before", repo=rp, project_root=config.project_root, workspace_id=workspace_id, branch=head, base_branch=base_br, pr_number=None, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
+    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
+  _, _, tr_infra, tr_contract = _eval_trackers(eff, trackers, f"{title}\n{body}")
+  if tr_infra is not None: return _v(7, "BLOCKED_INFRA", tr_infra)
+  if tr_contract is not None: return _fc(tr_contract)
+  pr_num = forge.create_pr(rp, head, base_br, title, body)
+  v = _v(0, "OK", f"opened #{pr_num}", pr_number=pr_num, repo=rp, head=head, base=base_br)
+  if eff.hooks:
+    dr1 = dispatch_hooks(eff.hooks, StageHookEvent(stage="open_pr", when="after", repo=rp, project_root=config.project_root, workspace_id=workspace_id, branch=head, base_branch=base_br, pr_number=pr_num, task_id=task_id or "", session_id=session_id or "", read_only=False, verdict=v, workspace=workspace, forge=forge), action_resolver=action_resolver, base_verdict=v)
+    v = _apply_hook_res(v, dr1)
+  return v
