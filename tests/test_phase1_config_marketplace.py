@@ -434,6 +434,71 @@ class MarketplaceReleaseAndIndexDefaultsTests(unittest.TestCase):
             self.assertFalse(eff_by_id["ci"].enabled)
             self.assertFalse(eff_by_id["custom-size"].enabled)
 
+    def test_cli_env_entrypoints_reject_home_env_file_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, proj = root / "dg-home", root / "proj"
+            ce = cli_env.CliEnv(root / "state", home, home / "apps", home / "presets")
+            (proj / ".delivery-gate").mkdir(parents=True)
+            (proj / ".delivery-gate" / "config.json").write_text(
+                json.dumps({"version": 3, "kind": "workspace", "repos": {}}),
+                encoding="utf-8",
+            )
+            p_raw = {"version": 3, "pr_gate_required": True}
+            p_file = trust._atomic_write_json(home / "presets" / "local" / "ok.json", p_raw, mode=0o444)
+            p_sha = _sha(p_file.read_bytes())
+            trust.update_apps_lock(
+                home,
+                lambda d: d["presets"].__setitem__(
+                    "local/ok",
+                    {"version": "1.0.0", "source": "local", "path": "presets/local/ok.json", "sha256": p_sha, "installed_at": "2026-12-17T00:00:00Z"},
+                ),
+            )
+            cfg = ProjectConfig(
+                version=3,
+                kind="repo",
+                project_root=proj,
+                repo="acme/repo",
+                default_branch="main",
+                gates=GatePolicy(pr_gate_required=True),
+                apps=(),
+            )
+
+            self.assertEqual(cli_env.load_preset(ce, "local", "ok"), p_raw)
+            self.assertEqual(cli_env.load_project_config(proj, ce, ensure_apps=False).kind, "workspace")
+            adapters = cli_env.build_runtime_adapters(cfg, ce, ensure_apps=False)
+            adapters.close()
+
+            env_path = home / ".env"
+            real_target = root / "real.env"
+            real_target.write_text("GH_TOKEN=secret\n", encoding="utf-8")
+
+            cases: list[tuple[str, object]] = [
+                ("regular_file", lambda: env_path.write_text("GH_TOKEN=secret\n", encoding="utf-8")),
+            ]
+            if os.name != "nt":
+                cases.extend([
+                    ("symlink", lambda: env_path.symlink_to(real_target)),
+                    ("dangling_symlink", lambda: env_path.symlink_to(root / "missing.env")),
+                ])
+
+            for label, setup_fn in cases:
+                with self.subTest(case=label):
+                    if env_path.is_symlink() or env_path.exists():
+                        env_path.unlink()
+                    setup_fn()  # type: ignore[operator]
+                    with self.assertRaises(trust.TrustError) as ctx_p:
+                        cli_env.load_preset(ce, "local", "ok")
+                    self.assertEqual(ctx_p.exception.code, "CONFIG_ERROR")
+
+                    with self.assertRaises(trust.TrustError) as ctx_c:
+                        cli_env.load_project_config(proj, ce, ensure_apps=False)
+                    self.assertEqual(ctx_c.exception.code, "CONFIG_ERROR")
+
+                    with self.assertRaises(trust.TrustError) as ctx_a:
+                        cli_env.build_runtime_adapters(cfg, ce, ensure_apps=False)
+                    self.assertEqual(ctx_a.exception.code, "CONFIG_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

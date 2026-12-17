@@ -65,6 +65,7 @@ resolve_cli_env = lambda env=None: CliEnv(resolve_state_dir(env), (h := resolve_
 
 def load_preset(env, app, name):
   h = resolve_home_dir() if env is None else (env if isinstance(env, Path) else Path(env.home_dir))
+  trust.verify_home_env_clean(h)
   trust.resolve_preset_path(h, app, name, sources=trust.load_sources(h))
   if not isinstance(d := json.loads(trust.verify_installed_preset(h, app, name).read_text("utf-8")), Mapping):
     raise trust.TrustError("bad preset", code="CONFIG_ERROR")
@@ -105,6 +106,7 @@ def build_manifest_loader(home_dir: Path) -> cfg_mod.AppManifestLoader:
 def build_migration_spec(home_dir: Path | None = None) -> cm_mod.MigrationSpec:
   if home_dir is None:
     return cm_mod.MigrationSpec()
+  trust.verify_home_env_clean(Path(home_dir))
   lock_data = trust.read_apps_lock(home_dir)
   aliases = _aliases(home_dir, lock_data=lock_data)
   entries: dict[str, dict[str, Any]] = {}
@@ -216,6 +218,7 @@ def load_project_config(
     runner: Any = None,
 ) -> Any:
   ce = env or resolve_cli_env()
+  trust.verify_home_env_clean(Path(ce.home_dir))
   raw = cfg_mod._validate_untrusted_raw(cfg_mod._read_json(cfg_mod._check_symlinks(project_root)))
   raw_layers: list[Mapping[str, Any]] = []
   parent: Mapping[str, Any] | None = None
@@ -346,6 +349,7 @@ def build_runtime_adapters(
     ensure_apps: bool = True,
 ):
   c, ce = config, env or resolve_cli_env()
+  trust.verify_home_env_clean(Path(ce.home_dir))
   if ensure_apps:
     needed_apps = [b.app for b in c.apps]
     needed_apps.extend(h.app for b in c.apps for h in b.hooks if h.enabled)

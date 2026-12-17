@@ -411,6 +411,7 @@ def release_workspace(config, *, workspace, workspace_id, holder, state, discard
       if commits: sha = str(getattr(commits[0], "sha", "") or "").strip()
     vr = verify_receipt(config, state=state, workspace_id=workspace_id, branch=br or None, head_sha=sha or None, holder_session_sha256=_hsid(session_id) if session_id else None)
     if vr.exit_code != 0: return vr
+    if config.gates.pr_gate_required and not (br and sha): return _v(3, "RECEIPT_MISSING", "branch/head unresolved")
     receipt_verified = True
   workspace.release(config.project_root, workspace_id, holder, discard=discard, receipt_verified=receipt_verified, repo=repo, branch=br, state_dir=state.state_dir if state is not None else None)
   v = _v(0, "OK", "released", workspace_id=workspace_id, branch=br, head_sha=sha)

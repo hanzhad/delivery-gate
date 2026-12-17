@@ -1463,6 +1463,34 @@ class Dg3GateHardeningTests(unittest.TestCase):
             self.assertEqual(out_pr_bad["status"], "FIX_CONTRACT")
             self.assertEqual(len(fg.created_prs), 1)
 
+    def test_release_workspace_fails_closed_when_branch_and_head_unresolved(self) -> None:
+        cfg_req = _make_config(self.root, pr_gate_required=True)
+        ws_empty = FakeWorkspace()
+        v_blocked = ge.release_workspace(
+            cfg_req,
+            workspace=ws_empty,
+            workspace_id="slot-empty",
+            holder="dev",
+            state=self.state,
+            discard=False,
+        )
+        self.assertNotEqual(v_blocked.exit_code, 0)
+        self.assertNotEqual(v_blocked.status, "OK")
+        self.assertEqual(ws_empty.release_calls, [])
+
+        # When pr_gate_required=False, release_workspace allows release even without branch/head.
+        cfg_noreq = _make_config(self.root, pr_gate_required=False)
+        v_ok = ge.release_workspace(
+            cfg_noreq,
+            workspace=ws_empty,
+            workspace_id="slot-empty",
+            holder="dev",
+            state=self.state,
+            discard=False,
+        )
+        self.assertEqual((v_ok.exit_code, v_ok.status), (0, "OK"))
+        self.assertEqual(len(ws_empty.release_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
