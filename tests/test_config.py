@@ -244,6 +244,86 @@ class ConfigV3SchemaAndManifestTests(unittest.TestCase):
             self.assertTrue(eff_roles["reviewer"]["enabled"])
             self.assertEqual(eff_roles["reviewer"]["apps"], ["ci"])
 
+    def test_roles_disable_same_layer_and_subsequent_layer_apps(self) -> None:
+        presets = {
+            ("org", "no-tracker"): {
+                "version": 3,
+                "roles": {"tracker": {"enabled": False, "options": {"team": "ENG", "strict": True}}},
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            same_layer_raw = {
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/example",
+                "roles": {"tracker": {"enabled": False, "options": {"team": "ENG"}}},
+                "apps": {
+                    "forge": {"app": "forge-app"},
+                    "issues": {"app": "tracker-app"},
+                },
+            }
+            same_cfg = cfg_mod.parse_config(
+                same_layer_raw,
+                Path(td),
+                now=NOW,
+                app_manifest_loader=_manifest_loader,
+            )
+            same_issues = next(b for b in same_cfg.apps if b.id == "issues")
+            self.assertFalse(same_issues.enabled)
+            self.assertEqual(same_issues.options, {"team": "ENG"})
+            same_roles = cfg_mod.effective_roles_dict(same_cfg)
+            self.assertFalse(same_roles["tracker"]["enabled"])
+            self.assertEqual(same_roles["tracker"]["apps"], [])
+
+            later_layer_raw = {
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/example",
+                "presets": [{"app": "org", "name": "no-tracker"}],
+                "apps": {
+                    "forge": {"app": "forge-app"},
+                    "issues": {"app": "tracker-app"},
+                },
+            }
+            later_cfg = cfg_mod.parse_config(
+                later_layer_raw,
+                Path(td),
+                now=NOW,
+                preset_loader=lambda app, name: presets[(app, name)],
+                app_manifest_loader=_manifest_loader,
+            )
+            later_issues = next(b for b in later_cfg.apps if b.id == "issues")
+            self.assertFalse(later_issues.enabled)
+            self.assertEqual(later_issues.options, {"team": "ENG", "strict": True})
+            later_roles = cfg_mod.effective_roles_dict(later_cfg)
+            self.assertFalse(later_roles["tracker"]["enabled"])
+            self.assertEqual(later_roles["tracker"]["apps"], [])
+
+            explicit_override_raw = {
+                "version": 3,
+                "kind": "repo",
+                "repo": "acme/example",
+                "presets": [{"app": "org", "name": "no-tracker"}],
+                "apps": {
+                    "forge": {"app": "forge-app"},
+                    "issues": {
+                        "app": "tracker-app",
+                        "enabled": True,
+                        "options": {"strict": False, "extra": 1},
+                    },
+                },
+            }
+            override_cfg = cfg_mod.parse_config(
+                explicit_override_raw,
+                Path(td),
+                now=NOW,
+                preset_loader=lambda app, name: presets[(app, name)],
+                app_manifest_loader=_manifest_loader,
+            )
+            override_issues = next(b for b in override_cfg.apps if b.id == "issues")
+            self.assertTrue(override_issues.enabled)
+            self.assertEqual(override_issues.options, {"team": "ENG", "strict": False, "extra": 1})
+
 
 class UntrustedGuardrailsPresetsAndInheritTests(unittest.TestCase):
     def test_untrusted_rejects_legacy_manifest_and_dangerous_keys(self) -> None:

@@ -244,14 +244,20 @@ def _parse_v3(lys: Sequence[tuple[_M, bool]], root: Path, *, kind: str, refs: tu
       for rec in bds.values():
         if rn in rec["provides"]:
           if rd.get("enabled") is False: rec["enabled"] = False
+          elif rd.get("enabled") is True and rec["base_en"] and not any(rst.get(r, {}).get("enabled") is False for r in rec["provides"]): rec["enabled"] = True
           if rd.get("options"): rec["options"] = _deep_merge(rec["options"], rd["options"])
     for ar, av in (_map(ly["apps"], "a").items() if "apps" in ly else ()):
       aid, ad = _ident(ar, "a"), _nd(_map(av, "a"), APP_RES)
       if aid not in bds or ("app" in ad and ad["app"] != bds[aid]["app"]):
         an = ad.get("app", aid); _req(an in mc or mf_l is not None, f"mf:{an!r}"); mf = mc.setdefault(an, _val_mf(an, mf_l(an)) if an not in mc else mc[an])  # type: ignore[misc]
-        bds[aid] = {**mf, "id": aid, "app": an, "enabled": ad.get("enabled", True), "options": dict(ad.get("options", {})), "hooks": _mhooks(mf["default_hooks"], ad.get("hooks", ()), in_p=in_p), "idx": len(bds)}
+        ropts: dict[str, Any] = {}
+        for prn in mf["provides"]:
+          if prn in rst and rst[prn]["options"]: ropts = _deep_merge(ropts, rst[prn]["options"])
+        ren = False if any(rst.get(prn, {}).get("enabled") is False for prn in mf["provides"]) else True
+        bds[aid] = {**mf, "id": aid, "app": an, "base_en": ad.get("enabled", True), "enabled": ad.get("enabled", ren), "options": _deep_merge(ropts, ad.get("options", {})), "hooks": _mhooks(mf["default_hooks"], ad.get("hooks", ()), in_p=in_p), "idx": len(bds)}
       else:
-        rec = bds[aid]; rec["enabled"] = ad.get("enabled", rec["enabled"])
+        rec = bds[aid]
+        if "enabled" in ad: rec["base_en"] = rec["enabled"] = ad["enabled"]
         if "options" in ad: rec["options"] = _deep_merge(rec["options"], ad["options"])
         if "hooks" in ad: rec["hooks"] = _mhooks(rec["hooks"], ad["hooks"], in_p=in_p)
     if "path_rules" in ly: _req(_is(ly["path_rules"], list), "pr"); rr = _mrules(rr, ly["path_rules"])
