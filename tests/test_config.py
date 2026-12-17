@@ -749,6 +749,169 @@ class ConfigMigrationTests(unittest.TestCase):
                     app_manifest_loader=_manifest_loader,
                 )
 
+    def test_gate2_preset_hooks_without_app_and_override_expiry_enforcement(self) -> None:
+        manifests = {
+            **_MANIFESTS,
+            "test-writer": {"provides": ["reviewer", "hooks"], "priority": 30},
+            "executors": {"provides": ["reviewer", "hooks"], "priority": 40},
+            "self-review": {"provides": ["hooks"], "priority": 45},
+            "pr-auto-assign": {"provides": ["hooks"], "priority": 46},
+            "auto-review": {"provides": ["reviewer"], "priority": 55},
+        }
+        presets = {
+            ("official", "agent-devcontainers-github"): {
+                "version": 3,
+                "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "forge-app"}},
+            },
+            ("official", "strict-code-gates"): {
+                "version": 3,
+                "tags": ["strict", "ci", "lint", "tasks", "gates", "test-writer"],
+                "apps": {
+                    "ci": {"app": "check-app", "require_ci": True},
+                    "lint": {"app": "check-app", "require_lint": True},
+                    "diff-budget": {"app": "budget-app"},
+                    "pr-policy": {"app": "policy-app", "merge_policy": "auto", "max_review_rejections": 3},
+                    "test-writer": {
+                        "hooks": [
+                            {"id": "test-writer-run", "stage": "implement", "when": "before", "mode": "sync", "action": "run"},
+                            {"id": "test-writer-verify", "stage": "implement", "when": "after", "mode": "sync", "action": "verify"},
+                        ]
+                    },
+                },
+            },
+            ("personal", "owner-strict"): {
+                "version": 3,
+                "presets": [
+                    {"app": "official", "name": "agent-devcontainers-github"},
+                    {"app": "official", "name": "strict-code-gates"},
+                ],
+                "apps": {
+                    "issues": {"app": "tracker-app"},
+                    "auto-review": {},
+                    "self-review": {
+                        "hooks": [
+                            {"id": "self-review-open-pr", "stage": "open_pr", "when": "before", "mode": "sync", "action": "run", "options": {"require_clean": True}}
+                        ]
+                    },
+                    "pr-auto-assign": {
+                        "hooks": [
+                            {"id": "pr-auto-assign", "stage": "open_pr", "when": "after", "mode": "sync", "action": "assign", "options": {"assignees": ["octocat"]}}
+                        ]
+                    },
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = cfg_mod.parse_config(
+                {"version": 3, "kind": "repo", "repo": "acme/example", "presets": [{"app": "personal", "name": "owner-strict"}]},
+                root,
+                now=NOW,
+                preset_loader=lambda a, n: presets[(a, n)],
+                app_manifest_loader=manifests.get,
+            )
+            by_id = {b.id: b for b in cfg.apps}
+            self.assertEqual([(h.id, h.app) for h in by_id["test-writer"].hooks], [("test-writer-run", "test-writer"), ("test-writer-verify", "test-writer")])
+            self.assertEqual([(h.id, h.app) for h in by_id["self-review"].hooks], [("self-review-open-pr", "self-review")])
+            self.assertEqual([(h.id, h.app) for h in by_id["pr-auto-assign"].hooks], [("pr-auto-assign", "pr-auto-assign")])
+
+            # Weakening overrides scoped by pr or task without session_sha256 must require expires_at.
+            for scope in ({"repo": "acme/example", "pr": 10}, {"repo": "acme/example", "task": "LIN-42"}):
+                bad_raw = _v3_repo_config(
+                    overrides=[
+                        {
+                            "id": "ovr-no-exp",
+                            "scope": scope,
+                            "apps": {"budget": {"max_prod_lines": 9999}},
+                            "reason": "bypass without expiry",
+                        }
+                    ]
+                )
+                with self.subTest(scope=scope), self.assertRaises(cfg_mod.ConfigError):
+                    cfg_mod.parse_config(bad_raw, root, now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
+
+            # Non-weakening repo-scoped override may omit expires_at.
+            ok_raw = _v3_repo_config(
+                overrides=[
+                    {
+                        "id": "ovr-tighten",
+                        "scope": {"repo": "acme/example", "pr": 10},
+                        "apps": {"budget": {"max_prod_lines": 200}},
+                        "reason": "tighter budget",
+                    }
+                ]
+            )
+            ok_cfg = cfg_mod.parse_config(ok_raw, root, now=NOW, require_unexpired=True, app_manifest_loader=_manifest_loader)
+            self.assertIsNone(ok_cfg.overrides[0].expires_at)
+
+    def test_gate2_migration_presets_docs_only_and_allow_commit_status(self) -> None:
+        presets = {
+            ("org", "with-tracker"): {
+                "version": 3,
+                "apps": {"ws": {"app": "ws-app"}, "forge": {"app": "forge-app"}, "issues": {"app": "tracker-app"}},
+            }
+        }
+        # Preset-backed and inherited v2 repo configs with omitted trackers migrate without tracker error.
+        for extra in ({"presets": [{"app": "org", "name": "with-tracker"}]}, {"inherit": True}):
+            v2_preset_backed = {
+                "version": 2,
+                "kind": "repo",
+                "forge": {"repo": "acme/app"},
+                **extra,
+            }
+            v3 = migrate_config_dict(v2_preset_backed, spec=self._SPEC)
+            self.assertNotIn("roles", v3)
+
+        with tempfile.TemporaryDirectory() as td:
+            v3_p = migrate_config_dict(
+                {"version": 2, "kind": "repo", "presets": [{"app": "org", "name": "with-tracker"}], "forge": {"repo": "acme/app"}},
+                spec=self._SPEC,
+            )
+            parsed = cfg_mod.parse_config(v3_p, Path(td), now=NOW, preset_loader=lambda a, n: presets[(a, n)], app_manifest_loader=_manifest_loader)
+            self.assertTrue(any(b.id == "issues" and b.enabled for b in parsed.apps))
+
+            # Top-level docs_only: true does not inject uninstalled docs_disable_apps, but disables ci/lint cleanly.
+            v2_docs = {
+                "version": 2,
+                "kind": "repo",
+                "workspace": {"kind": "old-ws"},
+                "forge": {"kind": "old-forge", "repo": "acme/docs"},
+                "trackers": [{"kind": "old-tracker"}],
+                "gates": {"docs_only": True},
+            }
+            v3_docs = migrate_config_dict(v2_docs, spec=self._SPEC)
+            self.assertNotIn("tw-app", v3_docs["apps"])
+            self.assertNotIn("exec-app", v3_docs["apps"])
+            self.assertEqual(v3_docs["apps"]["ci"], {"app": "check-app", "enabled": False})
+            self.assertEqual(v3_docs["apps"]["lint"], {"app": "check-app", "enabled": False})
+            parsed_docs = cfg_mod.parse_config(v3_docs, Path(td), now=NOW, app_manifest_loader=_manifest_loader)
+            self.assertFalse(next(b for b in parsed_docs.apps if b.id == "ci").enabled)
+
+            # Top-level docs_only: true disables docs_disable_apps when already present via hooks.
+            v2_docs_hooks = {
+                **v2_docs,
+                "hooks": [{"id": "tw-run", "stage": "implement", "when": "before", "mode": "sync", "app": "tw-app", "action": "run"}],
+            }
+            v3_docs_hooks = migrate_config_dict(v2_docs_hooks, spec=self._SPEC)
+            self.assertFalse(v3_docs_hooks["apps"]["tw-app"]["enabled"])
+            self.assertNotIn("exec-app", v3_docs_hooks["apps"])
+
+        # allow_commit_status in delta (path_rules / overrides) propagates to both ci and lint.
+        v2_delta = {
+            "version": 2,
+            "kind": "repo",
+            "workspace": {"kind": "old-ws"},
+            "forge": {"kind": "old-forge", "repo": "acme/app"},
+            "trackers": [{"kind": "old-tracker"}],
+            "path_rules": [{"name": "cs-rule", "when_all_files_match": ["docs/**"], "gates": {"allow_commit_status": True}}],
+            "overrides": [{"id": "cs-ovr", "scope": {"repo": "acme/app", "pr": 3}, "gates": {"allow_commit_status": True}, "reason": "cs", "expires_at": _iso(timedelta(hours=1))}],
+        }
+        v3_delta = migrate_config_dict(v2_delta, spec=self._SPEC)
+        self.assertEqual(v3_delta["path_rules"][0]["apps"]["ci"], {"allow_commit_status": True})
+        self.assertEqual(v3_delta["path_rules"][0]["apps"]["lint"], {"allow_commit_status": True})
+        self.assertEqual(v3_delta["overrides"][0]["apps"]["ci"], {"allow_commit_status": True})
+        self.assertEqual(v3_delta["overrides"][0]["apps"]["lint"], {"allow_commit_status": True})
+
 
 if __name__ == "__main__":
     unittest.main()

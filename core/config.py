@@ -27,8 +27,8 @@ _URL_SCHEME_RE = re.compile(r"(?:https?|ssh|git|file)://", re.IGNORECASE)
 _HOME_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])/(?:home|Users)/[^/\s'\"]+")
 _WIN_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[A-Za-z]:[/\\]")
 HOOK_STAGES = ("acquire", "implement", "open_pr", "fix", "triage", "release", "gate_evaluate", "merge")
-HOOK_REQUIRED = {"stage", "when", "mode", "app", "action"}
-HOOK_KEYS = HOOK_REQUIRED | {"id", "timeout_sec", "enabled", "options"}
+HOOK_REQUIRED = {"stage", "when", "mode", "action"}
+HOOK_KEYS = HOOK_REQUIRED | {"id", "app", "timeout_sec", "enabled", "options"}
 _GLOB_RE, _GLOB_MAP = re.compile(r"\*\*/|/\*\*|\*\*|\*|\?|."), {"**/": "(?:.+/)?", "/**": "/.+", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 
 class ConfigError(ValueError):
@@ -224,7 +224,7 @@ def _val_ovr(raw: Any, bc: ProjectConfig, now: datetime, req_u: bool) -> tuple[G
   if s_sha: ns["session_sha256"] = s_sha
   ovr = GateOverride(oid, ns, an, rn, pr, rsn, None, s_sha); wk, wd = is_weakening_override(ovr, bc), ns.get("repo") == "*"
   _req(not (wk and wd) and (not wk or bool(set(ns) & {"pr", "task", "session_sha256"})), oid)
-  er, es = m.get("expires_at"), None; _req(er is not None or not ((wk and s_sha) or (not wk and wd)), "exp")
+  er, es = m.get("expires_at"), None; _req(er is not None or not (wk or wd), "exp")
   if er is not None: dt = parse_utc_timestamp(er); _req(dt <= now + MAX_OVERRIDE_TTL and (not req_u or dt > now), "exp"); es = dt.isoformat().replace("+00:00", "Z")
   ovr = replace(ovr, expires_at=es); return ovr, override_to_dict(ovr)
 def _check_card(kind: str, bindings: Sequence[AppBinding]) -> None:

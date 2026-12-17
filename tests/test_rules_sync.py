@@ -529,6 +529,71 @@ class RulesSyncTests(unittest.TestCase):
       slug3 = rules_sync.project_slug(repo3, repo="acme/three")
       self.assertTrue((rules_dir / slug3 / "dg-github.md").is_file())
 
+  def test_gate2_harness_removed_key_aggregated_into_pruned(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      state_dir = root / "state"
+      repo = root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_doc_app(home, "local-worktree", ["workspace"], agents_md="# WS\n")
+      _install_doc_app(home, "github", ["forge"], agents_md="# GH\n")
+      install_fake_app(home, "custom-harness", ["harness"])
+      app_dir = home / "apps" / "custom-harness"
+      mp, jp = app_dir / "main.py", app_dir / "app.json"
+      trust.clear_readonly(mp)
+      trust.clear_readonly(jp)
+      script = (
+          "import json, pathlib, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  req = json.loads(line); rid, m, p = req['id'], req['method'], req.get('params') or {}\n"
+          "  if m == 'initialize': res = {'name': 'custom-harness', 'version': '1.0', 'provides': ['harness']}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'harness.sync_rules':\n"
+          "    pr = pathlib.Path(p['project_root'])\n"
+          "    rdir = pr / '.custom' / 'rules'\n"
+          "    rdir.mkdir(parents=True, exist_ok=True)\n"
+          "    active = {r['app'] for r in (p.get('rules') or [])}\n"
+          "    written, removed = [], []\n"
+          "    for r in (p.get('rules') or []):\n"
+          "      fp = rdir / f\"dg-{r['app']}.md\"\n"
+          "      fp.write_text(f\"<!-- delivery-gate:managed app={r['app']} -->\\n\", encoding='utf-8')\n"
+          "      written.append(f\".custom/rules/dg-{r['app']}.md\")\n"
+          "    for cur in sorted(rdir.glob('dg-*.md')):\n"
+          "      if cur.stem[3:] not in active:\n"
+          "        cur.unlink()\n"
+          "        removed.append(f'.custom/rules/{cur.name}')\n"
+          "    res = {'ok': True, 'written': written, 'removed': removed}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      mp.write_bytes(script)
+      mf = json.loads(jp.read_text("utf-8"))
+      mf["guard"] = {"protected_paths": [".custom/rules/dg-*.md"]}
+      mf["files"]["main.py"] = _sha(script)
+      mb = _jb(mf)
+      jp.write_bytes(mb)
+      trust.set_readonly(mp, executable=True)
+      trust.set_readonly(jp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["custom-harness"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(script)}))
+
+      cfg_file = repo / ".delivery-gate" / "config.json"
+      cfg_file.write_text(json.dumps({
+          "version": 3, "kind": "repo", "repo": "acme/example",
+          "apps": {"ws": {"app": "local-worktree"}, "forge": {"app": "github"}},
+      }), encoding="utf-8")
+      env = cli_env.CliEnv(state_dir, home)
+      r1 = rules_sync.sync_project_rules(repo, env=env)
+      self.assertEqual(r1["pruned"], [])
+
+      cfg_file.write_text(json.dumps({
+          "version": 3, "kind": "repo", "repo": "acme/example",
+          "apps": {"ws": {"app": "local-worktree", "enabled": False}, "forge": {"app": "github"}},
+      }), encoding="utf-8")
+      r2 = rules_sync.sync_project_rules(repo, env=env)
+      self.assertEqual(r2["pruned"], [".custom/rules/dg-local-worktree.md"])
+
 
 if __name__ == "__main__":
   unittest.main()

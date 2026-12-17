@@ -364,7 +364,7 @@ def sync_project_rules(
         )
         harness_results[h_name] = dict(h_res)
         written_paths.extend(str(x) for x in (h_res.get("written") or ()))
-        pruned_paths.extend(str(x) for x in (h_res.get("pruned") or ()))
+        pruned_paths.extend(str(x) for x in (h_res.get("pruned") or h_res.get("removed") or ()))
         for pat in _collect_harness_excludes(cfg.project_root, h_res, mf):
           if pat not in exclude_patterns:
             exclude_patterns.append(pat)

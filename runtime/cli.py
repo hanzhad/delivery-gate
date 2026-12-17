@@ -336,7 +336,7 @@ def _mrg_v(c: Any, n: Any) -> Any:
   if isinstance(n, (list, tuple)): o = list(c) if isinstance(c, (list, tuple)) else ([c] if isinstance(c, str) and c else []); return [*o, *(x for x in n if x not in o)]
   return n
 def _load_gm(hd: Path) -> dict[str, Any]:
-  lk = trust.read_apps_lock(hd); m: dict[str, Any] = {**{k: [] for k in _GLKS}, "ask_rules": [], "payload_mapping": {}, "response_mapping": {}}
+  lk = trust.read_apps_lock(hd); m: dict[str, Any] = {**{k: [] for k in _GLKS}, "harness_protected_paths": [], "ask_rules": [], "payload_mapping": {}, "response_mapping": {}}
   for an in sorted(lk.get("apps") or {}):
     mf = trust.load_verified_app_manifest(hd, an, lock_data=lk)
     for mt in mf.get("mcp_tools") or ():
@@ -344,6 +344,8 @@ def _load_gm(hd: Path) -> dict[str, Any]:
         m["mcp_tool_suffixes"].append(tn)
     if not isinstance(gd := mf.get("guard"), Mapping): continue
     for k in _GLKS: m[k].extend(x for x in (gd.get(k) or ()) if isinstance(x, str) and x not in m[k])
+    if isinstance(provs := mf.get("provides"), (list, tuple)) and "harness" in provs:
+      m["harness_protected_paths"].extend(x for x in (gd.get("protected_paths") or ()) if isinstance(x, str) and x not in m["harness_protected_paths"])
     m["ask_rules"].extend((an, dict(r)) for r in (gd.get("ask_rules") or ()) if isinstance(r, Mapping))
     for mk in ("payload_mapping", "response_mapping"):
       if isinstance(mv := gd.get(mk), Mapping): m[mk] = _mrg_v(m[mk], mv)
@@ -435,24 +437,70 @@ def _ask_rules(rules: Sequence[tuple[str, Mapping[str, Any]]]) -> list[CGR]:
       return GD(_a, _s) if (not _p or [t.lower() for t in tk[:len(_p)]] == _p) and (not _r or _r.search(j)) and (not _k or all(c in tk or c in j for c in _k)) else None
     out.append(CGR(rn, matcher=_m, mcp_matcher=(lambda ts, _a, _c=None, _t=tools, _ac=act, _s=rsn: GD(_ac, _s) if ts in _t else None) if (tools and not hc) else None))
   return out
-def _is_safe_regular_file(path: Path) -> bool:
+def _is_safe_regular_file(path: Path, *, base: Path | None = None) -> bool:
+  if base is not None and path.is_relative_to(base):
+    cur = path
+    while cur != base and cur != cur.parent:
+      if is_path_link(cur): return False
+      cur = cur.parent
+    return path.is_file()
   if is_path_link(path): return False
   if path.parent != path and is_path_link(path.parent): return False
   return path.is_file()
-def _rule_hint_path(app_name: str, project_root: Path | None, home_dir: Path | None) -> str | None:
+def _harness_rule_patterns(home_dir: Path | None) -> list[str]:
+  if home_dir is None: return []
+  out: list[str] = []
+  with contextlib.suppress(trust.TrustError, OSError, json.JSONDecodeError):
+    lk = trust.read_apps_lock(home_dir)
+    for an in sorted(lk.get("apps") or {}):
+      mf = trust.load_verified_app_manifest(home_dir, an, lock_data=lk)
+      provs = mf.get("provides")
+      if not isinstance(provs, (list, tuple)) or "harness" not in provs: continue
+      if not isinstance(gd := mf.get("guard"), Mapping): continue
+      for p in gd.get("protected_paths") or ():
+        if isinstance(p, str) and p not in out: out.append(p)
+  return out
+def _project_rule_candidates(app_name: str, patterns: Sequence[str]) -> list[str]:
+  out: list[str] = []
+  for pat in patterns:
+    if not isinstance(pat, str): continue
+    norm = re.sub(r"^(?:\./)+", "", pat.strip().replace("\\", "/"))
+    if not norm or norm.startswith(("/", "~")) or norm.endswith("/") or "**" in norm or "*" not in norm: continue
+    if ".." in norm.split("/"): continue
+    rel = norm.replace("*", app_name)
+    if rel not in out: out.append(rel)
+  return out
+def _project_slug_for_hint(project_root: Path, repo: str = "") -> str:
+  try:
+    from runtime import rules_sync
+    return rules_sync.project_slug(project_root, repo=repo)
+  except ImportError:
+    resolved = str(Path(project_root).expanduser().resolve(strict=False))
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
+    try: base = _slug(repo.strip() or Path(project_root).name or "project")
+    except Exception: base = "project"
+    return f"{base}--{digest}"
+def _rule_hint_path(app_name: str, project_root: Path | None, home_dir: Path | None, *, rule_patterns: Sequence[str] | None = None, repo: str = "") -> str | None:
   if not (an := str(app_name or "").strip()): return None
+  pats = list(rule_patterns) if rule_patterns is not None else _harness_rule_patterns(home_dir)
   if project_root is not None:
-    for rel in (Path(".agents") / "rules" / f"dg-{an}.md", Path(".claude") / "rules" / f"dg-{an}.md", Path(".cursor") / "rules" / f"dg-{an}.mdc"):
-      if _is_safe_regular_file(project_root / rel): return rel.as_posix()
-  if home_dir is not None and _is_safe_regular_file(cand := home_dir / "apps" / an / "AGENTS.md"):
+    for rel in _project_rule_candidates(an, pats):
+      if _is_safe_regular_file(project_root / rel, base=project_root): return rel
+    if home_dir is not None and (rd := _home_rules_dir(home_dir)):
+      rd_path = Path(rd)
+      if not is_path_link(rd_path):
+        slug = _project_slug_for_hint(project_root, repo=repo)
+        if _is_safe_regular_file(t2_cand := rd_path / slug / f"dg-{an}.md", base=rd_path):
+          return str(t2_cand)
+  if home_dir is not None and _is_safe_regular_file(cand := home_dir / "apps" / an / "AGENTS.md", base=home_dir):
     return str(cand)
   return None
-def _wrap_guard_rule_with_hint(rule: CGR, project_root: Path | None, home_dir: Path | None) -> CGR:
+def _wrap_guard_rule_with_hint(rule: CGR, project_root: Path | None, home_dir: Path | None, *, rule_patterns: Sequence[str] | None = None, repo: str = "") -> CGR:
   if not rule.name.endswith(":guard"): return rule
   an = rule.name[:-6]
   def _add(dec: GD | None) -> GD | None:
     if dec is None or dec.action not in ("deny", "ask"): return dec
-    if not (hint := _rule_hint_path(an, project_root, home_dir)) or hint in dec.reason: return dec
+    if not (hint := _rule_hint_path(an, project_root, home_dir, rule_patterns=rule_patterns, repo=repo)) or hint in dec.reason: return dec
     return GD(dec.action, f"{dec.reason} ({hint})" if dec.reason else hint, dec.rewritten_command, dec.rewritten_args)
   mo, mmo = rule.matcher, rule.mcp_matcher
   return CGR(
@@ -506,7 +554,7 @@ def _run_guard(rem):
           if isinstance(rs := st._r(sp), dict) and isinstance(sb := rs.get("staging_branch"), str) and sb.strip(): stgs.append(sb.strip())
       ldr_fn = (lambda x: lc if x == rt else cli_env.load_project_config(x, env)) if lc else None
       app_guards = pts.guard_rules if (pts and pts.guard_rules) else ((*(pts.workspace.guard_rules() if pts and pts.workspace else ()), *(pts.forge.guard_rules() if pts and pts.forge else ())) if (pts and pts.app_host is None) else ())
-      wrapped_guards = [_wrap_guard_rule_with_hint(r, rt or cwd, env.home_dir) for r in app_guards]
+      wrapped_guards = [_wrap_guard_rule_with_hint(r, rt or cwd, env.home_dir, rule_patterns=gm["harness_protected_paths"], repo=lc.repo if lc else "") for r in app_guards]
       extra = [*_ask_rules(gm["ask_rules"]), *wrapped_guards, *([_lb_gm(lc, env.state_dir)] if lc else ())]
       rls = [build_cli_guard_rule(config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow", extra_rules=extra), *extra]
       wrs: list[str] = []

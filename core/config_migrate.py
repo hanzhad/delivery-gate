@@ -98,6 +98,7 @@ def _translate_gates_section(
     materialize_defaults: bool,
     is_delta: bool,
     has_trackers: bool | None,
+    existing_apps: Mapping[str, Any] | None = None,
 ) -> tuple[bool | None, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     g = _normalize_gates(raw_gates, spec.gate_key_aliases)
     pr_req: bool | None = g["pr_gate_required"] if "pr_gate_required" in g else (True if materialize_defaults else None)
@@ -105,12 +106,19 @@ def _translate_gates_section(
         _req(type(pr_req) is bool, "bad pr_gate_required")
     apps: dict[str, dict[str, Any]] = {}
     roles: dict[str, dict[str, Any]] = {}
+    known_apps = existing_apps or {}
     docs_only = g.get("docs_only")
     if docs_only is not None:
         _req(type(docs_only) is bool, "bad docs_only")
         if docs_only is True:
-            for aid in (spec.ci_id, spec.lint_id, *spec.docs_disable_apps):
-                apps[aid] = {"enabled": False}
+            for aid in (spec.ci_id, spec.lint_id):
+                if is_delta:
+                    apps[aid] = {"enabled": False}
+                elif spec.ci_app or aid in known_apps:
+                    _put_app(apps, aid, spec.ci_app, {}, enabled=False)
+            for aid in spec.docs_disable_apps:
+                if is_delta or aid in known_apps:
+                    apps[aid] = {"enabled": False}
             roles["tracker"] = {"enabled": False}
     if "task_required" in g:
         _req(type(g["task_required"]) is bool, "bad task_required")
@@ -136,10 +144,10 @@ def _translate_gates_section(
                 ci_opts["allow_commit_status"] = False
             if ci_opts:
                 _put_app(apps, spec.ci_id, None if is_delta else spec.ci_app, ci_opts)
-    if materialize_defaults or any(k in g for k in ("linter_required", "lint_check")):
+    if materialize_defaults or any(k in g for k in ("linter_required", "lint_check", "allow_commit_status")):
         if not is_delta and docs_only is not True:
             _req(bool(spec.ci_app), "missing migration ci_app")
-        if docs_only is not True or any(k in g for k in ("linter_required", "lint_check")):
+        if docs_only is not True or any(k in g for k in ("linter_required", "lint_check", "allow_commit_status")):
             lint_opts: dict[str, Any] = {}
             if "linter_required" in g:
                 _req(type(g["linter_required"]) is bool, "bad linter_required")
@@ -149,6 +157,7 @@ def _translate_gates_section(
             if g.get("lint_check") is not None:
                 lint_opts["lint_check"] = _str(g["lint_check"], "lint_check")
             if "allow_commit_status" in g:
+                _req(type(g["allow_commit_status"]) is bool, "bad allow_commit_status")
                 lint_opts["allow_commit_status"] = g["allow_commit_status"]
             elif materialize_defaults:
                 lint_opts["allow_commit_status"] = False
@@ -223,6 +232,7 @@ def migrate_config_dict(
     if not is_preset and "inherit" in m:
         out["inherit"] = m["inherit"]
     if "presets" in m:
+        _req(isinstance(m["presets"], list), "bad presets")
         out["presets"] = [dict(_map(p, "preset")) for p in m["presets"]]
     if is_preset and "tags" in m:
         out["tags"] = list(m["tags"])
@@ -259,12 +269,19 @@ def migrate_config_dict(
         has_trackers = len(raw_tr) > 0
         for tr in raw_tr:
             _add_kind(_map(tr, "tracker"), "tracker", ms.tracker_kind_aliases)
-    elif is_repo_root:
+    elif is_repo_root and not m.get("presets") and not m.get("inherit"):
         has_trackers = False
 
     raw_gates = _map(m.get("gates", {}), "gates") if ("gates" in m or is_repo_root) else None
     if raw_gates is not None:
-        pr_req, g_apps, g_roles = _translate_gates_section(raw_gates, ms, materialize_defaults=is_repo_root, is_delta=False, has_trackers=has_trackers)
+        pr_req, g_apps, g_roles = _translate_gates_section(
+            raw_gates,
+            ms,
+            materialize_defaults=is_repo_root,
+            is_delta=False,
+            has_trackers=has_trackers,
+            existing_apps=apps,
+        )
         if pr_req is not None:
             out["pr_gate_required"] = pr_req
         apps, roles = _deep_merge(apps, g_apps), _deep_merge(roles, g_roles)
@@ -272,6 +289,10 @@ def migrate_config_dict(
         roles.setdefault("tracker", {})["enabled"] = False
     if "hooks" in m:
         _attach_hooks(apps, m["hooks"], ms)
+    if raw_gates is not None and _normalize_gates(raw_gates, ms.gate_key_aliases).get("docs_only") is True:
+        for aid in ms.docs_disable_apps:
+            if aid in apps:
+                apps[aid]["enabled"] = False
     if roles:
         out["roles"] = roles
     if apps:

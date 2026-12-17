@@ -1603,7 +1603,7 @@ for line in sys.stdin:
       gjp.write_bytes(gmb)
       trust.set_readonly(gmp, executable=True); trust.set_readonly(gjp)
       trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(gmb), "main.py": _sha(gh_sc)}))
-      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"], "protected_paths": [".agents/rules/dg-*.md"]})
 
       # Add existing non-symlink .agents/rules/dg-guard-hint.md hint file.
       rules_file = repo / ".agents" / "rules" / "dg-guard-hint.md"
@@ -1674,6 +1674,171 @@ for line in sys.stdin:
       self.assertEqual(rc, 7, out)
       err_txt = json.loads(out)["error"]
       self.assertIn("delivery-gate doctor", err_txt)
+
+  def test_gate2_dynamic_rule_hint_paths_and_preset_migration_cli(self) -> None:
+    from runtime import rules_sync
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, st_dir, repo = root / "home", root / "st", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
+      _install_fake_app(home, "github", ["forge", "guard"])
+      _install_fake_app(home, "github-issues", ["tracker"])
+      _install_fake_app(home, "check-run", ["reviewer"])
+      _install_fake_app(home, "diff-budget", ["reviewer"])
+      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_fake_app(home, "guard-hint", ["guard"])
+      gh_dir = home / "apps" / "guard-hint"
+      gmp, gjp = gh_dir / "main.py", gh_dir / "app.json"
+      trust.clear_readonly(gmp); trust.clear_readonly(gjp)
+      gh_sc = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+          "  if m == 'initialize': res = {'name': 'guard-hint', 'version': '1.0', 'provides': ['guard']}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'guard.eval':\n"
+          "    toks = [str(x).lower() for x in (r['params'].get('tokens') or ())]\n"
+          "    res = {'decision': {'action': 'deny', 'reason': 'blocked by guard-hint'}} if 'trigger-hint-cmd' in toks else {'decision': None}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      gmp.write_bytes(gh_sc)
+      gman = json.loads(gjp.read_text("utf-8"))
+      gman["files"]["main.py"] = _sha(gh_sc)
+      gmb = _jb(gman)
+      gjp.write_bytes(gmb)
+      trust.set_readonly(gmp, executable=True); trust.set_readonly(gjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(gmb), "main.py": _sha(gh_sc)}))
+
+      # Custom harness declares non-hardcoded project rule path pattern.
+      _install_fake_app(
+          home,
+          "custom-ide",
+          ["harness"],
+          guard={
+              "mutating_tools": ["write_file"],
+              "protected_paths": [".custom-ide/rules/dg-*.mdc", ".custom-ide/skills/dg-*/**"],
+          },
+      )
+
+      t2_dir = root / "tier2-rules"
+      t2_dir.mkdir(parents=True)
+      (home / "config.json").write_text(json.dumps({"rules_dir": str(t2_dir)}), encoding="utf-8")
+
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "agent-devcontainers-orchestrator"},
+              "forge": {"app": "github"},
+              "issues": {"app": "github-issues"},
+              "hint": {"app": "guard-hint"},
+          },
+      }), encoding="utf-8")
+      env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(st_dir)}
+
+      # Hardcoded .agents/rules/dg-guard-hint.md is NOT matched unless a harness declares it.
+      unowned_rule = repo / ".agents" / "rules" / "dg-guard-hint.md"
+      unowned_rule.parent.mkdir(parents=True, exist_ok=True)
+      unowned_rule.write_text("# unowned\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertNotIn(".agents/rules/dg-guard-hint.md", json.loads(out)["reason"])
+
+      # Dynamic project rule path derived from custom-ide guard.protected_paths IS matched.
+      custom_rule = repo / ".custom-ide" / "rules" / "dg-guard-hint.mdc"
+      custom_rule.parent.mkdir(parents=True, exist_ok=True)
+      custom_rule.write_text("# custom rule\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertIn(".custom-ide/rules/dg-guard-hint.mdc", json.loads(out)["reason"])
+      custom_rule.unlink()
+
+      # Tier 2 <rules_dir>/<project_slug>/dg-<app>.md fallback is checked next.
+      slug = rules_sync.project_slug(repo, repo="acme/example")
+      t2_rule = t2_dir / slug / "dg-guard-hint.md"
+      t2_rule.parent.mkdir(parents=True, exist_ok=True)
+      t2_rule.write_text("# tier2 rule\n", encoding="utf-8")
+      rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+          "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+      }))
+      self.assertEqual(rc, 0, out)
+      self.assertIn(str(t2_rule), json.loads(out)["reason"])
+
+      # Symlinked Tier 2 rule file is ignored; falls back to $DELIVERY_GATE_HOME/apps/<app>/AGENTS.md.
+      agents_doc = gh_dir / "AGENTS.md"
+      ab = b"# app AGENTS\n"
+      agents_doc.write_bytes(ab)
+      trust.set_readonly(agents_doc)
+      man = json.loads(gjp.read_text("utf-8"))
+      man["files"]["AGENTS.md"] = _sha(ab)
+      mb = _jb(man)
+      trust.clear_readonly(gjp)
+      gjp.write_bytes(mb)
+      trust.set_readonly(gjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["guard-hint"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(gh_sc), "AGENTS.md": _sha(ab)}))
+
+      if os.name != "nt":
+        t2_rule.unlink()
+        t2_rule.symlink_to(agents_doc)
+        rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=json.dumps({
+            "project_root": str(repo), "tool_name": "run_command", "args": {"CommandLine": "trigger-hint-cmd"},
+        }))
+        self.assertEqual(rc, 0, out)
+        rsn = json.loads(out)["reason"]
+        self.assertNotIn(str(t2_rule), rsn)
+        self.assertIn(str(agents_doc), rsn)
+
+      # CLI config migrate succeeds for preset-backed v2 repo config omitting trackers.
+      preset_dir = home / "presets" / "local"
+      preset_dir.mkdir(parents=True, exist_ok=True)
+      preset_file = preset_dir / "with-tracker.json"
+      preset_bytes = _jb({"version": 3, "apps": {"ws": {"app": "agent-devcontainers-orchestrator"}, "forge": {"app": "github"}, "issues": {"app": "github-issues"}}})
+      preset_file.write_bytes(preset_bytes)
+      trust.set_readonly(preset_file)
+      trust.update_apps_lock(home, lambda d: d["presets"].__setitem__("local/with-tracker", {
+          "version": "1.0.0", "source": "local", "path": "presets/local/with-tracker.json",
+          "sha256": _sha(preset_bytes), "installed_at": "2026-12-16T00:00:00Z",
+      }))
+      p_repo = root / "preset-mig-repo"
+      (p_repo / ".delivery-gate").mkdir(parents=True)
+      (p_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "presets": [{"app": "local", "name": "with-tracker"}],
+          "forge": {"repo": "acme/preset-mig"},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(p_repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      self.assertEqual(json.loads(out)["config"]["version"], 3)
+
+      # CLI config migrate succeeds for top-level docs_only: true without test-writer/executors installed.
+      d_repo = root / "docs-mig-repo"
+      (d_repo / ".delivery-gate").mkdir(parents=True)
+      (d_repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 2,
+          "kind": "repo",
+          "workspace": {"kind": "agent-devcontainers-orchestrator"},
+          "forge": {"kind": "github", "repo": "acme/docs-mig"},
+          "trackers": [{"kind": "github-issues"}],
+          "gates": {"docs_only": True},
+      }), encoding="utf-8")
+      rc, out, _ = _run_cli(["config", "migrate", "--project-root", str(d_repo), "--json"], env=env)
+      self.assertEqual(rc, 0, out)
+      d_apps = json.loads(out)["config"]["apps"]
+      self.assertNotIn("test-writer", d_apps)
+      self.assertNotIn("executors", d_apps)
+      self.assertFalse(d_apps["ci"]["enabled"])
+
 
 if __name__ == "__main__":
   unittest.main()

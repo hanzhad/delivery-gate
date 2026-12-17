@@ -317,7 +317,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  sk = {x.lower() for x in _s3(ctx.sensitive_keys)}
  if sk and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
   return _gd("deny", f"forbidden argument: {hit}")
- mt, et, cbt, ro_tools = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools), (_RO_TOOLS | _s3(ctx.read_only_tools))
+ mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
  if enforce_layer_b: dec = _md(dec, _bind_dg_mcp(ts, args, ctx), rwa)
  if _seq(args): rt = [str(a) for a in args]; ps = [a for a in rt if a[:1] != "-"]
@@ -344,7 +344,7 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  [_ev(x) for x in segs]
  if ps:
   dec = _pk(dec, _sens_path(ps, ctx))
-  if enforce_layer_b: dec = _pk(dec, _cperim(ps, (ts in mt) and (ts not in ro_tools or ts in mt), ctx, dg_action=delivery_gate_action))
+  if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in mt, ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None: dec = _pk(dec, _chome(ps, ts in mt, ctx))
  for r in adapter_rules:
   if r.matcher is not None:
