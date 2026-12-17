@@ -606,8 +606,13 @@ def _run_guard(rem):
       if pts and pts.workspace and rt:
         with contextlib.suppress(Exception):
           if isinstance(roots := pts.workspace.writable_roots(rt), (list, tuple)):
-            wrs.extend(str(p) for p in roots if str(p).strip())
-      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=tuple(dict.fromkeys(wrs)), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, **{k: tuple(gm[k]) for k in _GLKS[1:]})
+            for p in roots:
+              if s := str(p).strip():
+                pp = Path(s).expanduser()
+                wrs.append(s if pp.is_absolute() else g_e._ap(s, rt))
+      ws_app = next((b.app for b in lc.apps if b.enabled and "workspace" in b.provides), "") if lc else ""
+      ws_hint = (_rule_hint_path(ws_app, rt or cwd, env.home_dir, rule_patterns=gm["harness_protected_paths"], repo=lc.repo if lc else "") or "") if ws_app else ""
+      ctx = g_e.GuardContext(sid, ic, rt if lc else None, env.state_dir, cwd, tuple(dict.fromkeys(stgs)), prot, home_dir=env.home_dir, root_session_id=rsid, cli_module_aliases=("core.cli", "runtime.cli"), writable_roots=tuple(dict.fromkeys(wrs)), protected_env_vars=("DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"), resolve_head_branch=_rhead, workspace_rule_hint=ws_hint, **{k: tuple(gm[k]) for k in _GLKS[1:]})
       d = g_e.evaluate_pre_tool(tn, ta, ctx, adapter_rules=rls, config_loader=ldr_fn, enforce_layer_b=bool(lc), delivery_gate_action="ask" if lc else "allow")
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     eff, sha = rsid or sid, str(g("head_sha") or "")

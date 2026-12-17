@@ -18,8 +18,10 @@ _SENS_FILES = frozenset({"agent.env", "lease_token", "signing_key", "signing.key
 _ENV_TPL = frozenset({".env.example", ".env.sample", ".env.template"})
 _CODE_EXTS = (".py", ".pyi", ".md", ".rst", ".txt", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".toml", ".yaml", ".yml", ".html", ".css")
 _MCP_SFX = ("gate_override_set", "gate_config_set", "gate_config_get", "pr_gate_status", "gate_merge")
-_REDIR_OPS, _FD_DUP = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?>&\d+$")
-_MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp"), _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
+_REDIR_OPS, _FD_DUP, _RD_PFX = frozenset((">", ">>", ">|", "&>", "1>", "2>", "1>>", "2>>")), re.compile(r"^[12]?&?>&\d+$|^[12]?>&\d+$"), re.compile(r"^(?:[12]?>>?|&>)")
+_PS_MUT = _s("set-content out-file add-content new-item remove-item move-item copy-item")
+_PS_VAL_FLAGS = _s("-value -inputobject -encoding -itemtype -filter -include -exclude -delimiter -stream -width -credential -newline -separator")
+_MC, _MG = _s("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp") | _PS_MUT, _s("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 _TS = _s("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 _OPS, _RK, _CC = {"&&", "||", ";", "|", "&", "\n"}, {"allow": 0, "rewrite": 1, "ask": 2, "deny": 3}, {}
 _dc = dataclass(frozen=True)
@@ -28,7 +30,7 @@ class SessionLeaseEvent: workspace_id: str; action: str; stop_status: str = ""
 @_dc
 class GuardContext:
  session_id: str = ""; is_coordinator: bool = False; project_root: Path | None = None; state_dir: Path | None = None; cwd: Path | None = None; staging_branches: tuple[str, ...] = (); protected_paths: tuple[str, ...] = (); config_cache_ttl: float = 15.0; home_dir: Path | None = None; root_session_id: str = ""
- mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = (); read_only_tools: tuple[str, ...] = ()
+ mcp_tool_suffixes: tuple[str, ...] = (); mutating_tools: tuple[str, ...] = (); coordinator_blocked_tools: tuple[str, ...] = (); exec_tools: tuple[str, ...] = (); cli_module_aliases: tuple[str, ...] = (); writable_roots: tuple[str, ...] = (); protected_env_vars: tuple[str, ...] = (); resolve_head_branch: Callable[[Path | None], str] | None = None; sensitive_keys: tuple[str, ...] = (); read_only_tools: tuple[str, ...] = (); workspace_rule_hint: str = ""
 _gd, _is, _pr = GuardDecision, isinstance, lambda s: GuardDecision("deny", f"protected: {s}")
 _er = lambda c: (c.root_session_id or "").strip() or c.session_id
 def _takes_ctx(fn) -> bool:
@@ -345,6 +347,59 @@ def _in_rw(ps, c, g):
  b = _base(c)
  rts = [_rp(x, b) for x in (c.project_root, *c.writable_roots) if x]
  return any(any(_in(rp := _rp(raw, b), r) for r in rts) for raw in ps) or (not ps and bool(c.project_root))
+def _split_redirs(pairs: Sequence[tuple[str, bool]]) -> tuple[list[str], list[str]]:
+ cmd_toks, redirs, i, n = [], [], 0, len(pairs)
+ while i < n:
+  t, q = pairs[i]
+  if not q and _FD_DUP.match(t): i += 1
+  elif not q and t in _REDIR_OPS:
+   if i + 1 < n: redirs.append(pairs[i + 1][0]); i += 2
+   else: i += 1
+  elif not q and _RD.match(t): redirs.append(_RD_PFX.sub("", t)); i += 1
+  else: cmd_toks.append(t); i += 1
+ return cmd_toks, redirs
+def _seg_write_targets(tk: Sequence[str]) -> list[str]:
+ if not tk: return []
+ c, args = _cmd(tk[0]), list(tk[1:])
+ if c == "git":
+  _, _, gdir = _gsub(tk)
+  return [gdir] if gdir else []
+ if c in _PS_MUT:
+  dst, pos, i = [], [], 0
+  while i < len(args):
+   a, lo = args[i], args[i].lower()
+   if lo in ("-destination", "-filepath") or (lo in ("-path", "-literalpath") and c != "copy-item"):
+    if i + 1 < len(args): dst.append(args[i + 1]); i += 2
+    else: i += 1
+   elif lo in ("-path", "-literalpath") and c == "copy-item": i += 2
+   elif lo == "-name" and c == "new-item":
+    if i + 1 < len(args): pos.append(args[i + 1]); i += 2
+    else: i += 1
+   elif lo in _PS_VAL_FLAGS: i += 2
+   elif a[:1] == "-": i += 1
+   else: pos.append(a); i += 1
+  if dst: return dst
+  if c in ("set-content", "add-content", "out-file"): return pos[:1]
+  if c == "copy-item": return pos[-1:] if len(pos) >= 2 else pos
+  return pos
+ if (_PY.match(c) and "-c" in args) or (c in ("node", "ruby", "perl") and any(f in args for f in ("-e", "-p"))): return []
+ pos = [a[3:] if c == "dd" and a.startswith("of=") else a for a in args if a and a[:1] != "-"]
+ if c in ("cp", "ln", "install"): return pos[-1:] if len(pos) >= 2 else pos
+ if c in ("chmod", "chown", "sed", "awk"): return pos[1:] if len(pos) >= 2 else []
+ return pos
+def _in_host_checkout(targets: Sequence[str], c: GuardContext) -> bool:
+ if not c.project_root: return False
+ b, pr, wb = _base(c), _rp(c.project_root), Path(c.project_root)
+ wrs = tuple(_rp(w, wb) for w in c.writable_roots if str(w).strip())
+ def _hit(raw: str) -> bool:
+  rp = _rp(raw, b)
+  return _in(rp, pr) and not any(_in(rp, w) for w in wrs)
+ filt = [raw for raw in targets if raw and raw[:1] != "-"]
+ return any(_hit(raw) for raw in filt) if filt else (_hit(str(b)) if b else False)
+def _host_deny_reason(c: GuardContext) -> str:
+ hint = (c.workspace_rule_hint or "").strip()
+ if hint: return f"host-checkout write blocked: read {hint} and use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
+ return "host-checkout write blocked: use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
 def _md(cur, nxt, rwa):
  if nxt is None: return cur
  if nxt.rewritten_args: rwa.update(nxt.rewritten_args)
@@ -366,7 +421,17 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
  sk = {x.lower() for x in _s3(ctx.sensitive_keys)}
  if sk and (hit := (_find_sensitive(args, sk) or (raw_args is not args and _find_sensitive(raw_args, sk)))):
   return _gd("deny", f"forbidden argument: {hit}")
- mt, et, cbt = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools)
+ mt, et, cbt, msfx = _s3(ctx.mutating_tools), _s3(ctx.exec_tools), _s3(ctx.coordinator_blocked_tools), _s3(ctx.mcp_tool_suffixes)
+ is_mcp = ts in msfx or ts in et
+ _cfg_loaded, _cfg_val = False, None
+ def _get_cfg():
+  nonlocal _cfg_loaded, _cfg_val
+  if not _cfg_loaded: _cfg_val = _lcfg(ctx, config_loader); _cfg_loaded = True
+  return _cfg_val
+ def _host_barrier(targets: Sequence[str]) -> GuardDecision | None:
+  if not enforce_layer_b or is_mcp or not ctx.project_root or not _in_host_checkout(targets, ctx): return None
+  g = _get_cfg()
+  return _gd("deny", _host_deny_reason(ctx)) if (g is not None and _cblk(ctx, g)) else None
  dec, rwa, rc, rt, ps = (_gd("ask", ts) if (enforce_layer_b and ts in ("gate_config_set", "gate_override_set")) else _gd("allow", "")), {}, "", [], []
  if enforce_layer_b: dec = _md(dec, _bind_dg_mcp(ts, args, ctx), rwa)
  if _seq(args): rt = [str(a) for a in args]; ps = _cmd_sens_args(rt) if (ts in et or (rt and _cmd(rt[0]) == "git")) else list(rt)
@@ -388,14 +453,21 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if any((not q) and t in _OPS for t, q in kp): return [_ev(s) for s in _split_segs(kp)]
   if not kp: views.append(_Seg([t for t, _ in sp], False)); return
   ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
-  sa = _cmd_sens_args(un)
-  dec = _pk(dec, _sens_path(sa, ctx, is_test=_is_test_cmd(un)))
+  cmd_toks, redirs = _split_redirs(kp)
+  cmd_un = (_sx(cmd_toks[0]), *cmd_toks[1:]) if cmd_toks else ()
+  cmd_mut = _mut(cmd_un, has_redirect=False)
+  is_mut = cmd_mut or bool(redirs)
+  mut_ps = (*_cmd_sens_args(cmd_un), *redirs) if cmd_mut else tuple(redirs)
+  mut_ke = (*_cmd_sens_args(cmd_toks), *redirs) if cmd_mut else tuple(redirs)
+  dec = _pk(dec, _sens_path(_cmd_sens_args(un), ctx, is_test=_is_test_cmd(un)))
   if enforce_layer_b:
-   dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(sa, _mut(un, has_redirect=hr), ctx, dg_action=delivery_gate_action))
-   if un != ke: dec = _pk(dec, _cperim(_cmd_sens_args(ke), _mut(ke, has_redirect=hr), ctx, dg_action=delivery_gate_action))
+   dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(mut_ps, is_mut, ctx, dg_action=delivery_gate_action))
+   if un != ke: dec = _pk(dec, _cperim(mut_ke, is_mut, ctx, dg_action=delivery_gate_action))
+   if cmd_mut: dec = _pk(dec, _host_barrier(_seg_write_targets(cmd_un)))
+   if redirs: dec = _pk(dec, _host_barrier(redirs))
   elif ctx.home_dir is not None:
-   dec = _pk(dec, _chome(sa, _mut(un, has_redirect=hr), ctx))
-   if un != ke: dec = _pk(dec, _chome(_cmd_sens_args(ke), _mut(ke, has_redirect=hr), ctx))
+   dec = _pk(dec, _chome(mut_ps, is_mut, ctx))
+   if un != ke: dec = _pk(dec, _chome(mut_ke, is_mut, ctx))
  [_ev(x) for x in segs]
  if ps:
   dec = _pk(dec, _sens_path(ps, ctx))
@@ -408,8 +480,10 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
   if (mf := getattr(r, "mcp_matcher", None)) is not None and _is(args, Mapping):
    dec = _md(dec, mf(ts, args, ctx) if _takes_ctx(mf) else mf(ts, args), rwa)
  if enforce_layer_b and ctx.is_coordinator and ((mw := ts in cbt) or ts in mt):
-  g = _lcfg(ctx, config_loader)
+  g = _get_cfg()
   if (mw or _in_rw(ps, ctx, g)) and _cblk(ctx, g): dec = _pk(dec, _gd("deny", "coordinator barrier"))
+ if enforce_layer_b and not is_mcp and ts in mt:
+  dec = _pk(dec, _host_barrier(ps))
  safe_reason = _redact_reason(dec.reason, sk) if dec.reason else dec.reason
  return _gd(dec.action, safe_reason, dec.rewritten_command, rwa if (dec.action != "deny" and rwa) else None)
 def evaluate_stop(session_id: str, events: Sequence[Any], *, retry_counts: Mapping, head_sha: str = "", max_retries: int = 3) -> GuardDecision:

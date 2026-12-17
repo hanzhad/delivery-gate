@@ -428,7 +428,7 @@ class CliV2Tests(unittest.TestCase):
       pw_man.write_bytes(pw_mb)
       trust.set_readonly(pw_main, executable=True); trust.set_readonly(pw_man)
       trust.update_apps_lock(home, lambda d: d["apps"]["protect-workflows"].__setitem__("files", {"app.json": _sha(pw_mb), "main.py": _sha(pw_sc)}))
-      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
+      _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file", "slot_write"], "mcp_tool_suffixes": ["slot_write"]})
       cfg_path = repo / ".delivery-gate" / "config.json"
       cfg_path.write_text(json.dumps({
           "version": 3,
@@ -445,8 +445,8 @@ class CliV2Tests(unittest.TestCase):
 
       pay = json.dumps({
           "project_root": str(repo),
-          "tool_name": "write_file",
-          "args": {"TargetFile": str(repo / ".github" / "workflows" / "ci.yml")},
+          "tool_name": "slot_write",
+          "args": {"path": ".github/workflows/ci.yml"},
       })
       # forge.initialize protected_path_globs alone does not block editing workflows in guard check.
       rc, out, _ = _run_cli(["guard", "check", "--stdin-json", "--json"], env=env, stdin_text=pay)
