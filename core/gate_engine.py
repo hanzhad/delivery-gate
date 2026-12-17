@@ -421,12 +421,12 @@ def release_workspace(config, *, workspace, workspace_id, holder, state, discard
 def open_pr(config, *, forge, head, base=None, title="", body="", repo=None, trackers=(), workspace=None, workspace_id="", session_id=None, task_id=None, action_resolver=None):
   rp, base_br = (repo or config.repo).strip(), (base or config.default_branch).strip()
   eff, _ = _res_cfg(config, task_id=task_id, session_id=session_id, head_ref=head, workspace=workspace)
-  if eff.hooks:
-    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="open_pr", when="before", repo=rp, project_root=config.project_root, workspace_id=workspace_id, branch=head, base_branch=base_br, pr_number=None, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
-    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
   _, _, tr_infra, tr_contract = _eval_trackers(eff, trackers, f"{title}\n{body}")
   if tr_infra is not None: return _v(7, "BLOCKED_INFRA", tr_infra)
   if tr_contract is not None: return _fc(tr_contract)
+  if eff.hooks:
+    dr0 = dispatch_hooks(eff.hooks, StageHookEvent(stage="open_pr", when="before", repo=rp, project_root=config.project_root, workspace_id=workspace_id, branch=head, base_branch=base_br, pr_number=None, task_id=task_id or "", session_id=session_id or "", read_only=False, workspace=workspace, forge=forge), action_resolver=action_resolver)
+    if not dr0.ok or dr0.outcome.decision == "tighten": return _apply_hook_res(None, dr0)
   pr_num = forge.create_pr(rp, head, base_br, title, body)
   v = _v(0, "OK", f"opened #{pr_num}", pr_number=pr_num, repo=rp, head=head, base=base_br)
   if eff.hooks:

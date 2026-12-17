@@ -12,7 +12,6 @@ from typing import Any, Callable, Mapping, Sequence
 
 from core import __version__, config as cfg_mod, gate_engine as ge, guard_engine as g_e
 from core.config_migrate import migrate_config_dict, migrate_preset_dict
-from core.diff_policy import match_glob, parse_unified_diff
 from core.models import AdapterMcpTool, CommandGuardRule as CGR, GateVerdict, GuardDecision as GD
 from core.state_store import StateStore, StateStoreError, _slug, is_path_link
 from runtime import app_host, catalog, catalog_server, cli_env, local_sync, marketplace as mkt, trust
@@ -308,9 +307,7 @@ def _find_root(req, cwd=None):
     return cfg_mod.find_project_root(cwd) if cwd is not None else None
 def _resolve_merge_policy(cfg: Any) -> str:
     apps = getattr(cfg, "apps", ()) or ()
-    pb = next((b for b in apps if getattr(b, "enabled", True) and (getattr(b, "app", "") == "pr-policy" or getattr(b, "id", "") == "pr-policy")), None)
-    if pb is None:
-        pb = next((b for b in apps if getattr(b, "enabled", True) and isinstance(getattr(b, "options", None), Mapping) and "merge_policy" in b.options), None)
+    pb = next((b for b in apps if getattr(b, "enabled", True) and isinstance(getattr(b, "options", None), Mapping) and "merge_policy" in b.options), None)
     if pb is not None and (val := str(pb.options.get("merge_policy") or "auto").strip()):
         return val
     return "auto"
@@ -322,9 +319,16 @@ def _lb_gm(cfg, sd):
         if (mp := _resolve_merge_policy(cfg)) != "auto": return GD("ask", mp)
         rp, pn, sha = str(a.get("repo") or cfg.repo).strip(), a.get("pr"), str(a.get("expected_head_sha") or "").strip()
         if not rp or not sha or pn is None or isinstance(pn, bool): return GD("ask", "missing receipt")
-        try: r = StateStore(sd).read_receipt(rp, sha)
+        try: pn_int = int(pn)
+        except (TypeError, ValueError): return GD("ask", "missing receipt")
+        st = StateStore(sd)
+        try: ev_r = st.read_eval_receipt(rp, pn_int, sha)
+        except Exception: ev_r = None
+        if ev_r and ev_r.status == "OK" and ev_r.repo.lower() == rp.lower() and ev_r.pr == pn_int and ev_r.head_sha.lower() == sha.lower():
+            return None
+        try: r = st.read_receipt(rp, sha)
         except Exception: r = None
-        return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == int(pn) and r.head_sha.lower() == sha.lower()) else GD("ask", "no receipt")
+        return None if (r and r.status == "OK" and r.repo.lower() == rp.lower() and r.pr == pn_int and r.head_sha.lower() == sha.lower()) else GD("ask", "no receipt")
     return CGR("b-gm", mcp_matcher=_gm)
 _ssq = lambda v: ((v.strip(),) if v.strip() else ()) if isinstance(v, str) else (tuple(str(x).strip() for x in v if isinstance(x, str) and str(x).strip()) if isinstance(v, (list, tuple)) else ())
 _fs = lambda d, ks: next((str(d[k]).strip() for k in ks if d.get(k) is not None and str(d[k]).strip()), "")
@@ -573,9 +577,6 @@ def _run_guard(rem):
     if evs and cnts: st._w(rp, {"schema": 1, "counts": {f"{w}|{s}": v for (w, s), v in cnts.items()}})
     ds = _mdec(d.action, "stop", gm["response_mapping"]); return {"ok": True, "action": d.action, "decision": ds, "reason": d.reason}, ds
   finally: _cp(pts)
-_ZERO_LOCKFILES = frozenset("package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml Cargo.lock poetry.lock Pipfile.lock uv.lock pdm.lock go.sum Gemfile.lock composer.lock flake.lock bun.lock bun.lockb mix.lock pubspec.lock Podfile.lock packages.lock.json gradle.lockfile".split())
-_DEFAULT_ZERO_GLOBS = tuple("docs/** **/*.md **/*.mdx LICENSE* CHANGELOG* **/fixtures/** **/testdata/** **/__fixtures__/** **/__snapshots__/** **/*.snap **/*.golden".split())
-_DEFAULT_TEST_GLOBS = tuple("**/test/** **/tests/** **/__tests__/** **/__mocks__/** **/spec/** **/specs/** **/e2e/** test_* test-* *_test.* *.test.* *.spec.* *_spec.*".split())
 def _atomic_write_json_file(path: Path, data: Mapping[str, Any]) -> None:
     if is_path_link(path): raise cfg_mod.ConfigError(f"symlink: {path}", code="CONFIG_ERROR")
     path.parent.mkdir(parents=True, exist_ok=True); tmp: str | None = None
@@ -645,60 +646,91 @@ def _git_out(cwd: str, *git_args: str) -> str:
         raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip() or f"git {git_args[0]} failed")
     return proc.stdout.decode("utf-8", errors="replace")
 
-def _extract_diff_budget_raw(loaded: Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(apps := loaded.get("apps"), Mapping):
-        entry = apps.get("diff-budget")
-        if not isinstance(entry, Mapping): entry = next((v for v in apps.values() if isinstance(v, Mapping) and v.get("app") == "diff-budget"), None)
-        if not isinstance(entry, Mapping): return {}
-        opts = {k: v for k, v in entry.items() if k not in ("app", "enabled", "hooks", "options")}
-        if isinstance(entry.get("options"), Mapping): opts.update(entry["options"])
-        return opts
-    if isinstance(gates := loaded.get("gates"), Mapping) and isinstance(gates.get("size"), Mapping): return dict(gates["size"])
-    return dict(loaded)
+def _supports_diff_check(home_dir: Path, canon: str, lock: Mapping[str, Any]) -> bool:
+    if canon not in (lock.get("apps") or {}):
+        return False
+    mf = trust.load_verified_app_manifest(home_dir, canon, lock_data=lock)
+    provs = mf.get("provides")
+    acts = mf.get("actions")
+    caps = mf.get("capabilities")
+    return (
+        isinstance(provs, (list, tuple)) and "reviewer" in provs
+        and isinstance(acts, Mapping) and "check" in acts
+        and isinstance(caps, (list, tuple)) and "diff_check" in caps
+    )
 
-def _load_diff_budget_options(args: argparse.Namespace) -> dict[str, Any]:
-    defaults = {"max_prod_lines": 600, "max_prod_bytes": 24576, "max_test_lines": 1500, "max_test_bytes": 61440, "max_zero_bucket_bytes": 2097152}
-    raw: dict[str, Any] = {}
+
+def _merge_diff_check_cli_opts(args: argparse.Namespace, raw: Mapping[str, Any]) -> dict[str, Any]:
+    opts = dict(raw)
+    for k in ("max_prod_lines", "max_prod_bytes", "max_test_lines", "max_test_bytes", "max_zero_bucket_bytes"):
+        if (cli_v := getattr(args, k, None)) is not None:
+            if cli_v < 0:
+                raise ValueError("size limits must be >= 0")
+            opts[k] = int(cli_v)
+        elif k in opts:
+            if int(opts[k]) < 0:
+                raise ValueError("size limits must be >= 0")
+            opts[k] = int(opts[k])
+    for k in ("test_globs", "generated_globs", "fixture_globs"):
+        vals = opts.get(k, [])
+        if not isinstance(vals, list) or not all(isinstance(x, str) for x in vals):
+            raise ValueError(f"config field '{k}' must be a list of strings")
+        cli_globs = list(getattr(args, k, ()))
+        if cli_globs or k in opts:
+            opts[k] = [*vals, *cli_globs]
+    return opts
+
+
+def _resolve_diff_check_target(args: argparse.Namespace, env: cli_env.CliEnv) -> tuple[str, dict[str, Any], str, Path]:
+    cwd_path = Path(args.cwd).resolve()
+    lock = trust.read_apps_lock(env.home_dir)
+    am = cli_env._aliases(env.home_dir, lock_data=lock)
     if args.config:
         loaded = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        if not isinstance(loaded, dict): raise ValueError("size policy config must be a JSON object")
-        raw = _extract_diff_budget_raw(loaded)
-    out: dict[str, Any] = {}
-    for k, df in defaults.items():
-        v = getattr(args, k) if getattr(args, k) is not None else int(raw.get(k, df))
-        if v < 0: raise ValueError("size limits must be >= 0")
-        out[k] = v
-    for k in ("test_globs", "generated_globs", "fixture_globs"):
-        vals = raw.get(k, [])
-        if not isinstance(vals, list) or not all(isinstance(x, str) for x in vals): raise ValueError(f"config field '{k}' must be a list of strings")
-        out[k] = [*vals, *list(getattr(args, k))]
-    return out
+        if not isinstance(loaded, dict):
+            raise ValueError("size policy config must be a JSON object")
+        if isinstance(apps_map := loaded.get("apps"), Mapping):
+            for aid, entry in apps_map.items():
+                if not isinstance(entry, Mapping) or entry.get("enabled", True) is False:
+                    continue
+                an = str(entry.get("app") or aid).strip()
+                canon = am.get(an, an)
+                if _supports_diff_check(env.home_dir, canon, lock):
+                    raw_opts = {k: v for k, v in entry.items() if k not in ("app", "enabled", "hooks", "options")}
+                    if isinstance(entry.get("options"), Mapping):
+                        raw_opts.update(entry["options"])
+                    return canon, _merge_diff_check_cli_opts(args, raw_opts), str(loaded.get("repo") or ""), cwd_path
+            raise app_host.AppHostError("no installed reviewer app with check action and diff_check capability", code="BLOCKED_INFRA")
+        canon = next((nm for nm in sorted(lock.get("apps") or {}) if _supports_diff_check(env.home_dir, nm, lock)), None)
+        if canon is None:
+            raise app_host.AppHostError("no installed reviewer app with check action and diff_check capability", code="BLOCKED_INFRA")
+        raw_opts = dict(loaded["gates"]["size"]) if isinstance(loaded.get("gates"), Mapping) and isinstance(loaded["gates"].get("size"), Mapping) else dict(loaded)
+        return canon, _merge_diff_check_cli_opts(args, raw_opts), "", cwd_path
 
-def _norm_diff_path(path: str) -> str:
-    return re.sub(r"^(?:\./)+", "", path.replace("\\", "/").strip()).lstrip("/")
+    if (rt := cfg_mod.find_project_root(cwd_path)) is not None:
+        try:
+            cfg = cli_env.load_project_config(rt, env, ensure_apps=False)
+        except cfg_mod.ConfigError as err:
+            if str(err).startswith("missing:"):
+                raise app_host.AppHostError(str(err), code="BLOCKED_INFRA") from err
+            raise
+        for b in cfg.apps:
+            if not b.enabled or "reviewer" not in b.provides:
+                continue
+            canon = am.get(b.app, b.app)
+            if _supports_diff_check(env.home_dir, canon, lock):
+                return canon, _merge_diff_check_cli_opts(args, b.options), cfg.repo, cfg.project_root
+        raise app_host.AppHostError("no installed reviewer app with check action and diff_check capability", code="BLOCKED_INFRA")
 
-def _evaluate_diff_budget_fallback(diff_text: str, opts: Mapping[str, Any]) -> dict[str, Any]:
-    totals, entries = {"zero": [0, 0], "test": [0, 0], "prod": [0, 0]}, []
-    for cf in parse_unified_diff(diff_text):
-        norm = _norm_diff_path(cf.path)
-        bucket = "zero" if (norm.rsplit("/", 1)[-1] in _ZERO_LOCKFILES or any(match_glob(norm, p) for p in (*_DEFAULT_ZERO_GLOBS, *opts["fixture_globs"], *opts["generated_globs"]))) else ("test" if any(match_glob(norm, p) for p in (*_DEFAULT_TEST_GLOBS, *opts["test_globs"])) else "prod")
-        add_l, add_b = max(0, cf.additions), max(0, cf.added_bytes)
-        if add_b == 0 and add_l > 0 and "@@ " in cf.patch:
-            ht = ("\n" + cf.patch).split("\n@@ ", 1)[1]
-            add_b = sum(len(ln[1:].encode("utf-8")) for ln in (ht[:-1] if ht.endswith("\n") else ht).split("\n") if ln.startswith("+"))
-        totals[bucket][0] += add_l; totals[bucket][1] += add_b
-        if add_l > 0 or add_b > 0: entries.append({"path": norm, "bucket": bucket, "additions": add_l, "deletions": max(0, cf.deletions), "added_bytes": add_b})
-    ex = "prod" if (totals["prod"][0] > opts["max_prod_lines"] or totals["prod"][1] > opts["max_prod_bytes"]) else ("test" if (totals["test"][0] > opts["max_test_lines"] or totals["test"][1] > opts["max_test_bytes"]) else ("zero" if totals["zero"][1] > opts["max_zero_bucket_bytes"] else None))
-    entries.sort(key=lambda e: (0 if e["bucket"] == ex else 1, -e["added_bytes"] if ex == "zero" else -e["additions"], -e["added_bytes"], e["path"]))
-    code, status = (5 if ex else 0), ("PR_TOO_LARGE" if ex else "OK")
-    rsn = f"bucket '{ex}' exceeded limit" if ex else f"prod={totals['prod'][0]}L/{totals['prod'][1]}B test={totals['test'][0]}L/{totals['test'][1]}B zero={totals['zero'][1]}B"
-    return {"ok": code == 0, "code": code, "status": status, "reason": rsn, "exceeded_bucket": ex, "buckets": {k: {"lines": totals[k][0], "bytes": totals[k][1]} for k in ("zero", "test", "prod")}, "top_files": entries[:10]}
+    canon = next((nm for nm in sorted(lock.get("apps") or {}) if _supports_diff_check(env.home_dir, nm, lock)), None)
+    if canon is None:
+        raise app_host.AppHostError("no installed reviewer app with check action and diff_check capability", code="BLOCKED_INFRA")
+    return canon, _merge_diff_check_cli_opts(args, {}), "", cwd_path
 
-def _delegate_diff_budget(env: cli_env.CliEnv, cwd: Path, diff_text: str, opts: Mapping[str, Any]) -> dict[str, Any] | None:
-    lock = trust.read_apps_lock(env.home_dir)
-    if "diff-budget" not in lock.get("apps", {}): return None
-    with app_host.AppHost(env.home_dir, project_root=cwd, state_dir=env.state_dir) as host:
-        res = host.process("diff-budget", opts).call("action.run", {"action": "check", "event": {"stage": "diff_check", "when": "before", "repo": "", "project_root": str(cwd), "options": dict(opts)}, "diff_text": diff_text})
+
+def _delegate_diff_check(env: cli_env.CliEnv, canon: str, project_root: Path, repo: str, diff_text: str, opts: Mapping[str, Any]) -> dict[str, Any]:
+    with app_host.AppHost(env.home_dir, project_root=project_root, repo=repo, state_dir=env.state_dir) as host:
+        res = host.process(canon, opts).call("action.run", {"action": "check", "event": {"stage": "diff_check", "when": "before", "repo": repo, "project_root": str(project_root), "options": dict(opts)}, "diff_text": diff_text})
     rm = res if isinstance(res, Mapping) else {}
     vd = rm.get("verdict") if isinstance(rm.get("verdict"), Mapping) else {}
     code = int(vd.get("exit_code", 5 if str(rm.get("decision") or "continue") == "tighten" else 0))
@@ -711,13 +743,15 @@ def _delegate_diff_budget(env: cli_env.CliEnv, cwd: Path, diff_text: str, opts: 
     if isinstance(tf := (rm.get("top_files") if isinstance(rm.get("top_files"), list) else dt.get("top_files")), list): out["top_files"] = list(tf)
     return out
 
+
 def _handle_diff_check(args: argparse.Namespace) -> int:
     fmt = getattr(args, "format", None) or "text"
     try:
-        opts = _load_diff_budget_options(args)
+        env = resolve_cli_env()
+        canon, opts, repo, project_root = _resolve_diff_check_target(args, env)
         diff_text = _git_out(args.cwd, "diff", "-M", args.range) if args.range else (sys.stdin.buffer.read().decode("utf-8", errors="replace") if hasattr(sys.stdin, "buffer") else sys.stdin.read())
-        res = _delegate_diff_budget(resolve_cli_env(), Path(args.cwd).resolve(), diff_text, opts) or _evaluate_diff_budget_fallback(diff_text, opts)
-    except (trust.TrustError, app_host.AppHostError, OSError, ValueError, TypeError, RuntimeError) as err:
+        res = _delegate_diff_check(env, canon, project_root, repo, diff_text, opts)
+    except (cfg_mod.ConfigError, trust.TrustError, app_host.AppHostError, OSError, ValueError, TypeError, RuntimeError) as err:
         cs, msg = (getattr(err, "code", None) or "ERROR"), _format_cli_error(err)
         print(json.dumps({"ok": False, "code": cs, "error": msg}, sort_keys=True) if fmt in ("json", "ndjson") else f"1|ERROR|0|{msg}", file=sys.stdout if fmt in ("json", "ndjson") else sys.stderr)
         return 7 if cs == "BLOCKED_INFRA" else 1
@@ -907,7 +941,7 @@ def _handle_mcp(args: argparse.Namespace) -> int:
         sensitive_keys=tuple(gm["sensitive_keys"]),
         adapter_tools=tools,
         adapter_tool_runner=_run_adapter_tool,
-        gate_key_aliases=cli_env.RUNTIME_GATE_KEY_ALIASES,
+        gate_key_aliases=mspec.gate_key_aliases,
         app_manifest_loader=mf_ldr,
         migration_spec=mspec,
     )
