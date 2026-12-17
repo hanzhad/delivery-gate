@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from core import __version__, config as cfg_mod, ports as port_mod
-from core.models import GateReceipt
+from core import __version__, config as cfg_mod, gate_engine as ge_mod, ports as port_mod
+from core.models import AppBinding, GateEvalRecord, GatePolicy, GateReceipt, PRSnapshot, ProjectConfig, StagingRecord
 from core.state_store import StateStore
 from runtime import cli, cli_env, marketplace as mkt, trust
 from tests._helpers import FAKE_APP_PY, install_fake_app as _install_fake_app
@@ -27,6 +27,28 @@ def _sha(b: bytes) -> str:
 
 def _jb(obj: object) -> bytes:
   return json.dumps(obj, sort_keys=True).encode("utf-8")
+
+
+def _install_migration_apps(home: Path) -> None:
+  specs = {
+      "check-run": {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"docs_only": ["ci", "lint"]}},
+      "diff-budget": {"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"docs_only": ["diff-budget"]}},
+      "pr-policy": {
+          "legacy_role": "reviewer",
+          "gate_keys": ["merge_policy"],
+          "gate_key_aliases": {"max_auto_review_rejections": "max_review_rejections"},
+      },
+  }
+  for name, mig in specs.items():
+    _install_fake_app(home, name, ["reviewer"])
+    ap = home / "apps" / name / "app.json"
+    trust.clear_readonly(ap)
+    mf = json.loads(ap.read_text("utf-8"))
+    mf["migration"] = mig
+    mb = _jb(mf)
+    ap.write_bytes(mb)
+    trust.set_readonly(ap)
+    trust.update_apps_lock(home, lambda d, _n=name, _s=_sha(mb): d["apps"][_n]["files"].__setitem__("app.json", _s))
 
 
 class _FakeResp:
@@ -1398,9 +1420,7 @@ for line in sys.stdin:
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "guard"])
       _install_fake_app(home, "github-issues", ["tracker"])
-      _install_fake_app(home, "check-run", ["reviewer"])
-      _install_fake_app(home, "diff-budget", ["reviewer"])
-      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_migration_apps(home)
       _install_fake_app(home, "harness-x", ["harness"], guard={"mutating_tools": ["write_file"]})
       cfg_file = repo / ".delivery-gate" / "config.json"
       legacy_raw = {
@@ -1484,9 +1504,7 @@ for line in sys.stdin:
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace"])
       _install_fake_app(home, "github", ["forge"])
       _install_fake_app(home, "github-issues", ["tracker"])
-      _install_fake_app(home, "check-run", ["reviewer"])
-      _install_fake_app(home, "diff-budget", ["reviewer"])
-      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_migration_apps(home)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
           "version": 2, "kind": "repo",
           "workspace": {"kind": "agent-devcontainers-orchestrator"},
@@ -1515,6 +1533,7 @@ for line in sys.stdin:
       self.assertEqual(len(calls), 2)
 
   def test_m2b_diff_check_standalone_and_delegation(self) -> None:
+    self.assertFalse(hasattr(cli, "_evaluate_diff_budget_fallback"))
     small_diff = (
         "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -0,0 +1,2 @@\n+x = 1\n+y = 2\n"
     )
@@ -1524,52 +1543,110 @@ for line in sys.stdin:
     )
     with tempfile.TemporaryDirectory() as tmp:
       root = Path(tmp)
-      home = root / "home"
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "local-worktree", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
       env = {"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")}
       v3_cfg = root / "dg.json"
       v3_cfg.write_text(json.dumps({
           "version": 3,
-          "apps": {"diff-budget": {"app": "diff-budget", "options": {"max_prod_lines": 3}}},
+          "apps": {
+              "starter": {"app": "starter-like"},
+              "size": {"app": "size-gate", "options": {"max_prod_lines": 3}},
+          },
+      }), encoding="utf-8")
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "local-worktree"},
+              "forge": {"app": "github"},
+              "starter": {"app": "starter-like"},
+              "size": {"app": "size-gate", "options": {"max_prod_lines": 3}},
+          },
       }), encoding="utf-8")
 
-      # Standalone fallback (diff-budget not installed).
-      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=small_diff)
-      self.assertEqual(rc, 0, out)
-      self.assertEqual(json.loads(out)["status"], "OK")
-      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=large_diff)
-      self.assertEqual(rc, 5, out)
-      self.assertEqual(json.loads(out)["status"], "PR_TOO_LARGE")
-
-      # Delegation to installed diff-budget action.run (action="check").
-      _install_fake_app(home, "diff-budget", ["reviewer"])
-      db_dir = home / "apps" / "diff-budget"
-      mp, jp = db_dir / "main.py", db_dir / "app.json"
-      trust.clear_readonly(mp); trust.clear_readonly(jp)
-      db_sc = (
+      # Decoy starter-like hook with action="check" but without reviewer+diff_check is ignored; missing reviewer -> 7|BLOCKED_INFRA.
+      _install_fake_app(home, "starter-like", ["hooks"])
+      st_dir = home / "apps" / "starter-like"
+      smp, sjp = st_dir / "main.py", st_dir / "app.json"
+      trust.clear_readonly(smp); trust.clear_readonly(sjp)
+      st_sc = (
           "import json, sys\n"
           "for line in sys.stdin:\n"
           "  if not line.strip(): continue\n"
           "  r = json.loads(line); rid, m = r['id'], r['method']\n"
-          "  if m == 'initialize': res = {'name': 'diff-budget', 'version': '1.0', 'provides': ['reviewer'], 'actions': {'check': {'read_only': True}}}\n"
+          "  if m == 'initialize': res = {'name': 'starter-like', 'version': '1.0', 'provides': ['hooks'], 'actions': {'check': {'read_only': True}}}\n"
           "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
-          "  elif m == 'action.run':\n"
-          "    p = r['params']\n"
-          "    res = {'decision': 'tighten', 'exceeded_bucket': 'prod', 'verdict': {'exit_code': 5, 'status': 'PR_TOO_LARGE', 'reason': 'delegated check'}}\n"
+          "  elif m == 'action.run': res = {'decision': 'continue', 'verdict': {'exit_code': 0, 'status': 'OK', 'reason': 'starter hook'}}\n"
           "  else: res = {'ok': True}\n"
           "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
       ).encode("utf-8")
-      mp.write_bytes(db_sc)
+      smp.write_bytes(st_sc)
+      sman = json.loads(sjp.read_text("utf-8"))
+      sman["actions"] = {"check": {"read_only": True, "mutating": False}}
+      sman["files"]["main.py"] = _sha(st_sc)
+      smb = _jb(sman)
+      sjp.write_bytes(smb)
+      trust.set_readonly(smp, executable=True); trust.set_readonly(sjp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["starter-like"].__setitem__("files", {"app.json": _sha(smb), "main.py": _sha(st_sc)}))
+
+      for dc_argv in (
+          ["diff-check", "--config", str(v3_cfg), "--json"],
+          ["diff-check", "--cwd", str(repo), "--json"],
+      ):
+        with self.subTest(uninstalled=dc_argv):
+          rc, out, _ = _run_cli(dc_argv, env=env, stdin_text=small_diff)
+          self.assertEqual(rc, 7, out)
+          self.assertEqual(json.loads(out)["code"], "BLOCKED_INFRA")
+
+      # Delegation to installed custom reviewer declaring provides=["reviewer"], actions["check"], capabilities=["diff_check"].
+      _install_fake_app(home, "size-gate", ["reviewer"])
+      sg_dir = home / "apps" / "size-gate"
+      mp, jp = sg_dir / "main.py", sg_dir / "app.json"
+      trust.clear_readonly(mp); trust.clear_readonly(jp)
+      sg_sc = (
+          "import json, sys\n"
+          "for line in sys.stdin:\n"
+          "  if not line.strip(): continue\n"
+          "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+          "  if m == 'initialize': res = {'name': 'size-gate', 'version': '1.0', 'provides': ['reviewer'], 'capabilities': ['diff_check'], 'actions': {'check': {'read_only': True}}}\n"
+          "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+          "  elif m == 'action.run':\n"
+          "    p = r['params']\n"
+          "    opts = (p.get('event') or {}).get('options') or {}\n"
+          "    lim = int(opts.get('max_prod_lines', 600))\n"
+          "    added = sum(1 for ln in (p.get('diff_text') or '').splitlines() if ln.startswith('+') and not ln.startswith('+++'))\n"
+          "    if added > lim:\n"
+          "      res = {'decision': 'tighten', 'exceeded_bucket': 'prod', 'verdict': {'exit_code': 5, 'status': 'PR_TOO_LARGE', 'reason': 'delegated check'}}\n"
+          "    else:\n"
+          "      res = {'decision': 'continue', 'verdict': {'exit_code': 0, 'status': 'OK', 'reason': 'delegated ok'}}\n"
+          "  else: res = {'ok': True}\n"
+          "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+      ).encode("utf-8")
+      mp.write_bytes(sg_sc)
       man = json.loads(jp.read_text("utf-8"))
+      man["capabilities"] = ["diff_check"]
       man["actions"] = {"check": {"read_only": True, "mutating": False}}
-      man["files"]["main.py"] = _sha(db_sc)
+      man["files"]["main.py"] = _sha(sg_sc)
       mb = _jb(man)
       jp.write_bytes(mb)
       trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
-      trust.update_apps_lock(home, lambda d: d["apps"]["diff-budget"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(db_sc)}))
+      trust.update_apps_lock(home, lambda d: d["apps"]["size-gate"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(sg_sc)}))
 
-      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=small_diff)
+      rc, out, _ = _run_cli(["diff-check", "--config", str(v3_cfg), "--json"], env=env, stdin_text=large_diff)
       self.assertEqual(rc, 5, out)
       self.assertEqual(json.loads(out)["reason"], "delegated check")
+
+      # When --config is omitted, resolves .delivery-gate/config.json from --cwd and passes binding options.
+      rc_ok, out_ok, _ = _run_cli(["diff-check", "--cwd", str(repo), "--json"], env=env, stdin_text=small_diff)
+      self.assertEqual(rc_ok, 0, out_ok)
+      self.assertEqual(json.loads(out_ok)["reason"], "delegated ok")
+      rc_big, out_big, _ = _run_cli(["diff-check", "--cwd", str(repo), "--json"], env=env, stdin_text=large_diff)
+      self.assertEqual(rc_big, 5, out_big)
+      self.assertEqual(json.loads(out_big)["reason"], "delegated check")
 
   def test_m2b_lb_gm_rules_dir_rule_hints_and_blocked_infra_recovery(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
@@ -1685,9 +1762,7 @@ for line in sys.stdin:
       _install_fake_app(home, "agent-devcontainers-orchestrator", ["workspace", "guard"])
       _install_fake_app(home, "github", ["forge", "guard"])
       _install_fake_app(home, "github-issues", ["tracker"])
-      _install_fake_app(home, "check-run", ["reviewer"])
-      _install_fake_app(home, "diff-budget", ["reviewer"])
-      _install_fake_app(home, "pr-policy", ["reviewer"])
+      _install_migration_apps(home)
       _install_fake_app(home, "guard-hint", ["guard"])
       gh_dir = home / "apps" / "guard-hint"
       gmp, gjp = gh_dir / "main.py", gh_dir / "app.json"
@@ -1838,6 +1913,370 @@ for line in sys.stdin:
       self.assertNotIn("test-writer", d_apps)
       self.assertNotIn("executors", d_apps)
       self.assertFalse(d_apps["ci"]["enabled"])
+
+  def test_dg5_generic_merge_policy_and_lb_gm_eval_receipt(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      st_dir = root / "st"
+      st = StateStore(st_dir)
+      cfg_manual = ProjectConfig(
+          version=3,
+          kind="repo",
+          project_root=root,
+          repo="acme/example",
+          default_branch="main",
+          gates=GatePolicy(pr_gate_required=True),
+          apps=(AppBinding("gov", "custom-gov", provides=("reviewer",), options={"merge_policy": "manual"}),),
+      )
+      self.assertEqual(cli._resolve_merge_policy(cfg_manual), "manual")
+
+      cfg_disabled = ProjectConfig(
+          version=3,
+          kind="repo",
+          project_root=root,
+          repo="acme/example",
+          default_branch="main",
+          gates=GatePolicy(pr_gate_required=True),
+          apps=(AppBinding("gov", "custom-gov", enabled=False, provides=("reviewer",), options={"merge_policy": "manual"}),),
+      )
+      self.assertEqual(cli._resolve_merge_policy(cfg_disabled), "auto")
+
+      cfg_auto = ProjectConfig(
+          version=3,
+          kind="repo",
+          project_root=root,
+          repo="acme/example",
+          default_branch="main",
+          gates=GatePolicy(pr_gate_required=True),
+          apps=(AppBinding("gov", "custom-gov", provides=("reviewer",), options={"merge_policy": "auto"}),),
+      )
+      rule = cli._lb_gm(cfg_auto, st_dir)
+      ctx = type("_Ctx", (), {"is_coordinator": True})()
+      sha_ok = "a" * 40
+      self.assertEqual(rule.mcp_matcher("gate_merge", {"repo": "acme/example", "pr": 42, "expected_head_sha": sha_ok}, ctx).action, "ask")
+
+      # Valid GateEvalRecord under gate-evals/ allows gate_merge without touching gate-receipts/.
+      st.save_eval_receipt(GateEvalRecord(1, "acme/example", 42, sha_ok, "OK", "2026-12-17T00:00:00Z"))
+      self.assertFalse(st.receipt_path("acme/example", sha_ok).exists())
+      self.assertIsNone(rule.mcp_matcher("gate_merge", {"repo": "acme/example", "pr": 42, "expected_head_sha": sha_ok}, ctx))
+
+      for bad_args in (
+          {"repo": "acme/example", "pr": 43, "expected_head_sha": sha_ok},
+          {"repo": "acme/example", "pr": 42, "expected_head_sha": "b" * 40},
+          {"repo": "acme/other", "pr": 42, "expected_head_sha": sha_ok},
+      ):
+        with self.subTest(bad_args=bad_args):
+          self.assertEqual(rule.mcp_matcher("gate_merge", bad_args, ctx).action, "ask")
+
+      # Non-OK eval receipt is rejected, while legacy GateReceipt(status="OK") stays accepted.
+      st.save_eval_receipt(GateEvalRecord(1, "acme/example", 42, sha_ok, "NEEDS_OWNER", "2026-12-17T00:00:00Z"))
+      self.assertEqual(rule.mcp_matcher("gate_merge", {"repo": "acme/example", "pr": 42, "expected_head_sha": sha_ok}, ctx).action, "ask")
+      legacy_sha = "c" * 40
+      st.save_receipt(GateReceipt(1, True, "OK", "acme/example", 43, legacy_sha, "main"))
+      self.assertIsNone(rule.mcp_matcher("gate_merge", {"repo": "acme/example", "pr": 43, "expected_head_sha": legacy_sha}, ctx))
+
+  def test_dg5_workspace_acquire_and_release_route_through_gate_engine(self) -> None:
+    sha_head = "a" * 40
+    ws_py = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'ws-app', 'version': '1.0', 'provides': ['workspace']}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'workspace.acquire':\n"
+        "    res = {'workspace_id': 'slot-1', 'kind': 'ws-app', 'project_root': p['project_root'], 'branch': 'feat/t1', 'holder': p['holder'], 'state': 'active', 'created_at': '2026-12-17T00:00:00Z', 'session_sha256': 'a' * 64}\n"
+        "  elif m == 'workspace.status':\n"
+        "    res = {'workspaces': [{'workspace_id': 'slot-1', 'kind': 'ws-app', 'project_root': p['project_root'], 'branch': 'feat/t1', 'holder': 'sess-1', 'state': 'active', 'created_at': '2026-12-17T00:00:00Z', 'session_sha256': 'a' * 64}]}\n"
+        "  elif m == 'workspace.commit_log':\n"
+        f"    res = {{'commits': [{{'sha': '{sha_head}', 'message': 'init', 'parents': []}}]}}\n"
+        "  elif m == 'workspace.release':\n"
+        "    if lp := os.environ.get('TEST_WS_LOG'):\n"
+        "      with open(lp, 'a', encoding='utf-8') as fh: fh.write(json.dumps({'discard': p.get('discard'), 'receipt_verified': p.get('receipt_verified')}) + '\\n')\n"
+        "    res = {'workspace_id': p['workspace_id'], 'kind': 'ws-app', 'project_root': p['project_root'], 'branch': 'feat/t1', 'holder': p['holder'], 'state': 'released', 'created_at': '2026-12-17T00:00:00Z'}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    hook_py = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'ws-hook', 'version': '1.0', 'provides': ['hooks'], 'actions': {'check': {'read_only': False}}}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'action.run':\n"
+        "    ev = p.get('event') or {}\n"
+        "    if lp := os.environ.get('TEST_HOOK_LOG'):\n"
+        "      with open(lp, 'a', encoding='utf-8') as fh: fh.write(f\"{ev.get('stage')}:{ev.get('when')}\\n\")\n"
+        "    res = {'decision': 'continue', 'reason': 'ok'}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, st_dir, repo = root / "home", root / "st", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      ws_log, hook_log = root / "ws.log", root / "hook.log"
+
+      for nm, provs, sc, env_key in (
+          ("ws-app", ["workspace"], ws_py, "TEST_WS_LOG"),
+          ("ws-hook", ["hooks"], hook_py, "TEST_HOOK_LOG"),
+      ):
+        _install_fake_app(home, nm, provs)
+        ad = home / "apps" / nm
+        mp, jp = ad / "main.py", ad / "app.json"
+        trust.clear_readonly(mp); trust.clear_readonly(jp)
+        mp.write_bytes(sc)
+        mf = json.loads(jp.read_text("utf-8"))
+        mf["env_allowlist"] = [env_key]
+        if nm == "ws-hook":
+          mf["actions"] = {"check": {"read_only": False, "mutating": True}}
+        mf["files"]["main.py"] = _sha(sc)
+        mb = _jb(mf)
+        jp.write_bytes(mb)
+        trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
+        trust.update_apps_lock(home, lambda d, _n=nm, _mb=mb, _sc=sc: d["apps"][_n].__setitem__("files", {"app.json": _sha(_mb), "main.py": _sha(_sc)}))
+      _install_fake_app(home, "github", ["forge"])
+
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "default_branch": "main",
+          "pr_gate_required": True,
+          "apps": {
+              "ws": {"app": "ws-app"},
+              "forge": {"app": "github"},
+              "hk": {
+                  "app": "ws-hook",
+                  "hooks": [
+                      {"app": "ws-hook", "action": "check", "stage": "acquire", "when": "before", "mode": "sync"},
+                      {"app": "ws-hook", "action": "check", "stage": "release", "when": "after", "mode": "sync"},
+                  ],
+              },
+          },
+      }), encoding="utf-8")
+      env = {
+          "DELIVERY_GATE_HOME": str(home),
+          "PR_GATE_STATE_DIR": str(st_dir),
+          "TEST_WS_LOG": str(ws_log),
+          "TEST_HOOK_LOG": str(hook_log),
+      }
+
+      with mock.patch.object(cli.ge, "acquire_workspace", wraps=cli.ge.acquire_workspace) as acq_spy:
+        rc, out, _ = _run_cli(["workspace", "acquire", "--holder", "sess-1", "--session", "sess-1", "--project-root", str(repo), "--json"], env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(acq_spy.call_count, 1)
+      self.assertIn("acquire:before", hook_log.read_text(encoding="utf-8"))
+
+      # Release without --discard fails on missing receipt before calling ws.release.
+      with mock.patch.object(cli.ge, "release_workspace", wraps=cli.ge.release_workspace) as rel_spy:
+        rc_miss, out_miss, _ = _run_cli(["workspace", "release", "--workspace-id", "slot-1", "--holder", "sess-1", "--project-root", str(repo), "--json"], env=env)
+        self.assertNotEqual(rc_miss, 0, out_miss)
+        self.assertEqual(rel_spy.call_count, 1)
+        pay_miss = json.loads(out_miss)
+        self.assertFalse(pay_miss["ok"])
+        self.assertIn("RECEIPT_MISSING", out_miss)
+      self.assertFalse(ws_log.exists())
+
+      # Save valid GateReceipt -> release passes receipt_verified=True and runs release:after hook.
+      StateStore(st_dir).save_receipt(GateReceipt(1, True, "MERGED", "acme/example", 42, sha_head, "main"))
+      rc_ok, out_ok, _ = _run_cli(["workspace", "release", "--workspace-id", "slot-1", "--holder", "sess-1", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc_ok, 0, out_ok)
+      self.assertTrue(json.loads(out_ok)["ok"])
+      ws_calls = [json.loads(ln) for ln in ws_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+      self.assertEqual(ws_calls[-1], {"discard": False, "receipt_verified": True})
+      self.assertIn("release:after", hook_log.read_text(encoding="utf-8"))
+
+      # --discard succeeds without a receipt and passes discard=True, receipt_verified=False.
+      StateStore(st_dir).receipt_path("acme/example", sha_head).unlink()
+      rc_dis, out_dis, _ = _run_cli(["workspace", "release", "--workspace-id", "slot-1", "--holder", "sess-1", "--discard", "--project-root", str(repo), "--json"], env=env)
+      self.assertEqual(rc_dis, 0, out_dis)
+      ws_calls = [json.loads(ln) for ln in ws_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+      self.assertEqual(ws_calls[-1], {"discard": True, "receipt_verified": False})
+
+  def test_dg5_pr_create_routes_through_open_pr(self) -> None:
+    fg_py = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'fg-app', 'version': '1.0', 'provides': ['forge']}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'forge.create_pr':\n"
+        "    if lp := os.environ.get('TEST_FG_LOG'):\n"
+        "      with open(lp, 'a', encoding='utf-8') as fh: fh.write(json.dumps(p) + '\\n')\n"
+        "    res = {'number': 77}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    tr_py = (
+        "import json, re, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'tr-app', 'version': '1.0', 'provides': ['tracker']}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'tracker.extract_refs':\n"
+        "    refs = [{'kind': 'tr-app', 'key': f'#{x}', 'raw': f'#{x}'} for x in re.findall(r'#(\\d+)', p.get('text') or '')]\n"
+        "    res = {'refs': refs}\n"
+        "  elif m == 'tracker.validate_open':\n"
+        "    res = {'valid': True, 'state': 'OPEN', 'status': 'VALID'}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    hk_py = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'pr-hook', 'version': '1.0', 'provides': ['hooks'], 'actions': {'check': {'read_only': False}}}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'action.run':\n"
+        "    ev = p.get('event') or {}\n"
+        "    if lp := os.environ.get('TEST_PR_HOOK_LOG'):\n"
+        "      with open(lp, 'a', encoding='utf-8') as fh: fh.write(f\"{ev.get('stage')}:{ev.get('when')}:{ev.get('pr_number')}\\n\")\n"
+        "    res = {'decision': 'continue', 'reason': 'ok'}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, st_dir, repo = root / "home", root / "st", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      fg_log, hk_log = root / "fg.log", root / "hk.log"
+      _install_fake_app(home, "local-worktree", ["workspace"])
+      for nm, provs, sc, env_keys in (
+          ("fg-app", ["forge"], fg_py, ["TEST_FG_LOG"]),
+          ("tr-app", ["tracker"], tr_py, []),
+          ("pr-hook", ["hooks"], hk_py, ["TEST_PR_HOOK_LOG"]),
+      ):
+        _install_fake_app(home, nm, provs)
+        ad = home / "apps" / nm
+        mp, jp = ad / "main.py", ad / "app.json"
+        trust.clear_readonly(mp); trust.clear_readonly(jp)
+        mp.write_bytes(sc)
+        mf = json.loads(jp.read_text("utf-8"))
+        if env_keys:
+          mf["env_allowlist"] = env_keys
+        if nm == "pr-hook":
+          mf["actions"] = {"check": {"read_only": False, "mutating": True}}
+        mf["files"]["main.py"] = _sha(sc)
+        mb = _jb(mf)
+        jp.write_bytes(mb)
+        trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
+        trust.update_apps_lock(home, lambda d, _n=nm, _mb=mb, _sc=sc: d["apps"][_n].__setitem__("files", {"app.json": _sha(_mb), "main.py": _sha(_sc)}))
+
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "default_branch": "main",
+          "apps": {
+              "ws": {"app": "local-worktree"},
+              "forge": {"app": "fg-app"},
+              "issues": {"app": "tr-app"},
+              "hk": {
+                  "app": "pr-hook",
+                  "hooks": [
+                      {"app": "pr-hook", "action": "check", "stage": "open_pr", "when": "before", "mode": "sync"},
+                      {"app": "pr-hook", "action": "check", "stage": "open_pr", "when": "after", "mode": "sync"},
+                  ],
+              },
+          },
+      }), encoding="utf-8")
+      env = {
+          "DELIVERY_GATE_HOME": str(home),
+          "PR_GATE_STATE_DIR": str(st_dir),
+          "TEST_FG_LOG": str(fg_log),
+          "TEST_PR_HOOK_LOG": str(hk_log),
+      }
+
+      # Missing tracker ref fails with 3|FIX_CONTRACT before forge.create_pr is called.
+      rc_bad, out_bad, _ = _run_cli(
+          ["pr", "create", "--project-root", str(repo), "--head", "feat/x", "--title", "t", "--body", "no issue", "--json"],
+          env=env,
+      )
+      self.assertEqual(rc_bad, 3, out_bad)
+      self.assertEqual(json.loads(out_bad)["status"], "FIX_CONTRACT")
+      self.assertFalse(fg_log.exists())
+
+      # Valid tracker ref routes through ge.open_pr -> runs open_pr hooks + forge.create_pr.
+      with mock.patch.object(cli.ge, "open_pr", wraps=cli.ge.open_pr) as open_spy:
+        rc_ok, out_ok, _ = _run_cli(
+            ["pr", "create", "--project-root", str(repo), "--head", "feat/x", "--title", "feat", "--body", "Closes #7", "--json"],
+            env=env,
+        )
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertEqual(open_spy.call_count, 1)
+      pay_ok = json.loads(out_ok)
+      self.assertEqual(pay_ok["status"], "OK")
+      self.assertEqual(pay_ok["details"]["pr_number"], 77)
+      self.assertEqual(json.loads(fg_log.read_text(encoding="utf-8").strip())["head"], "feat/x")
+      self.assertEqual(hk_log.read_text(encoding="utf-8").splitlines(), ["open_pr:before:None", "open_pr:after:77"])
+
+  def test_dg5_collect_tracker_health_and_custom_migration_spec(self) -> None:
+    self.assertFalse(hasattr(cli_env, "RUNTIME_GATE_KEY_ALIASES"))
+
+    class _TrGood:
+      def health(self, _cfg): return {"issues": {"ok": True, "kind": "custom"}}
+
+    class _TrBad:
+      def health(self, _cfg): return "not-a-dict"
+
+    stub_ra = cli_env.RuntimeAdapters(trackers=(_TrGood(), _TrBad(), object()))
+    self.assertEqual(stub_ra.collect_tracker_health(None), {"issues": {"ok": True, "kind": "custom"}})
+
+    tr_py = (
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  r = json.loads(line); rid, m, p = r['id'], r['method'], r.get('params') or {}\n"
+        "  if m == 'initialize': res = {'name': 'tr-health', 'version': '1.0', 'provides': ['tracker']}\n"
+        "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+        "  elif m == 'tracker.health': res = {'issues': {'ok': True, 'repo': p['repo'], 'options': p.get('options')}}\n"
+        "  else: res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home, repo = root / "home", root / "repo"
+      (repo / ".delivery-gate").mkdir(parents=True)
+      _install_fake_app(home, "local-worktree", ["workspace"])
+      _install_fake_app(home, "github", ["forge"])
+      _install_fake_app(home, "tr-health", ["tracker"])
+      ad = home / "apps" / "tr-health"
+      mp, jp = ad / "main.py", ad / "app.json"
+      trust.clear_readonly(mp); trust.clear_readonly(jp)
+      mp.write_bytes(tr_py)
+      mf = json.loads(jp.read_text("utf-8"))
+      mf["files"]["main.py"] = _sha(tr_py)
+      mb = _jb(mf)
+      jp.write_bytes(mb)
+      trust.set_readonly(mp, executable=True); trust.set_readonly(jp)
+      trust.update_apps_lock(home, lambda d: d["apps"]["tr-health"].__setitem__("files", {"app.json": _sha(mb), "main.py": _sha(tr_py)}))
+
+      (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
+          "version": 3,
+          "kind": "repo",
+          "repo": "acme/example",
+          "apps": {
+              "ws": {"app": "local-worktree"},
+              "forge": {"app": "github"},
+              "issues": {"app": "tr-health", "options": {"repos": ["acme/example"]}},
+          },
+      }), encoding="utf-8")
+      ce = cli_env.resolve_cli_env({"DELIVERY_GATE_HOME": str(home), "PR_GATE_STATE_DIR": str(root / "st")})
+      cfg = cli_env.load_project_config(repo, ce)
+      adapters = cli_env.build_runtime_adapters(cfg, ce)
+      try:
+        th = adapters.collect_tracker_health(cfg)
+        self.assertEqual(th, {"issues": {"ok": True, "repo": "acme/example", "options": {"repos": ["acme/example"]}}})
+      finally:
+        adapters.close()
 
 
 if __name__ == "__main__":

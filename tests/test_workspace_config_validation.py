@@ -9,16 +9,36 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core import config as cfg_mod, mcp_engine
-from core.config_migrate import MigrationSpec
+from core.config_migrate import MigrationSpec, migrate_config_dict
+from runtime import cli_env
+from tests._helpers import install_fake_app
 
 NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
 _MANIFESTS: dict[str, dict[str, object]] = {
     "local-worktree": {"provides": ["workspace"], "singleton": True, "priority": 50},
     "github": {"provides": ["forge"], "singleton": True, "priority": 60},
     "tracker-app": {"provides": ["tracker"], "priority": 80},
-    "check-run": {"provides": ["reviewer"], "priority": 20},
-    "diff-budget": {"provides": ["reviewer", "hooks"], "priority": 10},
-    "pr-policy": {"provides": ["reviewer", "hooks"], "priority": 950, "run_last": True, "evaluates_on_findings": True},
+    "check-run": {
+        "provides": ["reviewer"],
+        "priority": 20,
+        "migration": {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"docs_only": ["ci", "lint"]}},
+    },
+    "diff-budget": {
+        "provides": ["reviewer", "hooks"],
+        "priority": 10,
+        "migration": {"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"docs_only": ["diff-budget"]}},
+    },
+    "pr-policy": {
+        "provides": ["reviewer", "hooks"],
+        "priority": 950,
+        "run_last": True,
+        "evaluates_on_findings": True,
+        "migration": {
+            "legacy_role": "reviewer",
+            "gate_keys": ["merge_policy"],
+            "gate_key_aliases": {"max_auto_review_rejections": "max_review_rejections"},
+        },
+    },
 }
 _MF_LDR = lambda name: _MANIFESTS.get(name)
 _MSPEC = MigrationSpec(ci_app="check-run", size_app="diff-budget", policy_app="pr-policy")
@@ -222,6 +242,78 @@ class WorkspaceConfigValidationTests(unittest.TestCase):
             self.assertEqual(repo_res["config"]["kind"], "repo")
             self.assertEqual(repo_res["config"]["repo"], "acme/example")
             self.assertNotIn("repos", repo_res["config"])
+
+    def test_v2_workspace_migration_uses_manifest_metadata(self) -> None:
+        from runtime import trust
+        import hashlib
+
+        def _install_with_migration(home: Path, name: str, provides: list[str], migration: dict[str, object]) -> None:
+            install_fake_app(home, name, provides)
+            ap = home / "apps" / name / "app.json"
+            trust.clear_readonly(ap)
+            mf = json.loads(ap.read_text(encoding="utf-8"))
+            mf["migration"] = migration
+            raw = json.dumps(mf, sort_keys=True).encode("utf-8")
+            ap.write_bytes(raw)
+            trust.set_readonly(ap)
+            sh = hashlib.sha256(raw).hexdigest()
+            trust.update_apps_lock(home, lambda d: d["apps"][name]["files"].__setitem__("app.json", sh))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, ws = root / "home", root / "ws"
+            ws.mkdir()
+            _install_with_migration(home, "custom-ws", ["workspace"], {})
+            _install_with_migration(home, "custom-forge", ["forge"], {})
+            _install_with_migration(
+                home,
+                "custom-ci",
+                ["reviewer"],
+                {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"fast_docs": ["ci", "lint"]}},
+            )
+            _install_with_migration(
+                home,
+                "custom-size",
+                ["reviewer"],
+                {"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"fast_docs": ["custom-size"]}},
+            )
+            _install_with_migration(
+                home,
+                "custom-policy",
+                ["reviewer"],
+                {
+                    "legacy_role": "reviewer",
+                    "gate_keys": ["merge_policy"],
+                    "gate_key_aliases": {"max_custom_rejections": "max_review_rejections"},
+                },
+            )
+            ms = cli_env.build_migration_spec(home)
+            self.assertEqual(ms.ci_app, "custom-ci")
+            self.assertEqual(ms.size_app, "custom-size")
+            self.assertEqual(ms.policy_app, "custom-policy")
+            self.assertEqual(ms.gate_key_aliases.get("max_custom_rejections"), "max_review_rejections")
+
+            v2_ws = {
+                "version": 2,
+                "kind": "workspace",
+                "workspace": {"kind": "custom-ws"},
+                "forge": {"kind": "custom-forge"},
+                "repos": {
+                    "platform/crm": {
+                        "forge": {"repo": "acme/crm"},
+                        "gates": {"ci_required": True, "size": {"max_prod_lines": 400}, "max_custom_rejections": 2},
+                        "path_rules": [{"name": "docs", "when_all_files_match": ["docs/**"], "gates": {"fast_docs": True}}],
+                    }
+                },
+            }
+            v3_ws = migrate_config_dict(v2_ws, spec=ms, is_preset=False)
+            crm = v3_ws["repos"]["platform/crm"]
+            self.assertEqual(crm["repo"], "acme/crm")
+            self.assertEqual(crm["apps"]["ci"], {"app": "custom-ci", "require_ci": True})
+            self.assertEqual(crm["apps"]["custom-size"], {"max_prod_lines": 400})
+            self.assertEqual(crm["apps"]["custom-policy"], {"max_review_rejections": 2})
+            self.assertEqual(crm["path_rules"][0]["apps"]["ci"], {"enabled": False})
+            self.assertEqual(crm["path_rules"][0]["apps"]["custom-size"], {"enabled": False})
 
 
 if __name__ == "__main__":

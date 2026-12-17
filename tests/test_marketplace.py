@@ -1845,10 +1845,27 @@ class LocalAppAndPresetUpdateTests(unittest.TestCase):
       for pk in ("official/dag-root", "official/dag-left", "official/dag-right", "official/dag-leaf"):
         self.assertIn(pk, dag_lock["presets"])
 
-      # run_doctor validates v2 repo config using max_auto_review_rejections via gate_key_aliases (valid depth <= 3).
+      # run_doctor validates v2 repo config using max_auto_review_rejections via manifest migration metadata (valid depth <= 3).
       from tests._helpers import install_fake_app
-      for req_app in ("check-run", "diff-budget", "pr-policy"):
+      mig_by_app = {
+          "check-run": {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"], "flag_disables": {"docs_only": ["ci", "lint"]}},
+          "diff-budget": {"legacy_role": "reviewer", "gate_keys": ["size"], "flag_disables": {"docs_only": ["diff-budget"]}},
+          "pr-policy": {
+              "legacy_role": "reviewer",
+              "gate_keys": ["merge_policy"],
+              "gate_key_aliases": {"max_auto_review_rejections": "max_review_rejections"},
+          },
+      }
+      for req_app, mig in mig_by_app.items():
         install_fake_app(home, req_app, ["reviewer"])
+        ap = home / "apps" / req_app / "app.json"
+        trust.clear_readonly(ap)
+        mf_obj = json.loads(ap.read_text("utf-8"))
+        mf_obj["migration"] = mig
+        mf_b = _json_bytes(mf_obj)
+        ap.write_bytes(mf_b)
+        trust.set_readonly(ap)
+        trust.update_apps_lock(home, lambda d, _n=req_app, _s=_sha(mf_b): d["apps"][_n]["files"].__setitem__("app.json", _s))
       repo = root / "repo"
       (repo / ".delivery-gate").mkdir(parents=True)
       (repo / ".delivery-gate" / "config.json").write_text(json.dumps({
@@ -1947,6 +1964,7 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
     self.assertEqual(apps, ["local-worktree", "github", "diff-budget", "my-tool", "hook-extra", "docs-app"])
     self.assertEqual(presets, [("official", "base")])
 
+    self.assertFalse(hasattr(mkt, "GATE_KEY_ALIASES"))
     v2_raw = {
         "version": 2,
         "kind": "repo",
@@ -1956,7 +1974,47 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
         "gates": {"ci_required": True, "size": {"max_prod_lines": 500}},
     }
     v2_apps, _ = mkt._needed(v2_raw)
-    self.assertEqual(set(v2_apps), {"local-worktree", "github", "github-issues", "check-run", "diff-budget", "pr-policy"})
+    self.assertEqual(set(v2_apps), {"local-worktree", "github", "github-issues"})
+
+    # Cold-start v2 ensure_apps_for_config resolves implied migration apps from index.json metadata.
+    base = "https://example.test/mig/"
+    idx_url = base + "index.json"
+    code = b"print('ok')\n"
+    specs = (
+        ("local-worktree", ["workspace"], {}),
+        ("github", ["forge"], {}),
+        ("github-issues", ["tracker"], {}),
+        ("custom-ci", ["reviewer"], {"legacy_role": "reviewer", "gate_keys": ["ci", "lint"]}),
+        ("custom-size", ["reviewer"], {"legacy_role": "reviewer", "gate_keys": ["size"]}),
+        ("custom-policy", ["reviewer"], {"legacy_role": "reviewer", "gate_keys": ["merge_policy"]}),
+    )
+    routes: dict[str, bytes] = {}
+    apps_meta: dict[str, dict[str, object]] = {}
+    for nm, prov, mig in specs:
+      mf_obj: dict[str, object] = {
+          "schema": 1, "api_version": 1, "name": nm, "version": "1.0.0",
+          "provides": prov, "entrypoint": "main.py", "files": {"main.py": _sha(code)},
+      }
+      if mig:
+        mf_obj["migration"] = mig
+      mf_b = _json_bytes(mf_obj)
+      routes[base + f"apps/{nm}/app.json"] = mf_b
+      routes[base + f"apps/{nm}/main.py"] = code
+      entry: dict[str, object] = {
+          "version": "1.0.0", "provides": prov,
+          "manifest_url": base + f"apps/{nm}/app.json", "manifest_sha256": _sha(mf_b),
+      }
+      if mig:
+        entry["migration"] = mig
+      apps_meta[nm] = entry
+    routes[idx_url] = _json_bytes({"schema": 1, "apps": apps_meta})
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      installed = mkt.ensure_apps_for_config(home, v2_raw, official_index_url=idx_url, http_get=_http_for(routes, []))
+      self.assertEqual(
+          set(installed),
+          {"local-worktree", "github", "github-issues", "custom-ci", "custom-size", "custom-policy"},
+      )
 
   def test_agents_skill_verification_on_install_and_register_with_recovery_hints(self) -> None:
     base = "https://example.test/docs/"
@@ -2103,6 +2161,141 @@ class MarketplaceV3AndSyncTests(unittest.TestCase):
       (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
       doc = mkt.run_doctor(ce, project_root=repo_live)
       self.assertTrue(doc["ok"], doc)
+
+  def test_remote_preset_ip_rejects_https_and_legacy_v3_fields(self) -> None:
+    base = "https://example.test/remote-p/"
+    idx_url = base + "index.json"
+    bad_https = _json_bytes({"version": 3, "apps": {"ci": {"app": "check-run", "url": "https://evil.example/x"}}})
+    bad_v3 = _json_bytes({"version": 3, "gates": {"ci_required": True}})
+    routes = {
+        idx_url: _json_bytes({
+            "schema": 1,
+            "apps": {},
+            "presets": {
+                "bad-url": {"version": "1.0.0", "url": base + "presets/bad-url.json", "sha256": _sha(bad_https)},
+                "bad-v3": {"version": "1.0.0", "url": base + "presets/bad-v3.json", "sha256": _sha(bad_v3)},
+            },
+        }),
+        base + "presets/bad-url.json": bad_https,
+        base + "presets/bad-v3.json": bad_v3,
+    }
+    http_get = _http_for(routes, [])
+    with tempfile.TemporaryDirectory() as tmp:
+      home = Path(tmp) / "home"
+      for name, meta in (
+          ("bad-url", {"version": "1.0.0", "url": base + "presets/bad-url.json", "sha256": _sha(bad_https)}),
+          ("bad-v3", {"version": "1.0.0", "url": base + "presets/bad-v3.json", "sha256": _sha(bad_v3)}),
+      ):
+        with self.subTest(preset=name):
+          with self.assertRaises(mkt.MarketplaceError) as err:
+            mkt._ip(home, "official", name, meta, None, mkt._N(http_get=http_get))
+          self.assertEqual(err.exception.code, "CONFIG_ERROR")
+          self.assertFalse((home / "presets" / "official" / f"{name}.json").exists())
+          self.assertNotIn(f"official/{name}", trust.read_apps_lock(home)["presets"])
+
+      with self.assertRaises(mkt.MarketplaceError) as ens_err:
+        mkt.ensure_apps_for_config(
+            home,
+            {"version": 3, "presets": [{"app": "official", "name": "bad-url"}]},
+            official_index_url=idx_url,
+            http_get=http_get,
+        )
+      self.assertEqual(ens_err.exception.code, "CONFIG_ERROR")
+      self.assertFalse((home / "presets" / "official" / "bad-url.json").exists())
+
+  def test_remove_app_invokes_harness_uninstall_for_harness_only(self) -> None:
+    base = "https://example.test/h-uninst/"
+    idx_url = base + "index.json"
+    harness_py = (
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "  if not line.strip(): continue\n"
+        "  req = json.loads(line)\n"
+        "  rid, m = req['id'], req['method']\n"
+        "  if m == 'initialize':\n"
+        "    res = {'name': 'my-harness', 'version': '1.0.0', 'provides': ['harness']}\n"
+        "  elif m == 'harness.uninstall':\n"
+        "    if lp := os.environ.get('TEST_UNINSTALL_LOG'):\n"
+        "      with open(lp, 'a', encoding='utf-8') as fh: fh.write('uninstalled\\n')\n"
+        "    res = {'ok': True}\n"
+        "  elif m == 'shutdown':\n"
+        "    print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True)\n"
+        "    break\n"
+        "  else:\n"
+        "    res = {'ok': True}\n"
+        "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+    ).encode("utf-8")
+    hook_py = b"print('hook')\n"
+    h_mf = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "my-harness", "version": "1.0.0",
+        "provides": ["harness"], "entrypoint": "main.py", "env_allowlist": ["TEST_UNINSTALL_LOG"],
+        "files": {"main.py": _sha(harness_py)},
+    })
+    k_mf = _json_bytes({
+        "schema": 1, "api_version": 1, "name": "plain-hook", "version": "1.0.0",
+        "provides": ["hooks"], "entrypoint": "main.py", "files": {"main.py": _sha(hook_py)},
+    })
+    routes = {
+        idx_url: _json_bytes({
+            "schema": 1,
+            "apps": {
+                "my-harness": {"version": "1.0.0", "provides": ["harness"], "manifest_url": base + "apps/my-harness/app.json", "manifest_sha256": _sha(h_mf)},
+                "plain-hook": {"version": "1.0.0", "provides": ["hooks"], "manifest_url": base + "apps/plain-hook/app.json", "manifest_sha256": _sha(k_mf)},
+            },
+        }),
+        base + "apps/my-harness/app.json": h_mf,
+        base + "apps/my-harness/main.py": harness_py,
+        base + "apps/plain-hook/app.json": k_mf,
+        base + "apps/plain-hook/main.py": hook_py,
+    }
+    http_get = _http_for(routes, [])
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      log_path = root / "uninstall.log"
+      mkt.install_app(home, "my-harness", official_index_url=idx_url, http_get=http_get)
+      mkt.install_app(home, "plain-hook", official_index_url=idx_url, http_get=http_get)
+
+      with (
+          mock.patch.dict(os.environ, {"TEST_UNINSTALL_LOG": str(log_path)}, clear=False),
+          mock.patch.object(app_host.AppHost, "harness_uninstall", autospec=True, wraps=app_host.AppHost.harness_uninstall) as spy,
+      ):
+        self.assertEqual(mkt.remove_app(home, "plain-hook"), "plain-hook")
+        self.assertEqual(spy.call_count, 0)
+        self.assertFalse(log_path.exists())
+
+        self.assertEqual(mkt.remove_app(home, "my-harness"), "my-harness")
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(spy.call_args.args[1], "my-harness")
+        self.assertEqual(log_path.read_text(encoding="utf-8").strip(), "uninstalled")
+      self.assertFalse((home / "apps" / "my-harness").exists())
+      self.assertNotIn("my-harness", trust.read_apps_lock(home)["apps"])
+
+  def test_run_doctor_catches_home_env_trust_error_and_returns_structured_check(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      home = root / "home"
+      (home / "bin").mkdir(parents=True, exist_ok=True)
+      (home / "bin" / ("delivery-gate.exe" if os.name == "nt" else "delivery-gate")).write_bytes(b"bin")
+
+      ok_doc = mkt.run_doctor(home)
+      self.assertTrue(ok_doc["ok"], ok_doc)
+      home_env_ok = [c for c in ok_doc["checks"] if c["id"] == "home_env"]
+      if home_env_ok:
+        self.assertTrue(home_env_ok[0]["ok"])
+
+      env_file = home / ".env"
+      env_file.write_text("GH_TOKEN=secret\n", encoding="utf-8")
+      bad_doc = mkt.run_doctor(home)
+      self.assertFalse(bad_doc["ok"])
+      chk = next((c for c in bad_doc["checks"] if c["id"] == "home_env"), None)
+      self.assertIsNotNone(chk)
+      assert chk is not None
+      self.assertFalse(chk["ok"])
+      act = next((a for a in bad_doc["actions"] if a["id"] == "home_env"), None)
+      self.assertIsNotNone(act)
+      assert act is not None
+      self.assertEqual(act["severity"], "error")
 
 
 if __name__ == "__main__":

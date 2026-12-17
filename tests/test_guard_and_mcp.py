@@ -1626,6 +1626,47 @@ class McpEngineTests(unittest.TestCase):
                 )
                 self.assertEqual(app_proc.returncode, 0, app_proc.stderr)
                 self.assertTrue(json.loads(app_proc.stdout)["ok"])
+                dc_fail = subprocess.run(
+                    [*dg_cmd, "diff-check", "--format", "json"],
+                    input="",
+                    capture_output=True,
+                    text=True,
+                    cwd=str(root),
+                    env=env,
+                    timeout=10,
+                )
+                self.assertEqual(dc_fail.returncode, 7, dc_fail.stderr)
+                self.assertEqual(json.loads(dc_fail.stdout)["code"], "BLOCKED_INFRA")
+
+                dg_home = Path(tmp) / "dg_home"
+                b_dir = dg_home / "apps" / "budget-app"
+                b_main, b_man = b_dir / "main.py", b_dir / "app.json"
+                trust.clear_readonly(b_main); trust.clear_readonly(b_man)
+                b_sc = (
+                    "import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "  if not line.strip(): continue\n"
+                    "  r = json.loads(line); rid, m = r['id'], r['method']\n"
+                    "  if m == 'initialize': res = {'name': 'budget-app', 'version': '1.0', 'provides': ['reviewer', 'hooks'], 'capabilities': ['diff_check'], 'actions': {'check': {'read_only': True}}}\n"
+                    "  elif m == 'shutdown': print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': {'ok': True}}), flush=True); break\n"
+                    "  elif m == 'action.run': res = {'decision': 'continue', 'verdict': {'exit_code': 0, 'status': 'OK', 'reason': 'ok'}}\n"
+                    "  else: res = {'ok': True}\n"
+                    "  print(json.dumps({'api_version': 1, 'id': rid, 'ok': True, 'result': res}), flush=True)\n"
+                ).encode("utf-8")
+                b_main.write_bytes(b_sc)
+                b_mf = json.loads(b_man.read_text("utf-8"))
+                b_mf["capabilities"] = ["diff_check"]
+                b_mf["actions"] = {"check": {"read_only": True, "mutating": False}}
+                b_mf["files"]["main.py"] = hashlib.sha256(b_sc).hexdigest()
+                b_mb = json.dumps(b_mf, sort_keys=True).encode("utf-8")
+                b_man.write_bytes(b_mb)
+                trust.set_readonly(b_main, executable=True); trust.set_readonly(b_man)
+                trust.update_apps_lock(
+                    dg_home,
+                    lambda d: d["apps"]["budget-app"].__setitem__(
+                        "files", {"app.json": hashlib.sha256(b_mb).hexdigest(), "main.py": hashlib.sha256(b_sc).hexdigest()}
+                    ),
+                )
                 dc_proc = subprocess.run(
                     [*dg_cmd, "diff-check", "--format", "json"],
                     input="",
@@ -1750,7 +1791,7 @@ class McpEngineTests(unittest.TestCase):
                 checks=(CheckResult("unit", "completed", "success"),),
             )
             fg = _FakeForge(snap)
-            mspec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app", gate_key_aliases=mkt.GATE_KEY_ALIASES)
+            mspec = MigrationSpec(ci_app="check-app", size_app="budget-app", policy_app="policy-app", gate_key_aliases={"max_auto_review_rejections": "max_review_rejections"})
             rw = mcp.McpServer(
                 mode="rw",
                 project_root=root,

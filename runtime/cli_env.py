@@ -13,7 +13,6 @@ from core.hook_engine import StageHookEvent
 from runtime import app_host as ah, marketplace as mkt, trust
 
 _D = Path.home() / ".delivery-gate"
-RUNTIME_GATE_KEY_ALIASES: dict[str, str] = mkt.GATE_KEY_ALIASES
 
 
 @dataclass(frozen=True)
@@ -44,6 +43,14 @@ class RuntimeAdapters:
         for k, v in d.items()
     }
 
+  def collect_tracker_health(self, cfg):
+    return {
+        k: v
+        for t in self.trackers
+        if callable(f := getattr(t, "health", None)) and isinstance(d := f(cfg), Mapping)
+        for k, v in d.items()
+    }
+
   def close(self):
     if self.app_host:
       self.app_host.close()
@@ -61,6 +68,14 @@ def load_preset(env, app, name):
   trust.resolve_preset_path(h, app, name, sources=trust.load_sources(h))
   if not isinstance(d := json.loads(trust.verify_installed_preset(h, app, name).read_text("utf-8")), Mapping):
     raise trust.TrustError("bad preset", code="CONFIG_ERROR")
+  if any(k in d for k in cfg_mod.PRESET_FORBIDDEN):
+    raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
+  ver = d.get("version")
+  allowed = cfg_mod.PRESET_KEYS_LEGACY if ver in (1, 2) else cfg_mod.PRESET_KEYS
+  if set(d) - allowed:
+    raise cfg_mod.ConfigError("invalid preset keys", code="CONFIG_ERROR")
+  cfg_mod._walk_untrusted(d, "preset", "CONFIG_ERROR")
+  cfg_mod._validate_untrusted_fields(d, "CONFIG_ERROR", lv=ver if ver in (1, 2) else 3)
   return dict(d)
 
 
@@ -88,21 +103,17 @@ def build_manifest_loader(home_dir: Path) -> cfg_mod.AppManifestLoader:
 
 
 def build_migration_spec(home_dir: Path | None = None) -> cm_mod.MigrationSpec:
-  aliases = _aliases(home_dir) if home_dir is not None else {}
-  return cm_mod.MigrationSpec(
-      ci_app="check-run",
-      ci_id="ci",
-      lint_id="lint",
-      size_app="diff-budget",
-      size_id="diff-budget",
-      policy_app="pr-policy",
-      policy_id="pr-policy",
-      legacy_flag_disables={"docs_only": (("ci", "lint", "test-writer", "executors"), ("tracker",))},
-      app_aliases=aliases,
-      tracker_kind_aliases=aliases,
-      gate_key_aliases=RUNTIME_GATE_KEY_ALIASES,
-      hook_app_aliases=aliases,
-  )
+  if home_dir is None:
+    return cm_mod.MigrationSpec()
+  lock_data = trust.read_apps_lock(home_dir)
+  aliases = _aliases(home_dir, lock_data=lock_data)
+  entries: dict[str, dict[str, Any]] = {}
+  for nm in sorted(lock_data.get("apps") or {}):
+    with suppress(OSError, json.JSONDecodeError):
+      raw = json.loads((home_dir / "apps" / nm / "app.json").read_text("utf-8"))
+      if isinstance(raw, Mapping):
+        entries[nm] = dict(raw)
+  return mkt.migration_spec_from_entries(entries, aliases=aliases)
 
 
 def _scan_raw_layer(
@@ -236,18 +247,25 @@ def load_project_config(
     _scan_raw_layer(ply, apps_out=extra_apps, presets_out=extra_presets, known_bindings=known_bindings)
 
   ver, pver = raw.get("version"), (parent.get("version") if parent is not None else None)
-  if ver in (1, 2) or pver in (1, 2):
-    ms0 = build_migration_spec(ce.home_dir)
-    if raw.get("kind", "repo") == "repo":
-      for implied in (ms0.ci_app, ms0.size_app, ms0.policy_app):
-        if implied:
-          extra_apps.append(implied)
-    if isinstance(raw.get("repos"), Mapping):
-      for rv in raw["repos"].values():
-        if isinstance(rv, Mapping):
-          for implied in (ms0.ci_app, ms0.size_app, ms0.policy_app):
-            if implied:
-              extra_apps.append(implied)
+  if ensure_apps and (ver in (1, 2) or pver in (1, 2) or any(ply.get("version") in (1, 2) for ply in preset_layers)):
+    mig_layers: list[tuple[Mapping[str, Any], bool]] = []
+    if parent is not None and pver in (1, 2):
+      mig_layers.append((parent, False))
+    if ent is not None and pver in (1, 2):
+      mig_layers.append(({**ent, "version": pver}, True))
+    if ver in (1, 2) or pver in (1, 2):
+      mig_layers.append(({**raw, "version": ver if ver in (1, 2) else pver}, False))
+    mig_layers.extend((ply, True) for ply in preset_layers if ply.get("version") in (1, 2))
+    extra_apps.extend(
+        mkt.discover_migration_apps(
+            ce,
+            mig_layers,
+            offline=offline,
+            official_index_url=official_index_url,
+            http_get=http_get,
+            runner=runner,
+        )
+    )
 
   new_apps = [a for a in dict.fromkeys(extra_apps) if a not in set(direct_apps)]
   if ensure_apps and new_apps:
@@ -352,7 +370,7 @@ def build_runtime_adapters(
   fg_b = next((b for b in active if "forge" in b.provides and r(b.app) in am), None)
   ws = h.workspace_adapter(r(ws_b.app), ws_b.options) if ws_b else None
   fg = h.forge_adapter(r(fg_b.app), fg_b.options) if fg_b else None
-  trs = tuple(h.tracker_adapter(r(b.app), b.options) for b in active if "tracker" in b.provides and r(b.app) in am)
+  trs = tuple(h.tracker_adapter(r(b.app), b.options, binding_id=b.id) for b in active if "tracker" in b.provides and r(b.app) in am)
 
   raw_revs = [
       (idx, b, h.reviewer_adapter(r(b.app), b.options, forge=fg, binding_id=b.id))
@@ -370,6 +388,11 @@ def build_runtime_adapters(
   guard_bindings = [replace(b, app=r(b.app)) for b in active if "guard" in b.provides and r(b.app) in am]
   guard_rules = h.collect_guard_rules(guard_bindings) if guard_bindings else ()
   branch_validator = _build_branch_validator(h, ce.home_dir, c, active, am, lock_data)
+  app_opts: dict[str, dict[str, Any]] = {}
+  for b in active:
+    if b.options:
+      app_opts.setdefault(r(b.app), dict(b.options))
+      app_opts.setdefault(b.app, dict(b.options))
 
   return RuntimeAdapters(
       workspace=ws,
@@ -377,7 +400,7 @@ def build_runtime_adapters(
       trackers=trs,
       reviewers=revs,
       protected_path_globs=gp,
-      action_resolver=lambda a, act: h.action_resolver(r(a), act),
+      action_resolver=lambda a, act, options=None: h.action_resolver(r(a), act, options if options is not None else app_opts.get(r(a), app_opts.get(a))),
       app_host=h,
       guard_rules=guard_rules,
       branch_validator=branch_validator,
