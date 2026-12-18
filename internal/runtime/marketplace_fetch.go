@@ -244,10 +244,10 @@ func resolveURLJoin(base, ref string) string {
 	if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") {
 		return ref
 	}
-	if bu, err := url.Parse(base); err == nil && bu.Scheme != "" {
-		if ru, err := url.Parse(ref); err == nil {
-			return bu.ResolveReference(ru).String()
-		}
+	bu, err1 := url.Parse(base)
+	ru, err2 := url.Parse(ref)
+	if err1 == nil && err2 == nil && bu.Scheme != "" {
+		return bu.ResolveReference(ru).String()
 	}
 	return path.Clean(path.Join(base, ref))
 }
@@ -315,8 +315,7 @@ func lookupIndexApp(idx map[string]any, name string) (string, map[string]any, bo
 }
 
 func verifyDataSHA256(data []byte, expRaw any, lbl string) (string, error) {
-	exp := strings.ToLower(strings.TrimSpace(strVal(expRaw)))
-	sum := sha256.Sum256(data)
+	exp, sum := strings.ToLower(strings.TrimSpace(strVal(expRaw))), sha256.Sum256(data)
 	if !trustHex64Re.MatchString(exp) || hex.EncodeToString(sum[:]) != exp {
 		return "", mktErr("TAMPER_DETECTED", "sha256 mismatch:"+lbl, nil)
 	}
@@ -324,22 +323,20 @@ func verifyDataSHA256(data []byte, expRaw any, lbl string) (string, error) {
 }
 
 func applyReadonlyTree(dst string) {
-	var dirs []string
+	var out []string
 	_ = filepath.WalkDir(dst, func(p string, d os.DirEntry, err error) error {
 		if err != nil || core.IsPathLink(p) {
 			return nil
 		}
 		if d.IsDir() {
-			dirs = append(dirs, p)
-			return nil
-		}
-		if st, serr := os.Lstat(p); serr == nil {
+			out = append(out, p)
+		} else if st, serr := os.Lstat(p); serr == nil {
 			_ = SetReadonly(p, st.Mode().Perm()&0o111 != 0)
 		}
 		return nil
 	})
-	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = SetReadonly(dirs[i], false)
+	for i := len(out) - 1; i >= 0; i-- {
+		_ = SetReadonly(out[i], false)
 	}
 }
 
@@ -369,7 +366,7 @@ func swapInstalledDir(stg, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	if pathExists(dst) {
+	if _, err := os.Stat(dst); err == nil {
 		_ = ClearReadonlyTree(dst)
 		if err := os.RemoveAll(dst); err != nil {
 			return err
@@ -464,10 +461,10 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	if sc, ok := asIntStrict(mf["schema"]); !ok || sc != 1 {
+	if sc, ok := asIntStrict(mf["schema"]); !ok || sc != 1 || strVal(mf["name"]) != cn {
 		return nil, mktErr("TAMPER_DETECTED", "bad app.json:"+cn, nil)
 	}
-	if av, ok := asIntStrict(mf["api_version"]); !ok || av != 1 || strVal(mf["name"]) != cn {
+	if av, ok := asIntStrict(mf["api_version"]); !ok || av != 1 {
 		return nil, mktErr("TAMPER_DETECTED", "bad app.json:"+cn, nil)
 	}
 	if _, err := ValidateAppManifest(mf, cn); err != nil {
@@ -480,8 +477,7 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	}
 	sfiles, _ := mf["files"].(map[string]any)
 	am, hasArt := arts[plat].(map[string]any)
-	artReady := hasArt && strings.TrimSpace(strVal(am["sha256"])) != ""
-	mbase := ""
+	artReady, mbase := hasArt && strings.TrimSpace(strVal(am["sha256"])) != "", ""
 	if idx := strings.LastIndexByte(murl, '/'); idx >= 0 {
 		mbase = murl[:idx+1]
 	}
@@ -504,8 +500,11 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		if _, err := verifyDataSHA256(ab, am["sha256"], cn+":"+plat); err != nil {
 			return nil, err
 		}
-		au, _ := url.Parse(aurl)
-		ap := filepath.Join(dl, path.Base(au.Path))
+		aPath := aurl
+		if au, err := url.Parse(aurl); err == nil && au.Path != "" {
+			aPath = au.Path
+		}
+		ap := filepath.Join(dl, path.Base(aPath))
 		if err := os.WriteFile(ap, ab, 0o600); err != nil {
 			return nil, err
 		}

@@ -228,4 +228,42 @@ func TestInstallAppScriptAndArtifactAndErrors(t *testing.T) {
 	if err != nil || gitEnt["name"] != "team-apps" {
 		t.Fatalf("InstallApp direct HTTPS repo URL = (%#v, %v)", gitEnt, err)
 	}
+
+	// Relative artifact URL containing invalid percent-escape ("dist/100%.zip") must not panic.
+	pctMF, _ := json.Marshal(map[string]any{
+		"schema": 1, "api_version": 1, "name": "pct-art", "version": "1.0.0",
+		"artifacts": map[string]any{
+			plat: map[string]any{"url": "dist/100%.zip", "sha256": shaHex(zipBytes), "entrypoint": "bin/demo"},
+		},
+	})
+	pctIdx, _ := json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{
+			"pct-art": map[string]any{"version": "1.0.0", "manifest_url": "apps/pct-art/app.json", "manifest_sha256": shaHex(pctMF)},
+		},
+	})
+	pctFiles := map[string][]byte{
+		"index.json":            pctIdx,
+		"apps/pct-art/app.json": pctMF,
+		"dist/100%.zip":         zipBytes,
+	}
+	pctEnt, err := InstallApp(home, "https://github.com/acme/pct-art", InstallAppOptions{
+		Net: MarketplaceNet{
+			Runner: func(argv []string, _ []string, _ time.Duration) (CommandResult, error) {
+				rel := argv[len(argv)-1]
+				b, ok := pctFiles[rel]
+				if !ok {
+					return CommandResult{ExitCode: 1}, nil
+				}
+				var tb bytes.Buffer
+				tw := tar.NewWriter(&tb)
+				_ = tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o644, Size: int64(len(b)), Typeflag: tar.TypeReg})
+				_, _ = tw.Write(b)
+				_ = tw.Close()
+				return CommandResult{ExitCode: 0, Stdout: string(tb.Bytes())}, nil
+			},
+		},
+	})
+	if err != nil || pctEnt["name"] != "pct-art" {
+		t.Fatalf("InstallApp dist/100%%.zip = (%#v, %v)", pctEnt, err)
+	}
 }
