@@ -169,9 +169,12 @@ func gitSourceURL(rawURL, ref string) (string, string, error) {
 		return u, rf, nil
 	}
 	p, err := url.Parse(u)
-	sc := strings.ToLower(p.Scheme)
-	if err != nil || (sc != "https" && sc != "ssh") || p.Hostname() == "" || strings.HasPrefix(p.Hostname(), "-") || (p.User != nil && strings.HasPrefix(p.User.Username(), "-")) {
+	if err != nil {
 		return "", "", mktErr("BLOCKED_INFRA", fmt.Sprintf("bad source url:%q", rawURL), err)
+	}
+	sc := strings.ToLower(p.Scheme)
+	if (sc != "https" && sc != "ssh") || p.Hostname() == "" || strings.HasPrefix(p.Hostname(), "-") || (p.User != nil && strings.HasPrefix(p.User.Username(), "-")) {
+		return "", "", mktErr("BLOCKED_INFRA", fmt.Sprintf("bad source url:%q", rawURL), nil)
 	}
 	if sc == "ssh" || strings.HasSuffix(u, ".git") {
 		return u, rf, nil
@@ -372,9 +375,9 @@ func swapInstalledDir(stg, dst string) error {
 			return err
 		}
 	}
-	if err := os.Rename(stg, dst); err != nil {
-		if cerr := copyTree(stg, dst); cerr != nil {
-			return cerr
+	if os.Rename(stg, dst) != nil {
+		if err := copyTree(stg, dst); err != nil {
+			return err
 		}
 	}
 	applyReadonlyTree(dst)
@@ -420,7 +423,10 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		if err != nil {
 			return nil, mktFromTrust(err)
 		}
-		so = map[string]any{"name": spec.Name, "url": spec.URL, "repo": spec.Repo, "ref": spec.Ref, "auth": spec.Auth}
+		so = map[string]any{"name": spec.Name, "url": spec.URL, "repo": nil, "ref": spec.Ref, "auth": spec.Auth}
+		if spec.Repo != nil {
+			so["repo"] = *spec.Repo
+		}
 		tgt = spec.Name
 	}
 	idxData, err := loadSourceIndex(so, opts.Net)
@@ -458,9 +464,10 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	sc, okSc := asIntStrict(mf["schema"])
-	av, okAv := asIntStrict(mf["api_version"])
-	if !okSc || sc != 1 || !okAv || av != 1 || strVal(mf["name"]) != cn {
+	if sc, ok := asIntStrict(mf["schema"]); !ok || sc != 1 {
+		return nil, mktErr("TAMPER_DETECTED", "bad app.json:"+cn, nil)
+	}
+	if av, ok := asIntStrict(mf["api_version"]); !ok || av != 1 || strVal(mf["name"]) != cn {
 		return nil, mktErr("TAMPER_DETECTED", "bad app.json:"+cn, nil)
 	}
 	if _, err := ValidateAppManifest(mf, cn); err != nil {
@@ -561,8 +568,8 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	} else if len(arts) > 0 {
 		return nil, mktErr("NOT_FOUND", "unsupported platform:"+cn+":"+plat, nil)
 	}
-	if !pathExists(filepath.Join(stg, "app.json")) {
-		if err := os.WriteFile(filepath.Join(stg, "app.json"), mb, 0o600); err != nil {
+	if ap := filepath.Join(stg, "app.json"); !pathExists(ap) {
+		if err := os.WriteFile(ap, mb, 0o600); err != nil {
 			return nil, err
 		}
 	}
@@ -584,10 +591,7 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		"source": srcName, "source_url": srcURL, "kind": kind, "platform": plat,
 		"entrypoint": ep, "files": fmap, "installed_at": time.Now().UTC().Format(time.RFC3339),
 	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		d["apps"].(map[string]any)[cn] = le
-		return nil
-	}); err != nil {
+	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error { d["apps"].(map[string]any)[cn] = le; return nil }); err != nil {
 		return nil, mktFromTrust(err)
 	}
 	out := maps.Clone(le)

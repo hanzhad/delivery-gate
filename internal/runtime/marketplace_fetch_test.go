@@ -184,4 +184,48 @@ func TestInstallAppScriptAndArtifactAndErrors(t *testing.T) {
 
 	_, missErr := InstallApp(home, "unknown-app", InstallAppOptions{Net: netCfg})
 	assertMktErr(t, missErr, "UNTRUSTED_APP")
+
+	// Malformed git source URL must return BLOCKED_INFRA without panicking.
+	_, badURLErr := FetchSourceBytes(map[string]any{"url": "://bad", "repo": "acme/team-apps"}, "index.json", MarketplaceNet{})
+	assertMktErr(t, badURLErr, "BLOCKED_INFRA")
+
+	// Direct HTTPS repo URL install must store string repo and fetch via git runner, not HTTP parent index.json.
+	gitScript := []byte("#!/bin/sh\necho git\n")
+	gitMF, _ := json.Marshal(map[string]any{
+		"schema": 1, "api_version": 1, "name": "team-apps", "version": "1.0.0",
+		"entrypoint": "run.sh", "files": map[string]any{"run.sh": shaHex(gitScript)},
+	})
+	gitIdx, _ := json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{
+			"team-apps": map[string]any{"version": "1.0.0", "manifest_url": "apps/team-apps/app.json", "manifest_sha256": shaHex(gitMF)},
+		},
+	})
+	gitFiles := map[string][]byte{
+		"index.json":              gitIdx,
+		"apps/team-apps/app.json": gitMF,
+		"apps/team-apps/run.sh":   gitScript,
+	}
+	gitEnt, err := InstallApp(home, "https://github.com/acme/team-apps", InstallAppOptions{
+		Net: MarketplaceNet{
+			HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+				return nil, errors.New("unexpected HTTP fetch: " + rawURL)
+			},
+			Runner: func(argv []string, _ []string, _ time.Duration) (CommandResult, error) {
+				rel := argv[len(argv)-1]
+				b, ok := gitFiles[rel]
+				if !ok {
+					return CommandResult{ExitCode: 1}, nil
+				}
+				var tb bytes.Buffer
+				tw := tar.NewWriter(&tb)
+				_ = tw.WriteHeader(&tar.Header{Name: rel, Mode: 0o644, Size: int64(len(b)), Typeflag: tar.TypeReg})
+				_, _ = tw.Write(b)
+				_ = tw.Close()
+				return CommandResult{ExitCode: 0, Stdout: string(tb.Bytes())}, nil
+			},
+		},
+	})
+	if err != nil || gitEnt["name"] != "team-apps" {
+		t.Fatalf("InstallApp direct HTTPS repo URL = (%#v, %v)", gitEnt, err)
+	}
 }
