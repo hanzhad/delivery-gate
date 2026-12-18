@@ -215,3 +215,39 @@ func TestSyncProjectRulesHarnessCallback(t *testing.T) {
 		t.Fatalf("harness sync = (%+v, called=%v, err=%v)", res, harnessCalled, err)
 	}
 }
+
+func TestSyncProjectRulesExplicitEmptyHarnessesUsesFallback(t *testing.T) {
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(homeDir, "state")
+	projRoot := t.TempDir()
+	rulesDir := filepath.Join(homeDir, "rules")
+	env := &RuntimeEnv{HomeDir: homeDir, StateDir: stateDir, AppsDir: filepath.Join(homeDir, "apps"), PresetsDir: filepath.Join(homeDir, "presets")}
+
+	hcBytes, _ := json.Marshal(map[string]any{"rules_dir": rulesDir, "harnesses": []string{}})
+	if err := os.WriteFile(filepath.Join(homeDir, "config.json"), hcBytes, 0o600); err != nil {
+		t.Fatalf("write home config: %v", err)
+	}
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge Rules", "")
+	installTestApp(t, homeDir, "my-harness", []string{"harness"}, "", "")
+	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	harnessCalled := false
+	res, err := SyncProjectRules(context.Background(), projRoot, SyncRulesOptions{
+		Env: env,
+		HarnessSync: func(_ context.Context, _ string, _ HarnessSyncRequest) (map[string]any, error) {
+			harnessCalled = true
+			return map[string]any{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncProjectRules: %v", err)
+	}
+	if harnessCalled || len(res.Harnesses) != 0 {
+		t.Fatalf("expected harness disabled, got called=%v harnesses=%v", harnessCalled, res.Harnesses)
+	}
+	if len(res.Written) != 1 || !strings.HasPrefix(res.Written[0], rulesDir) {
+		t.Fatalf("expected rule written to fallback rules_dir %q, got %v", rulesDir, res.Written)
+	}
+}

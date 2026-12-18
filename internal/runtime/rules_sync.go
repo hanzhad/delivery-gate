@@ -143,6 +143,7 @@ func LoadHomeConfig(homeDir string) (HomeConfig, error) {
 		if !ok {
 			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid harnesses in config.json", nil)
 		}
+		out.Harnesses = []string{}
 		for _, item := range arr {
 			hid, err := trustID(item, "harness", "CONFIG_ERROR")
 			if err != nil {
@@ -389,10 +390,10 @@ func installedHarnesses(homeDir string, lockData map[string]any, allowFilter []s
 			}
 		}
 	}
-	if len(allowFilter) == 0 {
+	if allowFilter == nil {
 		return found, nil
 	}
-	var filtered []string
+	filtered := []string{}
 	for _, h := range allowFilter {
 		if slices.Contains(found, h) && !slices.Contains(filtered, h) {
 			filtered = append(filtered, h)
