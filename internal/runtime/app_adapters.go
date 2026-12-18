@@ -108,14 +108,11 @@ func (a *SubprocessWorkspaceAdapter) Status(ctx context.Context, root string, wi
 }
 func (a *SubprocessWorkspaceAdapter) VerifySessionLease(ctx context.Context, root, headRef, sid string) (bool, error) {
 	res, err := a.proc.Call(ctx, "workspace.verify_session_lease", kv{"project_root": root, "head_ref": headRef, "session_id": sid}, CallOptions{})
-	if err != nil {
-		return false, err
-	}
 	if m, ok := res.(kv); ok {
 		res = m["valid"]
 	}
 	v, _ := res.(bool)
-	return v, nil
+	return v, err
 }
 func (a *SubprocessWorkspaceAdapter) Exec(ctx context.Context, root, wid string, command []string, opts core.ExecOptions) (core.ExecResult, error) {
 	var co CallOptions
@@ -179,14 +176,11 @@ func (a *SubprocessForgeAdapter) EnsureRemoteBranch(ctx context.Context, repo, b
 }
 func (a *SubprocessForgeAdapter) CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error) {
 	res, err := a.proc.Call(ctx, "forge.create_pr", kv{"repo": repo, "head": head, "base": base, "title": title, "body": body}, CallOptions{})
-	if err != nil {
-		return 0, err
-	}
 	if m, ok := res.(kv); ok {
 		res = m["number"]
 	}
 	n, _ := asIntStrict(res)
-	return n, nil
+	return n, err
 }
 func (a *SubprocessForgeAdapter) AssignPR(ctx context.Context, repo string, pr int, assignees []string) error {
 	return callErr(ctx, a.proc, "forge.assign_pr", kv{"repo": repo, "pr_number": pr, "assignees": assignees})
