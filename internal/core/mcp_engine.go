@@ -49,6 +49,9 @@ type MCPServerOptions struct {
 	ActionResolver         HookActionResolver
 	PostMergeSync          PostMergeSyncFn
 	SensitiveKeys          []string
+	AdapterTools           []AdapterMCPTool
+	AdapterToolRunner      func(ctx context.Context, tool AdapterMCPTool, args map[string]any, sessionID *string) (map[string]any, error)
+	AdapterCaller          func(ctx context.Context, app, action string, args map[string]any, sessionID string) (map[string]any, error)
 	Now                    *time.Time
 }
 
@@ -68,6 +71,9 @@ type MCPServer struct {
 	postMergeSync                  PostMergeSyncFn
 	sensitiveKeys                  map[string]bool
 	sensitiveRe                    *regexp.Regexp
+	adapterTools                   map[string]AdapterMCPTool
+	adapterOrder                   []string
+	adapterRunner                  func(context.Context, AdapterMCPTool, map[string]any, *string) (map[string]any, error)
 	now                            *time.Time
 }
 
@@ -144,17 +150,35 @@ func NewMCPServer(opts MCPServerOptions) (*MCPServer, error) {
 		sort.Strings(skList)
 		skr = regexp.MustCompile(`(?i)(["']?(?:` + strings.Join(skList, "|") + `)["']?\s*[:=]\s*["']?)([^\s"',}]+)(["']?)`)
 	}
+	byMode, order, err := registerAdapterTools(mode, opts.AdapterTools)
+	if err != nil {
+		return nil, err
+	}
+	runner := opts.AdapterToolRunner
+	if runner == nil && opts.AdapterCaller != nil {
+		caller := opts.AdapterCaller
+		runner = func(ctx context.Context, t AdapterMCPTool, args map[string]any, sess *string) (map[string]any, error) {
+			return caller(ctx, t.App, t.Action, args, derefStr(sess))
+		}
+	}
 	return &MCPServer{
 		Mode: mode, SessionID: opts.SessionID, serverVersion: firstNonEmpty(strings.TrimSpace(opts.ServerVersion), "3.0.0"),
 		root: root, cfg: opts.Config, ws: opts.Workspace, fg: opts.Forge, st: opts.State,
 		cfgLoader: loader, adapterFactory: opts.AdapterFactory, presetLoader: opts.PresetLoader,
 		manifestLoader: opts.AppManifestLoader, actionResolver: opts.ActionResolver, postMergeSync: opts.PostMergeSync,
-		sensitiveKeys: sk, sensitiveRe: skr, now: opts.Now,
+		sensitiveKeys: sk, sensitiveRe: skr, adapterTools: byMode, adapterOrder: order, adapterRunner: runner, now: opts.Now,
 	}, nil
 }
 
-// ListTools returns JSON-schema descriptors for built-in tools in this server mode.
-func (s *MCPServer) ListTools() []map[string]any { return builtInMCPTools(s.Mode) }
+// ListTools returns JSON-schema descriptors for built-in and adapter tools in this server mode.
+func (s *MCPServer) ListTools() []map[string]any {
+	out := builtInMCPTools(s.Mode)
+	for _, name := range s.adapterOrder {
+		t := s.adapterTools[name]
+		out = append(out, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": DeepMerge(nil, t.InputSchema)})
+	}
+	return out
+}
 
 func mcpErr(code, msg string) map[string]any {
 	return map[string]any{"ok": false, "code": code, "error": msg}
@@ -312,7 +336,8 @@ func (s *MCPServer) CallTool(ctx context.Context, name string, arguments map[str
 	if hit := hasSensitiveArg(a, s.sensitiveKeys); hit != "" {
 		return mcpErr("FORBIDDEN_ARG", "forbidden argument: "+hit)
 	}
-	if !builtInToolExists(s.Mode, name) {
+	_, isAdapter := s.adapterTools[name]
+	if !builtInToolExists(s.Mode, name) && !isAdapter {
 		return mcpErr("UNKNOWN_TOOL", fmt.Sprintf("unknown tool '%s'", name))
 	}
 
@@ -343,6 +368,9 @@ func (s *MCPServer) CallTool(ctx context.Context, name string, arguments map[str
 		sessPtr = &sVal
 	}
 
+	if isAdapter {
+		return s.callAdapterTool(ctx, s.adapterTools[name], a, sessPtr)
+	}
 	if name == "gate_config_get" || name == "pr_gate_status" || name == "gate_merge" {
 		return s.handleReadOrMerge(ctx, name, a, sessPtr)
 	}
