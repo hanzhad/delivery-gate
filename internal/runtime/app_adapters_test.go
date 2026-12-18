@@ -1,0 +1,337 @@
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
+)
+
+var (
+	_ core.WorkspacePort = (*SubprocessWorkspaceAdapter)(nil)
+	_ core.ForgePort     = (*SubprocessForgeAdapter)(nil)
+	_ core.TrackerPort   = (*SubprocessTrackerAdapter)(nil)
+	_ core.ReviewerPort  = (*SubprocessReviewerAdapter)(nil)
+)
+
+func TestAdapterHelperProcess(t *testing.T) {
+	if os.Getenv("DG_ADAPTER_HELPER") != "1" {
+		return
+	}
+	reader := bufio.NewReader(os.Stdin)
+	enc := json.NewEncoder(os.Stdout)
+	ok := func(id, res any) {
+		_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": res})
+	}
+	fail := func(id any, code, msg string) {
+		_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": false, "error": map[string]any{"code": code, "message": msg}})
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			os.Exit(0)
+		}
+		var req map[string]any
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			os.Exit(2)
+		}
+		id, method := req["id"], strVal(req["method"])
+		params, _ := req["params"].(map[string]any)
+		switch method {
+		case "initialize":
+			ok(id, map[string]any{
+				"protected_path_globs":  []string{".github/workflows/**"},
+				"priority":              50,
+				"counts_toward_breaker": true,
+				"actions": map[string]any{
+					"check_diff": map[string]any{"read_only": true, "mutating": false},
+					"assign_pr":  map[string]any{"read_only": false, "mutating": true},
+				},
+			})
+		case "workspace.acquire", "workspace.resume", "workspace.park":
+			ok(id, map[string]any{"workspace_id": "ws-1", "project_root": params["project_root"], "holder": params["holder"], "branch": "feat/x", "state": "active"})
+		case "workspace.status":
+			ok(id, map[string]any{"workspaces": []any{map[string]any{"workspace_id": "ws-1", "state": "active"}}})
+		case "workspace.verify_session_lease":
+			ok(id, map[string]any{"valid": true})
+		case "workspace.exec":
+			ok(id, map[string]any{"exit_code": 0, "stdout": "ok\n", "stderr": ""})
+		case "workspace.fs_diff":
+			ok(id, map[string]any{"diff": "diff --git a/a.go b/a.go\n+ok\n"})
+		case "workspace.commit_log":
+			ok(id, map[string]any{"commits": []any{map[string]any{"sha": "abc123", "message": "feat: x"}}})
+		case "workspace.compare_commits":
+			ok(id, map[string]any{"files": []any{map[string]any{"path": "a.go", "additions": 3}}})
+		case "workspace.release":
+			ok(id, map[string]any{"ok": true})
+		case "workspace.writable_roots":
+			fail(id, "METHOD_NOT_FOUND", "not implemented")
+		case "forge.fetch_pr_snapshot":
+			ok(id, map[string]any{"repo": params["repo"], "number": params["pr_number"], "state": "OPEN", "head_sha": "deadbeef", "files_status": "ok"})
+		case "forge.find_open_prs_by_head":
+			ok(id, map[string]any{"prs": []any{map[string]any{"repo": params["repo"], "number": 7, "head_ref": params["head_ref"], "state": "OPEN", "files_status": "ok"}}})
+		case "forge.compare_commits":
+			ok(id, map[string]any{"files": []any{map[string]any{"path": "b.go", "additions": 5}}})
+		case "forge.ensure_remote_branch":
+			ok(id, map[string]any{"oid": "cafebabe"})
+		case "forge.create_pr":
+			ok(id, map[string]any{"number": 42})
+		case "forge.assign_pr", "forge.post_comment", "forge.approve_pr":
+			ok(id, map[string]any{"ok": true})
+		case "forge.current_actor":
+			ok(id, map[string]any{"actor": "agent-bot"})
+		case "forge.squash_merge":
+			ok(id, map[string]any{"merged": true, "merge_commit_oid": "feedface", "drifted": false})
+		case "tracker.health":
+			ok(id, map[string]any{"tracker": "healthy"})
+		case "tracker.extract_refs":
+			ok(id, map[string]any{"refs": []any{map[string]any{"key": "#168"}}})
+		case "tracker.validate_open":
+			ok(id, map[string]any{"status": "VALID", "state": "open"})
+		case "tracker.get_tickets":
+			ok(id, map[string]any{"status": "INVALID", "error": "closed ticket", "tickets": []any{map[string]any{"key": "#168"}}})
+		case "reviewer.evaluate":
+			_ = enc.Encode(map[string]any{
+				"api_version": 1, "id": 701, "parent_id": id,
+				"method": "host.forge_compare",
+				"params": map[string]any{"repo": "acme/demo", "base_oid": "111", "head_oid": "222"},
+			})
+			cbLine, _ := reader.ReadString('\n')
+			var cbResp map[string]any
+			_ = json.Unmarshal([]byte(cbLine), &cbResp)
+			cbOK, _ := cbResp["ok"].(bool)
+			ok(id, map[string]any{
+				"status":  "FINDINGS",
+				"reason":  "1 issue found",
+				"details": map[string]any{"cb_ok": cbOK},
+			})
+		case "reviewer.health":
+			ok(id, map[string]any{"reviewer": "ok"})
+		case "reviewer.format_rollup_bypass_marker":
+			ok(id, map[string]any{"marker": "<!-- bypass -->"})
+		case "action.run":
+			act := strVal(params["action"])
+			if act == "assign_pr" {
+				_ = enc.Encode(map[string]any{
+					"api_version": 1, "id": 702, "parent_id": id,
+					"method": "host.forge_assign",
+					"params": map[string]any{"repo": "acme/demo", "pr_number": 7, "assignees": []string{"alice"}},
+				})
+				cbLine, _ := reader.ReadString('\n')
+				var cbResp map[string]any
+				_ = json.Unmarshal([]byte(cbLine), &cbResp)
+				if okVal, _ := cbResp["ok"].(bool); !okVal {
+					errObj, _ := cbResp["error"].(map[string]any)
+					ok(id, map[string]any{"decision": "tighten", "reason": strVal(errObj["code"])})
+					continue
+				}
+				ok(id, map[string]any{"decision": "continue", "reason": "assigned"})
+				continue
+			}
+			diffText := strVal(params["diff_text"])
+			ok(id, map[string]any{
+				"decision": "tighten",
+				"reason":   "diff:" + diffText,
+				"verdict":  map[string]any{"exit_code": 3, "status": "FIX_FINDINGS", "reason": "tightened"},
+			})
+		case "shutdown":
+			ok(id, map[string]any{})
+			os.Exit(0)
+		default:
+			fail(id, "APP_ERROR", "unknown method:"+method)
+		}
+	}
+}
+
+func newAdapterTestRegistry(t *testing.T, apps []core.AppBinding) *AppRegistry {
+	t.Helper()
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	lockApps := map[string]any{}
+	for _, b := range apps {
+		provs := make([]any, len(b.Provides))
+		for i, p := range b.Provides {
+			provs[i] = p
+		}
+		installLockedTestApp(t, home, b.App, map[string]any{
+			"name": b.App, "api_version": 1, "kind": "script", "provides": provs,
+		}, lockApps)
+	}
+	writeTestLockfile(t, home, lockApps)
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:     home,
+		ProjectRoot: t.TempDir(),
+		Repo:        "acme/demo",
+		Timeout:     5 * time.Second,
+		Environ:     map[string]string{"PATH": os.Getenv("PATH"), "DG_ADAPTER_HELPER": "1"},
+		Resolver: func(hd, appName string) (ResolvedApp, error) {
+			return ResolvedApp{
+				AppName:      appName,
+				AppDir:       filepath.Join(hd, "apps", appName),
+				Command:      []string{os.Args[0], "-test.run=^TestAdapterHelperProcess$"},
+				EnvAllowlist: []string{"DG_ADAPTER_HELPER"},
+			}, nil
+		},
+		Apps: apps,
+	})
+	t.Cleanup(reg.Close)
+	return reg
+}
+
+func TestSubprocessWorkspaceAndForgeAdapters(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "ws", App: "ws-app", Enabled: true, Provides: []string{"workspace"}},
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+	})
+	ctx := context.Background()
+
+	ws, err := reg.Workspace()
+	if err != nil || ws == nil {
+		t.Fatalf("Workspace() = (%v, %v), want non-nil", ws, err)
+	}
+	lease, err := ws.Acquire(ctx, "/repo", "agent", nil, nil)
+	if err != nil || lease.WorkspaceID != "ws-1" {
+		t.Fatalf("Acquire = (%+v, %v)", lease, err)
+	}
+	if ok, err := ws.VerifySessionLease(ctx, "/repo", "feat/x", "s1"); err != nil || !ok {
+		t.Fatalf("VerifySessionLease = (%v, %v)", ok, err)
+	}
+	tSec := 5
+	execRes, err := ws.Exec(ctx, "/repo", "ws-1", []string{"echo", "ok"}, core.ExecOptions{TimeoutSec: &tSec})
+	if err != nil || execRes.ExitCode != 0 || execRes.Stdout != "ok\n" {
+		t.Fatalf("Exec = (%+v, %v)", execRes, err)
+	}
+	if commits, err := ws.CommitLog(ctx, "/repo", "ws-1", nil); err != nil || len(commits) != 1 || commits[0].SHA != "abc123" {
+		t.Fatalf("CommitLog = (%+v, %v)", commits, err)
+	}
+	if roots := ws.WritableRoots("/repo"); len(roots) != 0 {
+		t.Fatalf("WritableRoots on METHOD_NOT_FOUND = %v, want empty", roots)
+	}
+
+	fg, err := reg.Forge()
+	if err != nil || fg == nil {
+		t.Fatalf("Forge() = (%v, %v), want non-nil", fg, err)
+	}
+	if globs := fg.ProtectedPathGlobs(); !slices.Equal(globs, []string{".github/workflows/**"}) {
+		t.Fatalf("ProtectedPathGlobs = %v", globs)
+	}
+	snap, err := fg.FetchPRSnapshot(ctx, "acme/demo", 7)
+	if err != nil || snap.Number != 7 || snap.HeadSHA != "deadbeef" {
+		t.Fatalf("FetchPRSnapshot = (%+v, %v)", snap, err)
+	}
+	if num, err := fg.CreatePR(ctx, "acme/demo", "feat/x", "main", "t", "b"); err != nil || num != 42 {
+		t.Fatalf("CreatePR = (%d, %v)", num, err)
+	}
+	if actor, err := fg.CurrentActor(ctx); err != nil || actor != "agent-bot" {
+		t.Fatalf("CurrentActor = (%q, %v)", actor, err)
+	}
+	mergeOut, err := fg.SquashMerge(ctx, "acme/demo", 7, "deadbeef")
+	if err != nil || !mergeOut.Merged || mergeOut.MergeCommitOID != "feedface" {
+		t.Fatalf("SquashMerge = (%+v, %v)", mergeOut, err)
+	}
+}
+
+func TestSubprocessTrackerReviewerAndSorting(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "tr", App: "tr-app", Enabled: true, Provides: []string{"tracker"}, Options: map[string]any{"repos": []string{"acme/demo"}}},
+		{ID: "rev-last", App: "rev-a", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"run_last": true, "priority": 10}},
+		{ID: "rev-hi", App: "rev-b", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"priority": 20}},
+	})
+	ctx := context.Background()
+
+	trackers, err := reg.Trackers()
+	if err != nil || len(trackers) != 1 {
+		t.Fatalf("Trackers() = (%v, %v)", trackers, err)
+	}
+	refs, err := trackers[0].ExtractRefs(ctx, "Fixes #168", nil)
+	if err != nil || len(refs) != 1 || refs[0].TrackerKind != "tr-app" || refs[0].Raw != "#168" {
+		t.Fatalf("ExtractRefs = (%+v, %v)", refs, err)
+	}
+	valOpen, err := trackers[0].ValidateOpen(ctx, refs[0], nil)
+	if err != nil || !valOpen.Valid || valOpen.Status == nil || *valOpen.Status != core.TrackerStatusValid {
+		t.Fatalf("ValidateOpen = (%+v, %v)", valOpen, err)
+	}
+	tks, err := trackers[0].GetTickets(ctx, refs, nil)
+	if err != nil || tks.Valid || tks.Status == nil || *tks.Status != core.TrackerStatusInvalid {
+		t.Fatalf("GetTickets = (%+v, %v)", tks, err)
+	}
+
+	revs, err := reg.Reviewers()
+	if err != nil || len(revs) != 2 {
+		t.Fatalf("Reviewers() = (%v, %v)", revs, err)
+	}
+	if revs[0].ID() != "rev-hi" || revs[1].ID() != "rev-last" {
+		t.Fatalf("reviewer sort order = [%q, %q], want [rev-hi, rev-last]", revs[0].ID(), revs[1].ID())
+	}
+	if !revs[0].CountsTowardBreaker() {
+		t.Errorf("expected CountsTowardBreaker() == true from initialize metadata")
+	}
+	verdict, err := revs[0].Evaluate(ctx, core.PRSnapshot{Repo: "acme/demo", Number: 7, BaseSHA: "111", HeadSHA: "222"}, core.ReviewEvalContext{Repo: "acme/demo", PRNumber: 7, HeadSHA: "222"})
+	if err != nil || verdict.Status != core.ReviewerStatusFindings || !verdict.ReceiptEligible || verdict.Details["cb_ok"] != true {
+		t.Fatalf("Evaluate = (%+v, %v)", verdict, err)
+	}
+	if marker := revs[0].FormatRollupBypassMarker("222", 2); marker == nil || *marker != "<!-- bypass -->" {
+		t.Fatalf("FormatRollupBypassMarker = %v", marker)
+	}
+}
+
+func TestSubprocessHookActionResolverAndCallbacks(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "hk", App: "hk-app", Enabled: true, Provides: []string{"hooks"}},
+	})
+	ctx := context.Background()
+	resolver := reg.ActionResolver()
+
+	// Unknown action fails with APP_ERROR.
+	if _, err := resolver("hk-app", "does_not_exist"); err == nil {
+		t.Fatalf("expected error for unknown action")
+	} else {
+		var he *AppHostError
+		if !errors.As(err, &he) || he.Code != "APP_ERROR" {
+			t.Fatalf("expected APP_ERROR for unknown action, got %v", err)
+		}
+	}
+
+	// check_diff synthesizes PR diff and returns tighten verdict.
+	act, err := resolver("hk-app", "check_diff")
+	if err != nil {
+		t.Fatalf("resolve check_diff: %v", err)
+	}
+	if act.Mutating || act.ReadOnly == nil || !*act.ReadOnly {
+		t.Fatalf("unexpected check_diff metadata: mutating=%v readOnly=%v", act.Mutating, act.ReadOnly)
+	}
+	out, err := act.Fn(ctx, core.StageHookEvent{
+		Stage: "gate_evaluate", When: "after", Repo: "acme/demo",
+		PR: &core.PRSnapshot{ChangedFiles: []core.ChangedFile{{Path: "x.go", Patch: "@@ -1 +1 @@\n+hi"}}},
+	})
+	if err != nil || out.Decision != core.HookDecisionTighten || out.Verdict == nil || out.Verdict.Status != "FIX_FINDINGS" {
+		t.Fatalf("check_diff outcome = (%+v, %v)", out, err)
+	}
+
+	// assign_pr callback is blocked in read_only mode and allowed in rw mode.
+	assignAct, err := resolver("hk-app", "assign_pr")
+	if err != nil {
+		t.Fatalf("resolve assign_pr: %v", err)
+	}
+	fg, _ := reg.Forge()
+	prNum := 7
+	roOut, err := assignAct.Fn(ctx, core.StageHookEvent{Stage: "open_pr", When: "after", Repo: "acme/demo", PRNumber: &prNum, ReadOnly: true, Forge: fg})
+	if err != nil || roOut.Decision != core.HookDecisionTighten || roOut.Reason != "FORBIDDEN_CALLBACK" {
+		t.Fatalf("read_only assign_pr = (%+v, %v), want FORBIDDEN_CALLBACK", roOut, err)
+	}
+	rwOut, err := assignAct.Fn(ctx, core.StageHookEvent{Stage: "open_pr", When: "after", Repo: "acme/demo", PRNumber: &prNum, ReadOnly: false, Forge: fg})
+	if err != nil || rwOut.Decision != core.HookDecisionContinue || rwOut.Reason != "assigned" {
+		t.Fatalf("rw assign_pr = (%+v, %v), want continue/assigned", rwOut, err)
+	}
+}
