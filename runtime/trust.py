@@ -50,16 +50,25 @@ def _no_sym(p: Path) -> None:
     c = c.parent
 
 
-def assert_trusted_path(path: Path, *, home_dir: Path | None = None, check_parents: bool = True) -> None:
-  del home_dir
+def assert_trusted_path(path: Path, *, home_dir: Path | None = None, check_parents: bool = True, verified_ancestors: set[Path] | None = None) -> None:
   if check_parents: _no_sym(path)
   else: _tamper(not is_path_link(path), f"symlink:{path}")
   res = path.resolve(strict=False)
+  home_res = home_dir.resolve(strict=False) if home_dir is not None else None
+  checked: list[Path] = []
   for anc in (res, *res.parents):
+    if verified_ancestors is not None and anc in verified_ancestors: break
     _tamper(not (anc / ".git").exists() and not is_path_link(anc / ".git"), f"in checkout:{path}")
     dg = anc / ".delivery-gate"
-    if is_path_link(dg) or (dg.exists() and ((dg / "config.json").exists() or is_path_link(dg / "config.json"))):
+    if is_path_link(dg):
       raise TrustError(f"in project config:{path}", code="TAMPER_DETECTED")
+    if home_res is not None and dg.resolve(strict=False) == home_res:
+      checked.append(anc)
+      continue
+    if dg.exists() and ((dg / "config.json").exists() or is_path_link(dg / "config.json")):
+      raise TrustError(f"in project config:{path}", code="TAMPER_DETECTED")
+    checked.append(anc)
+  if verified_ancestors is not None: verified_ancestors.update(checked)
   if path.exists():
     st = os.lstat(path); _tamper(not stat.S_ISLNK(st.st_mode), f"symlink:{path}")
     if os.name != "nt": _tamper((stat.S_IMODE(st.st_mode) & 0o022) == 0, f"bad mode:{path}")
@@ -104,7 +113,9 @@ def resolve_official_index_url(official_index_url: str | None = None, *, environ
   p = urllib.parse.urlparse(raw); _req(p.scheme in ("https", "http") and bool(p.netloc), f"bad index URL:{raw!r}"); return raw
 
 
-_GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
+_GLK = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools")
+_GUARD_TRIG_KEYS = ("trigger_tools", "trigger_commands")
+_IGNORED_META_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 RESERVED_MCP_TOOLS = frozenset({"pr_gate_status", "gate_config_get", "gate_merge", "gate_config_set", "gate_override_set"})
 _MCP_KEYS = frozenset({"name", "mode", "description", "inputSchema", "action"})
 _WEAK_MODES = frozenset({"increase", "decrease", "true", "false", "subset_of_base", "superset_of_base", "any_change", "never"})
@@ -187,8 +198,10 @@ def validate_app_manifest(manifest: Any, *, app_name: str | None = None) -> dict
       for x in sq: _req(isinstance(x, str) and bool(x) and not any(c.isspace() for c in x) and "=" not in x and "\x00" not in x, f"{l}bad {k}:{x!r}")
   if "guard" in manifest:
     _req(isinstance(gd := manifest["guard"], Mapping), f"{l}bad guard")
-    for k in _GLK:
+    for k in (*_GLK, *_GUARD_TRIG_KEYS):
       if k in gd: _req(_is_seq(v := gd[k]) and all(isinstance(x, str) and bool(x.strip()) and "\x00" not in x for x in v), f"{l}bad guard.{k}")
+    if "needs_tickets" in gd:
+      _req(type(gd["needs_tickets"]) is bool, f"{l}bad guard.needs_tickets")
     if "ask_rules" in gd:
       _req(_is_seq(rs := gd["ask_rules"]) and all(isinstance(r, Mapping) for r in rs), f"{l}bad guard.ask_rules")
       for r in rs:
@@ -413,12 +426,17 @@ def verify_installed_app(home_dir: Path, app_name: str, *, lock_data: Mapping[st
     src = str(ent.get("source") or "")
     ad = home_dir / "apps" / an; _no_sym(ad)
     if ent["kind"] == "presets" and not ent["files"] and not ad.exists(): return dict(ent)
-    _tamper(ad.is_dir(), f"missing app:{ad}"); assert_trusted_path(ad, home_dir=home_dir)
+    _tamper(ad.is_dir(), f"missing app:{ad}")
+    anc_cache: set[Path] = set()
+    assert_trusted_path(ad, home_dir=home_dir, verified_ancestors=anc_cache)
     act: dict[str, Path] = {}
     for root, dirs, files in os.walk(ad, followlinks=False):
-      rp = Path(root); assert_trusted_path(rp, home_dir=home_dir, check_parents=False)
+      rp = Path(root); assert_trusted_path(rp, home_dir=home_dir, check_parents=False, verified_ancestors=anc_cache)
       for d in sorted(dirs): _tamper(not is_path_link(rp / d), f"symlink:{rp / d}")
-      for f in sorted(files): fp = rp / f; assert_trusted_path(fp, home_dir=home_dir, check_parents=False); act[fp.relative_to(ad).as_posix()] = fp
+      for f in sorted(files):
+        fp = rp / f
+        if f in _IGNORED_META_FILES: _tamper(not is_path_link(fp), f"symlink:{fp}"); continue
+        assert_trusted_path(fp, home_dir=home_dir, check_parents=False, verified_ancestors=anc_cache); act[fp.relative_to(ad).as_posix()] = fp
     exp: Mapping[str, str] = ent["files"]; _tamper(set(act) == set(exp), f"app file mismatch:{an}")
     for rel, sh in exp.items(): _tamper(sha256_file(act[rel]) == sh, f"sha256 mismatch:{an}/{rel}")
     if (mp := ad / "app.json").is_file():
