@@ -1,0 +1,389 @@
+package core
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const modulePath = "github.com/hanzhad/delivery-gate"
+
+var bannedStdlibPrefixes = []string{
+	"os/exec",
+	"net",
+	"syscall",
+	"plugin",
+	"unsafe",
+	"C",
+}
+
+var forbiddenSubstrings = []string{
+	"dev-container",
+	"dev_slots",
+	"dev-slots",
+	"github",
+	"auto-review",
+	"auto_review",
+	"linear",
+	"antigravity",
+	"transcript.jsonl",
+	"transcript_full.jsonl",
+	"transcriptpath",
+	"swarm",
+	"run_workflow",
+	"claude",
+	"cursor",
+	"codex",
+	"needs_meta",
+	"gemini",
+	".handbook",
+	"handbook",
+	"agent-mcp",
+	"agent_mcp",
+	"agent-devcontainers",
+	"agent_devcontainers",
+	"devcontainer",
+	"local-worktree",
+	"local_worktree",
+	"self-review",
+	"slot_",
+	"[test-writer]",
+	"test-writer",
+	"test_writer",
+	"executors:start",
+	"executors:end",
+	"executors",
+	"check-run",
+	"check_run",
+	"human-approval",
+	"human_approval",
+	"pr-assignee",
+	"pr-auto-assign",
+	"diff-budget",
+	"diff_budget",
+	"pr-policy",
+	"pr_policy",
+	"github-issues",
+	"github_issues",
+	"claude-code",
+	"claude_code",
+	"starter",
+	"docs_only",
+	".github/workflows",
+	"acceptance criteria",
+	"acceptance_criteria",
+	"gitlab",
+	"sentry",
+	"task-spec",
+	"task_spec",
+	"jira",
+	"bitbucket",
+	"windsurf",
+	"vscode",
+}
+
+var (
+	ghWordRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])gh(?:$|[^a-z0-9])`)
+	sshWordRe      = regexp.MustCompile(`(?i)\bssh\b`)
+	urlSchemeSshRe = regexp.MustCompile(`(?i)\bssh(?:://|(?:\|[A-Za-z0-9_?]+)*\)://)`)
+)
+
+func scanTokenViolations(rel, text string) []string {
+	var violations []string
+	lowered := strings.ToLower(text)
+	for _, tok := range forbiddenSubstrings {
+		if strings.Contains(lowered, tok) {
+			violations = append(violations, rel+": forbidden substring '"+tok+"'")
+		}
+	}
+	if ghWordRe.MatchString(text) {
+		violations = append(violations, rel+": forbidden token 'gh'")
+	}
+	sanitizedSSH := urlSchemeSshRe.ReplaceAllString(text, "")
+	if sshWordRe.MatchString(sanitizedSSH) {
+		violations = append(violations, rel+": forbidden token 'ssh'")
+	}
+	return violations
+}
+
+func isBannedImport(imp string) bool {
+	for _, banned := range bannedStdlibPrefixes {
+		if imp == banned || strings.HasPrefix(imp, banned+"/") {
+			return true
+		}
+	}
+	if strings.HasPrefix(imp, modulePath+"/internal/runtime") {
+		return true
+	}
+	if imp == modulePath+"/internal/core" || strings.HasPrefix(imp, modulePath+"/internal/core/") {
+		return false
+	}
+	firstSeg := imp
+	if idx := strings.IndexByte(imp, '/'); idx >= 0 {
+		firstSeg = imp[:idx]
+	}
+	if strings.Contains(firstSeg, ".") {
+		return true
+	}
+	return false
+}
+
+func scanImportViolations(rel, src string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, rel, src, parser.ImportsOnly)
+	if err != nil {
+		return nil, err
+	}
+	var violations []string
+	for _, spec := range file.Imports {
+		imp, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		if isBannedImport(imp) {
+			violations = append(violations, rel+": disallowed import '"+imp+"'")
+		}
+	}
+	return violations, nil
+}
+
+func listCoreProdGoFiles(t *testing.T) []string {
+	t.Helper()
+	var files []string
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
+			files = append(files, filepath.ToSlash(path))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk internal/core: %v", err)
+	}
+	sort.Strings(files)
+	return files
+}
+
+func TestCorePurity(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	if len(files) == 0 {
+		t.Fatalf("expected at least one production Go file in internal/core")
+	}
+
+	var tokenViolations []string
+	var importViolations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		tokenViolations = append(tokenViolations, scanTokenViolations("internal/core/"+rel, src)...)
+		impV, err := scanImportViolations("internal/core/"+rel, src)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		importViolations = append(importViolations, impV...)
+	}
+
+	if len(tokenViolations) > 0 {
+		t.Errorf("core token purity violations:\n%s", strings.Join(tokenViolations, "\n"))
+	}
+	if len(importViolations) > 0 {
+		t.Errorf("core import purity violations:\n%s", strings.Join(importViolations, "\n"))
+	}
+}
+
+func TestGoModHasZeroExternalDependencies(t *testing.T) {
+	goModPath := filepath.Join("..", "..", "go.mod")
+	data, err := os.ReadFile(goModPath)
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "module "+modulePath) {
+		t.Errorf("go.mod missing expected module %q", modulePath)
+	}
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "require") {
+			t.Errorf("go.mod must have zero require directives, found: %q", trimmed)
+		}
+	}
+}
+
+func TestPurityCanaryRejectsBannedImportsAndTokens(t *testing.T) {
+	badImports := []struct {
+		src  string
+		want string
+	}{
+		{"package core\nimport \"os/exec\"\n", "disallowed import 'os/exec'"},
+		{"package core\nimport \"net\"\n", "disallowed import 'net'"},
+		{"package core\nimport \"net/http\"\n", "disallowed import 'net/http'"},
+		{"package core\nimport \"net/url\"\n", "disallowed import 'net/url'"},
+		{"package core\nimport \"syscall\"\n", "disallowed import 'syscall'"},
+		{"package core\nimport \"plugin\"\n", "disallowed import 'plugin'"},
+		{"package core\nimport \"github.com/hanzhad/delivery-gate/internal/runtime\"\n", "disallowed import 'github.com/hanzhad/delivery-gate/internal/runtime'"},
+		{"package core\nimport \"example.com/thirdparty/pkg\"\n", "disallowed import 'example.com/thirdparty/pkg'"},
+	}
+	for _, tc := range badImports {
+		got, err := scanImportViolations("internal/core/fake.go", tc.src)
+		if err != nil {
+			t.Fatalf("parse canary %q: %v", tc.src, err)
+		}
+		matched := false
+		for _, v := range got {
+			if strings.Contains(v, tc.want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("scanImportViolations(%q) = %v, want substring %q", tc.src, got, tc.want)
+		}
+	}
+
+	goodImports, err := scanImportViolations("internal/core/fake.go", "package core\nimport (\n\t\"context\"\n\t\"encoding/json\"\n\t\"strings\"\n)\n")
+	if err != nil {
+		t.Fatalf("parse valid imports: %v", err)
+	}
+	if len(goodImports) != 0 {
+		t.Errorf("valid stdlib imports flagged: %v", goodImports)
+	}
+
+	badTokens := []string{
+		`status = "NEEDS_META"`,
+		`tool = "slot_exec"`,
+		`path = "~/.ssh/id_rsa"`,
+		`cmd = "ssh host"`,
+		`flag = "docs_only"`,
+		`glob = ".github/workflows/**"`,
+		`prefix = "[test-writer]"`,
+		`hdr = "Acceptance Criteria"`,
+		`tag = "EXECUTORS"`,
+		`forge = "gitlab"`,
+		`err = "sentry"`,
+		`spec = "task-spec"`,
+		`cli = "gh pr view"`,
+	}
+	for _, tok := range badTokens {
+		if v := scanTokenViolations("internal/core/fake.go", tok); len(v) == 0 {
+			t.Errorf("expected forbidden token violation for %q", tok)
+		}
+	}
+
+	if v := scanTokenViolations("internal/core/fake.go", `urlRe = "(?:https?|ssh|git|file)://"`); len(v) != 0 {
+		t.Errorf("URL scheme regex unexpectedly flagged: %v", v)
+	}
+}
+
+func TestCoreModelsAndPortsInventory(t *testing.T) {
+	wantStructs := map[string]bool{
+		"GatePolicy":           true,
+		"PresetRef":            true,
+		"HookSpec":             true,
+		"AppBinding":           true,
+		"RoleOverride":         true,
+		"PathRule":             true,
+		"GateOverride":         true,
+		"ProjectConfig":        true,
+		"ChangedFile":          true,
+		"CommitInfo":           true,
+		"CheckResult":          true,
+		"ReviewRecord":         true,
+		"CommentRecord":        true,
+		"PRSnapshot":           true,
+		"TaskRef":              true,
+		"TrackerValidation":    true,
+		"ReviewEvalContext":    true,
+		"ReviewerVerdict":      true,
+		"MergeOutcome":         true,
+		"GateVerdict":          true,
+		"GateReceipt":          true,
+		"GateEvalRecord":       true,
+		"OwnerOverrideRecord":  true,
+		"StagingRecord":        true,
+		"CircuitBreakerRecord": true,
+		"WorkspaceLease":       true,
+		"ExecResult":           true,
+		"GuardDecision":        true,
+		"CommandGuardRule":     true,
+		"AdapterMCPTool":       true,
+	}
+
+	fset := token.NewFileSet()
+	modelsFile, err := parser.ParseFile(fset, "models.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse models.go: %v", err)
+	}
+	gotStructs := map[string]bool{}
+	for _, decl := range modelsFile.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts := spec.(*ast.TypeSpec)
+			if _, isStruct := ts.Type.(*ast.StructType); isStruct {
+				gotStructs[ts.Name.Name] = true
+			}
+		}
+	}
+	for name := range wantStructs {
+		if !gotStructs[name] {
+			t.Errorf("models.go missing expected struct %q", name)
+		}
+	}
+	for name := range gotStructs {
+		if !wantStructs[name] {
+			t.Errorf("models.go has unexpected extra struct %q", name)
+		}
+	}
+
+	wantInterfaces := map[string]bool{
+		"WorkspacePort": true,
+		"ForgePort":     true,
+		"TrackerPort":   true,
+		"ReviewerPort":  true,
+	}
+	portsFile, err := parser.ParseFile(fset, "ports.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse ports.go: %v", err)
+	}
+	gotInterfaces := map[string]bool{}
+	for _, decl := range portsFile.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts := spec.(*ast.TypeSpec)
+			if _, isIface := ts.Type.(*ast.InterfaceType); isIface {
+				gotInterfaces[ts.Name.Name] = true
+			}
+		}
+	}
+	for name := range wantInterfaces {
+		if !gotInterfaces[name] {
+			t.Errorf("ports.go missing expected interface %q", name)
+		}
+	}
+	for name := range gotInterfaces {
+		if !wantInterfaces[name] {
+			t.Errorf("ports.go has unexpected extra interface %q", name)
+		}
+	}
+}
