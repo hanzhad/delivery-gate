@@ -187,3 +187,34 @@ func TestRunMCPCLIModeSeparationAndJSONRPC(t *testing.T) {
 		t.Errorf("gate_config_get unexpected: %s", lines[2])
 	}
 }
+
+func TestRunGuardStagingPushBlockedAndWorktreeWritableRoot(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// Finding 4: git push origin main is blocked because StagingBranches includes default_branch.
+	pushPay := `{"tool_name":"run_command","args":{"CommandLine":"git push origin main"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, pushPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check push rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("git push origin main = %v, want deny", m)
+	}
+
+	// Finding 3: worktree path under <StateDir>/worktrees/ resolves back to projRoot via WritableRoots.
+	wtPath := filepath.Join(homeDir, "state", "worktrees", "ws-1", "main.go")
+	wtPay := `{"tool_name":"edit_file","args":{"Path":"` + filepath.ToSlash(wtPath) + `"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, wtPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check worktree rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("worktree edit = %v, want allow inside writable root", m)
+	}
+}

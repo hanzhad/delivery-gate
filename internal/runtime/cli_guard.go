@@ -42,7 +42,7 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	addUnique := func(dst *[]string, items []string) {
+	addU := func(dst *[]string, items []string) {
 		for _, it := range items {
 			if s := strings.TrimSpace(it); s != "" && !slices.Contains(*dst, s) {
 				*dst = append(*dst, s)
@@ -61,27 +61,24 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		if harnessOnly && !slices.Contains(asStrSliceRT(mf["provides"]), "harness") {
 			continue
 		}
-		if mts, ok := mf["mcp_tools"].([]any); ok {
-			for _, rawMT := range mts {
-				if mt, ok := rawMT.(map[string]any); ok {
-					addUnique(&gm.mcpToolSuffixes, []string{strVal(mt["name"])})
-				}
+		for _, rawMT := range asAnySliceRT(mf["mcp_tools"]) {
+			if mt, ok := rawMT.(map[string]any); ok {
+				addU(&gm.mcpToolSuffixes, []string{strVal(mt["name"])})
 			}
 		}
 		gd, _ := mf["guard"].(map[string]any)
 		if gd == nil {
 			continue
 		}
-		addUnique(&gm.protectedPaths, asStrSliceRT(gd["protected_paths"]))
-		addUnique(&gm.mcpToolSuffixes, asStrSliceRT(gd["mcp_tool_suffixes"]))
-		addUnique(&gm.mutatingTools, asStrSliceRT(gd["mutating_tools"]))
-		addUnique(&gm.coordinatorBlocked, asStrSliceRT(gd["coordinator_blocked_tools"]))
-		addUnique(&gm.execTools, asStrSliceRT(gd["exec_tools"]))
-		addUnique(&gm.sensitiveKeys, asStrSliceRT(gd["sensitive_keys"]))
-		addUnique(&gm.readOnlyTools, asStrSliceRT(gd["read_only_tools"]))
+		addU(&gm.protectedPaths, asStrSliceRT(gd["protected_paths"]))
+		addU(&gm.mcpToolSuffixes, asStrSliceRT(gd["mcp_tool_suffixes"]))
+		addU(&gm.mutatingTools, asStrSliceRT(gd["mutating_tools"]))
+		addU(&gm.coordinatorBlocked, asStrSliceRT(gd["coordinator_blocked_tools"]))
+		addU(&gm.execTools, asStrSliceRT(gd["exec_tools"]))
+		addU(&gm.sensitiveKeys, asStrSliceRT(gd["sensitive_keys"]))
+		addU(&gm.readOnlyTools, asStrSliceRT(gd["read_only_tools"]))
 		if pm, ok := gd["payload_mapping"].(map[string]any); ok {
-			addUnique(&gm.workspaceIDKeys, asStrSliceRT(pm["workspace_id_keys"]))
-			addUnique(&gm.workspaceIDKeys, []string{strVal(pm["workspace_id_key"])})
+			addU(&gm.workspaceIDKeys, append(asStrSliceRT(pm["workspace_id_keys"]), strVal(pm["workspace_id_key"])))
 		}
 		if rm, ok := gd["response_mapping"].(map[string]any); ok {
 			for k, v := range rm {
@@ -90,7 +87,7 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		}
 	}
 	if rd, err := ResolveRulesDir(homeDir); err == nil && rd != "" {
-		addUnique(&gm.protectedPaths, []string{rd})
+		addU(&gm.protectedPaths, []string{rd})
 	}
 	return gm, nil
 }
@@ -110,17 +107,14 @@ func mapGuardDecision(action core.GuardAction, phase string, rm map[string]any) 
 	} else if m, ok := rm["stop"].(map[string]any); ok {
 		tbl = m
 	}
-	if tbl != nil {
-		if v, ok := tbl[a].(string); ok && v != "" {
-			return v
-		}
+	if v, ok := tbl[a].(string); ok && v != "" {
+		return v
 	}
 	return a
 }
 
 func extractGuardPayload(pay map[string]any) (sid, rsid string, isCoord bool, toolName string, toolArgs map[string]any) {
-	sid = strings.TrimSpace(strVal(pay["session_id"]))
-	rsid = strings.TrimSpace(strVal(pay["root_session_id"]))
+	sid, rsid = strings.TrimSpace(strVal(pay["session_id"])), strings.TrimSpace(strVal(pay["root_session_id"]))
 	isCoord, _ = pay["is_coordinator"].(bool)
 	toolName = strings.TrimSpace(strVal(pay["tool_name"]))
 	if a, ok := pay["args"].(map[string]any); ok {
@@ -135,10 +129,7 @@ func extractGuardPayload(pay map[string]any) (sid, rsid string, isCoord bool, to
 
 func extractWSID(pay, toolArgs map[string]any, keys []string) string {
 	for _, k := range append([]string{"workspace_id", "slot_id"}, keys...) {
-		if v := strings.TrimSpace(strVal(pay[k])); v != "" {
-			return v
-		}
-		if v := strings.TrimSpace(strVal(toolArgs[k])); v != "" {
+		if v := firstNonEmptyRT(strings.TrimSpace(strVal(pay[k])), strings.TrimSpace(strVal(toolArgs[k]))); v != "" {
 			return v
 		}
 		if inner, ok := toolArgs["Arguments"].(map[string]any); ok {
@@ -171,6 +162,29 @@ func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
 	return roots
 }
 
+func loadStagingBranches(stateDir, repo, defBranch string) []string {
+	var out []string
+	if b := strings.TrimSpace(defBranch); b != "" {
+		out = append(out, b)
+	}
+	matches, _ := filepath.Glob(filepath.Join(stateDir, "receipts", "staging-*.json"))
+	sort.Strings(matches)
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var rec map[string]any
+		if json.Unmarshal(b, &rec) == nil {
+			rp, sb := strings.TrimSpace(strVal(rec["repo"])), strings.TrimSpace(strVal(rec["staging_branch"]))
+			if sb != "" && (repo == "" || rp == repo) && !slices.Contains(out, sb) {
+				out = append(out, sb)
+			}
+		}
+	}
+	return out
+}
+
 func readJSONPayload(r io.Reader) (map[string]any, error) {
 	b, err := io.ReadAll(r)
 	if err != nil {
@@ -197,11 +211,8 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 		defaultFmt = "json"
 	}
 	format, rem, err := extractCLIFormat(args, defaultFmt)
-	if err != nil {
-		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": err.Error()}, 1, "")
-	}
-	if len(rem) == 0 {
-		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": "guard requires action: check|stop|resolve-root"}, 1, "")
+	if err != nil || len(rem) == 0 {
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": firstErr(err, errors.New("guard requires action: check|stop|resolve-root")).Error()}, 1, "")
 	}
 	action := rem[0]
 	if _, err := parseSubFlags("guard "+action, rem[1:], "", "stdin-json"); err != nil {
@@ -227,37 +238,29 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 	case "stop":
 		res, txt := runGuardStop(ctx, cli, pay, gm)
 		return emitCLI(cli, format, res, 0, txt)
-	default:
-		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": fmt.Sprintf("unknown guard action %q", action)}, 1, "")
 	}
+	return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": fmt.Sprintf("unknown guard action %q", action)}, 1, "")
 }
 
 func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
 	_, _, _, tn, ta := extractGuardPayload(pay)
-	cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
-	prArg := strings.TrimSpace(strVal(pay["project_root"]))
+	cwd, prArg := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"]))
 	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
 		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes,
 		CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: goruntime.GOOS == "windows",
 	})
-	var po any
-	txt := "none"
+	var po, cwdRoot any
+	txt, mode := "none", "layer_a_only"
 	if len(plan.TargetRoots) == 1 {
 		po, txt = plan.TargetRoots[0], plan.TargetRoots[0]
 	}
-	var cwdRoot any
 	if plan.CwdRoot != "" {
 		cwdRoot = plan.CwdRoot
 	}
-	mode := "layer_a_only"
 	if plan.EnforceLayerB {
 		mode = "layer_b"
 	}
-	return map[string]any{
-		"ok": true, "project_root": po, "target_roots": plan.TargetRoots, "cwd_root": cwdRoot,
-		"enforce_layer_b": plan.EnforceLayerB, "has_explicit_paths": plan.HasExplicitPaths,
-		"multi_root": len(plan.TargetRoots) > 1, "mode": mode,
-	}, txt
+	return map[string]any{"ok": true, "project_root": po, "target_roots": plan.TargetRoots, "cwd_root": cwdRoot, "enforce_layer_b": plan.EnforceLayerB, "has_explicit_paths": plan.HasExplicitPaths, "multi_root": len(plan.TargetRoots) > 1, "mode": mode}, txt
 }
 
 func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
@@ -265,28 +268,31 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	if tn == "" {
 		return map[string]any{"ok": true, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
 	}
-	cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
-	prArg := strings.TrimSpace(strVal(pay["project_root"]))
-	isWin := goruntime.GOOS == "windows"
-	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
-		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes,
-		CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin,
-	})
-
-	// A-07: evaluate each target root (or nil for Layer A only) and pick strictest decision.
-	roots := plan.TargetRoots
-	if len(roots) == 0 {
-		if prArg != "" {
-			if found := core.FindTargetRoot(prArg, cwd, nil, ""); found != "" {
-				roots = []string{found}
+	cwd, prArg, isWin, pOpts := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"])), goruntime.GOOS == "windows", cli.parseOpts()
+	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin}
+	plan := core.ExtractGuardTargets(tn, ta, tOpts)
+	if plan.HasUngatedPaths {
+		if fb := firstNonEmptyRT(plan.CwdRoot, prArg); fb != "" {
+			if fc, err := core.LoadConfig(fb, pOpts); err == nil {
+				tOpts.WritableRoots, tOpts.FallbackRoot = staticWritableRoots(&fc, cli.Env), fb
+				plan = core.ExtractGuardTargets(tn, ta, tOpts)
 			}
 		}
-		if len(roots) == 0 {
+	}
+	roots := plan.TargetRoots
+	if len(roots) == 0 {
+		if found := core.FindTargetRoot(prArg, cwd, tOpts.WritableRoots, tOpts.FallbackRoot); prArg != "" && found != "" {
+			roots = []string{found}
+		} else {
 			roots = []string{""}
 		}
 	}
 
 	unwrapped := core.UnwrapMCPCall(tn, ta, gm.mcpToolSuffixes)
+	evalArgs := unwrapped.Args
+	if evalArgs == nil {
+		evalArgs = ta
+	}
 	var cmdSegs [][]string
 	isMutCmd := false
 	for _, seg := range plan.Segments {
@@ -301,10 +307,12 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 		}
 	}
+	var firstToks []string
+	if len(cmdSegs) > 0 {
+		firstToks = cmdSegs[0]
+	}
 	isMutCall := isMutCmd || slices.Contains(gm.mutatingTools, unwrapped.ToolName)
-	wsID := extractWSID(pay, ta, gm.workspaceIDKeys)
-	effSID := firstNonEmptyRT(rsid, sid)
-	pOpts := cli.parseOpts()
+	baseWSID, effSID := extractWSID(pay, ta, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
 
 	finalDec := core.GuardDecision{Action: core.GuardActionAllow}
 	actionRank := map[core.GuardAction]int{core.GuardActionAllow: 0, core.GuardActionRewrite: 1, core.GuardActionAsk: 2, core.GuardActionDeny: 3}
@@ -316,16 +324,16 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				cfg = &loaded
 			}
 		}
+		wsID, branch := baseWSID, ""
 		var adapterRules []core.CommandGuardRule
-		var branch string
+		var stgBranches []string
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
-			// A-01: lightweight GuardOnly registry.
+			stgBranches = loadStagingBranches(cli.Env.StateDir, cfg.Repo, cfg.DefaultBranch)
 			reg := NewAppRegistry(AppRegistryOptions{
 				HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
 				DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
 			})
-			// A-03: conditional ws.Status() only when workspace_id present or mutating call.
 			if wsID != "" || isMutCall {
 				if ws, err := reg.Workspace(); err == nil && ws != nil {
 					if leases, err := ws.Status(ctx, cfg.ProjectRoot, strPtrOrNilRT(wsID)); err == nil {
@@ -346,7 +354,6 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 					}
 				}
 			}
-			// A-01: fetch tickets only when a guard app declares needs_tickets.
 			var tickets []map[string]any
 			if isMutCall && branch != "" && reg.NeedsTickets(unwrapped.ToolName, cmdSegs) {
 				if trs, err := reg.Trackers(); err == nil {
@@ -364,16 +371,17 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				"project_root": cfg.ProjectRoot, "cwd": cwd, "workspace_id": wsID,
 				"branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
-			if rules, err := reg.CollectGuardRules(ctx, GuardEvalPayload{
-				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Args: ta, Context: guardCtxMap,
-			}); err == nil {
-				adapterRules = rules
-			}
+			rules, gErr := reg.CollectGuardRules(ctx, GuardEvalPayload{
+				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap,
+			})
 			reg.Close()
+			if gErr != nil {
+				return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "guard eval failed: " + gErr.Error()}, "deny"
+			}
+			adapterRules = rules
 		}
 
-		enforceB := cfg != nil
-		dgAction := core.GuardActionAllow
+		enforceB, dgAction := cfg != nil, core.GuardActionAllow
 		if enforceB {
 			dgAction = core.GuardActionAsk
 		}
@@ -381,7 +389,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			SessionID: sid, RootSessionID: rsid, IsCoordinator: isCoord, IsWindows: isWin,
 			ProjectRoot: rt, StateDir: cli.Env.StateDir, Cwd: cwd, HomeDir: cli.Env.HomeDir,
 			WorkspaceID: wsID, Branch: branch, TaskID: strVal(pay["task_id"]),
-			ProtectedPaths: gm.protectedPaths, MCPToolSuffixes: gm.mcpToolSuffixes,
+			StagingBranches: stgBranches, ProtectedPaths: gm.protectedPaths, MCPToolSuffixes: gm.mcpToolSuffixes,
 			MutatingTools: gm.mutatingTools, CoordinatorBlockedTools: gm.coordinatorBlocked,
 			ExecTools: gm.execTools, ReadOnlyTools: gm.readOnlyTools, SensitiveKeys: gm.sensitiveKeys,
 			CLIModuleAliases: []string{"core.cli", "runtime.cli"}, WritableRoots: wrs,
@@ -405,12 +413,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		}
 	}
 
-	res := map[string]any{
-		"ok":       true,
-		"action":   string(finalDec.Action),
-		"decision": mapGuardDecision(finalDec.Action, "check", gm.responseMapping),
-		"reason":   finalDec.Reason,
-	}
+	res := map[string]any{"ok": true, "action": string(finalDec.Action), "decision": mapGuardDecision(finalDec.Action, "check", gm.responseMapping), "reason": finalDec.Reason}
 	if finalDec.RewrittenCommand != nil && *finalDec.RewrittenCommand != "" {
 		res["rewritten_command"] = *finalDec.RewrittenCommand
 	}
@@ -422,54 +425,41 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 
 func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
 	sid, rsid, _, _, _ := extractGuardPayload(pay)
-	eff := firstNonEmptyRT(rsid, sid)
-	sha := strings.TrimSpace(strVal(pay["head_sha"]))
-	maxRetries := 3
+	eff, sha, maxRetries := firstNonEmptyRT(rsid, sid), strings.TrimSpace(strVal(pay["head_sha"])), 3
 	if v, ok := pay["max_retries"].(float64); ok && int(v) > 0 {
 		maxRetries = int(v)
 	}
-
 	var events []core.SessionLeaseEvent
 	if rawEvs, hasEvs := pay["events"].([]any); hasEvs {
 		for _, item := range rawEvs {
 			if m, ok := item.(map[string]any); ok {
-				events = append(events, core.SessionLeaseEvent{
-					WorkspaceID: strVal(m["workspace_id"]),
-					Action:      firstNonEmptyRT(strVal(m["action"]), "acquire"),
-					StopStatus:  strVal(m["stop_status"]),
-				})
+				events = append(events, core.SessionLeaseEvent{WorkspaceID: strVal(m["workspace_id"]), Action: firstNonEmptyRT(strVal(m["action"]), "acquire"), StopStatus: strVal(m["stop_status"])})
 			}
 		}
 	} else {
-		// A-04: fast-path short-circuit when no configured repo or no enabled workspace app.
 		cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
-		rt := core.FindTargetRoot(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, "")
-		if rt != "" {
-			if cfg, err := core.LoadConfig(rt, cli.parseOpts()); err == nil {
-				hasWS := slices.ContainsFunc(cfg.Apps, func(b core.AppBinding) bool { return b.Enabled && slices.Contains(b.Provides, "workspace") })
-				if hasWS {
-					reg := NewAppRegistry(AppRegistryOptions{
-						HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
-						DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
-					})
-					defer reg.Close()
-					if ws, err := reg.Workspace(); err == nil && ws != nil {
-						tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
-						leases, lErr := ws.Status(tCtx, cfg.ProjectRoot, nil)
-						cancel()
-						if lErr != nil {
-							ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
-							return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: workspace status unavailable (%v)", lErr)}, ds
-						}
-						effHash := ""
-						if eff != "" {
-							effHash = core.HashSessionID(eff)
-						}
-						for _, ls := range leases {
-							if ls.State != core.LeaseStateParked && ls.State != core.LeaseStateReleased &&
-								(eff == "" || ls.Holder == eff || strings.EqualFold(ls.SessionSHA256, effHash)) {
-								events = append(events, core.SessionLeaseEvent{WorkspaceID: ls.WorkspaceID, Action: "acquire"})
-							}
+		if rt := core.FindTargetRoot(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, ""); rt != "" {
+			if cfg, err := core.LoadConfig(rt, cli.parseOpts()); err == nil && slices.ContainsFunc(cfg.Apps, func(b core.AppBinding) bool { return b.Enabled && slices.Contains(b.Provides, "workspace") }) {
+				reg := NewAppRegistry(AppRegistryOptions{
+					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
+					DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
+				})
+				defer reg.Close()
+				if ws, err := reg.Workspace(); err == nil && ws != nil {
+					tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
+					leases, lErr := ws.Status(tCtx, cfg.ProjectRoot, nil)
+					cancel()
+					if lErr != nil {
+						ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
+						return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: workspace status unavailable (%v)", lErr)}, ds
+					}
+					effHash := ""
+					if eff != "" {
+						effHash = core.HashSessionID(eff)
+					}
+					for _, ls := range leases {
+						if ls.State != core.LeaseStateParked && ls.State != core.LeaseStateReleased && (eff == "" || ls.Holder == eff || strings.EqualFold(ls.SessionSHA256, effHash)) {
+							events = append(events, core.SessionLeaseEvent{WorkspaceID: ls.WorkspaceID, Action: "acquire"})
 						}
 					}
 				}
@@ -519,22 +509,21 @@ func loadRegisteredMCPTools(homeDir string) ([]core.AdapterMCPTool, error) {
 		if err != nil {
 			return nil, err
 		}
-		mts, _ := mf["mcp_tools"].([]any)
-		for _, rawMT := range mts {
-			mt, ok := rawMT.(map[string]any)
-			if !ok {
-				continue
+		for _, rawMT := range asAnySliceRT(mf["mcp_tools"]) {
+			if mt, ok := rawMT.(map[string]any); ok {
+				schema, _ := mt["inputSchema"].(map[string]any)
+				out = append(out, core.AdapterMCPTool{
+					Name: strVal(mt["name"]), Mode: core.ToolMode(strVal(mt["mode"])),
+					Description: strings.TrimSpace(strVal(mt["description"])),
+					InputSchema: schema, App: an, Action: strings.TrimSpace(strVal(mt["action"])),
+				})
 			}
-			schema, _ := mt["inputSchema"].(map[string]any)
-			out = append(out, core.AdapterMCPTool{
-				Name: strVal(mt["name"]), Mode: core.ToolMode(strVal(mt["mode"])),
-				Description: strings.TrimSpace(strVal(mt["description"])),
-				InputSchema: schema, App: an, Action: strings.TrimSpace(strVal(mt["action"])),
-			})
 		}
 	}
 	return out, nil
 }
+
+func asAnySliceRT(v any) []any { s, _ := v.([]any); return s }
 
 // RunMCPCLI starts the JSON-RPC 2.0 MCP server in ro or rw mode over CLIContext streams.
 func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
@@ -561,19 +550,26 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 		ServerVersion: firstNonEmptyRT(pf.s("server-version"), Version),
 		State:         core.NewStateStore(cli.Env.StateDir),
 		ConfigLoader:  func(root string) (core.ProjectConfig, error) { return core.LoadConfig(root, pOpts) },
+		PresetLoader:  pOpts.PresetLoader, AppManifestLoader: pOpts.AppManifestLoader,
 		AdapterFactory: func(cfg core.ProjectConfig) (*core.MCPAdapterBundle, error) {
-			reg := NewAppRegistry(AppRegistryOptions{
-				HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
-				DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, Apps: cfg.Apps,
-			})
+			reg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, Apps: cfg.Apps})
 			fg, _ := reg.Forge()
 			ws, _ := reg.Workspace()
 			trs, _ := reg.Trackers()
 			rvs, _ := reg.Reviewers()
-			return &core.MCPAdapterBundle{
-				Forge: fg, Workspace: ws, Trackers: trs, Reviewers: rvs,
-				ActionResolver: reg.ActionResolver(), Close: reg.Close,
-			}, nil
+			return &core.MCPAdapterBundle{Forge: fg, Workspace: ws, Trackers: trs, Reviewers: rvs, ActionResolver: reg.ActionResolver(), Close: reg.Close}, nil
+		},
+		AdapterCaller: func(callCtx context.Context, app, action string, callArgs map[string]any, sess string) (map[string]any, error) {
+			host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: pf.s("project-root"), StateDir: cli.Env.StateDir, Resolver: resolveVerifiedApp})
+			defer host.Close()
+			raw, err := host.Call(callCtx, app, nil, action, map[string]any{"args": callArgs, "session_id": sess}, CallOptions{})
+			if err != nil {
+				return nil, err
+			}
+			if m, ok := raw.(map[string]any); ok {
+				return m, nil
+			}
+			return map[string]any{"result": raw}, nil
 		},
 		PostMergeSync: func(projectRoot, defaultBranch string) (string, error) {
 			return SyncLocalCheckout(ctx, projectRoot, defaultBranch, SyncOptions{}), nil
