@@ -329,6 +329,31 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 	if decDetached.Action != GuardActionAsk || decDetached.Reason != "unverified push" {
 		t.Errorf("detached HEAD push = %#v, want ask unverified push", decDetached)
 	}
+
+	for _, cmd := range []string{
+		"delivery-gate app register /evil --confirm-owner -- --help",
+		"delivery-gate override add --id x --reason -h",
+	} {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, wtCtx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Errorf("bypass cmd %q = %#v, want ask", cmd, dec)
+		}
+	}
+
+	layerBOff := false
+	layerAOpts := PreToolOptions{EnforceLayerB: &layerBOff}
+	decHomeEdit := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(home, "apps.lock.json")}, wtCtx, layerAOpts)
+	if decHomeEdit.Action != GuardActionDeny || !strings.Contains(decHomeEdit.Reason, "home_dir") {
+		t.Errorf("Layer A edit HomeDir = %#v, want home_dir deny", decHomeEdit)
+	}
+	decHomeRm := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(home, "apps.lock.json"))}, wtCtx, layerAOpts)
+	if decHomeRm.Action != GuardActionDeny || !strings.Contains(decHomeRm.Reason, "home_dir") {
+		t.Errorf("Layer A rm HomeDir = %#v, want home_dir deny", decHomeRm)
+	}
+	decHomeWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, layerAOpts)
+	if decHomeWT.Action != GuardActionAllow {
+		t.Errorf("Layer A edit WritableRoots under HomeDir = %#v, want allow", decHomeWT)
+	}
 }
 
 func strPtr(s string) *string { return &s }

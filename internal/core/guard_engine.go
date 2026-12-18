@@ -49,6 +49,7 @@ var (
 	guardSensFileNames    = wordSet("agent.env lease_token signing_key signing.key auth_token auth.json lease.json signing.json")
 	guardEnvTemplates     = wordSet(".env.example .env.sample .env.template")
 	guardAppAskVerbs      = wordSet("register remove install update")
+	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body")
 	guardDGSubRe          = regexp.MustCompile(`(?:^|[/\\'"(\s=:])\.delivery-gate(?:[/\\]+([^'"\s),;]+)|[/\\'"\s),;]|$)`)
 )
 
@@ -66,10 +67,9 @@ func pickDecision(cur GuardDecision, next *GuardDecision) GuardDecision {
 	return cur
 }
 func mergeDecision(cur GuardDecision, next *GuardDecision, rwa map[string]any) GuardDecision {
-	if next == nil {
-		return cur
+	if next != nil {
+		maps.Copy(rwa, next.RewrittenArgs)
 	}
-	maps.Copy(rwa, next.RewrittenArgs)
 	return pickDecision(cur, next)
 }
 func toSet(items []string, lower bool) map[string]bool {
@@ -212,10 +212,7 @@ func inHostCheckout(targets []string, ctx GuardContext) bool {
 		}
 		return inAny(prs) && !inAny(wrs)
 	}
-	if len(filt) > 0 {
-		return slices.ContainsFunc(filt, hit)
-	}
-	return base != "" && hit(base)
+	return (len(filt) > 0 && slices.ContainsFunc(filt, hit)) || (len(filt) == 0 && base != "" && hit(base))
 }
 func hostDenyReason(ctx GuardContext) string {
 	if h := strings.TrimSpace(ctx.WorkspaceRuleHint); h != "" {
@@ -224,13 +221,19 @@ func hostDenyReason(ctx GuardContext) string {
 	return "host-checkout write blocked: use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
 }
 func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
-	if len(cmdToks) < 2 || (guardCmdBase(cmdToks[0]) != "delivery-gate" && guardCmdBase(cmdToks[0]) != "pr-gate") || slices.Contains(cmdToks[1:], "--help") || slices.Contains(cmdToks[1:], "-h") {
+	if len(cmdToks) < 2 || (guardCmdBase(cmdToks[0]) != "delivery-gate" && guardCmdBase(cmdToks[0]) != "pr-gate") {
 		return nil
 	}
 	var pos []string
-	for _, a := range cmdToks[1:] {
-		if !strings.HasPrefix(a, "-") {
-			pos = append(pos, strings.ToLower(a))
+	for i := 1; i < len(cmdToks) && cmdToks[i] != "--"; i++ {
+		t := cmdToks[i]
+		if t == "-h" || t == "--help" {
+			return nil
+		}
+		if guardDGCLIValFlags[t] && i+1 < len(cmdToks) {
+			i++
+		} else if !strings.HasPrefix(t, "-") {
+			pos = append(pos, strings.ToLower(t))
 		}
 	}
 	if len(pos) < 2 {
@@ -285,12 +288,12 @@ func checkSensitivePaths(paths []string, ctx GuardContext, allowDir bool) *Guard
 	}
 	return nil
 }
-func checkPerimeter(paths []string, mutating bool, ctx GuardContext, dgAction GuardAction) *GuardDecision {
-	if !mutating {
+func checkPerimeter(paths []string, mutating, layerB bool, ctx GuardContext, dgAction GuardAction) *GuardDecision {
+	if !mutating || (!layerB && ctx.HomeDir == "") {
 		return nil
 	}
 	base, sdKey, hdKey := guardBaseDir(ctx), "", ""
-	if ctx.StateDir != "" {
+	if layerB && ctx.StateDir != "" {
 		sdKey = guardRootKey(ctx.StateDir)
 	}
 	if ctx.HomeDir != "" {
@@ -311,20 +314,22 @@ func checkPerimeter(paths []string, mutating bool, ctx GuardContext, dgAction Gu
 		if idx := slices.IndexFunc(wrs, func(w string) bool { return !hasParentTraversal(raw) && isPathInside(rk, w) }); idx >= 0 {
 			wrHit = wrs[idx]
 		}
-		chk := rk
-		if wrHit != "" && len(rk) > len(wrHit) {
-			chk = strings.TrimPrefix(rk[len(wrHit):], "/")
-		}
-		if d := checkDGSubpath(chk, dgAction, false, false); d != nil {
-			return d
-		}
-		if wrHit == "" && sdKey != "" && isPathInside(rk, sdKey) {
-			return denyDecision("protected: state_dir")
+		if layerB {
+			chk := rk
+			if wrHit != "" && len(rk) > len(wrHit) {
+				chk = strings.TrimPrefix(rk[len(wrHit):], "/")
+			}
+			if d := checkDGSubpath(chk, dgAction, false, false); d != nil {
+				return d
+			}
+			if wrHit == "" && sdKey != "" && isPathInside(rk, sdKey) {
+				return denyDecision("protected: state_dir")
+			}
 		}
 		if wrHit == "" && hdKey != "" && isPathInside(rk, hdKey) {
 			return denyDecision("protected: home_dir")
 		}
-		if idx := slices.IndexFunc(ctx.ProtectedPaths, func(prt string) bool { return MatchGlob(raw, prt) || MatchGlob(ap, prt) }); idx >= 0 {
+		if idx := slices.IndexFunc(ctx.ProtectedPaths, func(prt string) bool { return MatchGlob(raw, prt) || MatchGlob(ap, prt) }); layerB && idx >= 0 {
 			return denyDecision("protected: " + ctx.ProtectedPaths[idx])
 		}
 	}
@@ -438,15 +443,10 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		return *uw.Decision
 	}
 	ts, uArgs, sensKeys := uw.ToolName, uw.Args, toSet(ctx.SensitiveKeys, true)
-	if len(sensKeys) > 0 {
-		if hit := firstNonEmpty(findSensitiveKey(uArgs, sensKeys), findSensitiveKey(args, sensKeys)); hit != "" {
-			return *denyDecision("forbidden argument: " + hit)
-		}
+	if hit := firstNonEmpty(findSensitiveKey(uArgs, sensKeys), findSensitiveKey(args, sensKeys)); len(sensKeys) > 0 && hit != "" {
+		return *denyDecision("forbidden argument: " + hit)
 	}
-	enforceLayerB, dgAction := opts.EnforceLayerB == nil || *opts.EnforceLayerB, opts.DeliveryGateAction
-	if dgAction == "" {
-		dgAction = GuardActionAsk
-	}
+	enforceLayerB, dgAction := opts.EnforceLayerB == nil || *opts.EnforceLayerB, GuardAction(firstNonEmpty(string(opts.DeliveryGateAction), string(GuardActionAsk)))
 	mt, cbt, isMCP, cfgLoaded := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts], false
 	var cfgVal *ProjectConfig
 	getCfg := func() *ProjectConfig {
@@ -500,18 +500,18 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		cmdMut := IsMutatingCommand(cmdOnly, c.IsWindows)
 		allArgs := append(append([]string(nil), cmdToks[min(1, len(cmdToks)):]...), redirs...)
 		dec = pickDecision(dec, checkSensitivePaths(allArgs, c, false))
+		var writeArgs []string
+		if cmdMut {
+			wt := segWriteTargets(cmdToks)
+			writeArgs, dec = append(writeArgs, wt...), pickDecision(dec, hostBarrier(c, wt))
+		}
+		if len(redirs) > 0 {
+			writeArgs, dec = append(writeArgs, redirs...), pickDecision(dec, hostBarrier(c, redirs))
+		}
 		if enforceLayerB {
 			dec = pickDecision(dec, checkStagingPush(cmdToks, c))
-			var writeArgs []string
-			if cmdMut {
-				wt := segWriteTargets(cmdToks)
-				writeArgs, dec = append(writeArgs, wt...), pickDecision(dec, hostBarrier(c, wt))
-			}
-			if len(redirs) > 0 {
-				writeArgs, dec = append(writeArgs, redirs...), pickDecision(dec, hostBarrier(c, redirs))
-			}
-			dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, c, dgAction))
 		}
+		dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, enforceLayerB, c, dgAction))
 		if jn != "|" && len(un.Tokens) > 0 && guardDirChangeCmds[guardCmdBase(un.Tokens[0].Value)] {
 			_, nd := extractSegmentTargets(sp, un.Tokens, un.Dir, &stack, guardBaseDir(c), false, jn, c.IsWindows)
 			return nd
@@ -527,7 +527,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	if len(ps) > 0 {
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx, ts == "list_dir"))
-		dec = pickDecision(dec, checkPerimeter(ps, enforceLayerB && mt[ts], ctx, dgAction))
+		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
@@ -562,17 +562,13 @@ func EvaluateStop(_ string, events []SessionLeaseEvent, opts StopOptions) GuardD
 	var openOrder, pending []string
 	seenOrder, openSet := map[string]bool{}, map[string]bool{}
 	for _, ev := range events {
-		wid := strings.TrimSpace(ev.WorkspaceID)
-		act, st := strings.ToLower(strings.TrimSpace(ev.Action)), strings.ToUpper(strings.TrimSpace(ev.StopStatus))
-		if wid == "" {
-			continue
-		}
-		if (act == "acquire" || act == "resume") && !guardTerminalStatuses[st] {
+		wid, act, st := strings.TrimSpace(ev.WorkspaceID), strings.ToLower(strings.TrimSpace(ev.Action)), strings.ToUpper(strings.TrimSpace(ev.StopStatus))
+		if wid != "" && (act == "acquire" || act == "resume") && !guardTerminalStatuses[st] {
 			if !seenOrder[wid] {
 				seenOrder[wid], openOrder = true, append(openOrder, wid)
 			}
 			openSet[wid] = true
-		} else if act == "acquire" || act == "resume" || act == "release" || act == "park" || guardTerminalStatuses[st] {
+		} else if wid != "" && (act == "acquire" || act == "resume" || act == "release" || act == "park" || guardTerminalStatuses[st]) {
 			delete(openSet, wid)
 		}
 	}
