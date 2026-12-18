@@ -144,12 +144,12 @@ dispatch:
 	case "receipt":
 		return RunReceiptCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "guard":
-		return RunGuardCLI(context.Background(), &nc, rest)
+		return RunGuardCLI(context.Background(), &nc, sysArgs)
 	case "mcp":
 		return RunMCPCLI(context.Background(), &nc, rest)
 	case "pr":
 		if len(rest) > 0 && rest[0] == "open" {
-			return RunOpenPRCLI(&nc, rest[1:])
+			return RunOpenPRCLI(&nc, sysArgs[1:])
 		}
 		return RunPRGateCLI(&nc, sysArgs)
 	case "open-pr":

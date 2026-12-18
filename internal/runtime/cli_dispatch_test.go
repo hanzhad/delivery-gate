@@ -67,10 +67,15 @@ func TestRunCLIVersionHelpUnknownAndSubcommandDispatch(t *testing.T) {
 		t.Fatalf("upgrade --help = (code=%d, err=%q)", code, errBuf.String())
 	}
 
-	// Guard check dispatch.
+	// Guard check dispatch (text and leading --json forwarding).
 	c, out, errBuf = newCtx(`{"tool_name":"read_file","args":{"Path":"README.md"}}`)
 	if code := RunCLI(c, []string{"guard", "check"}); code != 0 || !strings.Contains(out.String(), "allow") {
 		t.Fatalf("guard check = (code=%d, out=%q, err=%q)", code, out.String(), errBuf.String())
+	}
+	c, out, errBuf = newCtx(`{"tool_name":"read_file","args":{"Path":"README.md"}}`)
+	var gPay map[string]any
+	if code := RunCLI(c, []string{"--json", "guard", "check"}); code != 0 || json.Unmarshal(out.Bytes(), &gPay) != nil || gPay["action"] != "allow" {
+		t.Fatalf("--json guard check = (code=%d, out=%q, err=%q)", code, out.String(), errBuf.String())
 	}
 
 	// Staging --help and Receipt --help.
