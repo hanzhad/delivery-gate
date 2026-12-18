@@ -530,6 +530,7 @@ class RunGuardPlumbingTests(unittest.TestCase):
             home,
             "spec-guard",
             ["reviewer", "guard"],
+            guard={"needs_tickets": True},
             extra_manifest={"option_weakening": {"strict_mode": "false"}},
         )
         _install_plumbing_app(
