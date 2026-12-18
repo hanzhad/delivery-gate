@@ -133,7 +133,7 @@ func TestUpgradeCheckOnlyFullUpgradeAndWindowsSafeReplace(t *testing.T) {
 		},
 	})
 	urls := map[string][]byte{
-		"https://rel.example.test/latest":        relBytes,
+		"https://rel.example.test/latest":         relBytes,
 		"https://rel.example.test/" + archiveName: zipBytes,
 		"https://rel.example.test/SHA256SUMS.txt": checksumTxt,
 	}
@@ -201,4 +201,30 @@ func TestUpgradeCheckOnlyFullUpgradeAndWindowsSafeReplace(t *testing.T) {
 		Net:            netCfg,
 	})
 	assertMktErr(t, badSHA, "TAMPER_DETECTED")
+}
+
+func TestUpgradeRejectsPathTraversalInAssetName(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "dg-home")
+	plat := CurrentPlatform("", "")
+	badAsset := "../evil-" + plat + ".zip"
+	relBytes, _ := json.Marshal(map[string]any{
+		"tag_name": "v2.5.0",
+		"assets": []any{
+			map[string]any{"name": badAsset, "browser_download_url": "https://rel.example.test/evil.zip"},
+			map[string]any{"name": "SHA256SUMS.txt", "browser_download_url": "https://rel.example.test/SHA256SUMS.txt"},
+		},
+	})
+	_, err := Upgrade(home, UpgradeOptions{
+		CurrentVersion: "2.0.0",
+		CoreReleaseURL: "https://rel.example.test/latest",
+		Net: MarketplaceNet{
+			HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+				if rawURL == "https://rel.example.test/latest" {
+					return relBytes, nil
+				}
+				return nil, errors.New("unexpected fetch: " + rawURL)
+			},
+		},
+	})
+	assertMktErr(t, err, "TAMPER_DETECTED")
 }

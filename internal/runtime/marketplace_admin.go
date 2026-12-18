@@ -392,6 +392,9 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if aname == "" {
 		return UpgradeResult{}, mktErr("BLOCKED_INFRA", "no archive:"+plat, nil)
 	}
+	if _, err := trustID(aname, "asset", "TAMPER_DETECTED"); err != nil {
+		return UpgradeResult{}, mktFromTrust(err)
+	}
 	sname := ""
 	for _, cand := range []string{aname + ".sha256", "SHA256SUMS.txt", "SHA256SUMS", "checksums.txt"} {
 		if _, ok := assets[cand]; ok {
