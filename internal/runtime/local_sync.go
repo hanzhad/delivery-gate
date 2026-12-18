@@ -121,29 +121,30 @@ func formatSyncRunError(err error, timeout time.Duration, sensitiveKeys []string
 	return redactSyncText(fmt.Sprintf("local sync failed: %v", err), sensitiveKeys)
 }
 
-func validateSyncCheckout(projectRoot string) string {
+func validateSyncCheckout(projectRoot string) (string, string) {
 	if strings.TrimSpace(projectRoot) == "" {
-		return fmt.Sprintf("skipped local sync: checkout directory not found (%s)", projectRoot)
+		return "", fmt.Sprintf("skipped local sync: checkout directory not found (%s)", projectRoot)
 	}
-	rootInfo, err := os.Lstat(projectRoot)
+	cleanRoot := filepath.Clean(projectRoot)
+	rootInfo, err := os.Lstat(cleanRoot)
 	if err != nil {
-		return fmt.Sprintf("skipped local sync: checkout directory not found (%s)", projectRoot)
+		return "", fmt.Sprintf("skipped local sync: checkout directory not found (%s)", cleanRoot)
 	}
 	if rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return fmt.Sprintf("skipped local sync: symlink checkout directory (%s)", projectRoot)
+		return "", fmt.Sprintf("skipped local sync: symlink checkout directory (%s)", cleanRoot)
 	}
 	if !rootInfo.IsDir() {
-		return fmt.Sprintf("skipped local sync: checkout directory not found (%s)", projectRoot)
+		return "", fmt.Sprintf("skipped local sync: checkout directory not found (%s)", cleanRoot)
 	}
-	gitPath := filepath.Join(projectRoot, ".git")
+	gitPath := filepath.Join(cleanRoot, ".git")
 	gitInfo, err := os.Lstat(gitPath)
 	if err != nil {
-		return fmt.Sprintf("skipped local sync: not a git checkout (%s)", projectRoot)
+		return "", fmt.Sprintf("skipped local sync: not a git checkout (%s)", cleanRoot)
 	}
 	if gitInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return fmt.Sprintf("skipped local sync: symlink git metadata (%s)", gitPath)
+		return "", fmt.Sprintf("skipped local sync: symlink git metadata (%s)", gitPath)
 	}
-	return ""
+	return cleanRoot, ""
 }
 
 // SyncLocalCheckout fast-forwards a clean local checkout on defaultBranch after merge.
@@ -172,11 +173,12 @@ func SyncLocalCheckout(ctx context.Context, projectRoot, defaultBranch string, o
 	if branchTarget == "" {
 		return "skipped local sync: default_branch is empty"
 	}
-	if warn := validateSyncCheckout(projectRoot); warn != "" {
+	cleanRoot, warn := validateSyncCheckout(projectRoot)
+	if warn != "" {
 		return warn
 	}
 
-	br, err := runGitCommand(ctx, projectRoot, []string{"symbolic-ref", "--quiet", "--short", "HEAD"}, timeout, runner)
+	br, err := runGitCommand(ctx, cleanRoot, []string{"symbolic-ref", "--quiet", "--short", "HEAD"}, timeout, runner)
 	if err != nil {
 		return formatSyncRunError(err, timeout, opts.SensitiveKeys)
 	}
@@ -192,7 +194,7 @@ func SyncLocalCheckout(ctx context.Context, projectRoot, defaultBranch string, o
 		return fmt.Sprintf("skipped local sync: branch '%s' does not match '%s'", currentBranch, branchTarget)
 	}
 
-	st, err := runGitCommand(ctx, projectRoot, []string{"status", "--porcelain"}, timeout, runner)
+	st, err := runGitCommand(ctx, cleanRoot, []string{"status", "--porcelain"}, timeout, runner)
 	if err != nil {
 		return formatSyncRunError(err, timeout, opts.SensitiveKeys)
 	}
@@ -207,7 +209,7 @@ func SyncLocalCheckout(ctx context.Context, projectRoot, defaultBranch string, o
 		return "skipped local sync: working tree is dirty"
 	}
 
-	pull, err := runGitCommand(ctx, projectRoot, []string{"pull", "--ff-only"}, timeout, runner)
+	pull, err := runGitCommand(ctx, cleanRoot, []string{"pull", "--ff-only"}, timeout, runner)
 	if err != nil {
 		return formatSyncRunError(err, timeout, opts.SensitiveKeys)
 	}

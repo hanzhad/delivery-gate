@@ -143,6 +143,10 @@ func TestSyncLocalCheckoutValidationWarnings(t *testing.T) {
 			if warn != want {
 				t.Errorf("got %q, want %q", warn, want)
 			}
+			warnTrailing := SyncLocalCheckout(context.Background(), symRoot+string(filepath.Separator), "main", SyncOptions{})
+			if warnTrailing != want {
+				t.Errorf("trailing separator got %q, want %q", warnTrailing, want)
+			}
 		}
 	})
 
