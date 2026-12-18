@@ -218,3 +218,208 @@ func TestRunGuardStagingPushBlockedAndWorktreeWritableRoot(t *testing.T) {
 		t.Errorf("worktree edit = %v, want allow inside writable root", m)
 	}
 }
+
+func installTestGuardManifest(t *testing.T, homeDir, name string, provides []string, guardSpec map[string]any) {
+	t.Helper()
+	appDir := filepath.Join(homeDir, "apps", name)
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir guard manifest app: %v", err)
+	}
+	files := map[string]any{}
+	writeHash := func(rel, content string) {
+		fp := filepath.Join(appDir, rel)
+		if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", fp, err)
+		}
+		h, err := SHA256File(fp)
+		if err != nil {
+			t.Fatalf("hash %s: %v", fp, err)
+		}
+		files[rel] = h
+	}
+	writeHash("run.sh", "#!/bin/sh\necho ok\n")
+	mf := map[string]any{
+		"schema": 1, "name": name, "api_version": 1, "version": "1.0.0",
+		"provides": provides, "entrypoint": "run.sh",
+		"guard": guardSpec,
+	}
+	b, _ := json.Marshal(mf)
+	writeHash("app.json", string(b))
+	if _, err := UpdateAppsLock(homeDir, func(lock map[string]any) error {
+		apps, _ := lock["apps"].(map[string]any)
+		if apps == nil {
+			apps = map[string]any{}
+			lock["apps"] = apps
+		}
+		apps[name] = map[string]any{
+			"version": "1.0.0", "source": "official", "source_url": "", "platform": "any",
+			"installed_at": "2026-12-18T00:00:00Z", "api_version": 1, "kind": "script",
+			"entrypoint": "run.sh", "files": files,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateAppsLock: %v", err)
+	}
+}
+
+func TestRunGuardPayloadMappingNestedToolCallAndArgs(t *testing.T) {
+	homeDir := t.TempDir()
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, repoB, "owner/repo-b", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+	installTestGuardManifest(t, homeDir, "harness-nested", []string{"harness"}, map[string]any{
+		"mutating_tools": []string{"edit_file", "write_file"},
+		"payload_mapping": map[string]any{
+			"tool_call":           "toolCall",
+			"tool_call_name_key":  "name",
+			"tool_call_args_key":  "args",
+			"session_id_key":      "conversation_id",
+			"root_session_id_key": "root_conversation_id",
+			"command_key":         "cmd_str",
+			"path_key":            "target_file",
+			"workspace_id_key":    "slot_ref",
+		},
+	})
+
+	// Nested toolCall payload with read-only git status returns allow, not missing tool_name.
+	allowPay := `{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}},"session_id":"s1","root_session_id":"r1","is_coordinator":false,"project_root":"` + filepath.ToSlash(repoB) + `","home_dir":"` + filepath.ToSlash(homeDir) + `","state_dir":"` + filepath.ToSlash(filepath.Join(homeDir, "state")) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repoB, allowPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check nested allow rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Fatalf("nested git status = %v, want allow", m)
+	}
+
+	// Nested toolCall with custom command_key normalizes command and denies protected push.
+	denyCmdPay := `{"toolCall":{"name":"run_command","args":{"cmd_str":"git push origin main"}},"cwd":"` + filepath.ToSlash(repoB) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoB, denyCmdPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check nested cmd rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("nested custom command_key push = %v, want deny", m)
+	}
+
+	// Nested toolCall with custom path_key resolves target root in resolve-root and denies cross-repo edit.
+	targetPath := filepath.ToSlash(filepath.Join(repoB, "pkg.go"))
+	pathPay := `{"toolCall":{"name":"edit_file","args":{"target_file":"` + targetPath + `"}},"cwd":"` + filepath.ToSlash(repoA) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoA, pathPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"resolve-root", "--stdin-json"}); rc != 0 {
+		t.Fatalf("resolve-root nested rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["mode"] != "layer_b" {
+		t.Errorf("resolve-root nested custom path_key = %v, want layer_b", m)
+	}
+	cli, out, _ = newTestCLI(t, homeDir, repoA, pathPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check nested path rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("nested cross-repo edit = %v, want deny", m)
+	}
+
+	// guard stop --stdin-json extracts aliased session_id/root_session_id keys.
+	stopPay := `{"conversation_id":"child-s","root_conversation_id":"root-s","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_retries":1,"events":[{"workspace_id":"ws-9","action":"acquire"}]}`
+	cli, out, _ = newTestCLI(t, homeDir, repoA, stopPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop alias rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("guard stop alias = %v, want deny", m)
+	}
+}
+
+func TestRunGuardPayloadMappingObjectFormMCPWrapperAndResponseMapping(t *testing.T) {
+	homeDir := t.TempDir()
+	repo := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// Two manifests verify recursive deep-merge of payload_mapping and flat response_mapping.
+	installTestGuardManifest(t, homeDir, "harness-a", []string{"harness"}, map[string]any{
+		"payload_mapping": map[string]any{
+			"tool_call": map[string]any{
+				"keys":      []string{"toolCall"},
+				"name_keys": []string{"tool"},
+				"args_keys": []string{"input"},
+			},
+			"mcp_wrapper": map[string]any{
+				"tool":     "invoke_mcp",
+				"name_key": "fn",
+				"args_key": "payload",
+			},
+		},
+		"response_mapping": map[string]any{
+			"allow":      "approve",
+			"deny":       "block",
+			"rewrite":    "modify",
+			"stop_allow": "pass",
+			"stop_deny":  "halt",
+		},
+	})
+	installTestGuardManifest(t, homeDir, "harness-b", []string{"harness"}, map[string]any{
+		"payload_mapping": map[string]any{
+			"tool_call": map[string]any{
+				"keys": []string{"call"},
+			},
+			"workspace_id_keys": []string{"ws_ref"},
+		},
+	})
+
+	// App-1 object-form toolCall + mcp_wrapper with JSON-string payload unwraps gate_merge and rewrites session.
+	innerJSON := `{\"pr\":7,\"project_root\":\"` + filepath.ToSlash(repo) + `\"}`
+	mcpPay := `{"session_id":"child-7","root_session_id":"root-7","toolCall":{"tool":"invoke_mcp","input":{"fn":"gate_merge","payload":"` + innerJSON + `"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repo, mcpPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check mcp_wrapper rc=%d out=%s", rc, out.String())
+	}
+	res := decodeCLIJSON(t, out)
+	if res["action"] != "rewrite" || res["decision"] != "modify" {
+		t.Fatalf("mcp_wrapper decision = %v, want action=rewrite decision=modify", res)
+	}
+	if rwa, ok := res["rewritten_args"].(map[string]any); !ok || rwa["session"] != "root-7" {
+		t.Errorf("mcp_wrapper rewritten_args = %v, want session=root-7", res)
+	}
+
+	// Merged App-2 tool_call key ("call") also works with flat response_mapping allow->approve.
+	callPay := `{"call":{"tool":"read_file","input":{"Path":"` + filepath.ToSlash(filepath.Join(repo, "README.md")) + `"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repo, callPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check merged call rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" || m["decision"] != "approve" {
+		t.Errorf("merged call decision = %v, want action=allow decision=approve", m)
+	}
+
+	// Missing tool_name maps deny -> block via flat response_mapping.
+	cli, out, _ = newTestCLI(t, homeDir, repo, `{}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check empty rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" || m["decision"] != "block" {
+		t.Errorf("empty payload decision = %v, want action=deny decision=block", m)
+	}
+
+	// Flat stop_* response_mapping maps stop allow->pass and deny->halt.
+	cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), `{"session_id":"s-flat"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop flat allow rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" || m["decision"] != "pass" {
+		t.Errorf("stop flat allow = %v, want action=allow decision=pass", m)
+	}
+	evPay := `{"session_id":"s-flat-2","head_sha":"cccccccccccccccccccccccccccccccccccccccc","max_retries":1,"events":[{"workspace_id":"ws-2","action":"acquire"}]}`
+	cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), evPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop flat deny rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" || m["decision"] != "halt" {
+		t.Errorf("stop flat deny = %v, want action=deny decision=halt", m)
+	}
+}
