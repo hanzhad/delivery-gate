@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from core import config as cfg_mod
 from core import guard_engine as ge
@@ -176,16 +177,43 @@ class GuardNullSinksDryRunAndSensPathTests(unittest.TestCase):
             for cmd in (
                 "git status 2>/dev/null",
                 "git status > /dev/null",
-                "git status 2>NUL",
-                "git status > nul:",
-                "git status > $null",
-                "git status 2>$null",
             ):
-                with self.subTest(cmd=cmd):
+                with self.subTest(posix_allow=cmd):
                     pairs = ge._tokenize_shell(cmd)
                     self.assertFalse(ge._has_redir(pairs))
                     dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, config_loader=lambda _: cfg)
                     self.assertEqual(dec.action, "allow", dec.reason)
+
+            with mock.patch.object(ge, "_is_win", return_value=True):
+                for cmd in (
+                    "git status 2>/dev/null",
+                    "git status > /dev/null",
+                    "git status 2>NUL",
+                    "git status > nul:",
+                    "git status > $null",
+                    "git status 2>$null",
+                ):
+                    with self.subTest(win_allow=cmd):
+                        pairs = ge._tokenize_shell(cmd)
+                        self.assertFalse(ge._has_redir(pairs))
+                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, config_loader=lambda _: cfg)
+                        self.assertEqual(dec.action, "allow", dec.reason)
+                for cmd in ("echo x > '$null'", "echo x > 'NUL'"):
+                    with self.subTest(win_quoted_deny=cmd):
+                        self.assertTrue(ge._has_redir(ge._tokenize_shell(cmd)))
+                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, config_loader=lambda _: cfg)
+                        self.assertEqual(dec.action, "deny", dec.reason)
+
+            with mock.patch.object(ge, "_is_win", return_value=False):
+                for cmd in (
+                    "echo x > '$null'",
+                    "null=core/config.py; echo x > $null",
+                    "echo x > nul",
+                    "echo x > nul:",
+                ):
+                    with self.subTest(posix_deny=cmd):
+                        dec = ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx, config_loader=lambda _: cfg)
+                        self.assertEqual(dec.action, "deny", dec.reason)
 
     def test_redirection_in_by_targets_does_not_taint_readonly_args(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

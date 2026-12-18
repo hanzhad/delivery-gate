@@ -142,9 +142,14 @@ def _sj(pairs):
   return [*segs,(cur,"")]if cur else segs
 _split_segs=lambda pairs:[s for s,_ in _sj(pairs)]
 
-_NULL_SINKS = frozenset({"/dev/null", "nul", "nul:", "$null"})
-def _is_null_sink(t: str) -> bool:
-  return t.strip().strip("'\"").replace("\\", "/").lower() in _NULL_SINKS
+_WIN_NULL_SINKS = frozenset({"nul", "nul:", "$null"})
+def _is_win() -> bool:
+  return os.name == "nt"
+def _is_null_sink(t: str, *, quoted: bool = False) -> bool:
+  if quoted or not t or "'" in t or '"' in t: return False
+  s = t.strip().replace("\\", "/").lower()
+  if s == "/dev/null": return True
+  return _is_win() and s in _WIN_NULL_SINKS
 
 _has_redir = lambda pairs: bool(_split_redirs(pairs)[1])
 
@@ -509,12 +514,13 @@ def _split_redirs(pairs: Sequence[tuple[str, bool]]) -> tuple[list[str], list[st
   if not q and _FD_DUP.match(t): i += 1
   elif not q and t in _REDIR_OPS:
    if i + 1 < n:
-    if not _is_null_sink(pairs[i + 1][0]): redirs.append(pairs[i + 1][0])
+    nt, nq = pairs[i + 1]
+    if not _is_null_sink(nt, quoted=nq): redirs.append(nt)
     i += 2
    else: redirs.append(""); i += 1
   elif not q and _RD.match(t):
    tgt = _RD_PFX.sub("", t)
-   if not _is_null_sink(tgt): redirs.append(tgt)
+   if not _is_null_sink(tgt, quoted=False): redirs.append(tgt)
    i += 1
   else: cmd_toks.append(t); i += 1
  return cmd_toks, redirs
@@ -686,11 +692,11 @@ def _xs(rp,kp,cd,sk,bd,dc,jn):
   if not q and not _FD_DUP.match(t):
    if t in _REDIR_OPS or t=="<":
     if i+1<n and((nx:=kp[i+1])[1]or nx[0]not in _OPS):
-     if not _is_null_sink(nx[0]):rt+=[nx[0]]
+     if not _is_null_sink(nx[0],quoted=nx[1]):rt+=[nx[0]]
      i+=1
     i+=1;continue
    if m:=_AR.match(t):
-    if not _is_null_sink(m[1]):rt+=[m[1]]
+    if not _is_null_sink(m[1],quoted=False):rt+=[m[1]]
     i+=1;continue
   nr+=[kp[i]]if i else[];i+=1
  if c=="git":
