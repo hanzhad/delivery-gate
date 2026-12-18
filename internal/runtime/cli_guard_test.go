@@ -1,0 +1,220 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func installTestGuardApp(t *testing.T, homeDir, name string, sensKeys []string) {
+	t.Helper()
+	appDir := filepath.Join(homeDir, "apps", name)
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir guard app: %v", err)
+	}
+	files := map[string]any{}
+	writeHash := func(rel, content string) {
+		fp := filepath.Join(appDir, rel)
+		if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", fp, err)
+		}
+		h, err := SHA256File(fp)
+		if err != nil {
+			t.Fatalf("hash %s: %v", fp, err)
+		}
+		files[rel] = h
+	}
+	writeHash("run.sh", "#!/bin/sh\necho ok\n")
+	mf := map[string]any{
+		"schema": 1, "name": name, "api_version": 1, "version": "1.0.0",
+		"provides": []string{"harness"}, "entrypoint": "run.sh",
+		"guard": map[string]any{
+			"sensitive_keys": sensKeys,
+			"mutating_tools": []string{"edit_file", "write_file"},
+		},
+	}
+	b, _ := json.Marshal(mf)
+	writeHash("app.json", string(b))
+	if _, err := UpdateAppsLock(homeDir, func(lock map[string]any) error {
+		apps, _ := lock["apps"].(map[string]any)
+		if apps == nil {
+			apps = map[string]any{}
+			lock["apps"] = apps
+		}
+		apps[name] = map[string]any{
+			"version": "1.0.0", "source": "official", "source_url": "", "platform": "any",
+			"installed_at": "2026-12-16T00:00:00Z", "api_version": 1, "kind": "script",
+			"entrypoint": "run.sh", "files": files,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateAppsLock: %v", err)
+	}
+}
+
+func TestRunGuardCheckLayersRewriteAndCrossRepo(t *testing.T) {
+	homeDir := t.TempDir()
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	writeTestProjectConfig(t, repoB, "owner/repo-b", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// Missing tool_name returns deny.
+	cli, out, _ := newTestCLI(t, homeDir, repoA, `{}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check empty rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("missing tool_name = %v, want deny", m)
+	}
+
+	// Global sensitive_keys from installed app blocks sensitive argument even in unconfigured repoA.
+	sensPay := `{"tool_name":"read_file","args":{"secret_tok":"leaked"},"cwd":"` + filepath.ToSlash(repoA) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoA, sensPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check sensitive rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("sensitive key = %v, want deny", m)
+	}
+
+	// Read-only tool on fast path is allowed without workspace status.
+	roPay := `{"tool_name":"read_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repoB, "README.md")) + `"},"cwd":"` + filepath.ToSlash(repoB) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoB, roPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check ro rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("read_file = %v, want allow", m)
+	}
+
+	// A-07 cross-repo: cwd is unconfigured repoA, target file is inside configured repoB -> denied by Layer B host barrier.
+	crossPay := `{"tool_name":"edit_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repoB, "main.go")) + `"},"cwd":"` + filepath.ToSlash(repoA) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoA, crossPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check cross-repo rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("cross-repo host edit = %v, want deny", m)
+	}
+
+	// Rewrite forwarding: MCP gate_merge without session rewrites to inject root_session_id.
+	rwPay := `{"session_id":"child-1","root_session_id":"root-42","tool_name":"call_mcp_tool","args":{"ToolName":"gate_merge","Arguments":{"pr":5,"project_root":"` + filepath.ToSlash(repoB) + `"}},"cwd":"` + filepath.ToSlash(repoB) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoB, rwPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check rewrite rc=%d out=%s", rc, out.String())
+	}
+	rwRes := decodeCLIJSON(t, out)
+	if rwRes["action"] != "rewrite" {
+		t.Fatalf("expected rewrite action, got %v", rwRes)
+	}
+	if rwa, ok := rwRes["rewritten_args"].(map[string]any); !ok || rwa["session"] != "root-42" {
+		t.Errorf("expected rewritten_args.session=root-42, got %v", rwRes)
+	}
+
+	// resolve-root reports layer_b for repoB and layer_a_only for repoA.
+	cli, out, _ = newTestCLI(t, homeDir, repoB, `{"tool_name":"read_file","args":{},"cwd":"`+filepath.ToSlash(repoB)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"resolve-root", "--stdin-json"}); rc != 0 {
+		t.Fatalf("resolve-root rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["mode"] != "layer_b" {
+		t.Errorf("resolve-root(repoB) = %v, want layer_b", m)
+	}
+}
+
+func TestRunGuardStopFastPathAndRetries(t *testing.T) {
+	homeDir := t.TempDir()
+	unconfDir := t.TempDir()
+
+	// A-04 fast path: unconfigured dir returns allow immediately.
+	cli, out, _ := newTestCLI(t, homeDir, unconfDir, `{"session_id":"s1","cwd":"`+filepath.ToSlash(unconfDir)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop fast rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("guard stop fast = %v, want allow", m)
+	}
+
+	// Active lease event denies stop until max_retries is reached.
+	evPay := `{"session_id":"s2","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_retries":1,"events":[{"workspace_id":"ws-1","action":"acquire"}]}`
+	cli, out, _ = newTestCLI(t, homeDir, unconfDir, evPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop active rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("guard stop active = %v, want deny", m)
+	}
+}
+
+func TestRunMCPCLIModeSeparationAndJSONRPC(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// Invalid mode returns exit code 1.
+	cli, _, _ := newTestCLI(t, homeDir, projRoot, "")
+	if rc := RunMCPCLI(context.Background(), cli, []string{"--mode", "bad"}); rc != 1 {
+		t.Errorf("invalid --mode rc=%d, want 1", rc)
+	}
+
+	// RO mode serves initialize + tools/list + gate_config_get over JSON-RPC stdio.
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gate_config_get","arguments":{"project_root":"` + filepath.ToSlash(projRoot) + `"}}}`,
+	}, "\n") + "\n"
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, in)
+	if rc := RunMCPCLI(context.Background(), cli, []string{"--mode", "ro", "--project-root", projRoot}); rc != 0 {
+		t.Fatalf("RunMCPCLI(ro) rc=%d out=%s", rc, out.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSON-RPC lines, got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[1], `"pr_gate_status"`) || strings.Contains(lines[1], `"gate_merge"`) {
+		t.Errorf("ro tools/list unexpected: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"owner/repo"`) {
+		t.Errorf("gate_config_get unexpected: %s", lines[2])
+	}
+}
+
+func TestRunGuardStagingPushBlockedAndWorktreeWritableRoot(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// Finding 4: git push origin main is blocked because StagingBranches includes default_branch.
+	pushPay := `{"tool_name":"run_command","args":{"CommandLine":"git push origin main"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, pushPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check push rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("git push origin main = %v, want deny", m)
+	}
+
+	// Finding 3: worktree path under <StateDir>/worktrees/ resolves back to projRoot via WritableRoots.
+	wtPath := filepath.Join(homeDir, "state", "worktrees", "ws-1", "main.go")
+	wtPay := `{"tool_name":"edit_file","args":{"Path":"` + filepath.ToSlash(wtPath) + `"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, wtPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check worktree rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("worktree edit = %v, want allow inside writable root", m)
+	}
+}
