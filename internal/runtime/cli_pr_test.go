@@ -41,20 +41,31 @@ func TestPRCLIHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
+func rpcOK(id, result any) map[string]any {
+	return map[string]any{"api_version": 1, "id": id, "ok": true, "result": result}
+}
+
+func rpcErr(id any, code, msg string) map[string]any {
+	return map[string]any{"api_version": 1, "id": id, "ok": false, "error": map[string]any{"code": code, "message": msg}}
+}
+
 func handlePRCLIHelperRPC(mode, stateFile string, id any, method string, params map[string]any) map[string]any {
 	if method == "initialize" {
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"api_version": 1, "name": mode}}
+		return rpcOK(id, map[string]any{"api_version": 1, "name": mode})
+	}
+	if method == "shutdown" {
+		return rpcOK(id, map[string]any{})
 	}
 	if mode == "forge" {
 		return handleForgeHelperRPC(stateFile, id, method, params)
 	}
 	if mode == "forge-infra-err" {
-		return map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": "BLOCKED_INFRA", "message": "forge offline"}}
+		return rpcErr(id, "BLOCKED_INFRA", "forge offline")
 	}
 	if mode == "workspace" {
 		return handleWorkspaceHelperRPC(id, method, params)
 	}
-	return map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": "INVALID", "message": "unknown mode"}}
+	return rpcErr(id, "INVALID", "unknown mode")
 }
 
 func bumpCounter(path string) int {
@@ -70,7 +81,7 @@ func bumpCounter(path string) int {
 
 func handleForgeHelperRPC(stateFile string, id any, method string, params map[string]any) map[string]any {
 	switch method {
-	case "fetch_pr_snapshot":
+	case "forge.fetch_pr_snapshot":
 		prNum := int(toFloat(params["pr_number"]))
 		if prNum == 0 {
 			prNum = 42
@@ -81,7 +92,7 @@ func handleForgeHelperRPC(stateFile string, id any, method string, params map[st
 				mergeable = "UNKNOWN"
 			}
 		}
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+		return rpcOK(id, map[string]any{
 			"repo":                "owner/repo",
 			"number":              prNum,
 			"title":               "feat: slice",
@@ -91,7 +102,8 @@ func handleForgeHelperRPC(stateFile string, id any, method string, params map[st
 			"base_ref":            "main",
 			"head_ref":            "feat/x",
 			"head_sha":            "abc123",
-			"base_oid":            "000111",
+			"base_sha":            "000111",
+			"files_status":        "ok",
 			"mergeable":           mergeable,
 			"merge_state_status":  "CLEAN",
 			"labels":              []string{},
@@ -102,21 +114,21 @@ func handleForgeHelperRPC(stateFile string, id any, method string, params map[st
 			"commits":             []any{},
 			"author":              "dev",
 			"is_cross_repository": false,
-		}}
-	case "squash_merge":
+		})
+	case "forge.squash_merge":
 		exp, _ := params["expected_head_sha"].(string)
 		if exp != "" && exp != "abc123" {
-			return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"merged": false, "message": "head sha mismatch"}}
+			return rpcOK(id, map[string]any{"merged": false, "message": "head sha mismatch"})
 		}
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"merged": true, "sha": "merged999", "message": "merged"}}
-	case "create_pr":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"pr_number": 77}}
-	case "post_comment", "approve_pr", "assign_pr":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}}
-	case "current_actor":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"actor": "dev"}}
+		return rpcOK(id, map[string]any{"merged": true, "sha": "merged999", "message": "merged"})
+	case "forge.create_pr":
+		return rpcOK(id, map[string]any{"pr_number": 77})
+	case "forge.post_comment", "forge.approve_pr", "forge.assign_pr":
+		return rpcOK(id, map[string]any{"ok": true})
+	case "forge.current_actor":
+		return rpcOK(id, map[string]any{"actor": "dev"})
 	}
-	return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}}
+	return rpcOK(id, map[string]any{})
 }
 
 func handleWorkspaceHelperRPC(id any, method string, params map[string]any) map[string]any {
@@ -129,21 +141,21 @@ func handleWorkspaceHelperRPC(id any, method string, params map[string]any) map[
 		"state":          "active",
 	}
 	switch method {
-	case "acquire", "resume":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": lease}
-	case "park":
+	case "workspace.acquire", "workspace.resume":
+		return rpcOK(id, lease)
+	case "workspace.park":
 		lease["state"] = "parked"
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": lease}
-	case "release":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}}
-	case "status":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"leases": []any{lease}}}
-	case "exec":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"exit_code": 0, "stdout": "hi\n", "stderr": "warn\n"}}
-	case "verify_session_lease":
-		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"ok": true}}
+		return rpcOK(id, lease)
+	case "workspace.release":
+		return rpcOK(id, map[string]any{"ok": true})
+	case "workspace.status":
+		return rpcOK(id, map[string]any{"leases": []any{lease}})
+	case "workspace.exec":
+		return rpcOK(id, map[string]any{"exit_code": 0, "stdout": "hi\n", "stderr": "warn\n"})
+	case "workspace.verify_session_lease":
+		return rpcOK(id, map[string]any{"ok": true})
 	}
-	return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}}
+	return rpcOK(id, map[string]any{})
 }
 
 func toFloat(v any) float64 {
@@ -173,23 +185,9 @@ func setupPRCLITest(t *testing.T, apps map[string]map[string]any, configApps map
 	}
 	lockApps := map[string]any{}
 	for name, manifest := range apps {
-		appDir := filepath.Join(homeDir, "apps", name)
-		if err := os.MkdirAll(appDir, 0o755); err != nil {
-			t.Fatalf("mkdir app: %v", err)
-		}
-		mb, _ := json.Marshal(manifest)
-		if err := os.WriteFile(filepath.Join(appDir, "app.json"), mb, 0o600); err != nil {
-			t.Fatalf("write app.json: %v", err)
-		}
-		sha, err := HashAppDir(appDir)
-		if err != nil {
-			t.Fatalf("HashAppDir: %v", err)
-		}
-		lockApps[name] = map[string]any{"sha256": sha, "source": "local", "version": "1.0.0"}
+		installLockedTestApp(t, homeDir, name, manifest, lockApps)
 	}
-	if err := WriteAppsLock(homeDir, map[string]any{"version": 1, "apps": lockApps, "presets": map[string]any{}}); err != nil {
-		t.Fatalf("WriteAppsLock: %v", err)
-	}
+	writeTestLockfile(t, homeDir, lockApps)
 	cfgMap := map[string]any{
 		"version":        3,
 		"repo":           "owner/repo",
@@ -222,17 +220,23 @@ func setupPRCLITest(t *testing.T, apps map[string]map[string]any, configApps map
 			Apps:          cfg.Apps,
 			Environ: map[string]string{
 				"DG_PR_CLI_HELPER": "1",
+				"DG_PR_CLI_MODE":   os.Getenv("DG_PR_CLI_MODE"),
 				"DG_PR_CLI_STATE":  stateFile,
 			},
-			Resolver: func(appName string) (ResolvedApp, error) {
+			Resolver: func(_, appName string) (ResolvedApp, error) {
 				mf, ok := apps[appName]
 				if !ok {
 					return ResolvedApp{}, fmt.Errorf("missing test app %s", appName)
 				}
+				_ = mf
 				return ResolvedApp{
-					Manifest:   mf,
-					AppDir:     filepath.Join(homeDir, "apps", appName),
-					Entrypoint: []string{exe, "-test.run=TestPRCLIHelperProcess"},
+					AppName:      appName,
+					Source:       "official",
+					Kind:         "script",
+					Entrypoint:   "app.json",
+					AppDir:       filepath.Join(homeDir, "apps", appName),
+					Command:      []string{exe, "-test.run=TestPRCLIHelperProcess"},
+					EnvAllowlist: []string{"DG_PR_CLI_HELPER", "DG_PR_CLI_MODE", "DG_PR_CLI_STATE"},
 				}, nil
 			},
 		})
@@ -263,8 +267,9 @@ func fakeForgeManifest(mode string) map[string]any {
 		"api_version":   1,
 		"name":          mode,
 		"version":       "1.0.0",
+		"kind":          "script",
 		"provides":      []string{"forge"},
-		"entrypoint":    []string{"helper"},
+		"entrypoint":    "app.json",
 		"env_allowlist": []string{"DG_PR_CLI_HELPER", "DG_PR_CLI_MODE", "DG_PR_CLI_STATE"},
 	}
 }
@@ -274,15 +279,22 @@ func fakeWorkspaceManifest() map[string]any {
 		"api_version":   1,
 		"name":          "workspace",
 		"version":       "1.0.0",
+		"kind":          "script",
 		"provides":      []string{"workspace"},
-		"entrypoint":    []string{"helper"},
+		"entrypoint":    "app.json",
 		"env_allowlist": []string{"DG_PR_CLI_HELPER", "DG_PR_CLI_MODE", "DG_PR_CLI_STATE"},
 	}
 }
 
 func TestRunPRGateCLI_ValidationAndMissingForge(t *testing.T) {
-	h, cleanup := setupPRCLITest(t, map[string]map[string]any{}, map[string]any{}, "")
+	apps := map[string]map[string]any{"forge": fakeForgeManifest("forge")}
+	h, cleanup := setupPRCLITest(t, apps, map[string]any{"forge": map[string]any{"enabled": true}}, "")
 	defer cleanup()
+	origFactory := prRegistryFactory
+	prRegistryFactory = func(cfg core.ProjectConfig, env RuntimeEnv) *AppRegistry {
+		return NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir})
+	}
+	defer func() { prRegistryFactory = origFactory }()
 
 	cases := []struct {
 		name string
@@ -430,7 +442,7 @@ func TestRunOpenPRCLI(t *testing.T) {
 
 func TestRunWorkspaceCLI(t *testing.T) {
 	// No workspace adapter configured.
-	hEmpty, cleanEmpty := setupPRCLITest(t, map[string]map[string]any{}, map[string]any{}, "")
+	hEmpty, cleanEmpty := setupPRCLITest(t, map[string]map[string]any{"forge": fakeForgeManifest("forge")}, map[string]any{"forge": map[string]any{"enabled": true}}, "")
 	defer cleanEmpty()
 	cliE, outE, _ := hEmpty.ctx()
 	if rc := RunWorkspaceCLI(cliE, []string{"status"}); rc != 1 || !strings.Contains(outE.String(), "no workspace adapter") {
@@ -438,8 +450,8 @@ func TestRunWorkspaceCLI(t *testing.T) {
 	}
 
 	t.Setenv("DG_PR_CLI_MODE", "workspace")
-	apps := map[string]map[string]any{"workspace": fakeWorkspaceManifest()}
-	h, cleanup := setupPRCLITest(t, apps, map[string]any{"workspace": map[string]any{"enabled": true}}, "")
+	apps := map[string]map[string]any{"forge": fakeForgeManifest("forge"), "workspace": fakeWorkspaceManifest()}
+	h, cleanup := setupPRCLITest(t, apps, map[string]any{"forge": map[string]any{"enabled": true}, "workspace": map[string]any{"enabled": true}}, "")
 	defer cleanup()
 
 	// acquire shorthand
