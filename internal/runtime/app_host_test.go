@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -20,6 +21,7 @@ func TestHelperProcess(t *testing.T) {
 	reader := bufio.NewReader(os.Stdin)
 	enc := json.NewEncoder(os.Stdout)
 	callCount := 0
+	initialized := false
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -32,8 +34,21 @@ func TestHelperProcess(t *testing.T) {
 		id := req["id"]
 		method, _ := req["method"].(string)
 		params, _ := req["params"].(map[string]any)
+		if method != "initialize" && !initialized {
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          false,
+				"error":       map[string]any{"code": "PROTOCOL_VIOLATION", "message": "call before initialize"},
+			})
+			continue
+		}
 		switch method {
 		case "initialize":
+			if os.Getenv("DG_SLOW_INIT") == "1" {
+				time.Sleep(150 * time.Millisecond)
+			}
+			initialized = true
 			_ = enc.Encode(map[string]any{
 				"api_version": 1,
 				"id":          id,
@@ -458,5 +473,41 @@ func TestAppHostPoolWarmReuseAndRepoEnvInjection(t *testing.T) {
 	var he *AppHostError
 	if !errors.As(err, &he) || he.Code != "CONFIG_ERROR" {
 		t.Fatalf("expected CONFIG_ERROR for global .env, got %v", err)
+	}
+}
+
+func TestAppProcessConcurrentCallWaitsForInitialize(t *testing.T) {
+	proc := newHelperAppProcess(t, map[string]string{"DG_SLOW_INIT": "1"})
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	pids := make([]any, 2)
+	metas := make([]any, 2)
+
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := proc.Call(context.Background(), "echo", map[string]any{"worker": idx}, CallOptions{})
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			pids[idx] = res.(map[string]any)["pid"]
+			metas[idx] = proc.Metadata()["pid"]
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent call %d failed: %v", i, err)
+		}
+	}
+	if pids[0] == nil || pids[0] != pids[1] {
+		t.Fatalf("expected same pid across concurrent calls, got %v and %v", pids[0], pids[1])
+	}
+	if metas[0] == nil || metas[1] == nil {
+		t.Fatalf("expected populated Metadata after concurrent Call, got %v and %v", metas[0], metas[1])
 	}
 }

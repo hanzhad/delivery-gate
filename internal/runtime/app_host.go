@@ -140,21 +140,21 @@ type (
 
 // AppProcess manages a persistent api_version: 1 JSON-over-stdio subprocess.
 type AppProcess struct {
-	appName, dir                            string
-	cmdArgs                                 []string
-	env                                     map[string]string
-	initParams                              map[string]any
-	timeout                                 time.Duration
-	lifecycleMu, stateMu, writeMu, stderrMu sync.Mutex
-	cmd                                     *exec.Cmd
-	stdin                                   io.WriteCloser
-	waitDone                                chan struct{}
-	running                                 bool
-	gen                                     uint64
-	nextID                                  int
-	pending                                 map[int]*pendingCall
-	metadata                                map[string]any
-	stderrBuf                               []byte
+	appName, dir                                    string
+	cmdArgs                                         []string
+	env                                             map[string]string
+	initParams                                      map[string]any
+	timeout                                         time.Duration
+	lifecycleMu, initMu, stateMu, writeMu, stderrMu sync.Mutex
+	cmd                                             *exec.Cmd
+	stdin                                           io.WriteCloser
+	waitDone                                        chan struct{}
+	running                                         bool
+	gen                                             uint64
+	nextID                                          int
+	pending                                         map[int]*pendingCall
+	metadata                                        map[string]any
+	stderrBuf                                       []byte
 }
 
 // NewAppProcess creates a lazy-starting AppProcess for the given configuration.
@@ -327,18 +327,20 @@ func (p *AppProcess) kill(expectedGen uint64, checkGen bool, failErr error) {
 	}
 }
 
-func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (map[string]any, error) {
+func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (uint64, error) {
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
 	p.lifecycleMu.Lock()
 	p.stateMu.Lock()
-	alive := p.running && p.cmd != nil
+	alive, curGen := p.running && p.cmd != nil, p.gen
 	p.stateMu.Unlock()
 	if alive {
 		p.lifecycleMu.Unlock()
-		return p.Metadata(), nil
+		return curGen, nil
 	}
 	if len(p.cmdArgs) == 0 {
 		p.lifecycleMu.Unlock()
-		return nil, newAppHostError("missing command:"+p.appName, "BLOCKED_INFRA", p.appName, "", nil)
+		return 0, newAppHostError("missing command:"+p.appName, "BLOCKED_INFRA", p.appName, "", nil)
 	}
 	cmd := exec.Command(p.cmdArgs[0], p.cmdArgs[1:]...)
 	cmd.Dir, cmd.Env = p.dir, EnvMapToSlice(p.env)
@@ -351,7 +353,7 @@ func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (
 	}
 	if err != nil {
 		p.lifecycleMu.Unlock()
-		return nil, newAppHostError(fmt.Sprintf("spawn failed:%s:%v", p.appName, err), "BLOCKED_INFRA", p.appName, "", err)
+		return 0, newAppHostError(fmt.Sprintf("spawn failed:%s:%v", p.appName, err), "BLOCKED_INFRA", p.appName, "", err)
 	}
 	p.stderrMu.Lock()
 	p.stderrBuf = p.stderrBuf[:0]
@@ -390,14 +392,14 @@ func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (
 			err = newAppHostError("bad initialize:"+p.appName, "BLOCKED_INFRA", p.appName, "", nil)
 		}
 		p.kill(gen, true, err)
-		return nil, err
+		return 0, err
 	}
 	p.stateMu.Lock()
 	if p.gen == gen {
 		p.metadata = meta
 	}
 	p.stateMu.Unlock()
-	return p.Metadata(), nil
+	return gen, nil
 }
 
 func (p *AppProcess) rpc(ctx context.Context, gen uint64, method string, params map[string]any, opts CallOptions) (any, error) {
@@ -477,12 +479,10 @@ func (p *AppProcess) Call(ctx context.Context, method string, params map[string]
 		opts.Timeout = p.timeout
 	}
 	deadline := time.Now().Add(opts.Timeout)
-	if _, err := p.ensureRunning(ctx, opts.Timeout); err != nil {
+	gen, err := p.ensureRunning(ctx, opts.Timeout)
+	if err != nil {
 		return nil, err
 	}
-	p.stateMu.Lock()
-	gen := p.gen
-	p.stateMu.Unlock()
 	if opts.Timeout = time.Until(deadline); opts.Timeout <= 0 {
 		return nil, p.abortRPC(gen, fmt.Sprintf("timeout:%s:%s", p.appName, method), "BLOCKED_INFRA")
 	}
