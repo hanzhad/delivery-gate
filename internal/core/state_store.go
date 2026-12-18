@@ -12,17 +12,83 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
 
 var (
-	safeSlugRe      = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
-	isPathLinkCheck = IsPathLink
-	mergeLockMu     sync.Mutex
-	mergeLocks      = map[string]chan struct{}{}
+	safeSlugRe              = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	isPathLinkCheck         = IsPathLink
+	isMergeLockPIDAlive     = defaultIsMergeLockPIDAlive
+	mergeLockStaleTTL       = 120 * time.Second
+	mergeLockDefaultTimeout = 30 * time.Second
+	mergeLockMu             sync.Mutex
+	mergeLocks              = map[string]chan struct{}{}
 )
+
+type mergeLockMeta struct {
+	PID       int    `json:"pid"`
+	CreatedAt int64  `json:"created_at"`
+	Token     string `json:"token"`
+}
+
+func defaultIsMergeLockPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if pid == os.Getpid() {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			return false
+		}
+		_ = p.Release()
+		return true
+	}
+	if _, err := os.Stat("/proc/self"); err == nil {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStaleMergeLock(lockPath string, now time.Time, staleTTL time.Duration) bool {
+	info, err := os.Lstat(lockPath)
+	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	if len(raw) == 1 {
+		return true
+	}
+	age := now.Sub(info.ModTime())
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return age >= time.Second
+	}
+	var meta mergeLockMeta
+	if json.Unmarshal(trimmed, &meta) != nil || meta.PID <= 0 || meta.CreatedAt <= 0 {
+		return age >= time.Second
+	}
+	if staleTTL > 0 && now.Unix()-meta.CreatedAt >= int64(staleTTL.Seconds()) {
+		return true
+	}
+	return !isMergeLockPIDAlive(meta.PID)
+}
+
+func mergeLockToken() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%d-%s", os.Getpid(), hex.EncodeToString(b[:]))
+}
 
 // StateStoreError reports state persistence, validation, or symlink errors.
 type StateStoreError struct {
@@ -365,13 +431,25 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 		mergeLocks[absKey] = ch
 	}
 	mergeLockMu.Unlock()
+	lockCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && mergeLockDefaultTimeout > 0 {
+		lockCtx, cancel = context.WithTimeout(ctx, mergeLockDefaultTimeout)
+		defer cancel()
+	}
 	select {
 	case ch <- struct{}{}:
-	case <-ctx.Done():
-		return "", nil, ctx.Err()
+	case <-lockCtx.Done():
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
+		return "", nil, storeErr("BLOCKED_INFRA: merge lock acquire timeout", lockCtx.Err())
 	}
+	token := mergeLockToken()
 	for {
 		if f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+			payload, _ := json.Marshal(mergeLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Unix(), Token: token})
+			_, _ = f.Write(payload)
 			_ = f.Chmod(0o600)
 			_ = f.Close()
 			break
@@ -379,10 +457,18 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 			<-ch
 			return "", nil, storeErr("lock acquire failed", err)
 		}
+		if isStaleMergeLock(lockPath, time.Now(), mergeLockStaleTTL) {
+			if os.Remove(lockPath) == nil {
+				continue
+			}
+		}
 		select {
-		case <-ctx.Done():
+		case <-lockCtx.Done():
 			<-ch
-			return "", nil, ctx.Err()
+			if ctx.Err() != nil {
+				return "", nil, ctx.Err()
+			}
+			return "", nil, storeErr("BLOCKED_INFRA: merge lock acquire timeout", lockCtx.Err())
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -390,8 +476,17 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 	return lockPath, func() error {
 		var rmErr error
 		once.Do(func() {
-			if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				rmErr = storeErr("lock release failed", err)
+			shouldRemove := true
+			if raw, err := os.ReadFile(lockPath); err == nil {
+				var cur mergeLockMeta
+				if json.Unmarshal(bytes.TrimSpace(raw), &cur) == nil && cur.Token != "" && cur.Token != token {
+					shouldRemove = false
+				}
+			}
+			if shouldRemove {
+				if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rmErr = storeErr("lock release failed", err)
+				}
 			}
 			<-ch
 		})

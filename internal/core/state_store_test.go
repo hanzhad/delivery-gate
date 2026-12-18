@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -256,6 +257,79 @@ func TestStateStoreRejectsCorruptJSONAndLinks(t *testing.T) {
 	}
 	if _, err := store.ReadReceipt("acme/example", shaA); err == nil {
 		t.Errorf("expected StateStoreError when reading through linked ReceiptsDir")
+	}
+}
+
+func TestStateStoreMergeLockStaleReclaimAndTimeout(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state"))
+	if err := os.MkdirAll(store.LocksDir, 0o700); err != nil {
+		t.Fatalf("mkdir locks: %v", err)
+	}
+	lockPath := filepath.Join(store.LocksDir, "acme__example--main.lock")
+
+	// Legacy 1-byte lock file is reclaimed immediately and replaced with JSON metadata.
+	if err := os.WriteFile(lockPath, []byte{0}, 0o600); err != nil {
+		t.Fatalf("write legacy lock: %v", err)
+	}
+	gotPath, release, err := store.MergeLock(context.Background(), "acme/example", "main")
+	if err != nil {
+		t.Fatalf("MergeLock over legacy 1-byte lock failed: %v", err)
+	}
+	if gotPath != lockPath {
+		t.Errorf("lockPath = %q, want %q", gotPath, lockPath)
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read acquired lock: %v", err)
+	}
+	var meta mergeLockMeta
+	if err := json.Unmarshal(raw, &meta); err != nil || meta.PID != os.Getpid() || meta.CreatedAt <= 0 || meta.Token == "" {
+		t.Errorf("acquired lock metadata invalid: %q (err=%v)", string(raw), err)
+	}
+	if err := release(); err != nil {
+		t.Fatalf("release legacy lock: %v", err)
+	}
+
+	// Expired TTL lock file is reclaimed even if PID is alive.
+	expired, _ := json.Marshal(mergeLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Add(-10 * time.Minute).Unix(), Token: "old-ttl"})
+	if err := os.WriteFile(lockPath, expired, 0o600); err != nil {
+		t.Fatalf("write expired lock: %v", err)
+	}
+	_, release, err = store.MergeLock(context.Background(), "acme/example", "main")
+	if err != nil {
+		t.Fatalf("MergeLock over expired TTL lock failed: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatalf("release expired lock: %v", err)
+	}
+
+	// Fresh lock file owned by a dead PID is reclaimed immediately.
+	origAlive := isMergeLockPIDAlive
+	isMergeLockPIDAlive = func(pid int) bool { return pid != 999999 }
+	t.Cleanup(func() { isMergeLockPIDAlive = origAlive })
+	dead, _ := json.Marshal(mergeLockMeta{PID: 999999, CreatedAt: time.Now().Unix(), Token: "dead-pid"})
+	if err := os.WriteFile(lockPath, dead, 0o600); err != nil {
+		t.Fatalf("write dead-pid lock: %v", err)
+	}
+	_, release, err = store.MergeLock(context.Background(), "acme/example", "main")
+	if err != nil {
+		t.Fatalf("MergeLock over dead-pid lock failed: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatalf("release dead-pid lock: %v", err)
+	}
+
+	// Active fresh lock owned by a live PID is not stolen and times out with BLOCKED_INFRA.
+	origTimeout := mergeLockDefaultTimeout
+	mergeLockDefaultTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { mergeLockDefaultTimeout = origTimeout })
+	live, _ := json.Marshal(mergeLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Unix(), Token: "active-other"})
+	if err := os.WriteFile(lockPath, live, 0o600); err != nil {
+		t.Fatalf("write live lock: %v", err)
+	}
+	_, _, err = store.MergeLock(context.Background(), "acme/example", "main")
+	if err == nil || !strings.Contains(err.Error(), "BLOCKED_INFRA") {
+		t.Errorf("MergeLock over active live lock = %v, want BLOCKED_INFRA timeout", err)
 	}
 }
 
