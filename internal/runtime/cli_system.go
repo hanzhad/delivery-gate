@@ -340,21 +340,56 @@ func RunDiffCheckCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions
 	return 0
 }
 
+func sysReorderFlags(args []string, valFlags map[string]bool) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && valFlags[a] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
+}
+
 // RunStagingCLI handles `delivery-gate staging init|check <branch>`.
 func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) int {
-	if len(args) < 2 {
+	if len(args) < 1 {
 		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
 		return 2
 	}
-	action, branch := args[0], args[1]
+	action := args[0]
+	if action == "-h" || action == "--help" {
+		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
+		return 0
+	}
+	if action != "init" && action != "check" {
+		_, _ = fmt.Fprintf(stderr, "unknown staging action %q\n", action)
+		return 2
+	}
 	fs := sysNewFlagSet("staging "+action, stderr)
 	repo := fs.String("repo", "", "Repository slug")
 	projectRoot := fs.String("project-root", "", "Project root directory")
 	format := fs.String("format", "text", "Output format (text|json)")
 	jsonFlag := fs.Bool("json", false, "Emit JSON output")
-	if ok, code := sysParseFlags(fs, args[2:], stdout); !ok {
+	valFlags := map[string]bool{"--repo": true, "-repo": true, "--project-root": true, "-project-root": true, "--format": true, "-format": true}
+	if ok, code := sysParseFlags(fs, sysReorderFlags(args[1:], valFlags), stdout); !ok {
 		return code
 	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
+		return 2
+	}
+	branch := fs.Arg(0)
 	asJSON := sysIsJSON(*format, *jsonFlag)
 	rtEnv := ResolveRuntimeEnv(opts.Env)
 	cfg, err := sysLoadProjectConfig(*projectRoot, *repo, rtEnv)
@@ -363,8 +398,7 @@ func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 	}
 	st := core.NewStateStore(rtEnv.StateDir)
 	rp := firstNonEmptyRT(*repo, cfg.Repo)
-	switch action {
-	case "init":
+	if action == "init" {
 		if opts.Forge == nil {
 			return sysEmitErr(stdout, stderr, asJSON, mktErr("BLOCKED_INFRA", "no forge configured", nil))
 		}
@@ -378,18 +412,14 @@ func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 			_, _ = fmt.Fprintf(stdout, "0|OK|0|%s\n", rec.StagingBranch)
 		}
 		return 0
-	case "check":
-		v := core.CheckStaging(context.Background(), rp, branch, cfg, st, opts.Forge, opts.BranchValidator)
-		if asJSON {
-			sysWriteJSON(stdout, v)
-		} else {
-			_, _ = fmt.Fprintln(stdout, core.FormatVerdict(v))
-		}
-		return v.ExitCode
-	default:
-		_, _ = fmt.Fprintf(stderr, "unknown staging action %q\n", action)
-		return 2
 	}
+	v := core.CheckStaging(context.Background(), rp, branch, cfg, st, opts.Forge, opts.BranchValidator)
+	if asJSON {
+		sysWriteJSON(stdout, v)
+	} else {
+		_, _ = fmt.Fprintln(stdout, core.FormatVerdict(v))
+	}
+	return v.ExitCode
 }
 
 // RunReceiptCLI handles `delivery-gate receipt verify [flags]`.

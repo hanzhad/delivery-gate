@@ -194,3 +194,24 @@ func TestRunDiffCheckStagingAndReceiptCLI(t *testing.T) {
 		t.Errorf("RunReceiptCLI verify missing receipt should return non-zero, got 0")
 	}
 }
+
+func TestRunStagingCLIFlagOrderingAndHelp(t *testing.T) {
+	tmp := t.TempDir()
+	env := map[string]string{
+		"DELIVERY_GATE_HOME": filepath.Join(tmp, "home"),
+		"PR_GATE_STATE_DIR":  filepath.Join(tmp, "state"),
+	}
+	fg := &stubSysForge{branchSHA: strings.Repeat("d", 40)}
+
+	var out, errBuf bytes.Buffer
+	if code := RunStagingCLI([]string{"init", "--help"}, &out, &errBuf, SysCLIOptions{Env: env}); code != 0 {
+		t.Fatalf("staging init --help code = %d, want 0 (err=%q)", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code := RunStagingCLI([]string{"init", "--repo", "acme/demo", "staging/feat", "--json"}, &out, &errBuf, SysCLIOptions{Env: env, Forge: fg})
+	if code != 0 || !strings.Contains(out.String(), `"staging/feat"`) {
+		t.Fatalf("staging init flags-before-branch = (code=%d, out=%q, err=%q)", code, out.String(), errBuf.String())
+	}
+}
