@@ -42,6 +42,9 @@ func validatePresetData(data map[string]any) error {
 	if err := core.WalkUntrusted(data, "preset", "CONFIG_ERROR", false); err != nil {
 		return mktErr("CONFIG_ERROR", err.Error(), err)
 	}
+	if err := core.ValidateUntrustedFields(data, "CONFIG_ERROR", nil); err != nil {
+		return mktErr("CONFIG_ERROR", err.Error(), err)
+	}
 	return nil
 }
 

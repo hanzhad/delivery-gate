@@ -42,12 +42,14 @@ func TestImportExportListAndRemoveLocalPreset(t *testing.T) {
 		t.Fatalf("exported content = (%q, %v)", string(b), err)
 	}
 
-	// Reject forbidden keys, unsupported version, unknown keys, and https:// URLs.
+	// Reject forbidden keys, unsupported version, unknown keys, https:// URLs, and invalid untrusted fields.
 	for _, badBody := range []string{
 		`{"version":3,"overrides":[]}`,
 		`{"version":99}`,
 		`{"version":3,"unknown_key":true}`,
 		`{"version":3,"apps":{"a":{"url":"https://evil.example/a"}}}`,
+		`{"version":3,"apps":{"a":{"provides":["harness"]}}}`,
+		`{"version":3,"pr_gate_required":"yes"}`,
 	} {
 		bf := filepath.Join(tmp, "bad.json")
 		if err := os.WriteFile(bf, []byte(badBody), 0o600); err != nil {
