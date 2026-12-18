@@ -22,11 +22,11 @@ const guardStopStatusTimeout = 3 * time.Second
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string
 	execTools, sensitiveKeys, readOnlyTools, workspaceIDKeys           []string
-	responseMapping                                                    map[string]any
+	payloadMapping, responseMapping                                    map[string]any
 }
 
 func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
-	gm := guardMeta{responseMapping: map[string]any{}}
+	gm := guardMeta{payloadMapping: map[string]any{}, responseMapping: map[string]any{}}
 	reg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
 	defer reg.Close()
 	if sk, err := reg.CollectSensitiveKeys(); err == nil {
@@ -78,53 +78,17 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		addU(&gm.sensitiveKeys, asStrSliceRT(gd["sensitive_keys"]))
 		addU(&gm.readOnlyTools, asStrSliceRT(gd["read_only_tools"]))
 		if pm, ok := gd["payload_mapping"].(map[string]any); ok {
-			addU(&gm.workspaceIDKeys, append(asStrSliceRT(pm["workspace_id_keys"]), strVal(pm["workspace_id_key"])))
+			gm.payloadMapping = mergeGuardMappingMap(gm.payloadMapping, pm)
 		}
 		if rm, ok := gd["response_mapping"].(map[string]any); ok {
-			for k, v := range rm {
-				gm.responseMapping[k] = v
-			}
+			gm.responseMapping = mergeGuardMappingMap(gm.responseMapping, rm)
 		}
 	}
+	gm.workspaceIDKeys = guardPayloadKeys(gm.payloadMapping, "workspace_id")
 	if rd, err := ResolveRulesDir(homeDir); err == nil && rd != "" {
 		addU(&gm.protectedPaths, []string{rd})
 	}
 	return gm, nil
-}
-
-func mapGuardDecision(action core.GuardAction, phase string, rm map[string]any) string {
-	a := string(action)
-	if len(rm) == 0 {
-		return a
-	}
-	var tbl map[string]any
-	if phase == "check" {
-		if m, ok := rm["check"].(map[string]any); ok {
-			tbl = m
-		} else if m, ok := rm["pre_tool"].(map[string]any); ok {
-			tbl = m
-		}
-	} else if m, ok := rm["stop"].(map[string]any); ok {
-		tbl = m
-	}
-	if v, ok := tbl[a].(string); ok && v != "" {
-		return v
-	}
-	return a
-}
-
-func extractGuardPayload(pay map[string]any) (sid, rsid string, isCoord bool, toolName string, toolArgs map[string]any) {
-	sid, rsid = strings.TrimSpace(strVal(pay["session_id"])), strings.TrimSpace(strVal(pay["root_session_id"]))
-	isCoord, _ = pay["is_coordinator"].(bool)
-	toolName = strings.TrimSpace(strVal(pay["tool_name"]))
-	if a, ok := pay["args"].(map[string]any); ok {
-		toolArgs = a
-	} else if a, ok := pay["tool_args"].(map[string]any); ok {
-		toolArgs = a
-	} else {
-		toolArgs = map[string]any{}
-	}
-	return
 }
 
 func extractWSID(pay, toolArgs map[string]any, keys []string) string {
@@ -243,7 +207,7 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 }
 
 func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	_, _, _, tn, ta := extractGuardPayload(pay)
+	_, _, _, tn, ta := extractGuardPayload(pay, gm.payloadMapping)
 	cwd, prArg := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"]))
 	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
 		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes,
@@ -264,9 +228,9 @@ func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[
 }
 
 func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	sid, rsid, isCoord, tn, ta := extractGuardPayload(pay)
+	sid, rsid, isCoord, tn, ta := extractGuardPayload(pay, gm.payloadMapping)
 	if tn == "" {
-		return map[string]any{"ok": true, "action": "deny", "decision": "deny", "reason": "missing tool_name"}, "deny"
+		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "missing tool_name"}, "deny"
 	}
 	cwd, prArg, isWin, pOpts := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"])), goruntime.GOOS == "windows", cli.parseOpts()
 	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin}
@@ -424,7 +388,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 }
 
 func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	sid, rsid, _, _, _ := extractGuardPayload(pay)
+	sid, rsid, _, _, _ := extractGuardPayload(pay, gm.payloadMapping)
 	eff, sha, maxRetries := firstNonEmptyRT(rsid, sid), strings.TrimSpace(strVal(pay["head_sha"])), 3
 	if v, ok := pay["max_retries"].(float64); ok && int(v) > 0 {
 		maxRetries = int(v)

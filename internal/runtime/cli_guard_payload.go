@@ -1,0 +1,323 @@
+package runtime
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
+)
+
+func mergeGuardMappingValue(cur, nxt any) any {
+	if nm, ok := nxt.(map[string]any); ok {
+		base := map[string]any{}
+		if cm, ok := cur.(map[string]any); ok {
+			maps.Copy(base, cm)
+		}
+		for k, v := range nm {
+			base[k] = mergeGuardMappingValue(base[k], v)
+		}
+		return base
+	}
+	var nxtSlice []any
+	switch v := nxt.(type) {
+	case []any:
+		nxtSlice = v
+	case []string:
+		nxtSlice = make([]any, len(v))
+		for i, s := range v {
+			nxtSlice[i] = s
+		}
+	default:
+		return nxt
+	}
+	var out []any
+	switch c := cur.(type) {
+	case []any:
+		out = append(out, c...)
+	case []string:
+		for _, s := range c {
+			out = append(out, s)
+		}
+	case string:
+		if c != "" {
+			out = []any{c}
+		}
+	}
+	for _, item := range nxtSlice {
+		if !slices.ContainsFunc(out, func(existing any) bool { return reflect.DeepEqual(existing, item) }) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func mergeGuardMappingMap(dst, src map[string]any) map[string]any {
+	merged, _ := mergeGuardMappingValue(dst, src).(map[string]any)
+	if merged == nil {
+		return map[string]any{}
+	}
+	return merged
+}
+
+func guardStrSeq(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			return []string{s}
+		}
+	case []string:
+		var out []string
+		for _, item := range x {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, item := range x {
+			if raw, ok := item.(string); ok {
+				if s := strings.TrimSpace(raw); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func guardPayloadKeys(m map[string]any, key string, def ...string) []string {
+	if len(m) == 0 {
+		return def
+	}
+	candidates := []string{"keys", "key"}
+	if key != "" {
+		candidates = []string{key + "_keys", key + "_key", key}
+	}
+	for _, cand := range candidates {
+		if seq := guardStrSeq(m[cand]); len(seq) > 0 {
+			return seq
+		}
+	}
+	return def
+}
+
+func guardFirstStr(m map[string]any, keys []string) string {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		var s string
+		if raw, ok := v.(string); ok {
+			s = raw
+		} else {
+			s = fmt.Sprint(v)
+		}
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func guardFirstVal(m map[string]any, keys []string, def any) any {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+	}
+	return def
+}
+
+func guardFirstNonNil(vals ...any) any {
+	for _, v := range vals {
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		if m, ok := v.(map[string]any); ok && len(m) == 0 {
+			continue
+		}
+		if sl, ok := v.([]any); ok && len(sl) == 0 {
+			continue
+		}
+		return v
+	}
+	return nil
+}
+
+func normalizeGuardArgs(d, pm map[string]any) map[string]any {
+	out := map[string]any{}
+	maps.Copy(out, d)
+	if ck := guardPayloadKeys(pm, "command"); len(ck) > 0 {
+		hasCmd := false
+		for _, k := range []string{"CommandLine", "commandLine", "command", "cmd"} {
+			if _, ok := out[k]; ok {
+				hasCmd = true
+				break
+			}
+		}
+		if !hasCmd {
+			if cv := guardFirstVal(out, ck, nil); cv != nil {
+				if s, ok := cv.(string); !ok || strings.TrimSpace(s) != "" {
+					out["command"] = cv
+				}
+			}
+		}
+	}
+	if pk := guardPayloadKeys(pm, "path"); len(pk) > 0 {
+		var extra []any
+		for _, k := range pk {
+			if s, ok := out[k].(string); ok && strings.TrimSpace(s) != "" {
+				extra = append(extra, s)
+			}
+		}
+		if len(extra) > 0 {
+			var paths []any
+			switch cur := out["paths"].(type) {
+			case []any:
+				paths = append(paths, cur...)
+			case []string:
+				for _, s := range cur {
+					paths = append(paths, s)
+				}
+			}
+			out["paths"] = append(paths, extra...)
+		}
+	}
+	return out
+}
+
+func extractGuardPayload(pay, pm map[string]any) (sid, rsid string, isCoord bool, toolName string, toolArgs map[string]any) {
+	sk := append([]string{"session_id"}, guardPayloadKeys(pm, "session_id")...)
+	rk := append([]string{"root_session_id"}, guardPayloadKeys(pm, "root_session_id")...)
+	ts := guardFirstNonNil(pm["tool_call"], pm["tool_call_key"])
+	var tck, tcn, tca []string
+	if tsMap, ok := ts.(map[string]any); ok {
+		tck = guardPayloadKeys(tsMap, "")
+		tcn = guardPayloadKeys(tsMap, "name", "name")
+		tca = guardPayloadKeys(tsMap, "args", "args")
+	} else {
+		tck = guardStrSeq(ts)
+		tcn = guardStrSeq(guardFirstNonNil(pm["tool_call_name_key"], pm["tool_call_name_keys"]))
+		if len(tcn) == 0 {
+			tcn = []string{"name"}
+		}
+		tca = guardStrSeq(guardFirstNonNil(pm["tool_call_args_key"], pm["tool_call_args_keys"]))
+		if len(tca) == 0 {
+			tca = []string{"args"}
+		}
+	}
+	tnk := append([]string{"tool_name"}, guardPayloadKeys(pm, "tool_name")...)
+	extraTak := guardPayloadKeys(pm, "tool_args")
+	if len(extraTak) == 0 {
+		extraTak = guardPayloadKeys(pm, "args")
+	}
+	tak := append(append([]string{"args"}, extraTak...), "tool_args")
+
+	var tc map[string]any
+	for _, k := range tck {
+		if m, ok := pay[k].(map[string]any); ok {
+			tc = m
+			break
+		}
+	}
+	var rawTA any
+	if tc != nil {
+		toolName = guardFirstStr(tc, tcn)
+		rawTA = guardFirstVal(tc, tca, map[string]any{})
+	} else {
+		toolName = guardFirstStr(pay, tnk)
+		rawTA = guardFirstVal(pay, tak, map[string]any{})
+	}
+
+	mw, _ := pm["mcp_wrapper"].(map[string]any)
+	mwt := guardPayloadKeys(mw, "tool")
+	if len(mwt) == 0 {
+		mwt = guardPayloadKeys(pm, "mcp_wrapper_tool")
+	}
+	if len(mwt) > 0 && slices.Contains(mwt, toolName) {
+		if taMap, ok := rawTA.(map[string]any); ok {
+			iaKeys := guardPayloadKeys(mw, "args")
+			if len(iaKeys) == 0 {
+				iaKeys = guardPayloadKeys(pm, "mcp_args", "Arguments", "arguments")
+			}
+			ia := guardFirstVal(taMap, iaKeys, map[string]any{})
+			if s, ok := ia.(string); ok {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil {
+					ia = parsed
+				}
+			}
+			inKeys := guardPayloadKeys(mw, "name")
+			if len(inKeys) == 0 {
+				inKeys = guardPayloadKeys(pm, "mcp_name", "ToolName", "tool_name", "name")
+			}
+			var normIA any = ia
+			if iaMap, ok := ia.(map[string]any); ok {
+				normIA = normalizeGuardArgs(iaMap, pm)
+			}
+			toolName = "call_mcp_tool"
+			toolArgs = map[string]any{
+				"ToolName":  guardFirstStr(taMap, inKeys),
+				"Arguments": normIA,
+			}
+		} else {
+			toolArgs = map[string]any{}
+		}
+	} else if taMap, ok := rawTA.(map[string]any); ok {
+		toolArgs = normalizeGuardArgs(taMap, pm)
+	} else {
+		toolArgs = map[string]any{}
+	}
+
+	sid = guardFirstStr(pay, sk)
+	rsid = guardFirstStr(pay, rk)
+	isCoord, _ = pay["is_coordinator"].(bool)
+	return sid, rsid, isCoord, toolName, toolArgs
+}
+
+func mapGuardDecision(action core.GuardAction, phase string, rm map[string]any) string {
+	a := string(action)
+	if len(rm) == 0 {
+		return a
+	}
+	if phase == "check" {
+		if tbl, ok := rm["check"].(map[string]any); ok {
+			if v, ok := tbl[a].(string); ok && v != "" {
+				return v
+			}
+			return a
+		}
+		if tbl, ok := rm["pre_tool"].(map[string]any); ok {
+			if v, ok := tbl[a].(string); ok && v != "" {
+				return v
+			}
+			return a
+		}
+		if !strings.HasPrefix(a, "stop_") {
+			if v, ok := rm[a].(string); ok && v != "" {
+				return v
+			}
+		}
+		return a
+	}
+	if tbl, ok := rm["stop"].(map[string]any); ok {
+		if v, ok := tbl[a].(string); ok && v != "" {
+			return v
+		}
+		return a
+	}
+	if v, ok := rm["stop_"+a].(string); ok && v != "" {
+		return v
+	}
+	return a
+}
