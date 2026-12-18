@@ -111,6 +111,15 @@ func TestHelperProcess(t *testing.T) {
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{}})
 		case "bad_json":
 			_, _ = os.Stdout.WriteString("{not-valid-json\n")
+		case "echo_eof_no_newline":
+			raw, _ := json.Marshal(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          true,
+				"result":      map[string]any{"pid": os.Getpid()},
+			})
+			_, _ = os.Stdout.Write(raw)
+			os.Exit(0)
 		case "callback_allowed":
 			_ = enc.Encode(map[string]any{
 				"api_version": 1,
@@ -509,5 +518,23 @@ func TestAppProcessConcurrentCallWaitsForInitialize(t *testing.T) {
 	}
 	if metas[0] == nil || metas[1] == nil {
 		t.Fatalf("expected populated Metadata after concurrent Call, got %v and %v", metas[0], metas[1])
+	}
+}
+
+func TestAppProcessEOFWithoutNewlineRespawns(t *testing.T) {
+	proc := newHelperAppProcess(t, nil)
+
+	r1, err := proc.Call(context.Background(), "echo_eof_no_newline", nil, CallOptions{})
+	if err != nil {
+		t.Fatalf("echo_eof_no_newline failed: %v", err)
+	}
+	pid1 := r1.(map[string]any)["pid"]
+
+	r2, err := proc.Call(context.Background(), "echo", nil, CallOptions{})
+	if err != nil {
+		t.Fatalf("second echo after EOF without newline failed: %v", err)
+	}
+	if pid2 := r2.(map[string]any)["pid"]; pid2 == pid1 {
+		t.Fatalf("expected respawn with new pid after EOF without newline, got same pid %v", pid1)
 	}
 }

@@ -282,6 +282,7 @@ func (p *AppProcess) readLoop(gen uint64, stdout io.ReadCloser, stderrDone chan 
 			}
 		}
 		if errors.Is(err, io.EOF) {
+			_ = p.abortRPC(gen, "EOF:"+p.appName, "BLOCKED_INFRA")
 			return
 		}
 	}
