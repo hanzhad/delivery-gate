@@ -8,13 +8,13 @@ import (
 )
 
 var (
-	hunkHeaderRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-	gitDiffHdrRe = regexp.MustCompile(`^diff --git (?:"([^"]+)"|(a/.+?)) (?:"([^"]+)"|(b/.+))$`)
-	leadDotRelRe = regexp.MustCompile(`^(?:\./)+`)
-	globTokenRe  = regexp.MustCompile(`\*\*/|\*\*|\*|\?|.`)
-	globTokMap   = map[string]string{"**/": "(?:.+/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-	gitEscMap    = map[byte]byte{'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '"': '"'}
-	globCache    sync.Map
+	hunkHeaderRe    = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+	gitDiffHdrRe    = regexp.MustCompile(`^diff --git (?:"([^"]+)"|(a/.+?)) (?:"([^"]+)"|(b/.+))$`)
+	leadDotRelRe    = regexp.MustCompile(`^(?:\./)+`)
+	diffGlobTokenRe = regexp.MustCompile(`\*\*/|\*\*|\*|\?|.`)
+	globTokMap      = map[string]string{"**/": "(?:.+/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+	gitEscMap       = map[byte]byte{'n': '\n', 'r': '\r', 't': '\t', '\\': '\\', '"': '"'}
+	globCache       sync.Map
 )
 
 func normDiffPath(path string) string {
@@ -27,7 +27,7 @@ func compileGlobRe(pat string) *regexp.Regexp {
 	}
 	var b strings.Builder
 	b.WriteByte('^')
-	for _, tok := range globTokenRe.FindAllString(pat, -1) {
+	for _, tok := range diffGlobTokenRe.FindAllString(pat, -1) {
 		if repl, ok := globTokMap[tok]; ok {
 			b.WriteString(repl)
 		} else {
