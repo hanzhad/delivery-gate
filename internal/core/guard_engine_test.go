@@ -301,6 +301,34 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 	if decEditWT.Action != GuardActionAllow {
 		t.Errorf("edit worktree file under HomeDir = %#v, want allow", decEditWT)
 	}
+
+	for _, cmd := range []string{
+		"echo x > " + filepath.ToSlash(filepath.Join(wt, "out.txt")),
+		"git diff > " + filepath.ToSlash(filepath.Join(wt, "patch.diff")),
+		"git -c user.name=bot -C " + filepath.ToSlash(wt) + " commit -m msg",
+		"cp " + filepath.ToSlash(filepath.Join(home, "src.txt")) + " " + filepath.ToSlash(filepath.Join(wt, "dst.txt")),
+	} {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, repoCtx, opts)
+		if dec.Action != GuardActionAllow {
+			t.Errorf("cmd %q from repo = %#v, want allow", cmd, dec)
+		}
+	}
+
+	decGitHost := EvaluatePreTool("run_command", map[string]any{
+		"CommandLine": "git -c user.name=bot -C " + filepath.ToSlash(repo) + " commit -m msg",
+	}, wtCtx, opts)
+	if decGitHost.Action != GuardActionDeny || !strings.Contains(decGitHost.Reason, "host-checkout write blocked") {
+		t.Errorf("git -c -C repo from wt = %#v, want host-checkout deny", decGitHost)
+	}
+
+	detachedCtx := wtCtx
+	detachedCtx.StagingBranches = []string{"staging"}
+	detachedCtx.Branch = "HEAD"
+	detachedCtx.ResolveHeadBranch = nil
+	decDetached := EvaluatePreTool("run_command", map[string]any{"CommandLine": "git push origin"}, detachedCtx, opts)
+	if decDetached.Action != GuardActionAsk || decDetached.Reason != "unverified push" {
+		t.Errorf("detached HEAD push = %#v, want ask unverified push", decDetached)
+	}
 }
 
 func strPtr(s string) *string { return &s }

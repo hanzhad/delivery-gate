@@ -75,10 +75,9 @@ func mergeDecision(cur GuardDecision, next *GuardDecision, rwa map[string]any) G
 func toSet(items []string, lower bool) map[string]bool {
 	m := make(map[string]bool, len(items))
 	for _, s := range items {
-		if t := strings.TrimSpace(s); t != "" {
-			if lower {
-				t = strings.ToLower(t)
-			}
+		if t := strings.TrimSpace(s); lower && t != "" {
+			m[strings.ToLower(t)] = true
+		} else if t != "" {
 			m[t] = true
 		}
 	}
@@ -343,6 +342,8 @@ func segWriteTargets(cmdToks []string) []string {
 				dirs, i = append(dirs, firstNonEmpty(m[1], m[2])), i+1
 			} else if (args[i] == "-C" || args[i] == "--work-tree") && i+1 < len(args) {
 				dirs, i = append(dirs, args[i+1]), i+2
+			} else if guardGitValFlags[args[i]] && i+1 < len(args) {
+				i += 2
 			} else {
 				i++
 			}
@@ -407,6 +408,9 @@ func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 		return nil
 	}
 	br := strings.TrimSpace(ctx.Branch)
+	if br == "HEAD" {
+		br = ""
+	}
 	if ctx.ResolveHeadBranch != nil && guardBaseDir(ctx) != "" {
 		if r := strings.TrimSpace(ctx.ResolveHeadBranch(guardBaseDir(ctx))); r != "" && r != "HEAD" {
 			br = r
@@ -446,28 +450,25 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	mt, cbt, isMCP, cfgLoaded := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts], false
 	var cfgVal *ProjectConfig
 	getCfg := func() *ProjectConfig {
-		if !cfgLoaded {
-			cfgLoaded = true
-			if opts.ConfigLoader != nil && ctx.ProjectRoot != "" {
-				cfgVal, _ = opts.ConfigLoader(ctx.ProjectRoot)
-			}
+		if !cfgLoaded && opts.ConfigLoader != nil && ctx.ProjectRoot != "" {
+			cfgVal, _ = opts.ConfigLoader(ctx.ProjectRoot)
 		}
+		cfgLoaded = true
 		return cfgVal
 	}
 	hostBarrier := func(c GuardContext, targets []string) *GuardDecision {
-		if !enforceLayerB || isMCP || c.ProjectRoot == "" || !inHostCheckout(targets, c) {
-			return nil
-		}
-		if g := getCfg(); g != nil && configBlocksSession(c, g) {
-			return denyDecision(hostDenyReason(c))
+		if enforceLayerB && !isMCP && c.ProjectRoot != "" && inHostCheckout(targets, c) {
+			if g := getCfg(); g != nil && configBlocksSession(c, g) {
+				return denyDecision(hostDenyReason(c))
+			}
 		}
 		return nil
 	}
 	dec, rwa := GuardDecision{Action: GuardActionAllow}, map[string]any{}
-	if enforceLayerB && (ts == "gate_config_set" || ts == "gate_override_set") {
-		dec = GuardDecision{Action: GuardActionAsk, Reason: ts}
-	}
 	if enforceLayerB {
+		if ts == "gate_config_set" || ts == "gate_override_set" {
+			dec = GuardDecision{Action: GuardActionAsk, Reason: ts}
+		}
 		dec = mergeDecision(dec, bindDeliveryGateMCP(ts, uArgs, ctx), rwa)
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
@@ -488,25 +489,28 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		bc := c.Cwd
 		c.Cwd = un.Dir
 		cmdToks, redirs := SplitRedirections(un.Tokens, c.IsWindows)
-		if len(cmdToks) > 0 {
-			if s := strings.Join(cmdToks, " "); !seenViews[s] {
-				seenViews[s] = true
-				views = append(views, s)
-			}
+		if s := strings.Join(cmdToks, " "); len(cmdToks) > 0 && !seenViews[s] {
+			seenViews[s], views = true, append(views, s)
 		}
 		dec = pickDecision(dec, checkDeliveryGateCLI(cmdToks))
-		cmdMut := IsMutatingCommand(un.Tokens, c.IsWindows)
+		cmdOnly := make([]ShellToken, len(cmdToks))
+		for i, v := range cmdToks {
+			cmdOnly[i] = ShellToken{Value: v, Quoted: true}
+		}
+		cmdMut := IsMutatingCommand(cmdOnly, c.IsWindows)
 		allArgs := append(append([]string(nil), cmdToks[min(1, len(cmdToks)):]...), redirs...)
 		dec = pickDecision(dec, checkSensitivePaths(allArgs, c, false))
 		if enforceLayerB {
 			dec = pickDecision(dec, checkStagingPush(cmdToks, c))
-			dec = pickDecision(dec, checkPerimeter(allArgs, cmdMut || len(redirs) > 0, c, dgAction))
+			var writeArgs []string
 			if cmdMut {
-				dec = pickDecision(dec, hostBarrier(c, segWriteTargets(cmdToks)))
+				wt := segWriteTargets(cmdToks)
+				writeArgs, dec = append(writeArgs, wt...), pickDecision(dec, hostBarrier(c, wt))
 			}
 			if len(redirs) > 0 {
-				dec = pickDecision(dec, hostBarrier(c, redirs))
+				writeArgs, dec = append(writeArgs, redirs...), pickDecision(dec, hostBarrier(c, redirs))
 			}
+			dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, c, dgAction))
 		}
 		if jn != "|" && len(un.Tokens) > 0 && guardDirChangeCmds[guardCmdBase(un.Tokens[0].Value)] {
 			_, nd := extractSegmentTargets(sp, un.Tokens, un.Dir, &stack, guardBaseDir(c), false, jn, c.IsWindows)
@@ -542,10 +546,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	if enforceLayerB && !isMCP && mt[ts] {
 		dec = pickDecision(dec, hostBarrier(ctx, ps))
 	}
-	if dec.Reason != "" {
-		dec.Reason = redactGuardReason(dec.Reason, sensKeys)
-	}
-	dec.RewrittenArgs = nil
+	dec.Reason, dec.RewrittenArgs = redactGuardReason(dec.Reason, sensKeys), nil
 	if dec.Action != GuardActionDeny && len(rwa) > 0 {
 		dec.RewrittenArgs = rwa
 	}
@@ -584,12 +585,11 @@ func EvaluateStop(_ string, events []SessionLeaseEvent, opts StopOptions) GuardD
 			pending = append(pending, fmt.Sprintf("'%s' (%d/%d)", wid, cnt+1, maxRetries))
 		}
 	}
-	if len(pending) > 0 {
-		pfx := "open leases "
-		if len(pending) == 1 {
-			pfx = "open lease "
-		}
-		return *denyDecision(pfx + strings.Join(pending, ", "))
+	if len(pending) == 1 {
+		return *denyDecision("open lease " + pending[0])
+	}
+	if len(pending) > 1 {
+		return *denyDecision("open leases " + strings.Join(pending, ", "))
 	}
 	if len(openSet) > 0 {
 		return GuardDecision{Action: GuardActionAllow, Reason: "retry limit reached"}
