@@ -99,9 +99,13 @@ func sysLoadProjectConfig(projectRoot, repo string, rtEnv RuntimeEnv) (core.Proj
 		}
 	}
 	if root != "" {
+		lockData, _ := ReadAppsLock(rtEnv.HomeDir)
 		cfg, err := core.LoadConfig(root, core.ParseOptions{
+			AppManifestLoader: func(appName string) (map[string]any, error) {
+				return LoadVerifiedAppManifest(rtEnv.HomeDir, appName, lockData)
+			},
 			PresetLoader: func(prov, name string) (map[string]any, error) {
-				return LoadVerifiedPreset(rtEnv.HomeDir, prov, name, nil, nil)
+				return LoadVerifiedPreset(rtEnv.HomeDir, prov, name, lockData, nil)
 			},
 		})
 		if err != nil {
@@ -398,11 +402,28 @@ func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 	}
 	st := core.NewStateStore(rtEnv.StateDir)
 	rp := firstNonEmptyRT(*repo, cfg.Repo)
+	forge := opts.Forge
+	if forge == nil && cfg.ProjectRoot != "" {
+		reg := NewAppRegistry(AppRegistryOptions{
+			HomeDir:       rtEnv.HomeDir,
+			ProjectRoot:   cfg.ProjectRoot,
+			Repo:          rp,
+			DefaultBranch: cfg.DefaultBranch,
+			StateDir:      rtEnv.StateDir,
+			Apps:          cfg.Apps,
+		})
+		defer reg.Close()
+		fg, ferr := reg.Forge()
+		if ferr != nil {
+			return sysEmitErr(stdout, stderr, asJSON, ferr)
+		}
+		forge = fg
+	}
 	if action == "init" {
-		if opts.Forge == nil {
+		if forge == nil {
 			return sysEmitErr(stdout, stderr, asJSON, mktErr("BLOCKED_INFRA", "no forge configured", nil))
 		}
-		rec, err := core.InitStaging(context.Background(), rp, branch, cfg, opts.Forge, st, nil, opts.BranchValidator)
+		rec, err := core.InitStaging(context.Background(), rp, branch, cfg, forge, st, nil, opts.BranchValidator)
 		if err != nil {
 			return sysEmitErr(stdout, stderr, asJSON, err)
 		}
@@ -413,7 +434,7 @@ func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 		}
 		return 0
 	}
-	v := core.CheckStaging(context.Background(), rp, branch, cfg, st, opts.Forge, opts.BranchValidator)
+	v := core.CheckStaging(context.Background(), rp, branch, cfg, st, forge, opts.BranchValidator)
 	if asJSON {
 		sysWriteJSON(stdout, v)
 	} else {
