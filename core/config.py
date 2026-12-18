@@ -23,7 +23,8 @@ _GOPT, _MISSING = "protected_path_globs protected_branch_globs test_globs genera
 SCOPE_KEYS = {"repo", "pr", "task", "session", "session_sha256"}
 IDENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _URL_SCHEME_RE = re.compile(r"(?:https?|ssh|git|file)://", re.IGNORECASE)
-_HOME_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])/(?:home|Users)/[^/\s'\"]+")
+_OVR_REASON_RE = re.compile(r"(?:^|\.)overrides\[\d+\]\.reason\Z|^override\.reason\Z")
+_HOME_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9_.*-])/(?:home|Users)/[^/\s'\"]+")
 _WIN_DRIVE_RE = re.compile(r"(?:^|[^A-Za-z0-9_])[A-Za-z]:[/\\]")
 HOOK_STAGES = ("acquire", "open_pr", "release", "gate_evaluate", "merge")
 HOOK_REQUIRED = {"stage", "when", "mode", "action"}
@@ -51,7 +52,8 @@ def _repo_key(v: Any, name: str = "repos.key", code: str = "CONFIG_ERROR") -> st
     return v
 def _walk_untrusted(val: Any, path: str, code: str, *, allow_repo_keys: bool = False) -> None:
     if isinstance(val, str):
-        _req(not _URL_SCHEME_RE.search(val), f"forbidden URL scheme in {path}", code)
+        if not _OVR_REASON_RE.search(path):
+            _req(not _URL_SCHEME_RE.search(val), f"forbidden URL scheme in {path}", code)
         _req(not _HOME_PATH_RE.search(val), f"forbidden home path in {path}", code)
         _req(not _WIN_DRIVE_RE.search(val), f"forbidden drive path in {path}", code)
         return
@@ -69,15 +71,22 @@ _isb = lambda v, n="b", c="CONFIG_ERROR": _req(type(v) is bool, n, c)
 _sq = lambda v: _is(v, Sequence) and not _is(v, (str, bytes))
 _slug = lambda v, n, c="CONFIG_ERROR": s if len(pts := (s := _rel_slash(v, n, c)).split("/")) >= 2 and all(p and p != "." for p in pts) else _req(False, n, c) or ""  # type: ignore[func-returns-value]
 def _va(raw: Any, p: str, c: str) -> None:
-  for k, v in _map(raw, p, c).items():
-    _ident(k, p, c); em = _map(v, p, c)
+  _req(isinstance(raw, Mapping), f'bad {p}: expected mapping of app id to object (e.g. {{"<app>": {{"enabled": false}}}})', c)
+  for k, v in raw.items():
+    _ident(k, p, c)
+    _req(isinstance(v, Mapping), f'bad {p}.{k}: expected object (e.g. {{"enabled": false}} or {{"options": {{...}}}})', c)
+    em = v
     for d in (em, _map(em["options"], "o", c) if "options" in em else {}):
       [_req(mk not in d, mk, c) for mk in MANIFEST_ONLY_KEYS]
       [_req(_is(d[g], list), g, c) or [_rel_slash(x, g, c) for x in d[g]] for g in _GOPT if d.get(g) is not None]
     "app" in em and _ident(em["app"], "app", c); "enabled" in em and _isb(em["enabled"], "en", c)
     if "hooks" in em: _req(_is(em["hooks"], list), "hk", c); [("app" in h and _ident(h["app"], "a", c), "action" in h and _ident(h["action"], "ac", c)) for h in (_map(x, "hk", c) for x in em["hooks"])]
 def _vr(raw: Any, p: str, c: str) -> None:
-  for k, v in _map(raw, p, c).items(): _ident(k, p, c); s = _map(v, p, c); "enabled" in s and _isb(s["enabled"], "en", c); "options" in s and _map(s["options"], "o", c)
+  _req(isinstance(raw, Mapping), f'bad {p}: expected mapping of role name to object (e.g. {{"<role>": {{"enabled": false}}}})', c)
+  for k, v in raw.items():
+    _ident(k, p, c)
+    _req(isinstance(v, Mapping), f'bad {p}.{k}: expected object (e.g. {{"enabled": false}} or {{"options": {{...}}}})', c)
+    s = v; "enabled" in s and _isb(s["enabled"], "en", c); "options" in s and _map(s["options"], "o", c)
 def _validate_tags(raw: Any, code: str = "CONFIG_ERROR") -> None:
     _req(isinstance(raw, list), "bad tags", code)
     for item in raw:
@@ -384,8 +393,16 @@ def _save_config(root: Path, data: Mapping[str, Any]) -> None:
             os.replace(tmp, dg / name); tmp = None
         finally:
             if tmp and os.path.exists(tmp): os.unlink(tmp)
+def _is_expired_ovr(o: Any, ts: datetime) -> bool:
+  if not _is(o, _Mp): return False
+  exp = o.get("expires_at")
+  if exp is None: return False
+  try: return parse_utc_timestamp(exp) <= ts
+  except ConfigError: return False
 def write_config(project_root: Path, raw: _M, *, now: datetime | None = None, **kw: Any) -> ProjectConfig:
   m, ts = _map(raw, "config"), now or datetime.now(timezone.utc); _check_symlinks(project_root); _req(project_root.is_dir(), f"missing: {project_root}")
+  if m.get("version") == 3 and isinstance(m.get("overrides"), list):
+    m = {**m, "overrides": [o for o in m["overrides"] if not _is_expired_ovr(o, ts)]}
   cfg = _resolve_raw(project_root, m, now=ts, require_unexpired=True, **kw)
   stored = {**m, **({"overrides": [_val_ovr(o, cfg, ts, True)[1] for o in m["overrides"]]} if m.get("version") == 3 and "overrides" in m else {})}
   _save_config(project_root, stored); return cfg
@@ -407,7 +424,7 @@ def add_override(project_root: Path, raw_override: _M, *, session_id: str | None
     sc["session_sha256"] = hash_session_id(session_id)
   om["scope"] = sc
   ovr, stored_ovr = _val_ovr(om, base_cfg, ts, True)
-  existing = list(raw.get("overrides", []))
+  existing = [o for o in raw.get("overrides", []) if not _is_expired_ovr(o, ts)]
   _req(all(not (_is(o, _Mp) and o.get("id") == ovr.id) for o in existing), f"duplicate override: {ovr.id}")
   _save_config(project_root, {**raw, "overrides": [*existing, stored_ovr]})
   return ovr
