@@ -324,6 +324,8 @@ def build_runtime_adapters(
     runner=None,
     ensure_apps: bool = True,
     workspace_only: bool = False,
+    guard_only: bool = False,
+    verified_manifests: Mapping[str, Mapping[str, Any]] | None = None,
 ):
   c, ce = config, env or resolve_cli_env()
   trust.verify_home_env_clean(Path(ce.home_dir))
@@ -331,6 +333,9 @@ def build_runtime_adapters(
     if workspace_only:
       needed_apps = [b.app for b in c.apps if b.enabled and "workspace" in b.provides]
       needed_presets: list[dict[str, str]] = []
+    elif guard_only:
+      needed_apps = [b.app for b in c.apps if b.enabled and any(p in b.provides for p in ("workspace", "guard", "tracker"))]
+      needed_presets = []
     else:
       needed_apps = [b.app for b in c.apps]
       needed_apps.extend(h.app for b in c.apps for h in b.hooks if h.enabled)
@@ -346,14 +351,14 @@ def build_runtime_adapters(
     )
 
   lock_data = trust.read_apps_lock(ce.home_dir)
-  am = _aliases(ce.home_dir, lock_data=lock_data)
+  am = _aliases(ce.home_dir, lock_data=lock_data, manifests=verified_manifests)
   r = lambda k: am.get(k, k)
   h = app_host or ah.AppHost(ce.home_dir, project_root=c.project_root, repo=c.repo, default_branch=c.default_branch, state_dir=ce.state_dir)
 
   active = [b for b in c.apps if b.enabled]
   ws_b = next((b for b in active if "workspace" in b.provides and r(b.app) in am), None)
   ws = h.workspace_adapter(r(ws_b.app), ws_b.options) if ws_b else None
-  if workspace_only:
+  if workspace_only or guard_only:
     return RuntimeAdapters(
         workspace=ws,
         forge=None,

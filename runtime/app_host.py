@@ -14,15 +14,38 @@ from core.models import (
 from runtime import trust
 
 _OS_BASE_ENV = frozenset({
-  "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
-  "DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR",
-  "SSH_AUTH_SOCK", "SYSTEMROOT", "COMSPEC",
+  "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+  "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
+  "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "OS",
+  "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+  "DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR", "SSH_AUTH_SOCK",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+  "LANG", "LC_ALL", "LC_CTYPE",
 })
 _OS_BASE_PREFIXES = ("GIT_",)
+_STDERR_MAX_BYTES = 4096
+_STDERR_REDACT_RES = (
+  *trust._TOK_RES,
+  re.compile(r"(?i)\bBearer\s+(?!Bearer\b)[A-Za-z0-9._~+/=-]+"),
+  re.compile(r"(?i)\b(?:lease_token|auth_token|access_token|refresh_token|api_key|secret|password|token)\s*[:=]\s*['\"]?[^\s'\",;]+"),
+)
 _ALLOWED_CALLBACKS = frozenset({"host.forge_compare", "host.forge_assign", "host.workspace_compare", "host.workspace_commit_log"})
 _PENDING = object()
 _RPC_TL = threading.local()
 _PY_RE = re.compile(r"^python(?:3(?:\.\d+)?)?(?:\.exe)?$", re.I)
+
+
+def _redact_stderr(text: str) -> str:
+  if not text: return ""
+  out = text
+  for rx in _STDERR_REDACT_RES:
+    out = rx.sub("[REDACTED]", out)
+  raw = out.encode("utf-8", errors="replace")
+  if len(raw) > _STDERR_MAX_BYTES:
+    out = raw[-_STDERR_MAX_BYTES:].decode("utf-8", errors="ignore")
+  return out
 
 
 def _format_infra_error(msg: str, *, code: str, app_name: str = "", source: str = "") -> str:
@@ -132,12 +155,31 @@ class AppProcess:
     self._proc, self._q, self._nid, self._gen, self.metadata = None, queue.Queue(), 1, 0, {}
     self._pending: dict[int, dict[str, Any]] = {}
     self._pumping = False
+    self._stderr_lock, self._stderr_buf, self._stderr_thread = threading.Lock(), bytearray(), None
+
+  @property
+  def stderr_tail(self) -> str:
+    with self._stderr_lock:
+      raw = bytes(self._stderr_buf)
+    return _redact_stderr(raw.decode("utf-8", errors="replace"))
 
   @staticmethod
   def _reader(pipe: Any, q: queue.Queue[str | None]) -> None:
     try:
       while line := pipe.readline(): q.put(line)
     finally: q.put(None)
+
+  @staticmethod
+  def _stderr_reader(pipe: Any, buf: bytearray, lock: threading.Lock) -> None:
+    try:
+      while chunk := pipe.read(1024):
+        b = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
+        with lock:
+          buf.extend(b)
+          if len(buf) > _STDERR_MAX_BYTES:
+            del buf[:-_STDERR_MAX_BYTES]
+    except Exception:
+      pass
 
   def _kill(self, *, expected_gen: int | None = None, err: AppHostError | None = None) -> None:
     with self._lifecycle_lock:
@@ -146,7 +188,7 @@ class AppProcess:
       if proc is not None:
         for fn in ("terminate", "kill"):
           if proc.poll() is not None: break
-          try: getattr(proc, fn)(); proc.wait(timeout=0.5)
+          try: getattr(proc, fn)(); proc.wait(timeout=0.2)
           except Exception: pass
         for p in (proc.stdin, proc.stdout, proc.stderr):
           if p is not None:
@@ -159,7 +201,11 @@ class AppProcess:
         self._rx_cond.notify_all()
 
   def _abort_rpc(self, msg: str, *, code: str = "BLOCKED_INFRA", expected_gen: int | None = None) -> AppHostError:
-    err = AppHostError(msg, code=code, app_name=self.app_name)
+    if msg.startswith("EOF:") and self._stderr_thread is not None:
+      self._stderr_thread.join(timeout=0.05)
+    tail = self.stderr_tail.strip()
+    full_msg = f"{msg} | stderr: {tail}" if tail else msg
+    err = AppHostError(full_msg, code=code, app_name=self.app_name)
     with self._lifecycle_lock:
       self._kill(expected_gen=expected_gen, err=err)
     return err
@@ -303,14 +349,18 @@ class AppProcess:
       self._kill()
       q: queue.Queue[str | None] = queue.Queue()
       self._q, self._nid, self.metadata = q, 1, {}
+      with self._stderr_lock: self._stderr_buf.clear()
       with self._rx_cond:
         self._gen += 1
         self._pending, self._pumping = {}, False
       try:
-        self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
+        self._proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1, env=self.env, cwd=str(self.cwd))
       except OSError as err: raise AppHostError(f"spawn failed:{self.app_name}:{err}", app_name=self.app_name) from err
       try:
         threading.Thread(target=self._reader, args=(self._proc.stdout, q), daemon=True).start()
+        if self._proc.stderr is not None:
+          self._stderr_thread = threading.Thread(target=self._stderr_reader, args=(self._proc.stderr, self._stderr_buf, self._stderr_lock), daemon=True)
+          self._stderr_thread.start()
         res = self._rpc("initialize", self.init_params, timeout=timeout)
         if not isinstance(res, Map): raise AppHostError(f"bad initialize:{self.app_name}", app_name=self.app_name)
       except BaseException:
@@ -327,13 +377,19 @@ class AppProcess:
     max_callbacks: int = 16,
     callback_scope: Map[str, Any] | None = None,
   ) -> Any:
+    if timeout is not None:
+      dl = time.monotonic() + max(0.0, float(timeout))
+      self._ensure(timeout=max(0.0, dl - time.monotonic()))
+      rem = dl - time.monotonic()
+      if rem <= 0: raise self._abort_rpc(f"timeout:{self.app_name}:{method}")
+      return self._rpc(method, dict(params or {}), timeout=rem, callback_handler=callback_handler, max_callbacks=max_callbacks, callback_scope=callback_scope)
     self._ensure(timeout=timeout)
     return self._rpc(method, dict(params or {}), timeout=timeout, callback_handler=callback_handler, max_callbacks=max_callbacks, callback_scope=callback_scope)
 
   def close(self) -> None:
     with self._lifecycle_lock:
       if self._proc is not None and self._proc.poll() is None:
-        try: self._rpc("shutdown", {}, timeout=1.0)
+        try: self._rpc("shutdown", {}, timeout=0.25)
         except Exception: pass
       self._kill()
 
@@ -352,7 +408,11 @@ def _to_pr(d: Map[str, Any]) -> PRSnapshot:
     tuple(CommentRecord(_s(c["id"]), _s(c["author"]), _s(c.get("body")), _s(c.get("created_at"))) for c in (d.get("comments") or ())),
     _s(d.get("review_decision")),
   )
-_to_lease = lambda d: WorkspaceLease(_s(d["workspace_id"]), Path(_s(d.get("project_root"), ".")), _s(d.get("holder")), _s(d.get("session_sha256")), _s(d.get("branch")), _s(d.get("state"), "active"), Path(_s(d["workspace_path"])) if d.get("workspace_path") else None)  # type: ignore[arg-type]
+def _to_lease(d: Map[str, Any]) -> WorkspaceLease:
+  ls = WorkspaceLease(_s(d["workspace_id"]), Path(_s(d.get("project_root"), ".")), _s(d.get("holder")), _s(d.get("session_sha256")), _s(d.get("branch")), _s(d.get("state"), "active"), Path(_s(d["workspace_path"])) if d.get("workspace_path") else None)  # type: ignore[arg-type]
+  if rp := _s(d.get("repo")).strip():
+    object.__setattr__(ls, "repo", rp)
+  return ls
 _ser_pr = asdict
 def _ser_gctx(ctx: Any) -> dict:
   if ctx is None: return {}
@@ -387,10 +447,44 @@ def _guard_cb(ws: Any, project_root: Path | None, workspace_id: str, default_bra
     br = params.get("base_ref") or default_branch or None
     return {"commits": [asdict(c) for c in ws.commit_log(project_root, wid, base_ref=br)]}
   return _cb
-def _guard_rules(proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, workspace_provider: Callable[[], Any] | None = None, default_branch: str = "main", project_root: Path | None = None) -> tuple:
-  if "guard" not in (proc.start().get("provides") or ()): return ()
+def _cmd_norm(t: str) -> str:
+  b = t.replace("\\", "/").rsplit("/", 1)[-1].lower()
+  return next((b[:-len(e)] for e in (".exe", ".cmd", ".bat", ".ps1", ".sh", ".py") if b.endswith(e)), b)
+
+
+def _guard_matches_triggers(mf: Map[str, Any], tool_name: str, command_segments: Seq[Seq[str]]) -> bool:
+  gd = mf.get("guard") if isinstance(mf.get("guard"), Map) else {}
+  has_tt, has_tc = "trigger_tools" in gd, "trigger_commands" in gd
+  if not has_tt and not has_tc:
+    return True
+  tt = {str(x).strip() for x in (gd.get("trigger_tools") or ()) if isinstance(x, str) and x.strip()}
+  if tool_name and tool_name in tt:
+    return True
+  tc = [str(x).strip().lower().split() for x in (gd.get("trigger_commands") or ()) if isinstance(x, str) and x.strip()]
+  if tc and command_segments:
+    for seg in command_segments:
+      if not seg: continue
+      norm0 = _cmd_norm(str(seg[0]))
+      lows = [norm0, *(str(x).lower() for x in seg[1:])]
+      for parts in tc:
+        if len(parts) == 1 and norm0 == parts[0]:
+          return True
+        if len(parts) > 1 and len(lows) >= len(parts) and lows[:len(parts)] == parts:
+          return True
+  return False
+
+
+def _guard_rules(proc: AppProcess, app_name: str, options: Map[str, Any] = (), *, workspace_provider: Callable[[], Any] | None = None, default_branch: str = "main", project_root: Path | None = None, manifest: Map[str, Any] | None = None) -> tuple:
+  if manifest is not None:
+    if "guard" not in (manifest.get("provides") or ()): return ()
+  elif "guard" not in (proc.start().get("provides") or ()): return ()
   opts = dict(options or {})
+  seen_views: dict[tuple[str, tuple[str, ...], int], GuardDecision | None] = {}
   def _eval(tn: str, toks: Seq[str], args: Any, ctx: Any) -> GuardDecision | None:
+    vkey: tuple[str, tuple[str, ...], int] | None = None
+    if args is None and ctx is not None:
+      vkey = (tn, tuple(str(x) for x in toks), id(ctx))
+      if vkey in seen_views: return seen_views[vkey]
     pr_root = getattr(ctx, "project_root", None) or project_root
     wid = str(getattr(ctx, "workspace_id", "") or "")
     ws = workspace_provider() if workspace_provider is not None else None
@@ -398,9 +492,14 @@ def _guard_rules(proc: AppProcess, app_name: str, options: Map[str, Any] = (), *
     cb_scope = {"workspace_id": wid} if wid else None
     res = proc.call("guard.eval", {"tool_name": tn, "tokens": list(toks), "args": dict(args) if isinstance(args, Map) else args, "context": _ser_gctx(ctx), "options": dict(opts)}, callback_handler=cb, callback_scope=cb_scope)
     dec = res.get("decision") if isinstance(res, Map) else None
-    if not isinstance(dec, Map): return None
-    return GuardDecision(dec["action"], str(dec.get("reason") or ""), dec.get("rewritten_command"), dict(dec["rewritten_args"]) if isinstance(dec.get("rewritten_args"), Map) else None)
-  return (CommandGuardRule(f"{app_name}:guard", lambda tn, vs, ctx=None: _eval(tn, vs, None, ctx), lambda tn, a, ctx=None: _eval(tn, (), a, ctx)),)
+    out = GuardDecision(dec["action"], str(dec.get("reason") or ""), dec.get("rewritten_command"), dict(dec["rewritten_args"]) if isinstance(dec.get("rewritten_args"), Map) else None) if isinstance(dec, Map) else None
+    if vkey is not None: seen_views[vkey] = out
+    return out
+  gd = manifest.get("guard") if isinstance(manifest, Map) and isinstance(manifest.get("guard"), Map) else {}
+  has_trig = "trigger_tools" in gd or "trigger_commands" in gd
+  need_cmd = not has_trig or bool(gd.get("trigger_commands"))
+  need_mcp = not has_trig or bool(gd.get("trigger_tools"))
+  return (CommandGuardRule(f"{app_name}:guard", (lambda tn, vs, ctx=None: _eval(tn, vs, None, ctx)) if need_cmd else None, (lambda tn, a, ctx=None: _eval(tn, (), a, ctx)) if need_mcp else None),)
 
 
 class SubprocessWorkspaceAdapter:
@@ -662,10 +761,11 @@ class AppHost:
     proc = self.process(app_name, options)
     mf = _read_app_manifest(self.home_dir, app_name)
     return SubprocessReviewerAdapter(proc, app_name, options, forge=forge, forge_provider=lambda: self._forge, manifest=mf, binding_id=binding_id)
-  def guard_rules(self, app_name: str, options: Map[str, Any] = ()) -> tuple[CommandGuardRule, ...]:
-    return _guard_rules(self.process(app_name, options), app_name, options, workspace_provider=lambda: self._workspace, default_branch=self.default_branch, project_root=self.project_root)
-  def collect_guard_rules(self, apps: Seq[Any]) -> tuple[CommandGuardRule, ...]:
+  def guard_rules(self, app_name: str, options: Map[str, Any] = (), *, manifest: Map[str, Any] | None = None) -> tuple[CommandGuardRule, ...]:
+    return _guard_rules(self.process(app_name, options), app_name, options, workspace_provider=lambda: self._workspace, default_branch=self.default_branch, project_root=self.project_root, manifest=manifest)
+  def collect_guard_rules(self, apps: Seq[Any], *, tool_name: str = "", command_segments: Seq[Seq[str]] = (), manifests: Map[str, Map[str, Any]] | None = None) -> tuple[CommandGuardRule, ...]:
     out: list[CommandGuardRule] = []
+    filter_active = bool(tool_name or command_segments)
     for item in apps:
       if isinstance(item, str):
         app_name, opts = item, ()
@@ -676,7 +776,10 @@ class AppHost:
         prov = getattr(item, "provides", ())
         if prov and "guard" not in prov: continue
         app_name, opts = item.app, item.options
-      out.extend(self.guard_rules(app_name, opts))
+      mf = manifests.get(app_name) if (manifests and app_name in manifests) else _read_app_manifest(self.home_dir, app_name)
+      if filter_active and not _guard_matches_triggers(mf, tool_name, command_segments):
+        continue
+      out.extend(self.guard_rules(app_name, opts, manifest=mf if mf else None))
     return tuple(out)
 
   @staticmethod

@@ -334,7 +334,10 @@ def _lb_gm(cfg, sd):
     def _gm(t, a, ctx):
         if t != "gate_merge": return None
         if type(co := a.get("confirm_owner", False)) is not bool and co is not None: return GD("deny", "bad confirm_owner")
-        if co is True: return GD("ask", f"NEEDS_OWNER #{a.get('pr', '')}".strip()) if ctx.is_coordinator else GD("deny", "need coord")
+        if co is True:
+            rsid, sid = (getattr(ctx, "root_session_id", "") or "").strip(), (getattr(ctx, "session_id", "") or "").strip()
+            is_sub = not ctx.is_coordinator and bool(rsid) and bool(sid) and rsid != sid
+            return GD("deny", "need coord") if is_sub else GD("ask", f"NEEDS_OWNER #{a.get('pr', '')}".strip())
         if (mp := _resolve_merge_policy(cfg)) != "auto": return GD("ask", mp)
         rp, pn, sha = str(a.get("repo") or cfg.repo).strip(), a.get("pr"), str(a.get("expected_head_sha") or "").strip()
         if not rp or not sha or pn is None or isinstance(pn, bool): return GD("ask", "missing receipt")
@@ -352,15 +355,22 @@ def _lb_gm(cfg, sd):
 _ssq = lambda v: ((v.strip(),) if v.strip() else ()) if isinstance(v, str) else (tuple(str(x).strip() for x in v if isinstance(x, str) and str(x).strip()) if isinstance(v, (list, tuple)) else ())
 _fs = lambda d, ks: next((str(d[k]).strip() for k in ks if d.get(k) is not None and str(d[k]).strip()), "")
 _fv = lambda d, ks, df=None: next((d[k] for k in ks if k in d and d[k] is not None), df)
-_GLKS = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys")
+_GLKS = ("protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools")
 _ep_k = lambda d, k, df=(): _ssq(d.get(f"{k}_keys" if k else "keys") or d.get(f"{k}_key" if k else "key") or d.get(k) or df)
 def _mrg_v(c: Any, n: Any) -> Any:
   if isinstance(n, Mapping): b = dict(c) if isinstance(c, Mapping) else {}; return {**b, **{k: _mrg_v(b.get(k), v) for k, v in n.items()}}
   if isinstance(n, (list, tuple)): o = list(c) if isinstance(c, (list, tuple)) else ([c] if isinstance(c, str) and c else []); return [*o, *(x for x in n if x not in o)]
   return n
-def _load_gm(hd: Path, *, manifests_out: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+def _load_gm(hd: Path, *, manifests_out: dict[str, dict[str, Any]] | None = None, harness_only: bool = False) -> dict[str, Any]:
   lk = trust.read_apps_lock(hd); m: dict[str, Any] = {**{k: [] for k in _GLKS}, "harness_protected_paths": [], "ask_rules": [], "payload_mapping": {}, "response_mapping": {}, "workspace_id_keys": []}
   for an in sorted(lk.get("apps") or {}):
+    if harness_only:
+      mp = hd / "apps" / an / "app.json"
+      if not mp.is_file(): continue
+      try: raw_mf = json.loads(mp.read_text(encoding="utf-8"))
+      except (OSError, json.JSONDecodeError): raw_mf = {}
+      provs_raw = raw_mf.get("provides") if isinstance(raw_mf, Mapping) else None
+      if not isinstance(provs_raw, (list, tuple)) or "harness" not in provs_raw: continue
     mf = trust.load_verified_app_manifest(hd, an, lock_data=lk)
     if manifests_out is not None: manifests_out[an] = mf
     for mt in mf.get("mcp_tools") or ():
@@ -399,10 +409,12 @@ def _cli_cmd(t: str) -> str:
 def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: g_e.GuardAction = "ask", extra_rules: Sequence[CGR] = ()) -> CGR:
   def _ev(_ts: str, tk: Sequence[str], ctx: Any = None) -> GD | None:
     if not tk or _cli_cmd(tk[0]) not in ("pr-gate", "delivery-gate"): return None
-    r, pos, sess, has_src, i = list(tk[1:]), [], None, False, 0
+    r, pos, sess, has_src, has_help, has_check, i = list(tk[1:]), [], None, False, False, False, 0
     while i < len(r) and (t := r[i]) != "--":
       if t == "--session" and i + 1 < len(r): sess = r[i + 1]; i += 2; continue
       if t == "--source" and i + 1 < len(r): has_src = True; i += 2; continue
+      if t in ("-h", "--help"): has_help = True; i += 1; continue
+      if t == "--check": has_check = True; i += 1; continue
       if t in _CLI_VF and i + 1 < len(r): i += 2; continue
       if t[:10] == "--session=": sess = t[10:]
       elif t[:9] == "--source=": has_src = True
@@ -410,8 +422,9 @@ def build_cli_guard_rule(*, config_loader: Any = None, enforce_layer_b: bool = T
       i += 1
     eff = ((getattr(ctx, "root_session_id", "") or "").strip() or getattr(ctx, "session_id", "")) if ctx else ""
     if sess is not None and eff and sess != eff: return GD("deny", f"foreign --session '{sess}'")
+    if has_help: return None
     sub, act, arg2 = (pos[0].lower() if pos else ""), (pos[1].lower() if len(pos) > 1 else ""), (pos[2].lower() if len(pos) > 2 else "")
-    trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or sub == "upgrade"
+    trust_ask = (sub == "setup" and has_src) or (sub == "app" and ((act == "source" and arg2 in ("add", "remove")) or act in ("install", "register", "update", "remove"))) or (sub == "preset" and act in ("import", "update")) or (sub == "upgrade" and not has_check)
     if sub == "override" or f"{sub}:{act}" in ("config:set", "breaker:clear") or trust_ask: return GD("ask", f"{_cli_cmd(tk[0])} {sub}")
     if (sub, act) == ("workspace", "run") and "--" in tk and (inner := list(tk[tk.index("--") + 1:])) and ctx is not None:
       if enforce_layer_b and ctx.is_coordinator and g_e._mut(g_e._uk(inner, cli_module_aliases=ctx.cli_module_aliases), has_redirect=g_e._has_redir(g_e._uk_pairs(inner, cli_module_aliases=ctx.cli_module_aliases))) and g_e._cblk(ctx, g_e._lcfg(ctx, config_loader)):
@@ -605,31 +618,97 @@ def _extract_rel_paths(tn: str, ta: Any, roots: Sequence[Path], cwd: Path | None
       rel = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/")).lstrip("/")
       if rel and rel != "." and not rel.startswith("../") and rel not in out: out.append(rel)
   return out
+def _call_bld(bld: Any, lc: Any, env: Any, **kw: Any) -> Any:
+  try: return bld(lc, env, **kw)
+  except TypeError:
+    if kw.get("workspace_only"):
+      try: return bld(lc, env, offline=kw.get("offline", True), workspace_only=True)
+      except TypeError: pass
+    return bld(lc, env, offline=kw.get("offline", True))
+
+
+def _resolve_lease_root(lease: Any, cur_rt: Path, cur_cfg: Any, ftr: Any, env: Any, v_mfs: Mapping[str, Any]) -> Path | None:
+  for cand in (getattr(lease, "workspace_path", None), getattr(lease, "project_root", None)):
+    if not cand: continue
+    cp = Path(cand)
+    if str(cp) == "." or not cp.exists(): continue
+    if (found := ftr(cp)) is not None: return found
+  lease_repo = str(getattr(lease, "repo", "") or "").strip()
+  cur_repo = str(getattr(cur_cfg, "repo", "") or "").strip()
+  if lease_repo and cur_repo and lease_repo.lower() != cur_repo.lower():
+    sib = cur_rt.parent / lease_repo.rsplit("/", 1)[-1]
+    if sib.is_dir() and (found := ftr(sib)) is not None:
+      with _sup(Exception):
+        scfg = _lgc(found, env, v_mfs, ensure_apps=False)
+        if str(getattr(scfg, "repo", "") or "").strip().lower() == lease_repo.lower():
+          return found
+  return None
+
+
+def _guard_needs_tickets(
+  apps_seq: Sequence[Any],
+  am: Mapping[str, str],
+  v_mfs: dict[str, dict[str, Any]],
+  home_dir: Path,
+  lk: Mapping[str, Any],
+  ts_norm: str,
+  cmd_segs: Sequence[Sequence[str]],
+) -> bool:
+  for b in apps_seq:
+    if not getattr(b, "enabled", True) or "guard" not in getattr(b, "provides", ()): continue
+    an = am.get(b.app, b.app)
+    mf = v_mfs.get(an)
+    if mf is None and an in (lk.get("apps") or {}):
+      with _sup(Exception):
+        mf = trust.load_verified_app_manifest(home_dir, an, lock_data=lk)
+        v_mfs[an] = mf
+    if not isinstance(mf, Mapping): continue
+    gd = mf.get("guard")
+    if not isinstance(gd, Mapping) or gd.get("needs_tickets") is not True: continue
+    if app_host._guard_matches_triggers(mf, ts_norm, cmd_segs):
+      return True
+  return False
+
+
+def _resolve_guard_trackers(cfg_obj: Any, pts: Any, am: Mapping[str, str]) -> tuple[Any, ...]:
+  if pts is None: return ()
+  if pts.trackers: return tuple(pts.trackers)
+  if pts.app_host is None or cfg_obj is None: return ()
+  return tuple(
+    pts.app_host.tracker_adapter(am.get(b.app, b.app), b.options, binding_id=b.id)
+    for b in cfg_obj.apps
+    if b.enabled and "tracker" in b.provides and am.get(b.app, b.app) in am
+  )
+
+
 def _run_guard(rem):
   ns,pay=_mkp("delivery-gate guard",[(a,("--stdin-json!",))for a in("check","stop","resolve-root")]).parse_args(rem),json.loads(sys.stdin.read()or"{}")
   if not isinstance(pay, dict): raise ValueError("object required")
   env, g = cli_env.resolve_cli_env(), pay.get; cwd = Path(str(g("cwd"))).expanduser() if isinstance(g("cwd"), str) and g("cwd").strip() else None
   v_mfs: dict[str, dict[str, Any]] = {}
-  gm = _load_gm(env.home_dir, manifests_out=v_mfs); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
+  gm = _load_gm(env.home_dir, manifests_out=v_mfs, harness_only=(ns.action == "stop")); sid, rsid, ic, tn, ta = _epay(pay, gm["payload_mapping"])
   hd,sd,bld,ftr,rkf=env.home_dir,env.state_dir,cli_env.build_runtime_adapters,g_e.find_target_root,g_e._root_key
   vpr=ftr(Path(rpr).expanduser())if not cwd and(rpr:=str(g("project_root")or"").strip())else None
   st = StateStore(env.state_dir)
   cfgs,adps,wrm,mka={},{},{},("core.cli","runtime.cli")
+  ts_norm, cmd_segs, is_mut_file, is_mut_call, is_cbt = "", (), False, False, False
   try:
     def _cf(rt):
       if rt is None:
         ex,wrs=[*bax,*t2r],()if g_e._in(rkf(sd),rkf(hd))else(str(sd/"worktrees"),)
         rls=[build_cli_guard_rule(enforce_layer_b=0,delivery_gate_action="allow",extra_rules=ex),*ex]
         return g_e.GuardContext(sid,ic,None,sd,cwd,(),_u(bp),15.0,hd,rsid,cli_module_aliases=mka,writable_roots=wrs,protected_env_vars=("DELIVERY_GATE_HOME","PR_GATE_STATE_DIR"),**{k:tuple(gm[k])for k in _GLKS[1:]}),rls,None,0
-      rk=rkf(rt);lc=cfgs[rk]=cfgs.get(rk)or _lgc(rt,env,v_mfs);pts=adps[rk]=adps.get(rk)or bld(lc,env,offline=True)
+      rk=rkf(rt);lc=cfgs[rk]=cfgs.get(rk)or _lgc(rt,env,v_mfs,ensure_apps=False)
+      pts=adps[rk]=adps.get(rk)or _call_bld(bld,lc,env,offline=True,guard_only=True,ensure_apps=False,verified_manifests=v_mfs)
       ws = pts.workspace if pts else None
-      _rhead=_mk_rhead(rt,pts);wrs=(*_swrs(lc,env),*(wrm[rk]if rk in wrm else _ws_wrs(pts,rt)))
       ws_id = _extract_ws_id(pay, tn, ta, gm["workspace_id_keys"])
-      resolved_ws_id, branch, ws_path = ws_id, "", None
-      if ws and rt:
+      resolved_ws_id, branch, ws_path, cached_leases = ws_id, "", None, None
+      need_ws_status = bool(ws_id or is_mut_call)
+      if ws and rt and need_ws_status:
         with contextlib.suppress(Exception):
           leases_raw = ws.status(rt, workspace_id=ws_id or None)
           leases = list(leases_raw) if isinstance(leases_raw, Sequence) and not isinstance(leases_raw, (str, bytes)) else []
+          cached_leases = leases
           matched_lease = None
           if ws_id:
             matched_lease = next((ls for ls in leases if getattr(ls, "workspace_id", "") == ws_id), None)
@@ -645,15 +724,27 @@ def _run_guard(rem):
             resolved_ws_id = ws_id or str(getattr(matched_lease, "workspace_id", "") or "").strip()
             branch = str(getattr(matched_lease, "branch", "") or "").strip()
             ws_path = getattr(matched_lease, "workspace_path", None)
-      if not branch:
+            if (lease_rt := _resolve_lease_root(matched_lease, rt, lc, ftr, env, v_mfs)) is not None and rkf(lease_rt) != rk:
+              rt, rk = lease_rt, rkf(lease_rt)
+              lc = cfgs[rk] = cfgs.get(rk) or _lgc(rt, env, v_mfs, ensure_apps=False)
+              pts = adps[rk] = adps.get(rk) or _call_bld(bld, lc, env, offline=True, guard_only=True, ensure_apps=False, verified_manifests=v_mfs)
+              ws = (pts.workspace if pts else None) or ws
+      _rhead=_mk_rhead(rt,pts,cached_leases=cached_leases)
+      dyn_wrs = wrm[rk] if rk in wrm else (_ws_wrs(pts, rt) if (need_ws_status or is_cbt) else ())
+      wrs=(*_swrs(lc,env),*dyn_wrs)
+      if not branch and need_ws_status:
         branch = _rhead(ws_path or cwd or rt)
       rel_roots = [*( [ws_path] if ws_path else [] ), *(Path(w) for w in wrs), *( [rt] if rt else [] )]
       rel_paths = _extract_rel_paths(tn, ta, rel_roots, cwd)
       task_id = str(g("task_id") or "").strip()
+      lk = trust.read_apps_lock(env.home_dir) if env.home_dir.is_dir() else {"apps": {}, "presets": {}}
+      am = cli_env._aliases(env.home_dir, lock_data=lk, manifests=v_mfs) if lk.get("apps") else {}
+      need_tks_pre = bool(is_mut_file and lc and _guard_needs_tickets(lc.apps, am, v_mfs, env.home_dir, lk, ts_norm, cmd_segs))
+      guard_trackers = _resolve_guard_trackers(lc, pts, am) if (need_tks_pre and branch) else ()
       tracker_refs: list[tuple[Any, list[Any]]] = []
-      if lc and pts and pts.trackers and branch:
+      if lc and guard_trackers and branch:
         tr_by_id = {b.id: b for b in lc.apps if "tracker" in b.provides}
-        for tr in pts.trackers:
+        for tr in guard_trackers:
           with contextlib.suppress(Exception):
             tid = str(getattr(tr, "id", "") or "").strip()
             tb = tr_by_id.get(tid)
@@ -667,7 +758,8 @@ def _run_guard(rem):
         eff_cfg, _ = cfg_mod.resolve_effective_config(lc, changed_files=rel_paths or None, task_id=task_id or None, session_id=eff_sid or None, head_ref=branch or None, workspace=ws)
       active_roles = cfg_mod.effective_roles_dict(eff_cfg) if eff_cfg is not None else {}
       tickets: tuple[Mapping[str, Any], ...] = ()
-      if eff_cfg is not None and pts and pts.trackers and tracker_refs and active_roles.get("tracker", {}).get("enabled") is True:
+      need_tks_eff = bool(is_mut_file and eff_cfg and _guard_needs_tickets(eff_cfg.apps, am, v_mfs, env.home_dir, lk, ts_norm, cmd_segs))
+      if eff_cfg is not None and need_tks_eff and tracker_refs and active_roles.get("tracker", {}).get("enabled") is True:
         eff_tr_by_id = {b.id: b for b in eff_cfg.apps if "tracker" in b.provides}
         en_tr_bs = [b for b in eff_cfg.apps if "tracker" in b.provides and b.enabled]
         active_trefs: list[tuple[Any, list[Any], dict[str, Any]]] = []
@@ -706,16 +798,13 @@ def _run_guard(rem):
                 st._w(tcache_path, {"schema": 1, "workspace_id": resolved_ws_id, "branch": branch, "task_id": task_id, "tickets": fetched})
       cfg_gp = [x for b in (eff_cfg.apps if eff_cfg else ()) if b.enabled and isinstance(rgp := b.options.get("guard_protected_paths"), (list, tuple)) for x in rgp if isinstance(x, str) and x]
       prot=_u((*bp,*cfg_gp));stgs=[*([eff_cfg.default_branch]if eff_cfg.default_branch else()),*(sb for rp,sb in rcs if not eff_cfg.repo or rp==eff_cfg.repo)]
-      ldr_fn=lambda x,_rk=rk,_lc=lc:_lc if rkf(Path(x))==_rk else _lgc(Path(x),env,v_mfs)
+      ldr_fn=lambda x,_rk=rk,_lc=lc:_lc if rkf(Path(x))==_rk else _lgc(Path(x),env,v_mfs,ensure_apps=False)
       if pts and eff_cfg is not None:
         if pts.app_host is not None:
-          lk = trust.read_apps_lock(env.home_dir)
-          am = cli_env._aliases(env.home_dir, lock_data=lk)
           eff_guard_bindings = [replace(b, app=am.get(b.app, b.app)) for b in eff_cfg.apps if b.enabled and "guard" in b.provides and am.get(b.app, b.app) in am]
-          app_guards = pts.app_host.collect_guard_rules(eff_guard_bindings) if eff_guard_bindings else ()
+          app_guards = pts.app_host.collect_guard_rules(eff_guard_bindings, tool_name=ts_norm, command_segments=cmd_segs, manifests=v_mfs) if eff_guard_bindings else ()
         else:
           raw_guards = pts.guard_rules if pts.guard_rules else ((*(ws.guard_rules() if ws else ()), *(pts.forge.guard_rules() if pts.forge else ())))
-          am = cli_env._aliases(env.home_dir, manifests=v_mfs) if env.home_dir.is_dir() else {}
           eff_by_app: dict[str, list[Any]] = {}
           for b in eff_cfg.apps:
             eff_by_app.setdefault(am.get(b.app, b.app), []).append(b)
@@ -736,7 +825,7 @@ def _run_guard(rem):
       plan=_pl()
       if plan.has_ungated_paths and(fb:=plan.cwd_root or vpr):
         fk,fc,ce=rkf(fb),None,(cfg_mod.ConfigError,trust.TrustError,OSError)
-        with _sup(*ce):fc=_lgc(fb,env,v_mfs)
+        with _sup(*ce):fc=_lgc(fb,env,v_mfs,ensure_apps=False)
         if fc:
           cfgs[fk],sw,now=fc,_swrs(fc,env),time.monotonic()
           wk,dyn=(fk,str(hd),str(sd),*_cst(fb),id(bld)),None
@@ -748,7 +837,7 @@ def _run_guard(rem):
           if not ok_w and dyn is None and ns.action=="check"and any(b.enabled and"workspace"in b.provides for b in fc.apps):
             fp=None
             try:
-              fp=bld(fc,env,offline=1);dw=_ws_wrs(fp,fb)
+              fp=_call_bld(bld,fc,env,offline=True,workspace_only=True,ensure_apps=False,verified_manifests=v_mfs);dw=_ws_wrs(fp,fb)
               with _G_LK:_cput(_G_WR,wk,(time.monotonic(),dw,bld))
               cw=_u((*sw,*dw))
               if(ok_w:=_hit(cw)):adps[fk],wrm[fk],fp=fp,dw,None
@@ -760,6 +849,11 @@ def _run_guard(rem):
         return{"ok":True,"project_root":po,"target_roots":tr,"cwd_root":str(p.cwd_root)if p.cwd_root else None,"enforce_layer_b":eb,"has_explicit_paths":p.has_explicit_paths,"multi_root":len(tr)>1,"mode":"layer_b"if eb else"layer_a_only"},po or"none"
       t2,rcs,rd=_home_rules_dir(hd),[],st.receipts_dir
       bp,bax,mt_s=(*gm["protected_paths"],*([t2]if t2 else())),_ask_rules(gm["ask_rules"]),g_e._s3(gm["mutating_tools"])
+      ts_norm, _, _, _ = g_e.unwrap_mcp_call(tn, ta, mcp_tool_suffixes=gm["mcp_tool_suffixes"])
+      cmd_segs = tuple(tuple(s.tokens) for s in plan.segments if s.tokens)
+      is_mut_file = ts_norm in mt_s
+      is_mut_call = is_mut_file or any(g_e._mut(s.tokens, has_redirect=s.has_redirect) for s in plan.segments)
+      is_cbt = ts_norm in g_e._s3(gm["coordinator_blocked_tools"])
       for sp in(sorted(rd.glob("staging-*.json"))if rd.is_dir()else()):
         with _sup(OSError,json.JSONDecodeError,StateStoreError):
           if _is(rs:=st._r(sp),dict)and _is(sb:=rs.get("staging_branch"),str)and sb.strip():rcs+=[(rs.get("repo"),sb.strip())]
@@ -768,7 +862,7 @@ def _run_guard(rem):
       d=g_e.evaluate_pre_tool_by_targets(tn,ta,plan,_cf,cwd=cwd or vpr)
       return {"ok": True, "action": d.action, "decision": _mdec(d.action, "check", gm["response_mapping"]), "reason": d.reason, **({"rewritten_command": d.rewritten_command} if d.rewritten_command else {}), **({"rewritten_args": dict(d.rewritten_args)} if d.rewritten_args else {})}, d.action
     has_events=_is(g("events"),list);rt=ftr(cwd)if cwd else vpr
-    lc=None if has_events or not rt else _lgc(rt,env,v_mfs);pts=adps.setdefault("_stop",bld(lc,env,offline=True,workspace_only=True))if lc else None
+    lc=None if has_events or not rt else _lgc(rt,env,v_mfs,ensure_apps=False);pts=adps.setdefault("_stop",_call_bld(bld,lc,env,offline=True,workspace_only=True,ensure_apps=False,verified_manifests=v_mfs))if lc else None
     eff, sha = rsid or sid, str(g("head_sha") or "")
     if has_events:
       evs = [g_e.SessionLeaseEvent(str(e.get("workspace_id") or ""), str(e.get("action") or "acquire"), str(e.get("stop_status") or "")) for e in g("events") if isinstance(e, dict)]
@@ -792,12 +886,14 @@ def _cst(r):
   try:s=(r/".delivery-gate"/"config.json").stat();return s.st_mtime_ns,s.st_size
   except OSError:return(-1,-1)
 def _cput(d,k,v):len(d)>=128 and d.pop(next(iter(d)));d[k]=v
-def _lgc(r,e,vm=None):
+def _lgc(r,e,vm=None,*,ensure_apps:bool=True):
   k,ldr,now=(g_e._root_key(r),str(e.home_dir),*_cst(r)),cli_env.load_project_config,time.monotonic()
   with _G_LK:
     if(c:=_G_CFG.get(k))and c[2]is ldr and now-c[0]<_G_TTL:return c[1]
-  try:cfg=ldr(r,e,offline=1,verified_manifests=vm)
-  except TypeError:cfg=ldr(r,e,offline=1)
+  try:cfg=ldr(r,e,offline=1,ensure_apps=ensure_apps,verified_manifests=vm)
+  except TypeError:
+    try:cfg=ldr(r,e,offline=1,verified_manifests=vm)
+    except TypeError:cfg=ldr(r,e,offline=1)
   with _G_LK:_cput(_G_CFG,k,(now,cfg,ldr))
   return cfg
 def _swrs(c,e):
@@ -811,13 +907,14 @@ def _ws_wrs(pts,rt):
   with _sup(Exception):
     if pts and pts.workspace and _is(rs:=pts.workspace.writable_roots(rt),_LT):return _u(s if Path(s).expanduser().is_absolute()else g_e._ap(s,rt)for p in rs if(s:=str(p).strip()))
   return()
-def _mk_rhead(rt,pts):
+def _mk_rhead(rt,pts,*,cached_leases=None):
   def _rhead(gd):
     if not gd:return""
     with _sup(Exception):
       if pts and pts.workspace:
         gr=gd.resolve(strict=0)
-        for ls in pts.workspace.status(rt):
+        lss = cached_leases if cached_leases is not None else pts.workspace.status(rt)
+        for ls in lss:
           if ls.workspace_path and ls.branch and(gr==(wr:=ls.workspace_path.resolve(strict=0))or wr in gr.parents):return ls.branch.strip()
     with _sup(Exception):
       if(p:=subprocess.run(["git","-C",str(gd),"rev-parse","--abbrev-ref","HEAD"],capture_output=1,text=1,timeout=2,check=0)).returncode==0:return""if(s:=p.stdout.strip())=="HEAD"else s
