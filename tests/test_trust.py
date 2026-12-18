@@ -740,6 +740,30 @@ class LocalSyncAndScanTests(unittest.TestCase):
             )
             self.assertEqual(proc_foreign.returncode, 1)
 
+    def test_scan_bare_issue_reference_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "sample.md"
+            for issue_num in (102, 103, 9999):
+                with self.subTest(issue_num=issue_num):
+                    sample.write_text(f"See #{issue_num}\n", encoding="utf-8")
+                    proc = subprocess.run(
+                        [sys.executable, str(SCAN_PY), "--tree", str(sample)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout)
+
+            sample.write_text(f"See #{10000}\n", encoding="utf-8")
+            proc_over = subprocess.run(
+                [sys.executable, str(SCAN_PY), "--tree", str(sample)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_over.returncode, 1, proc_over.stdout)
+            self.assertIn("issue reference", proc_over.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
