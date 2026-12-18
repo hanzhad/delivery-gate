@@ -246,6 +246,61 @@ func TestEvaluateStopTracksOpenLeasesAndRetryLimit(t *testing.T) {
 	if d4.Action != GuardActionAllow || d4.Reason != "no open leases" {
 		t.Errorf("stop closed = %#v, want allow no open leases", d4)
 	}
+
+	reacquired := []SessionLeaseEvent{
+		{WorkspaceID: "ws-1", Action: "acquire"},
+		{WorkspaceID: "ws-1", Action: "release"},
+		{WorkspaceID: "ws-1", Action: "acquire"},
+	}
+	reRetries := map[StopRetryKey]int{}
+	dRe := EvaluateStop("sess-1", reacquired, StopOptions{RetryCounts: reRetries, HeadSHA: "def", MaxRetries: 2})
+	if dRe.Action != GuardActionDeny || dRe.Reason != "open lease 'ws-1' (1/2)" {
+		t.Errorf("reacquired stop = %#v, want single deny (1/2)", dRe)
+	}
+	if reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}] != 1 {
+		t.Errorf("reacquired retry count = %d, want 1", reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}])
+	}
+}
+
+func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	wt := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatalf("mkdir wt: %v", err)
+	}
+
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+
+	wtCtx := GuardContext{
+		SessionID:     "sess-1",
+		ProjectRoot:   repo,
+		Cwd:           wt,
+		HomeDir:       home,
+		MutatingTools: []string{"edit_file"},
+		ExecTools:     []string{"run_command"},
+		WritableRoots: []string{wt},
+	}
+	decRmHost := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(repo, "app.go"))}, wtCtx, opts)
+	if decRmHost.Action != GuardActionDeny || !strings.Contains(decRmHost.Reason, "host-checkout write blocked") {
+		t.Errorf("rm host file from worktree = %#v, want host-checkout deny", decRmHost)
+	}
+
+	repoCtx := wtCtx
+	repoCtx.Cwd = repo
+	decRmWT := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(wt, "app.go"))}, repoCtx, opts)
+	if decRmWT.Action != GuardActionAllow {
+		t.Errorf("rm worktree file from repo cwd = %#v, want allow", decRmWT)
+	}
+
+	decEditWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, opts)
+	if decEditWT.Action != GuardActionAllow {
+		t.Errorf("edit worktree file under HomeDir = %#v, want allow", decEditWT)
+	}
 }
 
 func strPtr(s string) *string { return &s }

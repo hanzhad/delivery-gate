@@ -72,16 +72,18 @@ func mergeDecision(cur GuardDecision, next *GuardDecision, rwa map[string]any) G
 	maps.Copy(rwa, next.RewrittenArgs)
 	return pickDecision(cur, next)
 }
-func toSet(items []string) map[string]bool {
+func toSet(items []string, lower bool) map[string]bool {
 	m := make(map[string]bool, len(items))
 	for _, s := range items {
 		if t := strings.TrimSpace(s); t != "" {
+			if lower {
+				t = strings.ToLower(t)
+			}
 			m[t] = true
 		}
 	}
 	return m
 }
-
 func findSensitiveKey(v any, keys map[string]bool) string {
 	switch val := v.(type) {
 	case map[string]any:
@@ -102,19 +104,17 @@ func findSensitiveKey(v any, keys map[string]bool) string {
 	}
 	return ""
 }
-
 func redactGuardReason(reason string, sensKeys map[string]bool) string {
 	out := guardHex64Re.ReplaceAllString(reason, "[REDACTED]")
 	if len(sensKeys) == 0 {
 		return out
 	}
-	ks := make([]string, 0, len(sensKeys))
+	var ks []string
 	for k := range sensKeys {
 		ks = append(ks, regexp.QuoteMeta(k))
 	}
 	sort.Strings(ks)
-	rx := regexp.MustCompile(`(?i)(["']?(?:` + strings.Join(ks, "|") + `)["']?\s*[:=]\s*["']?)([^\s"',}]+)(["']?)`)
-	return rx.ReplaceAllString(out, "${1}[REDACTED]${3}")
+	return regexp.MustCompile(`(?i)(["']?(?:`+strings.Join(ks, "|")+`)["']?\s*[:=]\s*["']?)([^\s"',}]+)(["']?)`).ReplaceAllString(out, "${1}[REDACTED]${3}")
 }
 
 func bindDeliveryGateMCP(ts string, args map[string]any, ctx GuardContext) *GuardDecision {
@@ -123,40 +123,28 @@ func bindDeliveryGateMCP(ts string, args map[string]any, ctx GuardContext) *Guar
 		return nil
 	}
 	own, rwa := strings.TrimSpace(ctx.SessionID), map[string]any{}
-	rs, _ := args["session"].(string)
-	if rs = strings.TrimSpace(rs); rs == "" {
+	if rs, _ := args["session"].(string); strings.TrimSpace(rs) == "" || (own != "" && strings.TrimSpace(rs) == own && strings.TrimSpace(rs) != eff) {
 		rwa["session"] = eff
-	} else if own != "" && rs == own && rs != eff {
-		rwa["session"] = eff
-	} else if rs != eff {
-		return &GuardDecision{Action: GuardActionDeny, Reason: fmt.Sprintf("foreign session '%s'", rs)}
+	} else if strings.TrimSpace(rs) != eff {
+		return denyDecision(fmt.Sprintf("foreign session '%s'", strings.TrimSpace(rs)))
 	}
-	if ts == "gate_override_set" {
-		if ov, ok := args["override"].(map[string]any); ok {
-			if sc, ok := ov["scope"].(map[string]any); ok {
-				cpO, cpS, changed := maps.Clone(ov), maps.Clone(sc), false
-				if osVal, _ := sc["session"].(string); strings.TrimSpace(osVal) != "" {
-					if t := strings.TrimSpace(osVal); t != eff {
-						if own != "" && t == own {
-							cpS["session"], changed = eff, true
-						} else {
-							return &GuardDecision{Action: GuardActionDeny, Reason: fmt.Sprintf("foreign session '%s'", t)}
-						}
-					}
+	if ov, ok := args["override"].(map[string]any); ts == "gate_override_set" && ok {
+		if sc, ok := ov["scope"].(map[string]any); ok {
+			cpO, cpS, changed := maps.Clone(ov), maps.Clone(sc), false
+			if s, _ := sc["session"].(string); strings.TrimSpace(s) != "" && strings.TrimSpace(s) != eff {
+				if own == "" || strings.TrimSpace(s) != own {
+					return denyDecision(fmt.Sprintf("foreign session '%s'", strings.TrimSpace(s)))
 				}
-				if ohVal, _ := sc["session_sha256"].(string); strings.TrimSpace(ohVal) != "" {
-					if t := strings.ToLower(strings.TrimSpace(ohVal)); t != HashSessionID(eff) {
-						if own != "" && t == HashSessionID(own) {
-							cpS["session_sha256"], changed = HashSessionID(eff), true
-						} else {
-							return &GuardDecision{Action: GuardActionDeny, Reason: "foreign session_sha256"}
-						}
-					}
+				cpS["session"], changed = eff, true
+			}
+			if h, _ := sc["session_sha256"].(string); strings.TrimSpace(h) != "" && strings.ToLower(strings.TrimSpace(h)) != HashSessionID(eff) {
+				if own == "" || strings.ToLower(strings.TrimSpace(h)) != HashSessionID(own) {
+					return denyDecision("foreign session_sha256")
 				}
-				if changed {
-					cpO["scope"] = cpS
-					rwa["override"] = cpO
-				}
+				cpS["session_sha256"], changed = HashSessionID(eff), true
+			}
+			if changed {
+				cpO["scope"], rwa["override"] = cpS, cpO
 			}
 		}
 	}
@@ -165,7 +153,6 @@ func bindDeliveryGateMCP(ts string, args map[string]any, ctx GuardContext) *Guar
 	}
 	return nil
 }
-
 func configBlocksSession(ctx GuardContext, cfg *ProjectConfig) bool {
 	eff := effectiveRootSession(ctx)
 	if cfg == nil || (cfg.Gates.PRGateRequired && eff == "") {
@@ -184,54 +171,47 @@ func configBlocksSession(ctx GuardContext, cfg *ProjectConfig) bool {
 				continue
 			}
 		}
-		if scopeRepo, _ := o.Scope["repo"].(string); scopeRepo == "" || scopeRepo == cfg.Repo {
+		if repo, _ := o.Scope["repo"].(string); repo == "" || repo == cfg.Repo {
 			return false
 		}
 	}
 	return true
 }
-
 func realPathKeys(raw, base string) []string {
 	ap := normAbsPath(raw, base)
 	if ap == "" {
 		return nil
 	}
 	k0 := guardRootKey(ap)
-	if rr, err := filepath.EvalSymlinks(ap); err == nil && rr != "" {
-		if kr := guardRootKey(rr); kr != k0 {
-			return []string{k0, kr}
-		}
+	if rr, err := filepath.EvalSymlinks(ap); err == nil && rr != "" && guardRootKey(rr) != k0 {
+		return []string{k0, guardRootKey(rr)}
 	}
 	return []string{k0}
 }
-
 func inHostCheckout(targets []string, ctx GuardContext) bool {
 	if ctx.ProjectRoot == "" {
 		return false
 	}
-	base := guardBaseDir(ctx)
-	prs := realPathKeys(ctx.ProjectRoot, base)
-	var wrs []string
+	base, prs := guardBaseDir(ctx), realPathKeys(ctx.ProjectRoot, guardBaseDir(ctx))
+	var wrs, filt []string
 	for _, w := range ctx.WritableRoots {
 		if strings.TrimSpace(w) != "" {
 			wrs = append(wrs, realPathKeys(w, ctx.ProjectRoot)...)
 		}
 	}
-	hit := func(raw string) bool {
-		rps := realPathKeys(raw, base)
-		inPR := slices.ContainsFunc(rps, func(rp string) bool {
-			return slices.ContainsFunc(prs, func(pr string) bool { return isPathInside(rp, pr) })
-		})
-		inWR := slices.ContainsFunc(rps, func(rp string) bool {
-			return slices.ContainsFunc(wrs, func(wr string) bool { return isPathInside(rp, wr) })
-		})
-		return inPR && !inWR
-	}
-	var filt []string
 	for _, raw := range targets {
 		if raw != "" && !strings.HasPrefix(raw, "-") {
 			filt = append(filt, raw)
 		}
+	}
+	hit := func(raw string) bool {
+		rps := realPathKeys(raw, base)
+		inAny := func(roots []string) bool {
+			return slices.ContainsFunc(rps, func(rp string) bool {
+				return slices.ContainsFunc(roots, func(r string) bool { return isPathInside(rp, r) })
+			})
+		}
+		return inAny(prs) && !inAny(wrs)
 	}
 	if len(filt) > 0 {
 		return slices.ContainsFunc(filt, hit)
@@ -244,12 +224,8 @@ func hostDenyReason(ctx GuardContext) string {
 	}
 	return "host-checkout write blocked: use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
 }
-
 func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
-	if len(cmdToks) < 2 {
-		return nil
-	}
-	if c := guardCmdBase(cmdToks[0]); (c != "delivery-gate" && c != "pr-gate") || slices.Contains(cmdToks[1:], "--help") || slices.Contains(cmdToks[1:], "-h") {
+	if len(cmdToks) < 2 || (guardCmdBase(cmdToks[0]) != "delivery-gate" && guardCmdBase(cmdToks[0]) != "pr-gate") || slices.Contains(cmdToks[1:], "--help") || slices.Contains(cmdToks[1:], "-h") {
 		return nil
 	}
 	var pos []string
@@ -261,45 +237,34 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 	if len(pos) < 2 {
 		return nil
 	}
-	ask := func(sub string) *GuardDecision {
-		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate " + sub + " requires owner confirmation"}
-	}
+	sub := ""
 	if pos[0] == "app" && guardAppAskVerbs[pos[1]] {
-		return ask("app " + pos[1])
+		sub = "app " + pos[1]
+	} else if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
+		sub = "app source " + pos[2]
+	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") {
+		sub = pos[0] + " " + pos[1]
 	}
-	if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
-		return ask("app source " + pos[2])
-	}
-	if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") {
-		return ask(pos[0] + " " + pos[1])
+	if sub != "" {
+		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate " + sub + " requires owner confirmation"}
 	}
 	return nil
 }
-
 func checkDGSubpath(chk string, dgAction GuardAction, isRead, allowDir bool) *GuardDecision {
 	var best *GuardDecision
 	for _, m := range guardDGSubRe.FindAllStringSubmatch(chk, -1) {
 		sub := path.Clean(strings.Trim(strings.ToLower(strings.ReplaceAll(m[1], `\`, "/")), "/"))
-		if m[1] == "" || sub == "" || sub == "." {
-			if !(isRead && allowDir) {
-				return denyDecision("protected: .delivery-gate")
-			}
-			continue
-		}
-		if sub == "*" || sub == "**" {
+		if (m[1] == "" || sub == "" || sub == ".") && !(isRead && allowDir) || sub == "*" || sub == "**" {
 			return denyDecision("protected: .delivery-gate")
 		}
-		if sub == ".." || strings.HasPrefix(sub, "../") {
+		if m[1] == "" || sub == "" || sub == "." || sub == ".." || strings.HasPrefix(sub, "../") {
 			continue
 		}
 		if sub == ".gitignore" || (!isRead && (sub == "rules" || strings.HasPrefix(sub, "rules/"))) || (strings.HasPrefix(sub, ".env") && !guardEnvTemplates[sub]) {
 			return denyDecision("protected: .delivery-gate/" + sub)
 		}
-		if sub == "config.json" && dgAction != GuardActionAllow {
-			cand := GuardDecision{Action: dgAction, Reason: "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)"}
-			if best == nil || guardActionRank[cand.Action] > guardActionRank[best.Action] {
-				best = &cand
-			}
+		if sub == "config.json" && dgAction != GuardActionAllow && (best == nil || guardActionRank[dgAction] > guardActionRank[best.Action]) {
+			best = &GuardDecision{Action: dgAction, Reason: "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)"}
 		}
 	}
 	return best
@@ -332,36 +297,83 @@ func checkPerimeter(paths []string, mutating bool, ctx GuardContext, dgAction Gu
 	if ctx.HomeDir != "" {
 		hdKey = guardRootKey(ctx.HomeDir)
 	}
+	var wrs []string
+	for _, w := range ctx.WritableRoots {
+		if wn := normAbsPath(w, base); wn != "" {
+			wrs = append(wrs, guardRootKey(wn))
+		}
+	}
 	for _, raw := range paths {
 		ap := normAbsPath(raw, base)
 		if raw == "" || strings.HasPrefix(raw, "-") || ap == "" {
 			continue
 		}
-		rk := guardRootKey(ap)
-		if d := checkDGSubpath(rk, dgAction, false, false); d != nil {
+		rk, wrHit := guardRootKey(ap), ""
+		if idx := slices.IndexFunc(wrs, func(w string) bool { return !hasParentTraversal(raw) && isPathInside(rk, w) }); idx >= 0 {
+			wrHit = wrs[idx]
+		}
+		chk := rk
+		if wrHit != "" && len(rk) > len(wrHit) {
+			chk = strings.TrimPrefix(rk[len(wrHit):], "/")
+		}
+		if d := checkDGSubpath(chk, dgAction, false, false); d != nil {
 			return d
 		}
-		if sdKey != "" && isPathInside(rk, sdKey) {
+		if wrHit == "" && sdKey != "" && isPathInside(rk, sdKey) {
 			return denyDecision("protected: state_dir")
 		}
-		if hdKey != "" && isPathInside(rk, hdKey) {
+		if wrHit == "" && hdKey != "" && isPathInside(rk, hdKey) {
 			return denyDecision("protected: home_dir")
 		}
-		for _, prt := range ctx.ProtectedPaths {
-			if MatchGlob(raw, prt) || MatchGlob(ap, prt) {
-				return denyDecision("protected: " + prt)
-			}
+		if idx := slices.IndexFunc(ctx.ProtectedPaths, func(prt string) bool { return MatchGlob(raw, prt) || MatchGlob(ap, prt) }); idx >= 0 {
+			return denyDecision("protected: " + ctx.ProtectedPaths[idx])
 		}
 	}
 	return nil
 }
-
+func segWriteTargets(cmdToks []string) []string {
+	if len(cmdToks) == 0 {
+		return nil
+	}
+	c, args := guardCmdBase(cmdToks[0]), cmdToks[1:]
+	if c == "git" {
+		var dirs []string
+		for i := 0; i < len(args) && strings.HasPrefix(args[i], "-"); {
+			if m := guardGitCDirRe.FindStringSubmatch(args[i]); m != nil {
+				dirs, i = append(dirs, firstNonEmpty(m[1], m[2])), i+1
+			} else if (args[i] == "-C" || args[i] == "--work-tree") && i+1 < len(args) {
+				dirs, i = append(dirs, args[i+1]), i+2
+			} else {
+				i++
+			}
+		}
+		return dirs
+	}
+	if (guardPyCmdRe.MatchString(c) && slices.Contains(args, "-c")) || ((c == "node" || c == "ruby" || c == "perl") && (slices.Contains(args, "-e") || slices.Contains(args, "-p"))) {
+		return nil
+	}
+	var out []string
+	for _, a := range args {
+		if c == "dd" && strings.HasPrefix(a, "of=") && len(a) > 3 {
+			out = append(out, a[3:])
+		} else if c != "dd" && a != "" && !strings.HasPrefix(a, "-") {
+			out = append(out, a)
+		}
+	}
+	if (c == "cp" || c == "ln" || c == "install") && len(out) >= 2 {
+		return out[len(out)-1:]
+	}
+	if c == "chmod" || c == "chown" || c == "sed" || c == "awk" {
+		return out[min(1, len(out)):]
+	}
+	return out
+}
 func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 	if len(cmdToks) == 0 || guardCmdBase(cmdToks[0]) != "git" {
 		return nil
 	}
 	sub, sargs := parseGitSubcommand(cmdToks)
-	st := toSet(ctx.StagingBranches)
+	st := toSet(ctx.StagingBranches, false)
 	if sub != "push" || len(st) == 0 {
 		return nil
 	}
@@ -371,7 +383,7 @@ func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 		if skipNext {
 			skipNext = false
 		} else if x == "--all" || x == "--mirror" {
-			return &GuardDecision{Action: GuardActionDeny, Reason: x}
+			return denyDecision(x)
 		} else if x == "--tags" {
 			hasTags = true
 		} else if x == "--repo" || x == "--receive-pack" || x == "--exec" || x == "-o" || x == "--push-option" {
@@ -380,18 +392,16 @@ func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 			pos = append(pos, x)
 		}
 	}
-	if len(pos) > 1 {
-		for _, r := range pos[1:] {
-			dst := r
-			if idx := strings.LastIndexByte(r, ':'); idx >= 0 {
-				dst = r[idx+1:]
-			}
-			dst = strings.TrimPrefix(strings.TrimLeft(dst, "+"), "refs/heads/")
-			if dst == "" || strings.ContainsAny(dst, "*?[") || st[dst] {
-				return &GuardDecision{Action: GuardActionDeny, Reason: fmt.Sprintf("push staging '%s'", firstNonEmpty(dst, ":"))}
-			}
-			dsts = append(dsts, dst)
+	for _, r := range pos[min(1, len(pos)):] {
+		dst := r
+		if idx := strings.LastIndexByte(r, ':'); idx >= 0 {
+			dst = r[idx+1:]
 		}
+		dst = strings.TrimPrefix(strings.TrimLeft(dst, "+"), "refs/heads/")
+		if dst == "" || strings.ContainsAny(dst, "*?[") || st[dst] {
+			return denyDecision(fmt.Sprintf("push staging '%s'", firstNonEmpty(dst, ":")))
+		}
+		dsts = append(dsts, dst)
 	}
 	if (hasTags && len(dsts) == 0) || (len(dsts) > 0 && !slices.Contains(dsts, "HEAD")) {
 		return nil
@@ -403,19 +413,18 @@ func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 		}
 	}
 	if st[br] {
-		return &GuardDecision{Action: GuardActionDeny, Reason: fmt.Sprintf("push staging '%s'", br)}
+		return denyDecision(fmt.Sprintf("push staging '%s'", br))
 	}
 	if br == "" {
 		return &GuardDecision{Action: GuardActionAsk, Reason: "unverified push"}
 	}
 	return nil
 }
-
 func shouldRunMCPMatcher(toolName, ts string, ctx GuardContext, hasSeg bool) bool {
 	rn := strings.TrimSpace(toolName)
 	return rn == "call_mcp_tool" || strings.HasPrefix(rn, "mcp_") || strings.Contains(rn, "__") || strings.Contains(rn, ":") ||
-		slices.Contains(guardBuiltinMCPSuffixes, ts) || toSet(ctx.MCPToolSuffixes)[ts] ||
-		(!hasSeg && !toSet(ctx.ExecTools)[ts] && !toSet(ctx.MutatingTools)[ts] && !toSet(ctx.ReadOnlyTools)[ts] && !guardDefaultROTools[ts])
+		slices.Contains(guardBuiltinMCPSuffixes, ts) || toSet(ctx.MCPToolSuffixes, false)[ts] ||
+		(!hasSeg && !toSet(ctx.ExecTools, false)[ts] && !toSet(ctx.MutatingTools, false)[ts] && !toSet(ctx.ReadOnlyTools, false)[ts] && !guardDefaultROTools[ts])
 }
 
 // EvaluatePreTool evaluates security barriers, policy rules, and adapter guard matchers for a tool call.
@@ -424,24 +433,17 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	if uw.Decision != nil {
 		return *uw.Decision
 	}
-	ts, uArgs := uw.ToolName, uw.Args
-	sensKeys := make(map[string]bool, len(ctx.SensitiveKeys))
-	for _, k := range ctx.SensitiveKeys {
-		if s := strings.ToLower(strings.TrimSpace(k)); s != "" {
-			sensKeys[s] = true
-		}
-	}
+	ts, uArgs, sensKeys := uw.ToolName, uw.Args, toSet(ctx.SensitiveKeys, true)
 	if len(sensKeys) > 0 {
 		if hit := firstNonEmpty(findSensitiveKey(uArgs, sensKeys), findSensitiveKey(args, sensKeys)); hit != "" {
-			return GuardDecision{Action: GuardActionDeny, Reason: "forbidden argument: " + hit}
+			return *denyDecision("forbidden argument: " + hit)
 		}
 	}
 	enforceLayerB, dgAction := opts.EnforceLayerB == nil || *opts.EnforceLayerB, opts.DeliveryGateAction
 	if dgAction == "" {
 		dgAction = GuardActionAsk
 	}
-	mt, cbt, msfx := toSet(ctx.MutatingTools), toSet(ctx.CoordinatorBlockedTools), toSet(ctx.MCPToolSuffixes)
-	isMCP, cfgLoaded := msfx[ts], false
+	mt, cbt, isMCP, cfgLoaded := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts], false
 	var cfgVal *ProjectConfig
 	getCfg := func() *ProjectConfig {
 		if !cfgLoaded {
@@ -452,12 +454,12 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		}
 		return cfgVal
 	}
-	hostBarrier := func(targets []string) *GuardDecision {
-		if !enforceLayerB || isMCP || ctx.ProjectRoot == "" || !inHostCheckout(targets, ctx) {
+	hostBarrier := func(c GuardContext, targets []string) *GuardDecision {
+		if !enforceLayerB || isMCP || c.ProjectRoot == "" || !inHostCheckout(targets, c) {
 			return nil
 		}
-		if g := getCfg(); g != nil && configBlocksSession(ctx, g) {
-			return denyDecision(hostDenyReason(ctx))
+		if g := getCfg(); g != nil && configBlocksSession(c, g) {
+			return denyDecision(hostDenyReason(c))
 		}
 		return nil
 	}
@@ -500,7 +502,10 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			dec = pickDecision(dec, checkStagingPush(cmdToks, c))
 			dec = pickDecision(dec, checkPerimeter(allArgs, cmdMut || len(redirs) > 0, c, dgAction))
 			if cmdMut {
-				dec = pickDecision(dec, hostBarrier(redirs))
+				dec = pickDecision(dec, hostBarrier(c, segWriteTargets(cmdToks)))
+			}
+			if len(redirs) > 0 {
+				dec = pickDecision(dec, hostBarrier(c, redirs))
 			}
 		}
 		if jn != "|" && len(un.Tokens) > 0 && guardDirChangeCmds[guardCmdBase(un.Tokens[0].Value)] {
@@ -518,14 +523,12 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	if len(ps) > 0 {
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx, ts == "list_dir"))
-		if enforceLayerB {
-			dec = pickDecision(dec, checkPerimeter(ps, mt[ts], ctx, dgAction))
-		}
+		dec = pickDecision(dec, checkPerimeter(ps, enforceLayerB && mt[ts], ctx, dgAction))
 	}
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
-		for _, v := range views {
-			if rule.Matcher != nil {
+		if rule.Matcher != nil {
+			for _, v := range views {
 				dec = mergeDecision(dec, rule.Matcher(v, uArgs), rwa)
 			}
 		}
@@ -537,7 +540,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, denyDecision("coordinator barrier"))
 	}
 	if enforceLayerB && !isMCP && mt[ts] {
-		dec = pickDecision(dec, hostBarrier(ps))
+		dec = pickDecision(dec, hostBarrier(ctx, ps))
 	}
 	if dec.Reason != "" {
 		dec.Reason = redactGuardReason(dec.Reason, sensKeys)
@@ -556,16 +559,16 @@ func EvaluateStop(_ string, events []SessionLeaseEvent, opts StopOptions) GuardD
 		maxRetries = 3
 	}
 	var openOrder, pending []string
-	openSet := map[string]bool{}
+	seenOrder, openSet := map[string]bool{}, map[string]bool{}
 	for _, ev := range events {
 		wid := strings.TrimSpace(ev.WorkspaceID)
+		act, st := strings.ToLower(strings.TrimSpace(ev.Action)), strings.ToUpper(strings.TrimSpace(ev.StopStatus))
 		if wid == "" {
 			continue
 		}
-		act, st := strings.ToLower(strings.TrimSpace(ev.Action)), strings.ToUpper(strings.TrimSpace(ev.StopStatus))
 		if (act == "acquire" || act == "resume") && !guardTerminalStatuses[st] {
-			if !openSet[wid] {
-				openOrder = append(openOrder, wid)
+			if !seenOrder[wid] {
+				seenOrder[wid], openOrder = true, append(openOrder, wid)
 			}
 			openSet[wid] = true
 		} else if act == "acquire" || act == "resume" || act == "release" || act == "park" || guardTerminalStatuses[st] {
@@ -573,22 +576,20 @@ func EvaluateStop(_ string, events []SessionLeaseEvent, opts StopOptions) GuardD
 		}
 	}
 	for _, wid := range openOrder {
-		if !openSet[wid] {
-			continue
-		}
 		key := StopRetryKey{WorkspaceID: wid, HeadSHA: opts.HeadSHA}
-		if cnt := opts.RetryCounts[key]; cnt < maxRetries {
+		if cnt := opts.RetryCounts[key]; openSet[wid] && cnt < maxRetries {
 			if opts.RetryCounts != nil {
 				opts.RetryCounts[key] = cnt + 1
 			}
 			pending = append(pending, fmt.Sprintf("'%s' (%d/%d)", wid, cnt+1, maxRetries))
 		}
 	}
-	if len(pending) == 1 {
-		return *denyDecision("open lease " + pending[0])
-	}
-	if len(pending) > 1 {
-		return *denyDecision("open leases " + strings.Join(pending, ", "))
+	if len(pending) > 0 {
+		pfx := "open leases "
+		if len(pending) == 1 {
+			pfx = "open lease "
+		}
+		return *denyDecision(pfx + strings.Join(pending, ", "))
 	}
 	if len(openSet) > 0 {
 		return GuardDecision{Action: GuardActionAllow, Reason: "retry limit reached"}
