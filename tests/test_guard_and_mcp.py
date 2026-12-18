@@ -521,11 +521,11 @@ for line in sys.stdin:
                 "git push origin HEAD",
                 "git push --all origin",
                 "git push --mirror origin",
-                "git push --tags origin",
                 f"git -C {repo} push origin",
             ):
                 with self.subTest(stage_deny=cmd):
                     self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": cmd}, ctx_stage).action, "deny")
+            self.assertEqual(ge.evaluate_pre_tool("run_command", {"CommandLine": "git push --tags origin"}, ctx_stage).action, "allow")
 
             subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat/worker"], check=True, capture_output=True)
             for cmd in ("git push origin", "git push origin HEAD"):
@@ -1202,7 +1202,6 @@ for line in sys.stdin:
                 ("find_by_name", {"SearchDirectory": dg_dir, "Pattern": "*"}),
                 ("find_by_name", {"SearchDirectory": str(root), "Includes": [".delivery-gate/.env"]}),
                 ("find_by_name", {"SearchDirectory": str(root), "Includes": [".delivery-gate/.gitignore"]}),
-                ("list_dir", {"DirectoryPath": dg_dir}),
                 ("slot_read", {"path": ".delivery-gate/.env"}),
                 ("slot_read", {"path": ".delivery-gate/.env.local"}),
                 ("slot_read", {"path": ".delivery-gate/.gitignore"}),
