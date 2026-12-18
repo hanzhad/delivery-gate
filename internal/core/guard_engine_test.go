@@ -1,0 +1,359 @@
+package core
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func guardTestConfigLoader(root string, prGateRequired bool, overrides ...GateOverride) func(string) (*ProjectConfig, error) {
+	return func(string) (*ProjectConfig, error) {
+		return &ProjectConfig{
+			Version:       ConfigVersion,
+			Kind:          ProjectKindRepo,
+			ProjectRoot:   root,
+			Repo:          "acme/demo",
+			DefaultBranch: "main",
+			Gates:         GatePolicy{PRGateRequired: prGateRequired},
+			Overrides:     overrides,
+		}, nil
+	}
+}
+
+func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	wt := filepath.Join(tmp, "worktree")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatalf("mkdir wt: %v", err)
+	}
+
+	ctx := GuardContext{
+		SessionID:         "sess-1",
+		ProjectRoot:       repo,
+		Cwd:               repo,
+		MutatingTools:     []string{"write_file", "edit_file"},
+		ExecTools:         []string{"run_command"},
+		WritableRoots:     []string{wt},
+		WorkspaceRuleHint: ".agents/rules/ws.md",
+	}
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+
+	decFile := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, opts)
+	if decFile.Action != GuardActionDeny || !strings.Contains(decFile.Reason, "host-checkout write blocked") {
+		t.Errorf("host file edit = %#v, want host-checkout deny", decFile)
+	}
+
+	decWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, ctx, opts)
+	if decWT.Action != GuardActionAllow {
+		t.Errorf("writable root edit = %#v, want allow", decWT)
+	}
+
+	for _, cmd := range []string{
+		`python3 -c "print(1)"`,
+		`node -e "console.log(1)"`,
+		`ruby -e "puts 1"`,
+		`perl -e "print 1"`,
+		`git commit -n -m "msg"`,
+		`echo x > out.txt`,
+	} {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		if dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "host-checkout write blocked") {
+			t.Errorf("host command %q = %#v, want host-checkout deny", cmd, dec)
+		}
+	}
+
+	decRO := EvaluatePreTool("run_command", map[string]any{"CommandLine": "git status"}, ctx, opts)
+	if decRO.Action != GuardActionAllow {
+		t.Errorf("read-only git status = %#v, want allow", decRO)
+	}
+
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	disabled := false
+	ovrOpts := PreToolOptions{
+		ConfigLoader: guardTestConfigLoader(repo, true, GateOverride{
+			ID:             "ovr-1",
+			Scope:          map[string]any{"repo": "acme/demo"},
+			PRGateRequired: &disabled,
+			ExpiresAt:      &future,
+			SessionSHA256:  strPtr(HashSessionID("sess-1")),
+		}),
+	}
+	decOvr := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, ovrOpts)
+	if decOvr.Action != GuardActionAllow {
+		t.Errorf("session override edit = %#v, want allow", decOvr)
+	}
+}
+
+func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	ctx := GuardContext{
+		SessionID:               "coord-1",
+		IsCoordinator:           true,
+		ProjectRoot:             repo,
+		Cwd:                     repo,
+		MutatingTools:           []string{"write_file"},
+		CoordinatorBlockedTools: []string{"slot_write", "write", "edit", "put"},
+		ExecTools:               []string{"run_command"},
+		MCPToolSuffixes:         []string{"slot_write", "write", "edit", "put"},
+		SensitiveKeys:           []string{"lease_token"},
+	}
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+
+	for _, tool := range []string{"slot_write", "write", "edit", "put"} {
+		dec := EvaluatePreTool("call_mcp_tool", map[string]any{
+			"ToolName":  tool,
+			"Arguments": map[string]any{"path": "a.go"},
+		}, ctx, opts)
+		if dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "coordinator barrier") {
+			t.Errorf("coordinator tool %q = %#v, want coordinator barrier deny", tool, dec)
+		}
+	}
+
+	decSens := EvaluatePreTool("call_mcp_tool", map[string]any{
+		"ToolName":  "read",
+		"Arguments": map[string]any{"lease_token": "secret"},
+	}, ctx, opts)
+	if decSens.Action != GuardActionDeny || !strings.Contains(decSens.Reason, "forbidden argument: lease_token") {
+		t.Errorf("sensitive key = %#v, want forbidden argument deny", decSens)
+	}
+
+	askCmds := []string{
+		"delivery-gate app register ~/my-hook --confirm-owner",
+		"delivery-gate app remove my-hook --confirm-owner",
+		"delivery-gate app install demo",
+		"delivery-gate app update",
+		"delivery-gate app source add https://example.com --name team",
+		"delivery-gate app source remove team",
+		"delivery-gate preset import local.json --name mine",
+		"delivery-gate preset update",
+		"delivery-gate override add --reason test",
+		"delivery-gate override clear",
+		"delivery-gate config set pr_gate_required=false",
+	}
+	for _, cmd := range askCmds {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Errorf("CLI guard %q = %#v, want ask", cmd, dec)
+		}
+	}
+
+	allowCmds := []string{
+		"delivery-gate --help",
+		"delivery-gate app register --help",
+		"delivery-gate app list",
+		"delivery-gate config get --resolved",
+		"delivery-gate diff-check",
+	}
+	for _, cmd := range allowCmds {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		if dec.Action != GuardActionAllow {
+			t.Errorf("CLI read-only/help %q = %#v, want allow", cmd, dec)
+		}
+	}
+}
+
+func TestEvaluatePreToolMCPBindingAndAdapterRewrite(t *testing.T) {
+	ctx := GuardContext{
+		SessionID:       "child-sess",
+		RootSessionID:   "root-sess",
+		ExecTools:       []string{"run_command"},
+		MCPToolSuffixes: []string{"acquire"},
+	}
+
+	decBind := EvaluatePreTool("call_mcp_tool", map[string]any{
+		"ToolName":  "gate_merge",
+		"Arguments": map[string]any{"pr": 10, "session": "child-sess"},
+	}, ctx, PreToolOptions{})
+	if decBind.Action != GuardActionRewrite || decBind.RewrittenArgs["session"] != "root-sess" {
+		t.Errorf("gate_merge session bind = %#v, want rewrite to root-sess", decBind)
+	}
+
+	decForeign := EvaluatePreTool("call_mcp_tool", map[string]any{
+		"ToolName":  "gate_merge",
+		"Arguments": map[string]any{"pr": 10, "session": "other-sess"},
+	}, ctx, PreToolOptions{})
+	if decForeign.Action != GuardActionDeny || !strings.Contains(decForeign.Reason, "foreign session") {
+		t.Errorf("foreign session = %#v, want deny", decForeign)
+	}
+
+	mcpCalled := false
+	rwCmd := "safe-cmd"
+	rule := CommandGuardRule{
+		Name: "rewrite-rule",
+		Matcher: func(cmd string, _ map[string]any) *GuardDecision {
+			if strings.Contains(cmd, "orig-cmd") {
+				return &GuardDecision{
+					Action:           GuardActionRewrite,
+					Reason:           "rewritten",
+					RewrittenCommand: &rwCmd,
+					RewrittenArgs:    map[string]any{"CommandLine": rwCmd},
+				}
+			}
+			return nil
+		},
+		MCPMatcher: func(_ string, _ map[string]any) *GuardDecision {
+			mcpCalled = true
+			return nil
+		},
+	}
+
+	decRW := EvaluatePreTool("run_command", map[string]any{"CommandLine": "orig-cmd"}, ctx, PreToolOptions{
+		AdapterRules: []CommandGuardRule{rule},
+	})
+	if decRW.Action != GuardActionRewrite || decRW.RewrittenCommand == nil || *decRW.RewrittenCommand != rwCmd || decRW.RewrittenArgs["CommandLine"] != rwCmd {
+		t.Errorf("adapter rewrite = %#v, want rewrite to safe-cmd", decRW)
+	}
+	if mcpCalled {
+		t.Errorf("mcp_matcher must not run on local exec tool run_command")
+	}
+}
+
+func TestEvaluateStopTracksOpenLeasesAndRetryLimit(t *testing.T) {
+	retries := map[StopRetryKey]int{}
+	events := []SessionLeaseEvent{
+		{WorkspaceID: "ws-1", Action: "acquire"},
+		{WorkspaceID: "ws-2", Action: "acquire"},
+		{WorkspaceID: "ws-2", Action: "park"},
+		{WorkspaceID: "ws-3", Action: "acquire", StopStatus: "MERGED"},
+	}
+
+	d1 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
+	if d1.Action != GuardActionDeny || !strings.Contains(d1.Reason, "open lease 'ws-1' (1/2)") {
+		t.Errorf("stop 1 = %#v, want deny (1/2)", d1)
+	}
+	d2 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
+	if d2.Action != GuardActionDeny || !strings.Contains(d2.Reason, "open lease 'ws-1' (2/2)") {
+		t.Errorf("stop 2 = %#v, want deny (2/2)", d2)
+	}
+	d3 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
+	if d3.Action != GuardActionAllow || d3.Reason != "retry limit reached" {
+		t.Errorf("stop 3 = %#v, want allow retry limit reached", d3)
+	}
+
+	closed := append(events, SessionLeaseEvent{WorkspaceID: "ws-1", Action: "release"})
+	d4 := EvaluateStop("sess-1", closed, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
+	if d4.Action != GuardActionAllow || d4.Reason != "no open leases" {
+		t.Errorf("stop closed = %#v, want allow no open leases", d4)
+	}
+
+	reacquired := []SessionLeaseEvent{
+		{WorkspaceID: "ws-1", Action: "acquire"},
+		{WorkspaceID: "ws-1", Action: "release"},
+		{WorkspaceID: "ws-1", Action: "acquire"},
+	}
+	reRetries := map[StopRetryKey]int{}
+	dRe := EvaluateStop("sess-1", reacquired, StopOptions{RetryCounts: reRetries, HeadSHA: "def", MaxRetries: 2})
+	if dRe.Action != GuardActionDeny || dRe.Reason != "open lease 'ws-1' (1/2)" {
+		t.Errorf("reacquired stop = %#v, want single deny (1/2)", dRe)
+	}
+	if reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}] != 1 {
+		t.Errorf("reacquired retry count = %d, want 1", reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}])
+	}
+}
+
+func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	home := filepath.Join(tmp, "home")
+	wt := filepath.Join(home, "worktree")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatalf("mkdir wt: %v", err)
+	}
+
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+
+	wtCtx := GuardContext{
+		SessionID:     "sess-1",
+		ProjectRoot:   repo,
+		Cwd:           wt,
+		HomeDir:       home,
+		MutatingTools: []string{"edit_file"},
+		ExecTools:     []string{"run_command"},
+		WritableRoots: []string{wt},
+	}
+	decRmHost := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(repo, "app.go"))}, wtCtx, opts)
+	if decRmHost.Action != GuardActionDeny || !strings.Contains(decRmHost.Reason, "host-checkout write blocked") {
+		t.Errorf("rm host file from worktree = %#v, want host-checkout deny", decRmHost)
+	}
+
+	repoCtx := wtCtx
+	repoCtx.Cwd = repo
+	decRmWT := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(wt, "app.go"))}, repoCtx, opts)
+	if decRmWT.Action != GuardActionAllow {
+		t.Errorf("rm worktree file from repo cwd = %#v, want allow", decRmWT)
+	}
+
+	decEditWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, opts)
+	if decEditWT.Action != GuardActionAllow {
+		t.Errorf("edit worktree file under HomeDir = %#v, want allow", decEditWT)
+	}
+
+	for _, cmd := range []string{
+		"echo x > " + filepath.ToSlash(filepath.Join(wt, "out.txt")),
+		"git diff > " + filepath.ToSlash(filepath.Join(wt, "patch.diff")),
+		"git -c user.name=bot -C " + filepath.ToSlash(wt) + " commit -m msg",
+		"cp " + filepath.ToSlash(filepath.Join(home, "src.txt")) + " " + filepath.ToSlash(filepath.Join(wt, "dst.txt")),
+	} {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, repoCtx, opts)
+		if dec.Action != GuardActionAllow {
+			t.Errorf("cmd %q from repo = %#v, want allow", cmd, dec)
+		}
+	}
+
+	decGitHost := EvaluatePreTool("run_command", map[string]any{
+		"CommandLine": "git -c user.name=bot -C " + filepath.ToSlash(repo) + " commit -m msg",
+	}, wtCtx, opts)
+	if decGitHost.Action != GuardActionDeny || !strings.Contains(decGitHost.Reason, "host-checkout write blocked") {
+		t.Errorf("git -c -C repo from wt = %#v, want host-checkout deny", decGitHost)
+	}
+
+	detachedCtx := wtCtx
+	detachedCtx.StagingBranches = []string{"staging"}
+	detachedCtx.Branch = "HEAD"
+	detachedCtx.ResolveHeadBranch = nil
+	decDetached := EvaluatePreTool("run_command", map[string]any{"CommandLine": "git push origin"}, detachedCtx, opts)
+	if decDetached.Action != GuardActionAsk || decDetached.Reason != "unverified push" {
+		t.Errorf("detached HEAD push = %#v, want ask unverified push", decDetached)
+	}
+
+	for _, cmd := range []string{
+		"delivery-gate app register /evil --confirm-owner -- --help",
+		"delivery-gate override add --id x --reason -h",
+	} {
+		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, wtCtx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Errorf("bypass cmd %q = %#v, want ask", cmd, dec)
+		}
+	}
+
+	layerBOff := false
+	layerAOpts := PreToolOptions{EnforceLayerB: &layerBOff}
+	decHomeEdit := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(home, "apps.lock.json")}, wtCtx, layerAOpts)
+	if decHomeEdit.Action != GuardActionDeny || !strings.Contains(decHomeEdit.Reason, "home_dir") {
+		t.Errorf("Layer A edit HomeDir = %#v, want home_dir deny", decHomeEdit)
+	}
+	decHomeRm := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(home, "apps.lock.json"))}, wtCtx, layerAOpts)
+	if decHomeRm.Action != GuardActionDeny || !strings.Contains(decHomeRm.Reason, "home_dir") {
+		t.Errorf("Layer A rm HomeDir = %#v, want home_dir deny", decHomeRm)
+	}
+	decHomeWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, layerAOpts)
+	if decHomeWT.Action != GuardActionAllow {
+		t.Errorf("Layer A edit WritableRoots under HomeDir = %#v, want allow", decHomeWT)
+	}
+}
+
+func strPtr(s string) *string { return &s }
