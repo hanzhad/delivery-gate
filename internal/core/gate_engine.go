@@ -11,19 +11,22 @@ import (
 
 // GateEvalOptions configures DecidePRGate evaluation.
 type GateEvalOptions struct {
-	Forge          ForgePort
-	State          *StateStore
-	Reviewers      []ReviewerPort
-	Workspace      WorkspacePort
-	SessionID      *string
-	WorkspaceID    string
-	TaskID         *string
-	ReadOnly       bool
-	Now            *time.Time
-	ActionResolver HookActionResolver
-	RunHooks       *bool
-	ConfirmOwner   bool
-	SaveEval       *bool
+	Forge           ForgePort
+	State           *StateStore
+	Trackers        []TrackerPort
+	Reviewers       []ReviewerPort
+	Workspace       WorkspacePort
+	StagingBase     *string
+	SessionID       *string
+	WorkspaceID     string
+	TaskID          *string
+	BranchValidator BranchValidator
+	ReadOnly        bool
+	Now             *time.Time
+	ActionResolver  HookActionResolver
+	RunHooks        *bool
+	ConfirmOwner    bool
+	SaveEval        *bool
 }
 
 type rvMapping struct {
@@ -229,18 +232,7 @@ func DecidePRGate(ctx context.Context, pr PRSnapshot, cfg ProjectConfig, opts Ga
 	runHooks := opts.RunHooks == nil || *opts.RunHooks
 	saveEval := opts.SaveEval == nil || *opts.SaveEval
 
-	var paths []string
-	if pr.FilesStatus == FilesStatusOK {
-		paths = make([]string, len(pr.ChangedFiles))
-		for i, cf := range pr.ChangedFiles {
-			paths[i] = cf.Path
-		}
-	}
-	prNum, headRef := pr.Number, pr.HeadRef
-	eff, meta, err := ResolveEffectiveConfig(ctx, cfg, ResolveOptions{
-		ChangedFiles: paths, PRNumber: &prNum, TaskID: opts.TaskID,
-		SessionID: opts.SessionID, HeadRef: &headRef, Workspace: opts.Workspace, Now: &ts,
-	})
+	eff, meta, err := resolvePREffective(ctx, pr, cfg, opts, ts)
 	if err != nil {
 		return makeVerdict(1, "ERROR", err.Error(), nil)
 	}
@@ -299,11 +291,52 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), mergeDetails(circuitBreakerDetails, map[string]any{"circuit_breaker": *cb}))
 		}
 	}
-	if pr.BaseRef != cfg.DefaultBranch {
-		return makeVerdict(3, "FIX_CONTRACT", "base!=default", nil)
+	rollup, sliceCount := false, 0
+	if opts.StagingBase == nil {
+		if pr.BaseRef != cfg.DefaultBranch {
+			return makeVerdict(3, "FIX_CONTRACT", "base!=default", nil)
+		}
+		if opts.State != nil {
+			stRec, err := opts.State.ReadStaging(pr.Repo, pr.HeadRef)
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			rollup, sliceCount = isRollupPR(pr, stRec, cfg.DefaultBranch)
+		}
+	} else {
+		if pr.BaseRef != *opts.StagingBase {
+			return makeVerdict(3, "FIX_CONTRACT", "base!=staging", nil)
+		}
+		if opts.State == nil {
+			return makeVerdict(3, "FIX_CONTRACT", "no state", nil)
+		}
+		if _, errMsg := checkStagingRegistered(ctx, opts.State, opts.Forge, pr.Repo, *opts.StagingBase, cfg.DefaultBranch, opts.BranchValidator); errMsg != "" {
+			return makeVerdict(3, "FIX_CONTRACT", errMsg, nil)
+		}
 	}
 	if pr.FilesStatus != FilesStatusOK {
 		return makeVerdict(1, "ERROR", "files="+string(pr.FilesStatus), nil)
+	}
+	var tickets []map[string]any
+	allRefs, validRefs, trInfra, trContract := evalTrackers(ctx, eff, opts.Trackers, pr.Title+"\n"+pr.Body, &tickets)
+	if opts.State != nil && len(allRefs) > 0 {
+		tids := append([]string(nil), baseTIDs...)
+		for _, ref := range allRefs {
+			if !slices.Contains(tids, ref.Key) {
+				tids = append(tids, ref.Key)
+			}
+		}
+		if len(tids) > len(baseTIDs) {
+			cb, err := opts.State.FindCircuitBreaker(CircuitBreakerFilter{
+				Repo: pr.Repo, PR: &prNum, Branch: pr.HeadRef, WorkspaceID: opts.WorkspaceID, TaskIDs: tids,
+			})
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			if cb != nil {
+				return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), mergeDetails(circuitBreakerDetails, map[string]any{"circuit_breaker": *cb}))
+			}
+		}
 	}
 	var wk []map[string]any
 	if applied, ok := meta["applied_overrides"].([]map[string]any); ok {
@@ -316,14 +349,24 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			}
 		}
 	}
-	cm := mergeDetails(meta, map[string]any{"is_rollup": false, "weakening_overrides": wk, "override_id": nil, "override_session_sha256": nil})
+	cm := mergeDetails(meta, map[string]any{"is_rollup": rollup, "weakening_overrides": wk, "override_id": nil, "override_session_sha256": nil})
 	if len(wk) > 0 {
 		cm["override_id"] = wk[0]["id"]
 		cm["override_session_sha256"] = wk[0]["session_sha256"]
 	}
+	if trInfra != "" {
+		return makeVerdict(7, "BLOCKED_INFRA", trInfra, cm)
+	}
+	if trContract != "" {
+		return makeVerdict(3, "FIX_CONTRACT", trContract, cm)
+	}
 	vtask := ""
-	if opts.TaskID != nil {
+	if opts.TaskID != nil && *opts.TaskID != "" {
 		vtask = *opts.TaskID
+	} else if len(validRefs) > 0 {
+		vtask = validRefs[0].Key
+	} else if len(allRefs) > 0 {
+		vtask = allRefs[0].Key
 	}
 
 	var activeApps []string
@@ -346,12 +389,22 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 	var cbRV *ReviewerVerdict
 	var ownRVs, rnmRVs []ReviewerVerdict
 	ctx1 := ReviewEvalContext{
-		Repo: pr.Repo, PRNumber: pr.Number, HeadSHA: pr.HeadSHA,
-		Config: eff, BaseSHA: pr.BaseSHA, ActiveApps: activeApps, ActiveRoles: activeRoles,
+		Repo: pr.Repo, PRNumber: pr.Number, HeadSHA: pr.HeadSHA, IsRollup: rollup,
+		Config: eff, BaseSHA: pr.BaseSHA, ActiveApps: activeApps, Tickets: tickets, ActiveRoles: activeRoles,
 	}
 	for _, rev := range revs {
 		if rev.EvaluatesOnFindings() {
 			continue
+		}
+		if rollup && !rev.RunLast() {
+			if mk := rev.FormatRollupBypassMarker(pr.HeadSHA, sliceCount); mk != nil {
+				if !opts.ReadOnly && opts.Forge != nil && !slices.ContainsFunc(pr.Comments, func(c CommentRecord) bool { return strings.Contains(c.Body, *mk) }) {
+					if err := opts.Forge.PostComment(ctx, pr.Repo, pr.Number, *mk); err != nil {
+						return makeVerdict(1, "ERROR", err.Error(), cm)
+					}
+				}
+				continue
+			}
 		}
 		rv, err := rev.Evaluate(ctx, pr, ctx1)
 		if err != nil {
