@@ -155,7 +155,9 @@ func tripCircuitBreaker(ctx context.Context, opts GateEvalOptions, cfg ProjectCo
 	}
 	parked := false
 	if !opts.ReadOnly && opts.State != nil {
-		_, _ = opts.State.SaveCircuitBreaker(rec)
+		if _, err := opts.State.SaveCircuitBreaker(rec); err != nil {
+			return makeVerdict(1, "ERROR", err.Error(), nil)
+		}
 		if opts.Workspace != nil && opts.WorkspaceID != "" {
 			holder := sid
 			if holder == "" {
@@ -255,9 +257,11 @@ func DecidePRGate(ctx context.Context, pr PRSnapshot, cfg ProjectConfig, opts Ga
 		v = applyHookResult(&v, dr1)
 	}
 	if saveEval && opts.State != nil && v.ExitCode == 0 && v.Status == "OK" {
-		_, _ = opts.State.SaveEvalReceipt(GateEvalRecord{
+		if _, err := opts.State.SaveEvalReceipt(GateEvalRecord{
 			Schema: 1, Repo: pr.Repo, PR: pr.Number, HeadSHA: pr.HeadSHA, Status: "OK", RecordedAt: utcISO(&ts),
-		})
+		}); err != nil {
+			return makeVerdict(1, "ERROR", err.Error(), nil)
+		}
 	}
 	return v
 }

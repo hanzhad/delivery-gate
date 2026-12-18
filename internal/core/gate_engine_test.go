@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ type stubForge struct {
 	actor          string
 }
 
-func (f *stubForge) ProtectedPathGlobs() []string             { return f.protectedGlobs }
+func (f *stubForge) ProtectedPathGlobs() []string                   { return f.protectedGlobs }
 func (f *stubForge) CurrentActor(_ context.Context) (string, error) { return f.actor, nil }
 
 type stubReviewer struct {
@@ -268,5 +269,40 @@ func TestDecidePRGateMonotonicHooks(t *testing.T) {
 	})
 	if v.Status != "NEEDS_OWNER" || v.ExitCode != 5 || v.Reason != "hook owner gate" {
 		t.Fatalf("after hook tighten = %+v, want 5/NEEDS_OWNER", v)
+	}
+}
+
+func TestDecidePRGateStateWriteErrorReturnsError(t *testing.T) {
+	root := t.TempDir()
+	cfg := baseGateConfig(root)
+	fg := &stubForge{}
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	// Unwritable EvalsDir (regular file blocking directory creation) fails SaveEvalReceipt with 1|ERROR.
+	stEval := NewStateStore(t.TempDir())
+	if err := os.WriteFile(stEval.EvalsDir, []byte("block"), 0o600); err != nil {
+		t.Fatalf("write blocking EvalsDir file: %v", err)
+	}
+	vEval := DecidePRGate(context.Background(), baseOpenPR(), cfg, GateEvalOptions{
+		Forge: fg, State: stEval, ReadOnly: true, Now: &now,
+	})
+	if vEval.ExitCode != 1 || vEval.Status != "ERROR" {
+		t.Errorf("SaveEvalReceipt failure = %+v, want 1/ERROR", vEval)
+	}
+
+	// Unwritable BreakersDir fails SaveCircuitBreaker with 1|ERROR instead of returning CIRCUIT_BREAKER.
+	stCB := NewStateStore(t.TempDir())
+	if err := os.WriteFile(stCB.BreakersDir, []byte("block"), 0o600); err != nil {
+		t.Fatalf("write blocking BreakersDir file: %v", err)
+	}
+	cbRev := &stubReviewer{
+		id: "pol", priority: 950, runLast: true, evalOnFindings: true,
+		verdict: ReviewerVerdict{Status: ReviewerStatusCircuitBreaker, Reason: "tripped"},
+	}
+	vCB := DecidePRGate(context.Background(), baseOpenPR(), cfg, GateEvalOptions{
+		Forge: fg, State: stCB, Reviewers: []ReviewerPort{cbRev}, ReadOnly: false, Now: &now,
+	})
+	if vCB.ExitCode != 1 || vCB.Status != "ERROR" {
+		t.Errorf("SaveCircuitBreaker failure = %+v, want 1/ERROR", vCB)
 	}
 }
