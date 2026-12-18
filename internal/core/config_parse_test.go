@@ -221,12 +221,10 @@ func TestParseConfigCardinalityAndVersionGuards(t *testing.T) {
 	_, err = ParseConfig(noRepo, root, opts)
 	assertConfigErr(t, err, "CONFIG_ERROR")
 
-	// Non-empty deferred features fail closed rather than being silently ignored.
+	// Non-empty deferred features (workspace, inherit, overrides) fail closed until Slice 3a-3d.
 	deferred := []map[string]any{
 		{"kind": "workspace", "repos": map[string]any{}},
 		{"inherit": true},
-		{"presets": []any{map[string]any{"name": "base"}}},
-		{"path_rules": []any{map[string]any{"name": "docs", "when_all_files_match": []any{"docs/**"}}}},
 		{"overrides": []any{map[string]any{"id": "o1"}}},
 	}
 	for i, extra := range deferred {
