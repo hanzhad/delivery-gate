@@ -394,6 +394,14 @@ func TestRunPRGateCLI_MergeAndWatch(t *testing.T) {
 	if rc := RunPRGateCLI(cli3, []string{"42", "--watch", "--merge", "--json"}); rc != 0 {
 		t.Fatalf("watch+merge rc=%d out=%q", rc, out3.String())
 	}
+	var payload3 map[string]any
+	if err := json.Unmarshal(out3.Bytes(), &payload3); err != nil || payload3["ok"] != true {
+		t.Fatalf("watch+merge json invalid: %q err=%v", out3.String(), err)
+	}
+	cli4, out4, _ := h.ctx()
+	if rc := RunPRGateCLI(cli4, []string{"42", "--merge", "--expected-head-sha", "wrongsha", "--json"}); rc == 0 {
+		t.Fatalf("expected non-zero rc on head sha mismatch, got out=%q", out4.String())
+	}
 }
 
 func TestRunOpenPRCLI(t *testing.T) {
@@ -430,6 +438,10 @@ func TestRunOpenPRCLI(t *testing.T) {
 	cli2, out2, _ := h.ctx()
 	if rc := RunOpenPRCLI(cli2, []string{"create", "--title", "From git", "--json"}); rc != 0 {
 		t.Fatalf("open-pr git fallback rc=%d out=%q", rc, out2.String())
+	}
+	var p2 map[string]any
+	if err := json.Unmarshal(out2.Bytes(), &p2); err != nil || p2["ok"] != true {
+		t.Fatalf("open-pr git fallback json invalid: %q err=%v", out2.String(), err)
 	}
 
 	// Detached HEAD / error without --head fails with --head required.
@@ -505,5 +517,17 @@ func TestRunWorkspaceCLI(t *testing.T) {
 	cli9, _, err9 := h.ctx()
 	if rc := RunWorkspaceCLI(cli9, []string{"run", "--workspace-id", "ws-1", "--"}); rc != 1 || !strings.Contains(err9.String(), "command required after --") {
 		t.Fatalf("missing cmd rc=%d err=%q", rc, err9.String())
+	}
+	cli10, _, err10 := h.ctx()
+	if rc := RunWorkspaceCLI(cli10, []string{"acquire"}); rc != 1 || !strings.Contains(err10.String(), "--holder required") {
+		t.Fatalf("missing holder rc=%d err=%q", rc, err10.String())
+	}
+	cli11, _, err11 := h.ctx()
+	if rc := RunWorkspaceCLI(cli11, []string{"bogus"}); rc != 1 || !strings.Contains(err11.String(), "unknown workspace action") {
+		t.Fatalf("unknown action rc=%d err=%q", rc, err11.String())
+	}
+	cli12, _, err12 := h.ctx()
+	if rc := RunWorkspaceCLI(cli12, []string{"release", "--workspace-id", "ws-1"}); rc != 1 || !strings.Contains(err12.String(), "--holder required") {
+		t.Fatalf("release missing holder rc=%d err=%q", rc, err12.String())
 	}
 }
