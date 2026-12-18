@@ -1,5 +1,5 @@
 from __future__ import annotations
-import inspect, json, os, posixpath, re, shlex, time
+import inspect, json, os, posixpath, re, shlex, tempfile, time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,7 +142,16 @@ def _sj(pairs):
   return [*segs,(cur,"")]if cur else segs
 _split_segs=lambda pairs:[s for s,_ in _sj(pairs)]
 
-_has_redir = lambda pairs: any((not q) and not _FD_DUP.match(t) and (t in _REDIR_OPS or bool(_RD.match(t))) for t, q in pairs)
+_WIN_NULL_SINKS = frozenset({"nul", "nul:", "$null"})
+def _is_win() -> bool:
+  return os.name == "nt"
+def _is_null_sink(t: str, *, quoted: bool = False) -> bool:
+  if quoted or not t or "'" in t or '"' in t: return False
+  s = t.strip().replace("\\", "/").lower()
+  if s == "/dev/null": return True
+  return _is_win() and s in _WIN_NULL_SINKS
+
+_has_redir = lambda pairs: bool(_split_redirs(pairs)[1])
 
 def _sp(t, posix=True, sh=False):
  if sh: return [tok for tok, _ in _tokenize_shell(t, posix=posix)]
@@ -218,24 +227,36 @@ def _mut(tk, *, has_redirect=None):
  if not tk: return False
  hr = getattr(tk, "has_redirect", None) if has_redirect is None else has_redirect
  if hr is True: return True
- if hr is None and any(not _FD_DUP.match(t) and (t in _REDIR_OPS or _RD.match(t)) for t in tk): return True
+ if hr is None and _split_redirs([(t, False) for t in tk])[1]: return True
  c = _cmd(tk[0])
  if c in _MC or (c in ("sed", "perl", "awk") and any(a[:2] == "-i" for a in tk[1:])): return True
- if c == "git": return _gsub(tk)[0] in _MG
+ if c == "git":
+  sub, sargs, _ = _gsub(tk)
+  if sub not in _MG: return False
+  flags = []
+  for a in sargs:
+   if a == "--": break
+   if a.startswith("-"): flags.append(a)
+  if "--dry-run" in flags: return False
+  if sub in ("clean", "add", "push") and any(f.startswith("-") and not f.startswith("--") and "n" in f[1:] for f in flags): return False
+  if sub == "apply" and "--apply" not in flags and any(f in ("--check", "--stat", "--summary") for f in flags): return False
+  return True
  if _PY.match(c) and "-c" in tk[1:]: return any(k in " ".join(tk) for k in "write open( unlink rmdir mkdir replace( rename( rmtree chmod".split())
  return c in ("node", "ruby", "perl") and any(f in tk[1:] for f in ("-e", "-p"))
 def _cpush(tk,c,*,allow_host_git=True,git_c_resolved=False):
  if not tk or _cmd(tk[0]) != "git" or (gs := _gsub(tk))[0] != "push": return None
  st = {b.strip() for b in c.staging_branches if b.strip()}
  if not st: return None
- pos, sk = [], False
+ pos, sk, has_tags = [], False, False
  for x in gs[1]:
   if sk: sk = False
-  elif x in ("--all", "--mirror", "--tags"): return _gd("deny", x)
+  elif x in ("--all", "--mirror"): return _gd("deny", x)
+  elif x == "--tags": has_tags = True
   elif x in "--repo --receive-pack --exec -o --push-option".split(): sk = True
   elif x[:1] != "-": pos.append(x)
  dsts = [r.split(":")[-1].lstrip("+").removeprefix("refs/heads/") for r in pos[1:]]
  if hit := next((d or ":" for d in dsts if not d or any(q in d for q in "*?[") or d in st), 0): return _gd("deny", f"push staging '{hit}'")
+ if has_tags and not dsts: return None
  if dsts and "HEAD" not in dsts: return None
  gd_=c.cwd if(gs[2]or allow_host_git)else None
  if gs[2]and not(git_c_resolved and gd_ is not None):
@@ -244,6 +265,8 @@ def _cpush(tk,c,*,allow_host_git=True,git_c_resolved=False):
  if gd_ and c.resolve_head_branch:
   try: s = str(c.resolve_head_branch(gd_) or "").strip(); br = "" if s == "HEAD" else s
   except Exception: pass
+ if not br and not gs[2] and (cb := (c.branch or "").strip()) and cb != "HEAD":
+  br = cb
  return _gd("deny", f"push staging '{br}'") if br in st else (_gd("ask", "unverified push") if not br else None)
 def _flag_val(raw: str) -> str | None:
  if not raw: return None
@@ -251,9 +274,82 @@ def _flag_val(raw: str) -> str | None:
  idxs = [i for sep in ("=", ":") if (i := raw.find(sep, 1)) != -1]
  if not idxs: return None
  return raw[min(idxs) + 1:].strip() or None
+_GR_SKIP_VAL = _s("-g --glob --iglob -t --type -T --type-not -A -B -C -m --max-count -d --max-depth --color --colors --context --after-context --before-context --label -j --threads --encoding -E --sort --sortr --replace")
+_TEXT_VAL_FLAGS = _s("--title --body --message --comment")
+def _is_nonrec_ls(tk: Sequence[str]) -> bool:
+ if not tk: return False
+ c = _cmd(tk[0])
+ if c not in ("ls", "dir", "get-childitem", "gci"): return False
+ for a in tk[1:]:
+  if a == "--": break
+  lo = a.lower()
+  if lo in ("-r", "--recursive", "-recurse", "/s") and (c != "ls" or a == "-R" or lo == "--recursive"): return False
+  if c == "ls" and a.startswith("-") and not a.startswith("--") and "R" in a[1:]: return False
+ return True
 def _cmd_sens_args(tk: Sequence[str]) -> list[str]:
  if len(tk) < 2: return []
- if _cmd(tk[0]) != "git": return list(tk[1:])
+ c = _cmd(tk[0])
+ if c in _GR:
+  out, i, n, has_pat, skipped_pat, seen_dd = [], 1, len(tk), False, False, False
+  while i < n:
+   t = tk[i]
+   if seen_dd:
+    if not has_pat and not skipped_pat: skipped_pat = True
+    else: out.append(t)
+    i += 1; continue
+   if t == "--": seen_dd = True; i += 1; continue
+   if t in ("-e", "--regexp", "--regex"):
+    has_pat = True; i += 2 if i + 1 < n else 1; continue
+   if t.startswith(("--regexp=", "--regex=")) or (t.startswith("-e") and len(t) > 2):
+    has_pat = True; i += 1; continue
+   if t in ("-f", "--file"):
+    has_pat = True
+    if i + 1 < n: out.append(tk[i + 1]); i += 2
+    else: i += 1
+    continue
+   if t.startswith("--file="):
+    has_pat = True; out.append(t); i += 1; continue
+   if t in _GR_SKIP_VAL or (c == "rg" and t == "-r"):
+    i += 2 if i + 1 < n else 1; continue
+   if t.startswith("-") and any(t.startswith(f + "=") for f in _GR_SKIP_VAL if f.startswith("--")):
+    i += 1; continue
+   if t.startswith("-"): i += 1; continue
+   if not has_pat and not skipped_pat: skipped_pat = True
+   else: out.append(t)
+   i += 1
+  return out
+ if c in ("sed", "awk"):
+  out, i, n, has_pat, skipped_pat, seen_dd = [], 1, len(tk), False, False, False
+  while i < n:
+   t = tk[i]
+   if seen_dd:
+    if not has_pat and not skipped_pat: skipped_pat = True
+    else: out.append(t)
+    i += 1; continue
+   if t == "--": seen_dd = True; i += 1; continue
+   if t in ("-e", "--expression"):
+    has_pat = True; i += 2 if i + 1 < n else 1; continue
+   if t.startswith("--expression="):
+    has_pat = True; i += 1; continue
+   if t in ("-f", "--file"):
+    has_pat = True
+    if i + 1 < n: out.append(tk[i + 1]); i += 2
+    else: i += 1
+    continue
+   if t.startswith("-"): i += 1; continue
+   if not has_pat and not skipped_pat: skipped_pat = True
+   else: out.append(t)
+   i += 1
+  return out
+ if c != "git":
+  if _PY.match(c): return list(tk[1:])
+  out, i, n = [], 1, len(tk)
+  while i < n:
+   t = tk[i]
+   if t in _TEXT_VAL_FLAGS: i += 2 if i + 1 < n else 1; continue
+   if any(t.startswith(f + "=") for f in _TEXT_VAL_FLAGS): i += 1; continue
+   out.append(t); i += 1
+  return out
  out, i, n, sub, seen_dd = [], 1, len(tk), "", False
  msg_subs = ("commit", "tag", "notes", "merge", "revert", "am", "cherry-pick")
  grep_subs = ("log", "rev-list", "show", "diff", "grep")
@@ -298,15 +394,20 @@ def _chome(ps,m,c,*,cs=0):
    if cs and sd and(_in(rp,sd)or len(sd)>3 and sd in lo):return _pr("state_dir")
    if env_hit or hd and(_in(rp,hd)or len(hd)>3 and hd in lo):return _pr(env_hit or"home_dir")
  return None
-def _dg_decision(chk: str, dg_action: GuardAction) -> GuardDecision | None:
+def _dg_decision(chk: str, dg_action: GuardAction, *, is_read: bool = False, allow_dir: bool = False) -> GuardDecision | None:
  best: GuardDecision | None = None
  for m in _DG_SUB.finditer(chk):
   raw_sub = m.group(1)
-  if raw_sub is None: return _gd("deny", "protected: .delivery-gate")
+  if raw_sub is None:
+   if is_read and allow_dir: continue
+   return _gd("deny", "protected: .delivery-gate")
   sub = posixpath.normpath(raw_sub.replace("\\", "/").strip("/").lower())
-  if sub in ("", ".", "*", "**"): return _gd("deny", "protected: .delivery-gate")
+  if sub in ("", "."):
+   if is_read and allow_dir: continue
+   return _gd("deny", "protected: .delivery-gate")
+  if sub in ("*", "**"): return _gd("deny", "protected: .delivery-gate")
   if sub == ".." or sub.startswith("../"): continue
-  if sub == ".gitignore" or sub == "rules" or sub.startswith("rules/") or (sub.startswith(".env") and sub not in _ENV_TPL):
+  if sub == ".gitignore" or (not is_read and (sub == "rules" or sub.startswith("rules/"))) or (sub.startswith(".env") and sub not in _ENV_TPL):
    return _gd("deny", f"protected: .delivery-gate/{sub}")
   if sub == "config.json" and dg_action != "allow":
    cand = _gd(dg_action, "protected: .delivery-gate/config.json (use gate_config_set or delivery-gate config set)")
@@ -320,7 +421,7 @@ def _is_test_cmd(tk: Sequence[str]) -> bool:
   for i, t in enumerate(tk[1:-1], 1):
    if t == "-m" and tk[i + 1] in ("unittest", "pytest"): return True
  return False
-def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> GuardDecision | None:
+def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False, allow_dir: bool = False) -> GuardDecision | None:
  b, sd, hd = _base(c), (c.state_dir and _rp(c.state_dir)), (c.home_dir and _rp(c.home_dir))
  wrs = tuple(_rp(w, b) for w in c.writable_roots if str(w).strip())
  for raw in ps:
@@ -335,7 +436,7 @@ def _sens_path(ps: Sequence[str], c: GuardContext, *, is_test: bool = False) -> 
    wr_hit = next((w for w in wrs if _in(rp, w)), None)
    in_wt = ".." not in lo and bool(wr_hit)
    chk = rp[len(wr_hit) + 1:] if wr_hit else rp
-   if d := _dg_decision(chk, "allow"): return d
+   if d := _dg_decision(chk, "allow", is_read=True, allow_dir=allow_dir): return d
    if bn == "agent.env" or bn == ".env" or (bn.startswith(".env.") and bn not in _ENV_TPL) or (bn.endswith(".sock") and len(bn) > 5): return _pr(bn)
    if is_test and "/" not in lo: continue
    if bn in _SENS_FILES: return _pr(bn)
@@ -393,19 +494,34 @@ def _cblk(c, g):
  if not g.gates.pr_gate_required: return False
  ss, now = _cg.hash_session_id(eff), datetime.now(timezone.utc)
  return not any(o.session_sha256 == ss and o.pr_gate_required is False and (not o.expires_at or _cg.parse_utc_timestamp(o.expires_at) > now) and o.scope.get("repo", g.repo) == g.repo for o in g.overrides)
+def _real_rps(raw: str, b: Path | None) -> tuple[str, ...]:
+ ap = _ap(raw, b)
+ out = [ap.lower()]
+ try:
+  rr = _sts(os.path.realpath(ap).replace("\\", "/").lower())
+  if rr and rr != out[0]: out.append(rr)
+ except OSError:
+  pass
+ return tuple(out)
 def _in_rw(ps, c, g):
  b = _base(c)
- rts = [_rp(x, b) for x in (c.project_root, *c.writable_roots) if x]
- return any(any(_in(rp := _rp(raw, b), r) for r in rts) for raw in ps) or (not ps and bool(c.project_root))
+ rts = tuple(r for x in (c.project_root, *c.writable_roots) if x for r in _real_rps(str(x), b))
+ return any(any(_in(rp, r) for rp in _real_rps(raw, b) for r in rts) for raw in ps) or (not ps and bool(c.project_root))
 def _split_redirs(pairs: Sequence[tuple[str, bool]]) -> tuple[list[str], list[str]]:
  cmd_toks, redirs, i, n = [], [], 0, len(pairs)
  while i < n:
   t, q = pairs[i]
   if not q and _FD_DUP.match(t): i += 1
   elif not q and t in _REDIR_OPS:
-   if i + 1 < n: redirs.append(pairs[i + 1][0]); i += 2
-   else: i += 1
-  elif not q and _RD.match(t): redirs.append(_RD_PFX.sub("", t)); i += 1
+   if i + 1 < n:
+    nt, nq = pairs[i + 1]
+    if not _is_null_sink(nt, quoted=nq): redirs.append(nt)
+    i += 2
+   else: redirs.append(""); i += 1
+  elif not q and _RD.match(t):
+   tgt = _RD_PFX.sub("", t)
+   if not _is_null_sink(tgt, quoted=False): redirs.append(tgt)
+   i += 1
   else: cmd_toks.append(t); i += 1
  return cmd_toks, redirs
 def _seg_write_targets(tk: Sequence[str]) -> list[str]:
@@ -418,7 +534,13 @@ def _seg_write_targets(tk: Sequence[str]) -> list[str]:
   dst, pos, i = [], [], 0
   while i < len(args):
    a, lo = args[i], args[i].lower()
-   if lo in ("-destination", "-filepath") or (lo in ("-path", "-literalpath") and c != "copy-item"):
+   m_pv = _rm(r"^(-(?:destination|filepath|path|literalpath|name))[:=](.+)\Z", a, re.I)
+   if m_pv:
+    fk, fv = m_pv[1].lower(), m_pv[2]
+    if fk in ("-destination", "-filepath") or (fk in ("-path", "-literalpath") and c != "copy-item"): dst.append(fv)
+    elif fk == "-name" and c == "new-item": pos.append(fv)
+    i += 1
+   elif lo in ("-destination", "-filepath") or (lo in ("-path", "-literalpath") and c != "copy-item"):
     if i + 1 < len(args): dst.append(args[i + 1]); i += 2
     else: i += 1
    elif lo in ("-path", "-literalpath") and c == "copy-item": i += 2
@@ -433,17 +555,58 @@ def _seg_write_targets(tk: Sequence[str]) -> list[str]:
   if c == "copy-item": return pos[-1:] if len(pos) >= 2 else pos
   return pos
  if (_PY.match(c) and "-c" in args) or (c in ("node", "ruby", "perl") and any(f in args for f in ("-e", "-p"))): return []
- pos = [a[3:] if c == "dd" and a.startswith("of=") else a for a in args if a and a[:1] != "-"]
- if c in ("cp", "ln", "install"): return pos[-1:] if len(pos) >= 2 else pos
+ if c == "dd":
+  return [a[3:] for a in args if a.startswith("of=") and a[3:]]
+ if c == "mktemp":
+  tdirs, pos, i = [], [], 0
+  while i < len(args):
+   a = args[i]
+   if a == "--": pos.extend(args[i + 1:]); break
+   if a in ("-p", "--tmpdir"):
+    if i + 1 < len(args): tdirs.append(args[i + 1]); i += 2
+    else: i += 1
+   elif a.startswith("--tmpdir="):
+    if v := a.split("=", 1)[1]: tdirs.append(v)
+    i += 1
+   elif a.startswith("-p") and len(a) > 2: tdirs.append(a[2:]); i += 1
+   elif a == "--suffix": i += 2
+   elif a.startswith("-"): i += 1
+   else: pos.append(a); i += 1
+  if tdirs: return tdirs
+  if any("/" in p or "\\" in p for p in pos): return pos
+  return [tempfile.gettempdir()]
+ if c in ("cp", "ln", "install"):
+  tdirs, pos, i = [], [], 0
+  vf = ("-S", "--suffix", "--backup", "-m", "--mode", "-o", "--owner", "-g", "--group")
+  while i < len(args):
+   a = args[i]
+   if a == "--": pos.extend(args[i + 1:]); break
+   if a in ("-t", "--target-directory"):
+    if i + 1 < len(args): tdirs.append(args[i + 1]); i += 2
+    else: i += 1
+   elif a.startswith("--target-directory="): tdirs.append(a.split("=", 1)[1]); i += 1
+   elif a in vf: i += 2
+   elif a.startswith("-"): i += 1
+   else: pos.append(a); i += 1
+  if tdirs: return tdirs
+  return pos[-1:] if len(pos) >= 2 else pos
+ pos = [a for a in args if a and a[:1] != "-"]
  if c in ("chmod", "chown", "sed", "awk"): return pos[1:] if len(pos) >= 2 else []
  return pos
+def _mut_write_args(tk: Sequence[str]) -> list[str]:
+ if not tk: return []
+ c = _cmd(tk[0])
+ if c == "git" or (_PY.match(c) and "-c" in tk[1:]) or (c in ("node", "ruby", "perl") and any(f in tk[1:] for f in ("-e", "-p"))):
+  return _cmd_sens_args(tk)
+ return _seg_write_targets(tk)
 def _in_host_checkout(targets: Sequence[str], c: GuardContext) -> bool:
  if not c.project_root: return False
- b, pr, wb = _base(c), _rp(c.project_root), Path(c.project_root)
- wrs = tuple(_rp(w, wb) for w in c.writable_roots if str(w).strip())
+ b, wb = _base(c), Path(c.project_root)
+ prs = _real_rps(str(c.project_root), b)
+ wrs = tuple(r for w in c.writable_roots if str(w).strip() for r in _real_rps(w, wb))
  def _hit(raw: str) -> bool:
-  rp = _rp(raw, b)
-  return _in(rp, pr) and not any(_in(rp, w) for w in wrs)
+  rps = _real_rps(raw, b)
+  return any(_in(rp, pr) for rp in rps for pr in prs) and not any(_in(rp, w) for rp in rps for w in wrs)
  filt = [raw for raw in targets if raw and raw[:1] != "-"]
  return any(_hit(raw) for raw in filt) if filt else (_hit(str(b)) if b else False)
 def _host_deny_reason(c: GuardContext) -> str:
@@ -459,23 +622,44 @@ def _find_sensitive(v: Any, ks: set[str]) -> str | None:
 def _bind_dg_mcp(ts: str, args: Any, ctx: GuardContext) -> GuardDecision | None:
  eff = _er(ctx).strip()
  if ts not in ("gate_override_set", "gate_merge") or not eff or not _is(args, Mapping): return None
- if (rs := args.get("session")) is not None and str(rs).strip():
-  if str(rs).strip() != eff: return _gd("deny", f"foreign session '{str(rs).strip()}'")
+ own = (ctx.session_id or "").strip()
+ rwa_d: dict[str, Any] = {}
+ rs_s = str(rs).strip() if (rs := args.get("session")) is not None else ""
+ if rs_s:
+  if own and rs_s == own and rs_s != eff: rwa_d["session"] = eff
+  elif rs_s != eff: return _gd("deny", f"foreign session '{rs_s}'")
+ else:
+  rwa_d["session"] = eff
  if ts == "gate_override_set" and _is(ov := args.get("override"), Mapping) and _is(sc := ov.get("scope"), Mapping):
-  if (os_ := sc.get("session")) is not None and str(os_).strip() and str(os_).strip() != eff: return _gd("deny", f"foreign session '{str(os_).strip()}'")
-  if (oh := sc.get("session_sha256")) is not None and str(oh).strip() and str(oh).strip().lower() != _cg.hash_session_id(eff): return _gd("deny", "foreign session_sha256")
- return _gd("rewrite", "bind session", rewritten_args={"session": eff}) if not (rs is not None and str(rs).strip()) else None
+  os_s = str(os_).strip() if (os_ := sc.get("session")) is not None else ""
+  if os_s and os_s != eff:
+   if own and os_s == own: rwa_d["override"] = {**ov, "scope": {**sc, "session": eff}}
+   else: return _gd("deny", f"foreign session '{os_s}'")
+  oh_s = str(oh).strip().lower() if (oh := sc.get("session_sha256")) is not None else ""
+  if oh_s and oh_s != _cg.hash_session_id(eff):
+   if own and oh_s == _cg.hash_session_id(own):
+    ov_cur = rwa_d.get("override", ov)
+    rwa_d["override"] = {**ov_cur, "scope": {**ov_cur["scope"], "session_sha256": _cg.hash_session_id(eff)}}
+   else: return _gd("deny", "foreign session_sha256")
+ return _gd("rewrite", "bind session", rewritten_args=rwa_d) if rwa_d else None
 _rcw=lambda c,d:replace(c,cwd=d)if d!=c.cwd else c
 _hop=lambda ps:any(not q and t in _OPS for t,q in ps)
 _ECS=ExtractedCommandSegment
 def find_target_root(path,*,cwd=None,writable_roots=(),fallback_root=None):
  if not(np:=_na(path,cwd)):return
+ def _walk(cand):
+  try:
+   c=cand
+   while c and not c.exists():c=c.parent if c.parent!=c else None
+   for d in((x:=c if c.is_dir()else c.parent),*x.parents)if c else():
+    if is_path_link(dg:=d/".delivery-gate")or(cf:=dg/"config.json").exists()or is_path_link(cf):return d
+  except(OSError,ValueError):return None
+  return None
+ if hit:=_walk(np):return hit
  try:
-  c=np
-  while c and not c.exists():c=c.parent if c.parent!=c else None
-  for d in((x:=c if c.is_dir()else c.parent),*x.parents)if c else():
-   if is_path_link(dg:=d/".delivery-gate")or(cf:=dg/"config.json").exists()or is_path_link(cf):return d
- except(OSError,ValueError):return
+  rp=Path(os.path.realpath(str(np)))
+  if rp!=np and(hit:=_walk(rp)):return hit
+ except(OSError,ValueError):pass
  return vfb if writable_roots and fallback_root and(vfb:=_ftr(fallback_root))and".."not in np.parts and any(_in(_rk(np),_rk(wn))for wr in writable_roots if str(wr).strip()and(wn:=_na(wr,cwd)))else None
 _ftr=find_target_root
 def _pp(v):
@@ -507,9 +691,13 @@ def _xs(rp,kp,cd,sk,bd,dc,jn):
   t,q=kp[i]
   if not q and not _FD_DUP.match(t):
    if t in _REDIR_OPS or t=="<":
-    if i+1<n and((nx:=kp[i+1])[1]or nx[0]not in _OPS):rt+=[nx[0]];i+=1
+    if i+1<n and((nx:=kp[i+1])[1]or nx[0]not in _OPS):
+     if not _is_null_sink(nx[0],quoted=nx[1]):rt+=[nx[0]]
+     i+=1
     i+=1;continue
-   if m:=_AR.match(t):rt+=[m[1]];i+=1;continue
+   if m:=_AR.match(t):
+    if not _is_null_sink(m[1],quoted=False):rt+=[m[1]]
+    i+=1;continue
   nr+=[kp[i]]if i else[];i+=1
  if c=="git":
   gd,wr,hg,sub,i,m,si=cd,None,0,"",0,len(nr),len(nr)
@@ -592,6 +780,15 @@ _fs=lambda ps:" ".join(shlex.quote(t)if q or t not in _OPS and t not in _REDIR_O
 def _hb_chk(elb,imcp,c,tg,gf):
  if not elb or imcp or not c.project_root or not _in_host_checkout(tg,c):return
  return _gd("deny",_host_deny_reason(c))if(g:=gf())and _cblk(c,g)else None
+def _add_view(lst, item):
+ k = (tuple(item), getattr(item, "has_redirect", None))
+ if all((tuple(x), getattr(x, "has_redirect", None)) != k for x in lst): lst.append(item)
+def _should_run_mcp_matcher(tool_name: str, ts: str, c: GuardContext, has_seg: bool) -> bool:
+ rn = str(tool_name or "").strip()
+ if rn == "call_mcp_tool" or rn.startswith("mcp_") or "__" in rn or ":" in rn or ts in _MCP_SFX or ts in _s3(c.mcp_tool_suffixes):
+  return True
+ if has_seg: return False
+ return ts not in (_s3(c.exec_tools) | _s3(c.mutating_tools) | _s3(c.read_only_tools) | _RO_TOOLS)
 def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_rules: Sequence[Any] = (), config_loader: Any = None, enforce_layer_b: bool = True, delivery_gate_action: GuardAction = "ask") -> GuardDecision:
  raw_args = args; ts, args, _ak, err = unwrap_mcp_call(tool_name, args, mcp_tool_suffixes=ctx.mcp_tool_suffixes)
  if err is not None: return err
@@ -632,35 +829,37 @@ def evaluate_pre_tool(tool_name: str, args: Any, ctx: GuardContext, *, adapter_r
    sd=uwd
    for p2,j2 in _sj(kp):sd=_ev(p2,_rcw(ctx,sd),j2)
    return ctx.cwd
-  if not kp:views.append(_Seg([t for t,_ in sp],False));return ctx.cwd
+  if not kp:_add_view(views,_Seg([t for t,_ in sp],False));return ctx.cwd
   bc=ctx.cwd;ctx=_rcw(ctx,uwd)
-  ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:]); views.extend((_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)))
+  ke, hr = [t for t, _ in kp], _has_redir(kp); un = (_sx(ke[0]), *ke[1:])
+  for v_ in (_Seg([t for t, _ in sp], _has_redir(sp)), _Seg(ke, hr), _Seg(un, hr)): _add_view(views, v_)
   cmd_toks, redirs = _split_redirs(kp)
   cmd_un = (_sx(cmd_toks[0]), *cmd_toks[1:]) if cmd_toks else ()
   cmd_mut = _mut(cmd_un, has_redirect=False)
   is_mut = cmd_mut or bool(redirs)
-  mut_ps = (*_cmd_sens_args(cmd_un), *redirs) if cmd_mut else tuple(redirs)
-  mut_ke = (*_cmd_sens_args(cmd_toks), *redirs) if cmd_mut else tuple(redirs)
-  dec = _pk(dec, _sens_path(_cmd_sens_args(un), ctx, is_test=_is_test_cmd(un)))
+  mut_ps = (*_mut_write_args(cmd_un), *redirs) if cmd_mut else tuple(redirs)
+  mut_ke = (*_mut_write_args(cmd_toks), *redirs) if cmd_mut else tuple(redirs)
+  dec = _pk(dec, _sens_path((*_cmd_sens_args(cmd_un), *redirs), ctx, is_test=_is_test_cmd(cmd_un), allow_dir=_is_nonrec_ls(cmd_un)))
   if enforce_layer_b:
    dec = _pk(_pk(dec, _cpush(un, ctx, allow_host_git=(ts not in et))), _cperim(mut_ps, is_mut, ctx, dg_action=delivery_gate_action))
-   if un != ke: dec = _pk(dec, _cperim(mut_ke, is_mut, ctx, dg_action=delivery_gate_action))
+   if tuple(cmd_un) != tuple(cmd_toks): dec = _pk(dec, _cperim(mut_ke, is_mut, ctx, dg_action=delivery_gate_action))
    if cmd_mut: dec = _pk(dec, _host_barrier(_seg_write_targets(cmd_un)))
    if redirs: dec = _pk(dec, _host_barrier(redirs))
   elif ctx.home_dir is not None:
    dec = _pk(dec, _chome(mut_ps, is_mut, ctx))
-   if un != ke: dec = _pk(dec, _chome(mut_ke, is_mut, ctx))
+   if tuple(cmd_un) != tuple(cmd_toks): dec = _pk(dec, _chome(mut_ke, is_mut, ctx))
   return _xs(sp,kp,uwd,dstk,bc or ctx.project_root,0,jn)[1]if jn!="|"and _cmd(ke[0])in _DC else bc
  for sp,jn in segs:c2=_ev(sp,_rcw(ctx,cdir),jn);cdir=cdir if jn=="|"else c2
  if ps:
-  dec = _pk(dec, _sens_path(ps, ctx))
+  dec = _pk(dec, _sens_path(ps, ctx, allow_dir=(ts == "list_dir")))
   if enforce_layer_b: dec = _pk(dec, _cperim(ps, ts in mt, ctx, dg_action=delivery_gate_action))
   elif ctx.home_dir is not None: dec = _pk(dec, _chome(ps, ts in mt, ctx))
+ run_mcp = _should_run_mcp_matcher(tool_name, ts, ctx, bool(segs))
  for r in adapter_rules:
   if r.matcher is not None:
    tc = _takes_ctx(r.matcher)
    for v in views: dec = _md(dec, r.matcher(ts, v, ctx) if tc else r.matcher(ts, v), rwa)
-  if (mf := getattr(r, "mcp_matcher", None)) is not None and _is(args, Mapping):
+  if run_mcp and (mf := getattr(r, "mcp_matcher", None)) is not None and _is(args, Mapping):
    dec = _md(dec, mf(ts, args, ctx) if _takes_ctx(mf) else mf(ts, args), rwa)
  if enforce_layer_b and ctx.is_coordinator and ((mw := ts in cbt) or ts in mt):
   g = _get_cfg()
@@ -688,28 +887,38 @@ def evaluate_pre_tool_by_targets(tool_name,args,plan,context_factory,*,cwd=None)
   elb,im,imcp=bool(fb and eok and r),ts in _s3(c.mutating_tools),ts in _s3(c.mcp_tool_suffixes);ec=replace(c,cwd=seg.seg_dir)if seg and seg.seg_dir else c
   la,lb,rd=_al,(_gd("ask",ts)if elb and ga else _al),_al;lb=_md(lb,_bind_dg_mcp(ts,ua,ec),rwa)if elb else lb;vs,cbp=[],[]
   _hb=lambda tg:_hb_chk(elb,imcp,ec,tg,lambda:_lcfg(ec,ldr))
-  def _lc(xs,mut,bd,ist=0):
-   nonlocal la,lb;la=_pk(_pk(la,_sens_path(xs,ec,is_test=ist)),_chome(xs,mut,ec,cs=1))
+  def _lc(xs,mut,bd,ist=0,ad=False):
+   nonlocal la,lb;la=_pk(_pk(la,_sens_path(xs,ec,is_test=ist,allow_dir=ad)),_chome(xs,mut,ec,cs=1))
    if sc:=elb and _fp(xs,pl,r,bd)or[]:lb=_pk(lb,_cperim(sc,mut,ec,dg_action="ask"))
    return sc
   if seg:
-   vs+=[_Seg(seg.raw_tokens,_has_redir(seg.raw_pairs))]
+   _add_view(vs,_Seg(seg.raw_tokens,_has_redir(seg.raw_pairs)))
    if ke:=seg.tokens:
-    hr=seg.has_redirect;un=(_sx(ke[0]),*ke[1:]);vs.extend((_Seg(ke,hr),_Seg(un,hr)))
-    _lc(_cmd_sens_args(un),_mut(un,has_redirect=hr),seg.seg_dir,_is_test_cmd(un))
-    if un!=ke:_lc(_cmd_sens_args(ke),_mut(ke,has_redirect=hr),seg.seg_dir,_is_test_cmd(un))
+    hr=seg.has_redirect;un=(_sx(ke[0]),*ke[1:])
+    _add_view(vs,_Seg(ke,hr));_add_view(vs,_Seg(un,hr))
+    ct,rds=_split_redirs(seg.unwrapped_pairs);cu=(_sx(ct[0]),*ct[1:])if ct else()
+    cm=_mut(cu,has_redirect=False);im_=cm or bool(rds)
+    la=_pk(la,_sens_path((*_cmd_sens_args(cu),*rds),ec,is_test=_is_test_cmd(cu),allow_dir=_is_nonrec_ls(cu)))
+    if im_:
+     mps=(*_mut_write_args(cu),*rds)if cm else tuple(rds)
+     la=_pk(la,_chome(mps,True,ec,cs=1))
+     if sc:=elb and _fp(mps,pl,r,seg.seg_dir)or[]:lb=_pk(lb,_cperim(sc,True,ec,dg_action="ask"))
+     if tuple(cu)!=tuple(ct):
+      mke=(*_mut_write_args(ct),*rds)if cm else tuple(rds)
+      la=_pk(la,_chome(mke,True,ec,cs=1))
+      if sc2:=elb and _fp(mke,pl,r,seg.seg_dir)or[]:lb=_pk(lb,_cperim(sc2,True,ec,dg_action="ask"))
     if elb:
      lb=_pk(lb,_cpush(un,ec,allow_host_git=ts not in _s3(ec.exec_tools),git_c_resolved=bool(seg.seg_dir)))
-     ct,rds=_split_redirs(seg.unwrapped_pairs);cu=(_sx(ct[0]),*ct[1:])if ct else()
-     if _mut(cu,has_redirect=0):lb=_pk(lb,_hb(_seg_write_targets(cu)))
+     if cm:lb=_pk(lb,_hb(_seg_write_targets(cu)))
      if rds:lb=_pk(lb,_hb(rds))
    if elb and r:cbp=[str(p)for p in seg.explicit_paths if(rp_:=rm.get(_rk(p)))and _rk(rp_)==_rk(r)]
   elif si:vs+=[si]
-  if si:cbp=_lc(si,im,cwd or ec.cwd or ec.project_root)
+  if si:cbp=_lc(si,im,cwd or ec.cwd or ec.project_root,ad=(ts=="list_dir"))
   _cl=lambda f,x:f(ts,x,ec)if _takes_ctx(f)else f(ts,x)
+  run_mcp=_should_run_mcp_matcher(tool_name,ts,c,bool(seg))
   for rl in rls:
    for v in(vs if rl.matcher else()):rd=_md(rd,_cl(rl.matcher,v),rwa)
-   if(mf:=getattr(rl,"mcp_matcher",0))and _is(ua,Mapping):rd=_md(rd,_cl(mf,ua),rwa)
+   if run_mcp and(mf:=getattr(rl,"mcp_matcher",0))and _is(ua,Mapping):rd=_md(rd,_cl(mf,ua),rwa)
   if elb and r and ec.is_coordinator and((mw:=ts in _s3(c.coordinator_blocked_tools))or im):
    g=_lcfg(ec,ldr)
    if(mw or(cbp or not pl.has_explicit_paths)and _in_rw(cbp,ec,g))and _cblk(ec,g):lb=_pk(lb,_gd("deny","coordinator barrier"))
@@ -740,9 +949,13 @@ def evaluate_stop(session_id: str, events: Sequence[Any], *, retry_counts: Mappi
    act, st = ev.action.strip().lower(), ev.stop_status.strip().upper()
    if act in ar and st not in _TS: op[wid] = ev
    elif act in (*ar, "release", "park") or st in _TS: op.pop(wid, None)
+ pending = []
  for wid in op:
   if (cnt := int(retry_counts.get(key := (wid, head_sha), 0))) < max_retries:
    try: retry_counts[key] = cnt + 1
    except TypeError: pass
-   return _gd("deny", f"open lease '{wid}' ({cnt + 1}/{max_retries})")
+   pending.append(f"'{wid}' ({cnt + 1}/{max_retries})")
+ if pending:
+  if len(pending) == 1: return _gd("deny", f"open lease {pending[0]}")
+  return _gd("deny", f"open leases {', '.join(pending)}")
  return _gd("allow", "retry limit reached" if op else "no open leases")
