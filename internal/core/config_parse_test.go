@@ -221,19 +221,19 @@ func TestParseConfigCardinalityAndVersionGuards(t *testing.T) {
 	_, err = ParseConfig(noRepo, root, opts)
 	assertConfigErr(t, err, "CONFIG_ERROR")
 
-	// Non-empty deferred features (workspace, inherit, overrides) fail closed until Slice 3a-3d.
-	deferred := []map[string]any{
-		{"kind": "workspace", "repos": map[string]any{}},
-		{"inherit": true},
+	// Invalid workspace (missing repos), bad inherit syntax, and incomplete override fail closed.
+	invalidExtras := []map[string]any{
+		{"kind": "workspace"},
+		{"inherit": "../bad"},
 		{"overrides": []any{map[string]any{"id": "o1"}}},
 	}
-	for i, extra := range deferred {
+	for i, extra := range invalidExtras {
 		raw := baseRepoRaw()
 		for k, v := range extra {
 			raw[k] = v
 		}
 		if _, err := ParseConfig(raw, root, opts); err == nil {
-			t.Errorf("deferred[%d] unexpectedly succeeded without error", i)
+			t.Errorf("invalidExtras[%d] unexpectedly succeeded without error", i)
 		}
 	}
 }

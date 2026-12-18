@@ -6,13 +6,16 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // AppManifestLoader loads a raw app manifest document by app name.
 type AppManifestLoader func(app string) (map[string]any, error)
 
-// ParseOptions configures v3 repository configuration parsing and loading.
+// ParseOptions configures v3 configuration parsing, preset loading, and expiry checks.
 type ParseOptions struct {
+	Now               *time.Time
+	RequireUnexpired  bool
 	PresetLoader      PresetLoader
 	AppManifestLoader AppManifestLoader
 }
@@ -363,7 +366,7 @@ func applyAppsLayer(rawApps any, inPreset bool, opts ParseOptions, mc map[string
 	return nil
 }
 
-func checkRepoCardinality(bindings []AppBinding) error {
+func checkCardinality(kind ProjectKind, bindings []AppBinding) error {
 	wsCount, fgCount, singletons := 0, 0, map[string]int{}
 	for _, b := range bindings {
 		if !b.Enabled {
@@ -385,13 +388,13 @@ func checkRepoCardinality(bindings []AppBinding) error {
 	if wsCount > 1 {
 		return NewConfigError("", "ws>1")
 	}
-	if fgCount != 1 {
+	if fgCount > 1 || (kind == ProjectKindRepo && fgCount != 1) {
 		return NewConfigError("", "forge")
 	}
 	return nil
 }
 
-// ParseConfig validates and parses a raw v3 repository configuration map.
+// ParseConfig validates and parses a raw v3 project configuration map.
 func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
 	if err != nil {
@@ -405,25 +408,46 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 		}
 		kindStr = ks
 	}
-	if !isSupportedVersion(m["version"]) || hasUnknownKeys(m, TopKeysV3) {
+	if !isSupportedVersion(m["version"]) || (kindStr != "repo" && kindStr != "workspace") || hasUnknownKeys(m, TopKeysV3) {
 		return ProjectConfig{}, NewConfigError("", "hdr")
 	}
-	if kindStr != "repo" {
-		return ProjectConfig{}, NewConfigError("", "unsupported kind: "+kindStr)
+	if inh, exists := m["inherit"]; exists {
+		depth, err := parseInheritDepth(inh)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		if depth > 0 && kindStr == "workspace" {
+			return ProjectConfig{}, NewConfigError("", "ws inherit")
+		}
 	}
-	if inh, exists := m["inherit"]; exists && inh != false {
-		return ProjectConfig{}, NewConfigError("", "unsupported inherit")
-	}
-	var layers []configLayer
-	var refs []PresetRef
-	if rawP, exists := m["presets"]; exists {
-		if layers, refs, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+	if kindStr == "workspace" {
+		if _, err := requireMap(m["repos"], "repos", ""); err != nil {
 			return ProjectConfig{}, err
 		}
 	}
-	layers = append(layers, configLayer{data: excludeKeys(m, "presets", "repos", "inherit", "kind")})
+	var pls []configLayer
+	var refs []PresetRef
+	if rawP, exists := m["presets"]; exists {
+		if pls, refs, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "repos", "inherit", "kind")})
+	var pRaw map[string]any
+	if kindStr == "workspace" {
+		pRaw = m
+	}
+	return parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, opts, pls, pRaw)
+}
+
+func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, refs []PresetRef, opts ParseOptions, presetLayers []configLayer, pRaw map[string]any) (ProjectConfig, error) {
+	ts := time.Now().UTC()
+	if opts.Now != nil {
+		ts = opts.Now.UTC()
+	}
 	repo, dbr, prReq := "", "main", true
-	var rr []any
+	var rr, orw []any
+	var err error
 	mc, bds, rst := map[string]validatedManifest{}, map[string]*bindingRec{}, map[string]roleState{}
 	for _, ly := range layers {
 		lm := ly.data
@@ -463,12 +487,13 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 		}
 		if rawOv, ok := lm["overrides"]; ok {
 			items, ok := asAnySlice(rawOv)
-			if !ok || len(items) > 0 {
-				return ProjectConfig{}, NewConfigError("", "unsupported overrides")
+			if !ok {
+				return ProjectConfig{}, NewConfigError("", "ov")
 			}
+			orw = append(orw, items...)
 		}
 	}
-	if repo == "" || !strings.Contains(repo, "/") {
+	if kind == ProjectKindRepo && (repo == "" || !strings.Contains(repo, "/")) {
 		return ProjectConfig{}, NewConfigError("", "repo")
 	}
 	recs := make([]*bindingRec, 0, len(bds))
@@ -500,7 +525,7 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 			OptionWeakening: copyMap(r.optionWeakening),
 		})
 	}
-	if err := checkRepoCardinality(ordered); err != nil {
+	if err := checkCardinality(kind, ordered); err != nil {
 		return ProjectConfig{}, err
 	}
 	rules, err := buildPathRules(rr)
@@ -511,14 +536,32 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	for rk, st := range rst {
 		rmap[rk] = RoleOverride{Role: rk, Enabled: st.enabled, Options: copyMap(st.options)}
 	}
-	return ProjectConfig{
-		Version: ConfigVersion, Kind: ProjectKindRepo, ProjectRoot: projectRoot,
+	cfg := ProjectConfig{
+		Version: ConfigVersion, Kind: kind, ProjectRoot: projectRoot,
 		Repo: repo, DefaultBranch: dbr, Gates: GatePolicy{PRGateRequired: prReq},
 		Apps: ordered, PathRules: rules, Presets: refs, Roles: rmap,
-	}, nil
+	}
+	seenOvr := map[string]bool{}
+	for _, rawO := range orw {
+		ovr, _, err := validateOverride(rawO, cfg, ts, opts.RequireUnexpired)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		if seenOvr[ovr.ID] {
+			return ProjectConfig{}, NewConfigError("", ovr.ID)
+		}
+		seenOvr[ovr.ID] = true
+		cfg.Overrides = append(cfg.Overrides, ovr)
+	}
+	if kind == ProjectKindWorkspace && pRaw != nil {
+		if err := validateWorkspaceChildren(projectRoot, pRaw, presetLayers, refs, opts); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	return cfg, nil
 }
 
-// LoadConfig validates symlinks, reads .delivery-gate/config.json, and parses it with ParseConfig.
+// LoadConfig validates symlinks, reads .delivery-gate/config.json, and resolves workspace inheritance.
 func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	cfgPath, err := checkConfigSymlinks(projectRoot, "CONFIG_ERROR")
 	if err != nil {
@@ -528,5 +571,6 @@ func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	if err != nil {
 		return ProjectConfig{}, err
 	}
-	return ParseConfig(raw, projectRoot, opts)
+	opts.RequireUnexpired = false
+	return resolveRawConfig(projectRoot, raw, opts)
 }
