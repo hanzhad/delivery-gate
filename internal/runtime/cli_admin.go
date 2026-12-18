@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the semantic version of delivery-gate matching core/__init__.py.
-const Version = "3.0.0"
+var Version = "3.0.0"
 
 // CLIContext holds I/O streams, working directory, resolved runtime paths, and hooks for CLI handlers.
 type CLIContext struct {

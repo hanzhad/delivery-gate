@@ -1,0 +1,176 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+)
+
+const cliUsageText = `usage: delivery-gate [--version] [--help] [--json] <command> [args]
+
+Commands:
+  <PR>          Evaluate, watch, or merge a pull request
+  pr            Evaluate, watch, merge, or open a pull request
+  open-pr       Create a pull request from the current branch
+  workspace     Acquire, inspect, park, or release a workspace
+  config        Inspect or update project gate configuration
+  override      Manage scoped gate overrides
+  app           Install, register, update, list, or remove apps
+  preset        Import, export, update, list, or remove presets
+  rules         Sync or verify agent rules files
+  setup         Initialize home directory, default apps, and presets
+  doctor        Verify home trust, lockfile, apps, presets, and binary
+  upgrade       Check for or install a verified core release
+  diff-check    Check local git diff against line and byte budgets
+  staging       Initialize or verify a staging branch
+  receipt       Verify a merge-gate receipt
+  guard         Evaluate pre-tool or stop-hook guard checks
+  mcp           Run the delivery-gate MCP server over stdio
+`
+
+func isPositiveIntToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n > 0
+}
+
+func sysEnvMapFromRuntimeEnv(rt RuntimeEnv) map[string]string {
+	m := map[string]string{}
+	if rt.HomeDir != "" {
+		m["DELIVERY_GATE_HOME"] = rt.HomeDir
+	}
+	if rt.StateDir != "" {
+		m["PR_GATE_STATE_DIR"] = rt.StateDir
+	}
+	return m
+}
+
+func emitTopHelp(w io.Writer) int {
+	_, _ = io.WriteString(w, cliUsageText)
+	return 0
+}
+
+// RunCLI dispatches top-level delivery-gate flags, positional PR numbers, and subcommands.
+func RunCLI(c *CLIContext, args []string) int {
+	nc := c.normalized()
+	if len(args) == 0 {
+		return emitTopHelp(nc.Stdout)
+	}
+
+	// Extract leading global flags (--version/-v, --help/-h, --json, --format) before subcommand.
+	var globalFormat string
+	var globalJSON bool
+	idx := 0
+	for idx < len(args) {
+		a := args[idx]
+		switch {
+		case a == "--version" || a == "-v":
+			asJSON := globalJSON || strings.EqualFold(globalFormat, "json")
+			for _, rem := range args[idx+1:] {
+				if rem == "--json" || rem == "--format=json" {
+					asJSON = true
+				}
+			}
+			if asJSON {
+				sysWriteJSON(nc.Stdout, map[string]any{"ok": true, "version": Version})
+			} else {
+				_, _ = fmt.Fprintf(nc.Stdout, "delivery-gate %s\n", Version)
+			}
+			return 0
+		case a == "--help" || a == "-h":
+			return emitTopHelp(nc.Stdout)
+		case a == "--json":
+			globalJSON = true
+			globalFormat = "json"
+			idx++
+		case a == "--format" && idx+1 < len(args):
+			globalFormat = args[idx+1]
+			idx += 2
+		case strings.HasPrefix(a, "--format="):
+			globalFormat = strings.TrimPrefix(a, "--format=")
+			idx++
+		default:
+			goto dispatch
+		}
+	}
+
+dispatch:
+	if idx >= len(args) {
+		return emitTopHelp(nc.Stdout)
+	}
+	sub := args[idx]
+	rest := append([]string(nil), args[idx+1:]...)
+
+	// Positional PR number or --pr flag dispatches to RunPRGateCLI.
+	if isPositiveIntToken(sub) || sub == "--pr" || strings.HasPrefix(sub, "--pr=") {
+		prArgs := append([]string(nil), args[idx:]...)
+		if globalJSON {
+			prArgs = append(prArgs, "--json")
+		} else if globalFormat != "" {
+			prArgs = append(prArgs, "--format", globalFormat)
+		}
+		return RunPRGateCLI(&nc, prArgs)
+	}
+
+	sysArgs := rest
+	if globalJSON {
+		sysArgs = append(append([]string(nil), rest...), "--json")
+	} else if globalFormat != "" {
+		sysArgs = append(append([]string(nil), rest...), "--format", globalFormat)
+	}
+	sysOpts := SysCLIOptions{
+		Env:            sysEnvMapFromRuntimeEnv(nc.Env),
+		CurrentVersion: Version,
+		Net:            nc.Net,
+	}
+
+	switch sub {
+	case "config", "override", "app", "preset", "rules":
+		return RunAdminSubcommand(context.Background(), &nc, sub, rest, globalFormat)
+	case "setup":
+		return RunSetupCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "doctor":
+		return RunDoctorCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "upgrade":
+		return RunUpgradeCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "diff-check":
+		return RunDiffCheckCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "staging":
+		return RunStagingCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "receipt":
+		return RunReceiptCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "guard":
+		return RunGuardCLI(context.Background(), &nc, rest)
+	case "mcp":
+		return RunMCPCLI(context.Background(), &nc, rest)
+	case "pr":
+		if len(rest) > 0 && rest[0] == "open" {
+			return RunOpenPRCLI(&nc, rest[1:])
+		}
+		return RunPRGateCLI(&nc, sysArgs)
+	case "open-pr":
+		return RunOpenPRCLI(&nc, sysArgs)
+	case "workspace":
+		return RunWorkspaceCLI(&nc, sysArgs)
+	case "acquire", "release":
+		return RunWorkspaceCLI(&nc, append([]string{sub}, sysArgs...))
+	default:
+		asJSON := globalJSON || strings.EqualFold(globalFormat, "json")
+		for _, r := range rest {
+			if r == "--json" || r == "--format=json" {
+				asJSON = true
+			}
+		}
+		msg := fmt.Sprintf("unknown command %q", sub)
+		if asJSON {
+			sysWriteJSON(nc.Stdout, map[string]any{"ok": false, "code": "INVALID_ARGS", "error": msg})
+		} else {
+			_, _ = fmt.Fprintf(nc.Stderr, "error: %s\n", msg)
+		}
+		return 2
+	}
+}
