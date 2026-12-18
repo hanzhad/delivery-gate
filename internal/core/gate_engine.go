@@ -310,7 +310,9 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 		if opts.State == nil {
 			return makeVerdict(3, "FIX_CONTRACT", "no state", nil)
 		}
-		if _, errMsg := checkStagingRegistered(ctx, opts.State, opts.Forge, pr.Repo, *opts.StagingBase, cfg.DefaultBranch, opts.BranchValidator); errMsg != "" {
+		if _, errMsg, err := checkStagingRegistered(ctx, opts.State, opts.Forge, pr.Repo, *opts.StagingBase, cfg.DefaultBranch, opts.BranchValidator); err != nil {
+			return makeVerdict(1, "ERROR", err.Error(), nil)
+		} else if errMsg != "" {
 			return makeVerdict(3, "FIX_CONTRACT", errMsg, nil)
 		}
 	}

@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -10,12 +12,13 @@ import (
 type stubStagingForge struct {
 	stubForge
 	openPRs        []PRSnapshot
+	openPRsErr     error
 	remoteBranchID string
 	postedComments []string
 }
 
 func (f *stubStagingForge) FindOpenPRsByHead(_ context.Context, _, _ string) ([]PRSnapshot, error) {
-	return f.openPRs, nil
+	return f.openPRs, f.openPRsErr
 }
 func (f *stubStagingForge) EnsureRemoteBranch(_ context.Context, _, _, _ string) (string, error) {
 	return f.remoteBranchID, nil
@@ -230,5 +233,41 @@ func TestInitStagingCheckStagingAndVerifyReceipt(t *testing.T) {
 	vBadArgs := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "feat/x"})
 	if vBadArgs.Status != "ERROR" || vBadArgs.ExitCode != 1 {
 		t.Errorf("VerifyReceipt bad args = %+v, want 1/ERROR", vBadArgs)
+	}
+}
+
+func TestStagingErrorsReturnErrorNotFixContract(t *testing.T) {
+	root := t.TempDir()
+	cfg := baseGateConfig(root)
+	st := NewStateStore(t.TempDir())
+	tipOID := strings.Repeat("d", 40)
+	fg := &stubStagingForge{remoteBranchID: tipOID}
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	if _, err := InitStaging(context.Background(), cfg.Repo, "staging/s1", cfg, fg, st, &now, nil); err != nil {
+		t.Fatalf("InitStaging: %v", err)
+	}
+	fg.openPRsErr = errors.New("forge api failed")
+	sb := "staging/s1"
+	pr := baseOpenPR()
+	pr.BaseRef = sb
+
+	if v := CheckStaging(context.Background(), cfg.Repo, sb, cfg, st, fg, nil); v.ExitCode != 1 || v.Status != "ERROR" {
+		t.Errorf("CheckStaging forge error = %+v, want 1/ERROR", v)
+	}
+	if v := DecidePRGate(context.Background(), pr, cfg, GateEvalOptions{Forge: fg, State: st, StagingBase: &sb, ReadOnly: true, Now: &now}); v.ExitCode != 1 || v.Status != "ERROR" {
+		t.Errorf("DecidePRGate forge error = %+v, want 1/ERROR", v)
+	}
+
+	// Corrupt staging JSON also returns 1/ERROR instead of 3/FIX_CONTRACT.
+	fg.openPRsErr = nil
+	if err := os.WriteFile(st.StagingPath(cfg.Repo, sb), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt staging json: %v", err)
+	}
+	if v := CheckStaging(context.Background(), cfg.Repo, sb, cfg, st, fg, nil); v.ExitCode != 1 || v.Status != "ERROR" {
+		t.Errorf("CheckStaging corrupt json = %+v, want 1/ERROR", v)
+	}
+	if v := DecidePRGate(context.Background(), pr, cfg, GateEvalOptions{Forge: fg, State: st, StagingBase: &sb, ReadOnly: true, Now: &now}); v.ExitCode != 1 || v.Status != "ERROR" {
+		t.Errorf("DecidePRGate corrupt json = %+v, want 1/ERROR", v)
 	}
 }

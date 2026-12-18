@@ -99,25 +99,25 @@ func isRollupPR(pr PRSnapshot, rec *StagingRecord, defBranch string) (bool, int)
 	return n >= 1, n
 }
 
-func checkStagingRegistered(ctx context.Context, st *StateStore, fg ForgePort, repo, branch, defBranch string, validator BranchValidator) (*StagingRecord, string) {
+func checkStagingRegistered(ctx context.Context, st *StateStore, fg ForgePort, repo, branch, defBranch string, validator BranchValidator) (*StagingRecord, string, error) {
 	if errMsg := badStagingBranch(branch, defBranch, validator); errMsg != "" {
-		return nil, errMsg
+		return nil, errMsg, nil
 	}
 	rec, err := st.ReadStaging(repo, branch)
 	if err != nil {
-		return nil, err.Error()
+		return nil, "", err
 	}
 	if rec == nil || rec.DefaultBranch != defBranch {
-		return nil, fmt.Sprintf("unregistered '%s'", branch)
+		return nil, fmt.Sprintf("unregistered '%s'", branch), nil
 	}
 	bad, err := badStagingOpenPRs(ctx, fg, repo, branch, defBranch)
 	if err != nil {
-		return nil, err.Error()
+		return nil, "", err
 	}
 	if bad != "" {
-		return nil, bad
+		return nil, bad, nil
 	}
-	return rec, ""
+	return rec, "", nil
 }
 
 type trackerGroup struct {
@@ -368,7 +368,10 @@ func InitStaging(ctx context.Context, repo, branch string, cfg ProjectConfig, fg
 
 // CheckStaging verifies that branch is registered as a valid staging branch for cfg.
 func CheckStaging(ctx context.Context, repo, branch string, cfg ProjectConfig, st *StateStore, fg ForgePort, validator BranchValidator) GateVerdict {
-	rec, errMsg := checkStagingRegistered(ctx, st, fg, repo, branch, cfg.DefaultBranch, validator)
+	rec, errMsg, err := checkStagingRegistered(ctx, st, fg, repo, branch, cfg.DefaultBranch, validator)
+	if err != nil {
+		return makeVerdict(1, "ERROR", err.Error(), nil)
+	}
 	if errMsg != "" || rec == nil {
 		return makeVerdict(3, "FIX_CONTRACT", errMsg, nil)
 	}
