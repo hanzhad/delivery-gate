@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,13 +61,14 @@ type HarnessSyncRequest struct {
 // HarnessSyncFunc invokes an installed harness adapter to project rules into a repository.
 type HarnessSyncFunc func(ctx context.Context, harnessName string, req HarnessSyncRequest) (map[string]any, error)
 
-// SyncRulesOptions configures SyncProjectRules.
+// SyncRulesOptions configures SyncProjectRules and SyncKnownProjects.
 type SyncRulesOptions struct {
 	Env                     *RuntimeEnv
 	RecordKnown             *bool
 	DeliveryGateBin, OSName string
 	ConfigLoader            func(projectRoot string) (core.ProjectConfig, error)
 	HarnessSync             HarnessSyncFunc
+	GitRunner               GitOutputRunner
 }
 
 // SyncProjectResult reports the outcome of projecting rules for one repository.
@@ -82,6 +84,8 @@ type SyncProjectResult struct {
 	HarnessResults map[string]map[string]any `json:"harness_results,omitempty"`
 	Written        []string                  `json:"written"`
 	Pruned         []string                  `json:"pruned"`
+	Excluded       []string                  `json:"excluded"`
+	ExcludeFile    string                    `json:"exclude_file,omitempty"`
 }
 
 // ManagedMarker returns the HTML comment marker identifying managed rules for appName.
@@ -432,7 +436,7 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	if stRoot, err := os.Stat(root); err != nil || !stRoot.IsDir() || (!core.IsPathLink(dgDir) && !pathExists(cfgPath) && !core.IsPathLink(cfgPath)) {
 		return SyncProjectResult{
 			OK: true, Skipped: true, Reason: "no_project_config", ProjectRoot: root,
-			Harnesses: []string{}, Written: []string{}, Pruned: []string{},
+			Harnesses: []string{}, Written: []string{}, Pruned: []string{}, Excluded: []string{},
 		}, nil
 	}
 	homeCfg, err := LoadHomeConfig(env.HomeDir)
@@ -447,18 +451,31 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	if opts.ConfigLoader != nil {
 		cfg, err = opts.ConfigLoader(root)
 	} else {
+		var tamperErr error
+		captureTamper := func(e error) {
+			var te *TrustError
+			if tamperErr == nil && errors.As(e, &te) && te.Code == "TAMPER_DETECTED" {
+				tamperErr = e
+			}
+		}
 		cfg, err = core.LoadConfig(root, core.ParseOptions{
 			AppManifestLoader: func(appName string) (map[string]any, error) {
-				return LoadVerifiedAppManifest(env.HomeDir, appName, lockData)
+				mf, lErr := LoadVerifiedAppManifest(env.HomeDir, appName, lockData)
+				captureTamper(lErr)
+				return mf, lErr
 			},
 			PresetLoader: func(provider, name string) (map[string]any, error) {
 				pPath, vErr := VerifyInstalledPreset(env.HomeDir, provider, name, lockData, nil)
+				captureTamper(vErr)
 				if vErr != nil {
 					return nil, vErr
 				}
 				return core.ReadConfigJSON(pPath, "CONFIG_ERROR")
 			},
 		})
+		if tamperErr != nil {
+			return SyncProjectResult{}, tamperErr
+		}
 	}
 	if err != nil {
 		return SyncProjectResult{}, err
@@ -502,10 +519,14 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	if err != nil {
 		return SyncProjectResult{}, err
 	}
-	written, pruned, harnessResults := []string{}, []string{}, map[string]map[string]any{}
+	written, pruned, excludes, harnessResults := []string{}, []string{}, []string{}, map[string]map[string]any{}
 	if len(harnesses) > 0 && opts.HarnessSync != nil {
 		dgBin := firstNonEmptyRT(strings.TrimSpace(opts.DeliveryGateBin), "delivery-gate")
 		for _, hName := range harnesses {
+			mf, err := LoadVerifiedAppManifest(env.HomeDir, hName, lockData)
+			if err != nil {
+				return SyncProjectResult{}, err
+			}
 			hRes, err := opts.HarnessSync(ctx, hName, HarnessSyncRequest{
 				ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch,
 				Rules: rules, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: opts.OSName,
@@ -520,6 +541,11 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 				hPruned = asStrSliceRT(hRes["removed"])
 			}
 			pruned = append(pruned, hPruned...)
+			for _, pat := range collectHarnessExcludes(cfg.ProjectRoot, hRes, mf) {
+				if !slices.Contains(excludes, pat) {
+					excludes = append(excludes, pat)
+				}
+			}
 		}
 		if homeCfg.RulesDir != "" && pathExists(homeCfg.RulesDir) {
 			extraPruned, err := pruneSlugDir(homeCfg.RulesDir, ProjectSlug(cfg.ProjectRoot, cfg.Repo), nil)
@@ -534,8 +560,20 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 			return SyncProjectResult{}, err
 		}
 		written, pruned = append(written, wr...), append(pruned, pr...)
+		for _, p := range wr {
+			if rel := relativeExcludePattern(cfg.ProjectRoot, p); rel != "" && !slices.Contains(excludes, rel) {
+				excludes = append(excludes, rel)
+			}
+		}
 	}
 
+	exclFile, err := ensureGitExclude(ctx, cfg.ProjectRoot, excludes, opts.GitRunner)
+	if err != nil {
+		return SyncProjectResult{}, err
+	}
+	if exclFile == "" {
+		excludes = []string{}
+	}
 	if opts.RecordKnown == nil || *opts.RecordKnown {
 		if _, err := RecordKnownProject(env.StateDir, cfg.ProjectRoot, cfg.Repo); err != nil {
 			return SyncProjectResult{}, err
@@ -544,5 +582,6 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	return SyncProjectResult{
 		OK: true, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, ActiveApps: activeApps, RulesApps: rulesApps,
 		Harnesses: harnesses, HarnessResults: harnessResults, Written: written, Pruned: pruned,
+		Excluded: excludes, ExcludeFile: exclFile,
 	}, nil
 }
