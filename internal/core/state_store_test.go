@@ -331,6 +331,20 @@ func TestStateStoreMergeLockStaleReclaimAndTimeout(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "BLOCKED_INFRA") {
 		t.Errorf("MergeLock over active live lock = %v, want BLOCKED_INFRA timeout", err)
 	}
+
+	// Reclaim race guard: tryReclaimMergeLock re-validates under .reclaim and never unlinks a fresh live lock.
+	acquired, err := tryReclaimMergeLock(lockPath, "contender-b", mergeLockStaleTTL)
+	if err != nil || acquired {
+		t.Fatalf("tryReclaimMergeLock over fresh live lock = (%v, %v), want (false, nil)", acquired, err)
+	}
+	afterRaw, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("fresh live lock was unexpectedly removed: %v", err)
+	}
+	var afterMeta mergeLockMeta
+	if err := json.Unmarshal(afterRaw, &afterMeta); err != nil || afterMeta.Token != "active-other" {
+		t.Errorf("fresh live lock token = %q, want active-other", afterMeta.Token)
+	}
 }
 
 func TestStateStoreMergeLockSerialization(t *testing.T) {

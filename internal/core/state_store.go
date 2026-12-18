@@ -447,19 +447,18 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 	}
 	token := mergeLockToken()
 	for {
-		if f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
-			payload, _ := json.Marshal(mergeLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Unix(), Token: token})
-			_, _ = f.Write(payload)
-			_ = f.Chmod(0o600)
-			_ = f.Close()
+		if err := createMergeLockFile(lockPath, token); err == nil {
 			break
 		} else if !errors.Is(err, os.ErrExist) {
 			<-ch
 			return "", nil, storeErr("lock acquire failed", err)
 		}
 		if isStaleMergeLock(lockPath, time.Now(), mergeLockStaleTTL) {
-			if os.Remove(lockPath) == nil {
-				continue
+			if acquired, err := tryReclaimMergeLock(lockPath, token, mergeLockStaleTTL); err != nil {
+				<-ch
+				return "", nil, storeErr("lock acquire failed", err)
+			} else if acquired {
+				break
 			}
 		}
 		select {
@@ -492,4 +491,51 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 		})
 		return rmErr
 	}, nil
+}
+
+func createMergeLockFile(lockPath, token string) error {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(mergeLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Unix(), Token: token})
+	_, wErr := f.Write(payload)
+	_ = f.Chmod(0o600)
+	cErr := f.Close()
+	if wErr != nil {
+		_ = os.Remove(lockPath)
+		return wErr
+	}
+	return cErr
+}
+
+// tryReclaimMergeLock serializes stale lock removal behind an exclusive .reclaim sentinel
+// and re-validates staleness before unlinking so a concurrent contender cannot delete a fresh lock.
+func tryReclaimMergeLock(lockPath, token string, staleTTL time.Duration) (bool, error) {
+	reclaimPath := lockPath + ".reclaim"
+	rf, err := os.OpenFile(reclaimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if info, sErr := os.Lstat(reclaimPath); sErr == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 && time.Since(info.ModTime()) >= 5*time.Second {
+				_ = os.Remove(reclaimPath)
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	_ = rf.Close()
+	defer func() { _ = os.Remove(reclaimPath) }()
+	if !isStaleMergeLock(lockPath, time.Now(), staleTTL) {
+		return false, nil
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err := createMergeLockFile(lockPath, token); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
