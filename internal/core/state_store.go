@@ -21,7 +21,7 @@ var (
 	safeSlugRe      = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 	isPathLinkCheck = IsPathLink
 	mergeLockMu     sync.Mutex
-	mergeLocks      = map[string]*sync.Mutex{}
+	mergeLocks      = map[string]chan struct{}{}
 )
 
 // StateStoreError reports state persistence, validation, or symlink errors.
@@ -96,7 +96,6 @@ func (s *StateStore) prep(path string) error {
 	_ = os.Chmod(dir, 0o700)
 	return noPathLinks(dir, path)
 }
-
 func (s *StateStore) writeJSON(path string, data any) (string, error) {
 	if err := s.prep(path); err != nil {
 		return "", err
@@ -124,7 +123,6 @@ func (s *StateStore) writeJSON(path string, data any) (string, error) {
 	}
 	return path, nil
 }
-
 func (s *StateStore) readJSON(path string, target any) (bool, error) {
 	if err := noPathLinks(s.StateDir, filepath.Dir(path), path); err != nil {
 		return false, err
@@ -150,7 +148,6 @@ func (s *StateStore) readJSON(path string, target any) (bool, error) {
 	}
 	return true, nil
 }
-
 func readRecord[T any](s *StateStore, path string) (*T, error) {
 	var rec T
 	if ok, err := s.readJSON(path, &rec); err != nil || !ok {
@@ -342,45 +339,49 @@ func (s *StateStore) ClearCircuitBreakers(filter CircuitBreakerFilter) ([]Circui
 
 // MergeLock acquires an exclusive lockfile for repo and branch.
 func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	if branch == "" {
 		branch = "default"
 	}
-	rSlug, err := stateSlug(repo)
-	if err != nil {
-		return "", nil, err
-	}
-	bSlug, err := stateSlug(branch)
-	if err != nil {
+	rSlug, rErr := stateSlug(repo)
+	bSlug, bErr := stateSlug(branch)
+	if err := errors.Join(rErr, bErr); err != nil {
 		return "", nil, err
 	}
 	lockPath := filepath.Join(s.LocksDir, fmt.Sprintf("%s--%s.lock", rSlug, bSlug))
 	if err := s.prep(lockPath); err != nil {
 		return "", nil, err
 	}
-	absKey, _ := filepath.Abs(lockPath)
-	if absKey == "" {
-		absKey = lockPath
+	absKey := lockPath
+	if a, err := filepath.Abs(lockPath); err == nil {
+		absKey = a
 	}
 	mergeLockMu.Lock()
-	mu := mergeLocks[absKey]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		mergeLocks[absKey] = mu
+	ch := mergeLocks[absKey]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		mergeLocks[absKey] = ch
 	}
 	mergeLockMu.Unlock()
-	mu.Lock()
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
 	for {
 		if f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
 			_ = f.Chmod(0o600)
 			_ = f.Close()
 			break
 		} else if !errors.Is(err, os.ErrExist) {
-			mu.Unlock()
+			<-ch
 			return "", nil, storeErr("lock acquire failed", err)
 		}
 		select {
 		case <-ctx.Done():
-			mu.Unlock()
+			<-ch
 			return "", nil, ctx.Err()
 		case <-time.After(10 * time.Millisecond):
 		}
@@ -392,7 +393,7 @@ func (s *StateStore) MergeLock(ctx context.Context, repo, branch string) (string
 			if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				rmErr = storeErr("lock release failed", err)
 			}
-			mu.Unlock()
+			<-ch
 		})
 		return rmErr
 	}, nil

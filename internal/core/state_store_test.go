@@ -314,3 +314,39 @@ func TestStateStoreMergeLockSerialization(t *testing.T) {
 		t.Errorf("events = %v, want %v", events, want)
 	}
 }
+
+func TestStateStoreMergeLockRespectsContextCancellation(t *testing.T) {
+	store := NewStateStore(filepath.Join(t.TempDir(), "state"))
+	_, unlock, err := store.MergeLock(context.Background(), "acme/example", "main")
+	if err != nil {
+		t.Fatalf("first MergeLock: %v", err)
+	}
+	defer func() { _ = unlock() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, u2, err := store.MergeLock(ctx, "acme/example", "main")
+		if u2 != nil {
+			_ = u2()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("contended MergeLock err = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("contended MergeLock blocked past context deadline")
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, _, err := store.MergeLock(canceledCtx, "acme/example", "other"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled MergeLock err = %v, want context.Canceled", err)
+	}
+}
