@@ -270,6 +270,9 @@ func (p *AppProcess) readLoop(gen uint64, stdout io.ReadCloser, stderrDone chan 
 			rid, okID := asIntStrict(resp["id"])
 			p.stateMu.Lock()
 			sameGen, target := p.gen == gen, p.pending[rid]
+			if sameGen && errors.Is(err, io.EOF) {
+				p.running = false
+			}
 			if sameGen && okID && target != nil {
 				trySend(target.respCh, rpcResponse{frame: resp})
 			}
@@ -296,7 +299,6 @@ func (p *AppProcess) abortRPC(expectedGen uint64, msg, code string) *AppHostErro
 	p.kill(expectedGen, true, err)
 	return err
 }
-
 func (p *AppProcess) kill(expectedGen uint64, checkGen bool, failErr error) {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
