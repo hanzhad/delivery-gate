@@ -49,6 +49,30 @@ func sysEnvMapFromRuntimeEnv(rt RuntimeEnv) map[string]string {
 	return m
 }
 
+func appendFormatBeforeDoubleDash(args []string, globalJSON bool, globalFormat string) []string {
+	var extra []string
+	if globalJSON {
+		extra = []string{"--json"}
+	} else if globalFormat != "" {
+		extra = []string{"--format", globalFormat}
+	}
+	if len(extra) == 0 {
+		return append([]string(nil), args...)
+	}
+	cut := len(args)
+	for i, a := range args {
+		if a == "--" {
+			cut = i
+			break
+		}
+	}
+	out := make([]string, 0, len(args)+len(extra))
+	out = append(out, args[:cut]...)
+	out = append(out, extra...)
+	out = append(out, args[cut:]...)
+	return out
+}
+
 func emitTopHelp(w io.Writer) int {
 	_, _ = io.WriteString(w, cliUsageText)
 	return 0
@@ -107,21 +131,10 @@ dispatch:
 
 	// Positional PR number or --pr flag dispatches to RunPRGateCLI.
 	if isPositiveIntToken(sub) || sub == "--pr" || strings.HasPrefix(sub, "--pr=") {
-		prArgs := append([]string(nil), args[idx:]...)
-		if globalJSON {
-			prArgs = append(prArgs, "--json")
-		} else if globalFormat != "" {
-			prArgs = append(prArgs, "--format", globalFormat)
-		}
-		return RunPRGateCLI(&nc, prArgs)
+		return RunPRGateCLI(&nc, appendFormatBeforeDoubleDash(args[idx:], globalJSON, globalFormat))
 	}
 
-	sysArgs := rest
-	if globalJSON {
-		sysArgs = append(append([]string(nil), rest...), "--json")
-	} else if globalFormat != "" {
-		sysArgs = append(append([]string(nil), rest...), "--format", globalFormat)
-	}
+	sysArgs := appendFormatBeforeDoubleDash(rest, globalJSON, globalFormat)
 	sysOpts := SysCLIOptions{
 		Env:            sysEnvMapFromRuntimeEnv(nc.Env),
 		CurrentVersion: Version,
@@ -148,7 +161,7 @@ dispatch:
 	case "mcp":
 		return RunMCPCLI(context.Background(), &nc, rest)
 	case "pr":
-		if len(rest) > 0 && rest[0] == "open" {
+		if len(rest) > 0 && (rest[0] == "open" || rest[0] == "create") {
 			return RunOpenPRCLI(&nc, sysArgs[1:])
 		}
 		return RunPRGateCLI(&nc, sysArgs)

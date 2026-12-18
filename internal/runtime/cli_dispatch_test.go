@@ -87,6 +87,19 @@ func TestRunCLIVersionHelpUnknownAndSubcommandDispatch(t *testing.T) {
 	if code := RunCLI(c, []string{"receipt", "verify", "--help"}); code != 0 {
 		t.Errorf("receipt verify --help = %d, want 0", code)
 	}
+
+	// pr create routes to RunOpenPRCLI (not RunPRGateCLI's "PR required").
+	c, out, errBuf = newCtx("")
+	if code := RunCLI(c, []string{"pr", "create", "--json"}); code == 0 || strings.Contains(out.String()+errBuf.String(), "PR required") {
+		t.Fatalf("pr create routed to wrong handler: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Global format flags are inserted before "--" terminator.
+	gotFmtArgs := appendFormatBeforeDoubleDash([]string{"run", "--workspace-id", "ws1", "--", "echo", "hi"}, true, "json")
+	wantFmtArgs := []string{"run", "--workspace-id", "ws1", "--json", "--", "echo", "hi"}
+	if strings.Join(gotFmtArgs, "|") != strings.Join(wantFmtArgs, "|") {
+		t.Errorf("appendFormatBeforeDoubleDash = %v, want %v", gotFmtArgs, wantFmtArgs)
+	}
 }
 
 func TestCompiledBinaryEndToEnd(t *testing.T) {
