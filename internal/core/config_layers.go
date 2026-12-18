@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -22,35 +21,21 @@ type ParseOptions struct {
 	AppManifestLoader AppManifestLoader
 }
 
-type configLayer struct {
-	data     map[string]any
-	inPreset bool
+// ConfigLayer represents a single configuration layer from a preset or project file.
+type ConfigLayer struct {
+	Data     map[string]any
+	InPreset bool
 }
 
-type validatedManifest struct {
-	provides        []string
-	singleton       bool
-	priority        int
-	runLast         bool
-	evalOnFindings  bool
-	defaultHooks    []any
-	optionWeakening map[string]any
-}
-
-type roleState struct {
-	enabled *bool
-	options map[string]any
-}
-
-type bindingRec struct {
-	validatedManifest
-	id      string
-	app     string
-	baseEn  bool
-	enabled bool
-	options map[string]any
-	hooks   []any
-	idx     int
+// ValidatedManifest holds normalized metadata extracted from an app manifest.
+type ValidatedManifest struct {
+	Provides        []string
+	Singleton       bool
+	Priority        int
+	RunLast         bool
+	EvalOnFindings  bool
+	DefaultHooks    []any
+	OptionWeakening map[string]any
 }
 
 func asInt(v any) (int, bool) {
@@ -66,23 +51,6 @@ func asInt(v any) (int, bool) {
 			return 0, false
 		}
 		return int(n), true
-	default:
-		return 0, false
-	}
-}
-
-func asFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case float32:
-		return float64(n), true
-	case float64:
-		return n, !math.IsNaN(n) && !math.IsInf(n, 0)
 	default:
 		return 0, false
 	}
@@ -120,16 +88,8 @@ func hasUnknownKeys(m map[string]any, allowed map[string]bool) bool {
 	return false
 }
 
-func sortedMapKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func normalizeDelta(raw map[string]any, res map[string]bool, isApp bool) (map[string]any, error) {
+// NormalizeDelta separates reserved keys from flat options with explicit options taking precedence.
+func NormalizeDelta(raw map[string]any, res map[string]bool, isApp bool) (map[string]any, error) {
 	o := map[string]any{}
 	if isApp {
 		if v, ok := raw["app"]; ok {
@@ -178,7 +138,8 @@ func normalizeDelta(raw map[string]any, res map[string]bool, isApp bool) (map[st
 	return o, nil
 }
 
-func mergePathRules(base, over []any) ([]any, error) {
+// MergePathRules merges path rule slices by name, removing rules disabled with enabled=false.
+func MergePathRules(base, over []any) ([]any, error) {
 	out := make([]map[string]any, 0, len(base))
 	for _, r := range base {
 		rm, err := requireMap(r, "r", "")
@@ -243,7 +204,8 @@ func mergePathRules(base, over []any) ([]any, error) {
 	return toAnySlice(out), nil
 }
 
-func mergeHooks(base, over []any, inPreset bool) ([]any, error) {
+// MergeHooks merges hook definitions by id, deep-merging hook options on matching ids.
+func MergeHooks(base, over []any, inPreset bool) ([]any, error) {
 	out := make([]map[string]any, 0, len(base))
 	byID := map[string]int{}
 	for _, bh := range base {
@@ -307,7 +269,8 @@ func mergeHooks(base, over []any, inPreset bool) ([]any, error) {
 	return toAnySlice(out), nil
 }
 
-func parseHooks(raw any, defaultApp string) ([]HookSpec, error) {
+// ParseHooks validates and converts raw hook definitions into typed HookSpec values.
+func ParseHooks(raw any, defaultApp string) ([]HookSpec, error) {
 	items, ok := asAnySlice(raw)
 	if !ok {
 		return nil, NewConfigError("", "hk")
@@ -380,11 +343,12 @@ func parseHooks(raw any, defaultApp string) ([]HookSpec, error) {
 	return out, nil
 }
 
-func validateManifest(appName string, raw map[string]any) (validatedManifest, error) {
+// ValidateManifest validates a raw app manifest and returns its normalized metadata.
+func ValidateManifest(appName string, raw map[string]any) (ValidatedManifest, error) {
 	if raw == nil {
-		return validatedManifest{}, NewConfigError("", "missing:"+appName)
+		return ValidatedManifest{}, NewConfigError("", "missing:"+appName)
 	}
-	mf := validatedManifest{priority: 100, optionWeakening: map[string]any{}}
+	mf := ValidatedManifest{Priority: 100, OptionWeakening: map[string]any{}}
 	if prRaw, exists := raw["provides"]; exists {
 		items, ok := asAnySlice(prRaw)
 		if !ok {
@@ -395,13 +359,13 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 			if err != nil || !ValidRoles[rn] || rn == "harness" {
 				return mf, NewConfigError("", "prov")
 			}
-			mf.provides = append(mf.provides, rn)
+			mf.Provides = append(mf.Provides, rn)
 		}
 	}
 	for _, bf := range []struct {
 		key string
 		dst *bool
-	}{{"singleton", &mf.singleton}, {"run_last", &mf.runLast}, {"evaluates_on_findings", &mf.evalOnFindings}} {
+	}{{"singleton", &mf.Singleton}, {"run_last", &mf.RunLast}, {"evaluates_on_findings", &mf.EvalOnFindings}} {
 		if v, exists := raw[bf.key]; exists {
 			b, ok := v.(bool)
 			if !ok {
@@ -415,7 +379,7 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 		if !ok {
 			return mf, NewConfigError("", "pri")
 		}
-		mf.priority = n
+		mf.Priority = n
 	}
 	if dhRaw, exists := raw["default_hooks"]; exists {
 		items, ok := asAnySlice(dhRaw)
@@ -434,10 +398,10 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 			}
 			dh = append(dh, cp)
 		}
-		if _, err := parseHooks(dh, appName); err != nil {
+		if _, err := ParseHooks(dh, appName); err != nil {
 			return mf, err
 		}
-		mf.defaultHooks = dh
+		mf.DefaultHooks = dh
 	}
 	if owRaw, exists := raw["option_weakening"]; exists {
 		owMap, err := requireMap(owRaw, "ow", "")
@@ -454,13 +418,13 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 				if !WeakeningModes[r] {
 					return mf, NewConfigError("", "ow")
 				}
-				mf.optionWeakening[ks] = r
+				mf.OptionWeakening[ks] = r
 			case map[string]any:
 				ord, ok := asAnySlice(r["order"])
 				if len(r) != 2 || r["mode"] != "rank" || !ok || len(ord) == 0 {
 					return mf, NewConfigError("", "ow "+ks)
 				}
-				mf.optionWeakening[ks] = map[string]any{"mode": "rank", "order": append([]any(nil), ord...)}
+				mf.OptionWeakening[ks] = map[string]any{"mode": "rank", "order": append([]any(nil), ord...)}
 			default:
 				return mf, NewConfigError("", "ow "+ks)
 			}
@@ -469,7 +433,8 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 	return mf, nil
 }
 
-func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, error) {
+// ExpandPresets recursively loads and validates v3 presets up to MaxPresetDepth.
+func ExpandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]ConfigLayer, []PresetRef, error) {
 	items, ok := asAnySlice(rawP)
 	if !ok {
 		return nil, nil, NewConfigError("", "presets")
@@ -477,7 +442,7 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 	if len(items) > 0 && ldr == nil {
 		return nil, nil, NewConfigError("", "no preset_loader")
 	}
-	var layers []configLayer
+	var layers []ConfigLayer
 	var refs []PresetRef
 	v3 := ConfigVersion
 	presetRefKeys := keySet("app name")
@@ -516,20 +481,21 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 			return nil, nil, NewConfigError("", "ver")
 		}
 		if subP, exists := pd["presets"]; exists {
-			sl, sr, err := expandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
+			sl, sr, err := ExpandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
 			if err != nil {
 				return nil, nil, err
 			}
 			layers = append(layers, sl...)
 			refs = append(refs, sr...)
 		}
-		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags"), inPreset: true})
+		layers = append(layers, ConfigLayer{Data: excludeKeys(pd, "version", "presets", "tags"), InPreset: true})
 		refs = append(refs, ref)
 	}
 	return layers, refs, nil
 }
 
-func checkCardinality(kind ProjectKind, bindings []AppBinding) error {
+// CheckCardinality enforces workspace, forge, and singleton app binding limits.
+func CheckCardinality(kind ProjectKind, bindings []AppBinding) error {
 	wsCount, fgCount := 0, 0
 	singletons := map[string]int{}
 	for _, b := range bindings {
