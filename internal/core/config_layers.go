@@ -23,6 +23,40 @@ func excludeKeys(m map[string]any, skip ...string) map[string]any {
 	return out
 }
 
+func normalizeDeltaMap(raw any, res map[string]bool, isApp bool, path string) (map[string]any, error) {
+	out := map[string]any{}
+	if err := eachIdentObject(raw, path, "", func(k string, obj map[string]any) error {
+		nd, err := normalizeDelta(obj, res, isApp)
+		if err != nil {
+			return err
+		}
+		out[k] = nd
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func normalizeRuleDeltas(rm map[string]any) (map[string]any, error) {
+	cp := copyMap(rm)
+	if v, ok := cp["apps"]; ok {
+		nm, err := normalizeDeltaMap(v, AppReservedKeys, true, "a")
+		if err != nil {
+			return nil, err
+		}
+		cp["apps"] = nm
+	}
+	if v, ok := cp["roles"]; ok {
+		nm, err := normalizeDeltaMap(v, RoleKeys, false, "r")
+		if err != nil {
+			return nil, err
+		}
+		cp["roles"] = nm
+	}
+	return cp, nil
+}
+
 func mergePathRules(base, over []any) ([]any, error) {
 	out := make([]map[string]any, 0, len(base))
 	for _, r := range base {
@@ -30,14 +64,21 @@ func mergePathRules(base, over []any) ([]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, copyMap(rm))
+		norm, err := normalizeRuleDeltas(rm)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, norm)
 	}
 	for _, rr := range over {
 		rmRaw, err := requireMap(rr, "r", "")
 		if err != nil {
 			return nil, err
 		}
-		rm := copyMap(rmRaw)
+		rm, err := normalizeRuleDeltas(rmRaw)
+		if err != nil {
+			return nil, err
+		}
 		nm, e1 := requireString(rm["name"], "nm", "")
 		en, e2 := optBool(rm, "enabled", true, "en")
 		if err := firstErr(e1, e2); err != nil {

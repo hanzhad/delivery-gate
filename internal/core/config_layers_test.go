@@ -187,3 +187,56 @@ func TestParseConfigHooksPathRulesAndMultiLayerRoles(t *testing.T) {
 	_, err = ParseConfig(badRule, root, opts)
 	assertConfigErr(t, err, "CONFIG_ERROR")
 }
+
+func TestPathRuleFlatKeyOverridesEarlierExplicitOptions(t *testing.T) {
+	root := t.TempDir()
+	presets := map[string]map[string]any{
+		"org/base": {
+			"version": 3,
+			"apps": map[string]any{
+				"forge": map[string]any{"app": "forge-app"},
+				"ci":    map[string]any{"app": "check-app"},
+			},
+			"path_rules": []any{
+				map[string]any{
+					"name":                 "docs",
+					"when_all_files_match": []any{"docs/**"},
+					"apps":                 map[string]any{"ci": map[string]any{"options": map[string]any{"max_lines": 100}}},
+					"roles":                map[string]any{"reviewer": map[string]any{"options": map[string]any{"max_lines": 100}}},
+				},
+			},
+		},
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
+	}
+	raw := map[string]any{
+		"version": 3,
+		"kind":    "repo",
+		"repo":    "acme/ex",
+		"presets": []any{map[string]any{"app": "org", "name": "base"}},
+		"path_rules": []any{
+			map[string]any{
+				"name":  "docs",
+				"apps":  map[string]any{"ci": map[string]any{"max_lines": 200}},
+				"roles": map[string]any{"reviewer": map[string]any{"max_lines": 200}},
+			},
+		},
+	}
+	cfg, err := ParseConfig(raw, root, opts)
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	if len(cfg.PathRules) != 1 {
+		t.Fatalf("len(PathRules) = %d, want 1", len(cfg.PathRules))
+	}
+	appOpts, ok := cfg.PathRules[0].Apps["ci"]["options"].(map[string]any)
+	if !ok || appOpts["max_lines"] != 200 {
+		t.Errorf("path_rule apps.ci.options.max_lines = %v, want 200", cfg.PathRules[0].Apps["ci"])
+	}
+	roleOpts, ok := cfg.PathRules[0].Roles["reviewer"]["options"].(map[string]any)
+	if !ok || roleOpts["max_lines"] != 200 {
+		t.Errorf("path_rule roles.reviewer.options.max_lines = %v, want 200", cfg.PathRules[0].Roles["reviewer"])
+	}
+}
