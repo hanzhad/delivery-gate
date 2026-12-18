@@ -1,0 +1,576 @@
+package core
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// AppManifestLoader loads a raw app manifest document by app name.
+type AppManifestLoader func(app string) (map[string]any, error)
+
+// ParseOptions configures v3 configuration parsing, preset loading, and expiry checks.
+type ParseOptions struct {
+	Now               *time.Time
+	RequireUnexpired  bool
+	PresetLoader      PresetLoader
+	AppManifestLoader AppManifestLoader
+}
+
+type validatedManifest struct {
+	provides        []string
+	singleton       bool
+	priority        int
+	runLast         bool
+	evalOnFindings  bool
+	defaultHooks    []any
+	optionWeakening map[string]any
+}
+
+type roleState struct {
+	enabled *bool
+	options map[string]any
+}
+
+type bindingRec struct {
+	validatedManifest
+	id, app         string
+	baseEn, enabled bool
+	options         map[string]any
+	hooks           []any
+	idx             int
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int32:
+		return int(n), true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), !math.IsNaN(n) && !math.IsInf(n, 0) && math.Trunc(n) == n
+	}
+	return 0, false
+}
+
+func isSupportedVersion(v any) bool {
+	n, ok := asInt(v)
+	return ok && slices.Contains(SupportedVersions[:], n)
+}
+
+func optBool(m map[string]any, key string, def bool, errName string) (bool, error) {
+	v, ok := m[key]
+	if !ok {
+		return def, nil
+	}
+	b, ok := v.(bool)
+	if !ok {
+		return false, NewConfigError("", errName)
+	}
+	return b, nil
+}
+
+func optInt(m map[string]any, key string, def int, errName string) (int, error) {
+	v, ok := m[key]
+	if !ok {
+		return def, nil
+	}
+	n, ok := asInt(v)
+	if !ok {
+		return 0, NewConfigError("", errName)
+	}
+	return n, nil
+}
+
+func copyMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func hasUnknownKeys(m map[string]any, allowed map[string]bool) bool {
+	for k := range m {
+		if !allowed[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func normalizeDelta(raw map[string]any, res map[string]bool, isApp bool) (map[string]any, error) {
+	o, op := map[string]any{}, map[string]any{}
+	if isApp {
+		if v, ok := raw["app"]; ok {
+			id, err := ValidateIdent(v, "app", "")
+			if err != nil {
+				return nil, err
+			}
+			o["app"] = id
+		}
+		if v, ok := raw["hooks"]; ok {
+			items, ok := asAnySlice(v)
+			if !ok {
+				return nil, NewConfigError("", "hk")
+			}
+			o["hooks"] = append([]any(nil), items...)
+		}
+	}
+	if _, ok := raw["enabled"]; ok {
+		b, err := optBool(raw, "enabled", false, "en")
+		if err != nil {
+			return nil, err
+		}
+		o["enabled"] = b
+	}
+	for k, v := range raw {
+		if !res[k] {
+			op[k] = v
+		}
+	}
+	rawOpts, hasOpts := raw["options"]
+	if hasOpts {
+		om, err := requireMap(rawOpts, "o", "")
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range om {
+			op[k] = v
+		}
+	}
+	if len(op) > 0 || (isApp && hasOpts) {
+		o["options"] = op
+	}
+	return o, nil
+}
+
+func validateManifest(appName string, raw map[string]any) (validatedManifest, error) {
+	if raw == nil {
+		return validatedManifest{}, NewConfigError("", "missing:"+appName)
+	}
+	mf := validatedManifest{priority: 100, optionWeakening: map[string]any{}}
+	if prRaw, exists := raw["provides"]; exists {
+		if err := eachSliceItem(prRaw, "prov", "", func(r any) error {
+			rn, err := ValidateIdent(r, "p", "")
+			if err != nil || !ValidRoles[rn] || rn == "harness" {
+				return NewConfigError("", "prov")
+			}
+			mf.provides = append(mf.provides, rn)
+			return nil
+		}); err != nil {
+			return mf, err
+		}
+	}
+	var e1, e2, e3, e4 error
+	mf.singleton, e1 = optBool(raw, "singleton", false, "singleton")
+	mf.runLast, e2 = optBool(raw, "run_last", false, "run_last")
+	mf.evalOnFindings, e3 = optBool(raw, "evaluates_on_findings", false, "evaluates_on_findings")
+	mf.priority, e4 = optInt(raw, "priority", 100, "pri")
+	if err := firstErr(e1, e2, e3, e4); err != nil {
+		return mf, err
+	}
+	if dhRaw, exists := raw["default_hooks"]; exists {
+		var dh []any
+		if err := eachSliceItem(dhRaw, "dh", "", func(it any) error {
+			hm, err := requireMap(it, "dh", "")
+			if err != nil {
+				return err
+			}
+			cp := copyMap(hm)
+			if _, hasApp := cp["app"]; !hasApp {
+				cp["app"] = appName
+			}
+			dh = append(dh, cp)
+			return nil
+		}); err != nil {
+			return mf, err
+		}
+		if _, err := parseHooks(dh, appName); err != nil {
+			return mf, err
+		}
+		mf.defaultHooks = dh
+	}
+	if owRaw, exists := raw["option_weakening"]; exists {
+		owMap, err := requireMap(owRaw, "ow", "")
+		if err != nil {
+			return mf, err
+		}
+		for okKey, rl := range owMap {
+			ks, err := requireString(okKey, "ow", "")
+			if err != nil {
+				return mf, err
+			}
+			switch r := rl.(type) {
+			case string:
+				if !WeakeningModes[r] {
+					return mf, NewConfigError("", "ow")
+				}
+				mf.optionWeakening[ks] = r
+			case map[string]any:
+				ord, ok := asAnySlice(r["order"])
+				if len(r) != 2 || r["mode"] != "rank" || !ok || len(ord) == 0 {
+					return mf, NewConfigError("", "ow "+ks)
+				}
+				mf.optionWeakening[ks] = map[string]any{"mode": "rank", "order": append([]any(nil), ord...)}
+			default:
+				return mf, NewConfigError("", "ow "+ks)
+			}
+		}
+	}
+	return mf, nil
+}
+
+func applyRolesLayer(rawRoles any, rst map[string]roleState, bds map[string]*bindingRec) error {
+	rm, err := requireMap(rawRoles, "r", "")
+	if err != nil {
+		return err
+	}
+	for _, rk := range sortedMapKeys(rm) {
+		rn, err := ValidateIdent(rk, "r", "")
+		if err != nil {
+			return err
+		}
+		rvm, err := requireMap(rm[rk], "r", "")
+		if err != nil {
+			return err
+		}
+		rd, err := normalizeDelta(rvm, RoleKeys, false)
+		if err != nil {
+			return err
+		}
+		prev := rst[rn]
+		if prev.options == nil {
+			prev.options = map[string]any{}
+		}
+		enPtr := prev.enabled
+		if en, ok := rd["enabled"].(bool); ok {
+			e := en
+			enPtr = &e
+		}
+		rdOpts, _ := rd["options"].(map[string]any)
+		rst[rn] = roleState{enabled: enPtr, options: DeepMerge(prev.options, rdOpts)}
+		for _, rec := range bds {
+			if !slices.Contains(rec.provides, rn) {
+				continue
+			}
+			if en, ok := rd["enabled"].(bool); ok {
+				if !en {
+					rec.enabled = false
+				} else if rec.baseEn && !slices.ContainsFunc(rec.provides, func(prn string) bool {
+					return rst[prn].enabled != nil && !*rst[prn].enabled
+				}) {
+					rec.enabled = true
+				}
+			}
+			if len(rdOpts) > 0 {
+				rec.options = DeepMerge(rec.options, rdOpts)
+			}
+		}
+	}
+	return nil
+}
+
+func applyAppsLayer(rawApps any, inPreset bool, opts ParseOptions, mc map[string]validatedManifest, rst map[string]roleState, bds map[string]*bindingRec) error {
+	am, err := requireMap(rawApps, "a", "")
+	if err != nil {
+		return err
+	}
+	for _, ar := range sortedMapKeys(am) {
+		aid, err := ValidateIdent(ar, "a", "")
+		if err != nil {
+			return err
+		}
+		avm, err := requireMap(am[ar], "a", "")
+		if err != nil {
+			return err
+		}
+		ad, err := normalizeDelta(avm, AppReservedKeys, true)
+		if err != nil {
+			return err
+		}
+		ex, hasEx := bds[aid]
+		adApp, hasApp := ad["app"].(string)
+		if hasEx && (!hasApp || adApp == ex.app) {
+			if b, ok := ad["enabled"].(bool); ok {
+				ex.baseEn, ex.enabled = b, b
+			}
+			if adOpts, ok := ad["options"].(map[string]any); ok {
+				ex.options = DeepMerge(ex.options, adOpts)
+			}
+			if adHooks, ok := asAnySlice(ad["hooks"]); ok {
+				if ex.hooks, err = mergeHooks(ex.hooks, adHooks, inPreset); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		an := aid
+		if hasApp {
+			an = adApp
+		}
+		mf, cached := mc[an]
+		if !cached {
+			if opts.AppManifestLoader == nil {
+				return NewConfigError("", fmt.Sprintf("mf:%q", an))
+			}
+			rawMF, err := opts.AppManifestLoader(an)
+			if err != nil {
+				return NewConfigError("", "missing:"+an)
+			}
+			if mf, err = validateManifest(an, rawMF); err != nil {
+				return err
+			}
+			mc[an] = mf
+		}
+		ropts, ren := map[string]any{}, true
+		for _, prn := range mf.provides {
+			if st, ok := rst[prn]; ok {
+				if len(st.options) > 0 {
+					ropts = DeepMerge(ropts, st.options)
+				}
+				if st.enabled != nil && !*st.enabled {
+					ren = false
+				}
+			}
+		}
+		baseEn, en := true, ren
+		if b, ok := ad["enabled"].(bool); ok {
+			baseEn, en = b, b
+		}
+		adOpts, _ := ad["options"].(map[string]any)
+		adHooks, _ := asAnySlice(ad["hooks"])
+		mh, err := mergeHooks(mf.defaultHooks, adHooks, inPreset)
+		if err != nil {
+			return err
+		}
+		bds[aid] = &bindingRec{
+			validatedManifest: mf, id: aid, app: an, baseEn: baseEn, enabled: en,
+			options: DeepMerge(ropts, adOpts), hooks: mh, idx: len(bds),
+		}
+	}
+	return nil
+}
+
+func checkCardinality(kind ProjectKind, bindings []AppBinding) error {
+	wsCount, fgCount, singletons := 0, 0, map[string]int{}
+	for _, b := range bindings {
+		if !b.Enabled {
+			continue
+		}
+		if slices.Contains(b.Provides, "workspace") {
+			wsCount++
+		}
+		if slices.Contains(b.Provides, "forge") {
+			fgCount++
+		}
+		if b.Singleton {
+			singletons[b.App]++
+			if singletons[b.App] > 1 {
+				return NewConfigError("", b.App)
+			}
+		}
+	}
+	if wsCount > 1 {
+		return NewConfigError("", "ws>1")
+	}
+	if fgCount > 1 || (kind == ProjectKindRepo && fgCount != 1) {
+		return NewConfigError("", "forge")
+	}
+	return nil
+}
+
+// ParseConfig validates and parses a raw v3 project configuration map.
+func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
+	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	kindStr := "repo"
+	if k, exists := m["kind"]; exists {
+		ks, ok := k.(string)
+		if !ok {
+			return ProjectConfig{}, NewConfigError("", "hdr")
+		}
+		kindStr = ks
+	}
+	if !isSupportedVersion(m["version"]) || (kindStr != "repo" && kindStr != "workspace") || hasUnknownKeys(m, TopKeysV3) {
+		return ProjectConfig{}, NewConfigError("", "hdr")
+	}
+	if inh, exists := m["inherit"]; exists {
+		depth, err := parseInheritDepth(inh)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		if depth > 0 && kindStr == "workspace" {
+			return ProjectConfig{}, NewConfigError("", "ws inherit")
+		}
+	}
+	if kindStr == "workspace" {
+		if _, err := requireMap(m["repos"], "repos", ""); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	var pls []configLayer
+	var refs []PresetRef
+	if rawP, exists := m["presets"]; exists {
+		if pls, refs, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "repos", "inherit", "kind")})
+	var pRaw map[string]any
+	if kindStr == "workspace" {
+		pRaw = m
+	}
+	return parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, opts, pls, pRaw)
+}
+
+func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, refs []PresetRef, opts ParseOptions, presetLayers []configLayer, pRaw map[string]any) (ProjectConfig, error) {
+	ts := time.Now().UTC()
+	if opts.Now != nil {
+		ts = opts.Now.UTC()
+	}
+	repo, dbr, prReq := "", "main", true
+	var rr, orw []any
+	var err error
+	mc, bds, rst := map[string]validatedManifest{}, map[string]*bindingRec{}, map[string]roleState{}
+	for _, ly := range layers {
+		lm := ly.data
+		if v, ok := lm["repo"]; ok && v != nil {
+			if repo, err = ValidateSlug(v, "repo", ""); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if v, ok := lm["default_branch"]; ok && v != nil {
+			if dbr, err = ValidateRelSlash(v, "dbr", ""); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if _, ok := lm["pr_gate_required"]; ok {
+			if prReq, err = optBool(lm, "pr_gate_required", true, "pr"); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if rawRoles, ok := lm["roles"]; ok {
+			if err := applyRolesLayer(rawRoles, rst, bds); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if rawApps, ok := lm["apps"]; ok {
+			if err := applyAppsLayer(rawApps, ly.inPreset, opts, mc, rst, bds); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if rawPR, ok := lm["path_rules"]; ok {
+			items, ok := asAnySlice(rawPR)
+			if !ok {
+				return ProjectConfig{}, NewConfigError("", "pr")
+			}
+			if rr, err = mergePathRules(rr, items); err != nil {
+				return ProjectConfig{}, err
+			}
+		}
+		if rawOv, ok := lm["overrides"]; ok {
+			items, ok := asAnySlice(rawOv)
+			if !ok {
+				return ProjectConfig{}, NewConfigError("", "ov")
+			}
+			orw = append(orw, items...)
+		}
+	}
+	if kind == ProjectKindRepo && (repo == "" || !strings.Contains(repo, "/")) {
+		return ProjectConfig{}, NewConfigError("", "repo")
+	}
+	recs := make([]*bindingRec, 0, len(bds))
+	for _, r := range bds {
+		recs = append(recs, r)
+	}
+	sort.Slice(recs, func(i, j int) bool {
+		if recs[i].runLast != recs[j].runLast {
+			return !recs[i].runLast
+		}
+		if recs[i].priority != recs[j].priority {
+			return recs[i].priority < recs[j].priority
+		}
+		if recs[i].idx != recs[j].idx {
+			return recs[i].idx < recs[j].idx
+		}
+		return recs[i].id < recs[j].id
+	})
+	ordered := make([]AppBinding, 0, len(recs))
+	for _, r := range recs {
+		hooks, err := parseHooks(r.hooks, r.app)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		ordered = append(ordered, AppBinding{
+			ID: r.id, App: r.app, Enabled: r.enabled, Options: copyMap(r.options),
+			Hooks: hooks, Provides: append([]string(nil), r.provides...), Priority: r.priority,
+			RunLast: r.runLast, EvaluatesOnFindings: r.evalOnFindings, Singleton: r.singleton,
+			OptionWeakening: copyMap(r.optionWeakening),
+		})
+	}
+	if err := checkCardinality(kind, ordered); err != nil {
+		return ProjectConfig{}, err
+	}
+	rules, err := buildPathRules(rr)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	rmap := make(map[string]RoleOverride, len(rst))
+	for rk, st := range rst {
+		rmap[rk] = RoleOverride{Role: rk, Enabled: st.enabled, Options: copyMap(st.options)}
+	}
+	cfg := ProjectConfig{
+		Version: ConfigVersion, Kind: kind, ProjectRoot: projectRoot,
+		Repo: repo, DefaultBranch: dbr, Gates: GatePolicy{PRGateRequired: prReq},
+		Apps: ordered, PathRules: rules, Presets: refs, Roles: rmap,
+	}
+	seenOvr := map[string]bool{}
+	for _, rawO := range orw {
+		ovr, _, err := validateOverride(rawO, cfg, ts, opts.RequireUnexpired)
+		if err != nil {
+			return ProjectConfig{}, err
+		}
+		if seenOvr[ovr.ID] {
+			return ProjectConfig{}, NewConfigError("", ovr.ID)
+		}
+		seenOvr[ovr.ID] = true
+		cfg.Overrides = append(cfg.Overrides, ovr)
+	}
+	if kind == ProjectKindWorkspace && pRaw != nil {
+		if err := validateWorkspaceChildren(projectRoot, pRaw, presetLayers, refs, opts); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	return cfg, nil
+}
+
+// LoadConfig validates symlinks, reads .delivery-gate/config.json, and resolves workspace inheritance.
+func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
+	cfgPath, err := checkConfigSymlinks(projectRoot, "CONFIG_ERROR")
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	raw, err := ReadConfigJSON(cfgPath, "CONFIG_ERROR")
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	opts.RequireUnexpired = false
+	return resolveRawConfig(projectRoot, raw, opts)
+}

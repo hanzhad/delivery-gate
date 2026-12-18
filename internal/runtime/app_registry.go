@@ -1,0 +1,481 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
+)
+
+// DefaultGuardEvalBudget is the shared context budget for concurrent guard evaluation.
+const DefaultGuardEvalBudget = 3500 * time.Millisecond
+
+var cmdNormExts = []string{".exe", ".cmd", ".bat", ".ps1", ".sh", ".py"}
+
+// AppRegistryOptions configures an AppRegistry instance.
+type AppRegistryOptions struct {
+	HomeDir, ProjectRoot, Repo, DefaultBranch, StateDir string
+	Timeout, GuardBudget                                time.Duration
+	Environ                                             map[string]string
+	GuardOnly                                           bool
+	Apps                                                []core.AppBinding
+	Host                                                *AppHost
+	Resolver                                            AppResolver
+}
+
+// GuardEvalPayload holds normalized inputs for concurrent guard rule evaluation.
+type GuardEvalPayload struct {
+	ToolName        string
+	CommandSegments [][]string
+	Tokens          []string
+	Args            map[string]any
+	Context         map[string]any
+}
+
+// AppRegistry manages verified installed app manifests, warm subprocesses, and guard evaluation.
+type AppRegistry struct {
+	homeDir     string
+	guardOnly   bool
+	guardBudget time.Duration
+	apps        []core.AppBinding
+	host        *AppHost
+
+	mu        sync.Mutex
+	manifests map[string]map[string]any
+}
+
+// NewAppRegistry constructs an AppRegistry backed by AppHost and VerifyInstalledApp.
+func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
+	budget := opts.GuardBudget
+	if budget <= 0 {
+		budget = DefaultGuardEvalBudget
+	}
+	host := opts.Host
+	if host == nil {
+		resolver := opts.Resolver
+		if resolver == nil {
+			resolver = resolveVerifiedApp
+		}
+		host = NewAppHost(AppHostConfig{
+			HomeDir:       opts.HomeDir,
+			ProjectRoot:   opts.ProjectRoot,
+			Repo:          opts.Repo,
+			DefaultBranch: opts.DefaultBranch,
+			StateDir:      opts.StateDir,
+			Timeout:       opts.Timeout,
+			Environ:       opts.Environ,
+			Resolver:      resolver,
+		})
+	}
+	return &AppRegistry{
+		homeDir:     opts.HomeDir,
+		guardOnly:   opts.GuardOnly,
+		guardBudget: budget,
+		apps:        append([]core.AppBinding(nil), opts.Apps...),
+		host:        host,
+		manifests:   map[string]map[string]any{},
+	}
+}
+
+// GuardOnly reports whether the registry was initialized in lightweight guard-only mode.
+func (r *AppRegistry) GuardOnly() bool { return r.guardOnly }
+
+// Host returns the underlying AppHost process pool.
+func (r *AppRegistry) Host() *AppHost { return r.host }
+
+// Close shuts down all warm subprocesses managed by the registry.
+func (r *AppRegistry) Close() {
+	if r.host != nil {
+		r.host.Close()
+	}
+}
+
+func toStringSlice(raw any) []string {
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if s := strings.TrimSpace(strVal(it)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func resolveVerifiedApp(homeDir, appName string) (ResolvedApp, error) {
+	lockEnt, err := VerifyInstalledApp(homeDir, appName, nil)
+	if err != nil {
+		return ResolvedApp{}, err
+	}
+	mf, err := LoadVerifiedAppManifest(homeDir, appName, nil)
+	if err != nil {
+		return ResolvedApp{}, err
+	}
+	appDir := filepath.Join(homeDir, "apps", appName)
+	src := strVal(lockEnt["source"])
+	kind := strVal(lockEnt["kind"])
+	var cmd []string
+	if kind == "script" {
+		cmd = toStringSlice(mf["command"])
+	}
+	if len(cmd) == 0 {
+		ep := strings.TrimSpace(strVal(lockEnt["entrypoint"]))
+		if ep == "" {
+			return ResolvedApp{}, newAppHostError("missing entrypoint:"+appName, "BLOCKED_INFRA", appName, src, nil)
+		}
+		absDir, e1 := filepath.Abs(appDir)
+		absTgt, e2 := filepath.Abs(filepath.Join(absDir, ep))
+		rel, e3 := filepath.Rel(absDir, absTgt)
+		info, e4 := os.Stat(absTgt)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) || !info.Mode().IsRegular() {
+			return ResolvedApp{}, newAppHostError("bad entrypoint:"+appName+":"+ep, "TAMPER_DETECTED", appName, src, nil)
+		}
+		cmd = []string{absTgt}
+		if strings.EqualFold(filepath.Ext(absTgt), ".py") {
+			py, err := exec.LookPath("python3")
+			if err != nil {
+				py, err = exec.LookPath("python")
+			}
+			if err != nil {
+				return ResolvedApp{}, newAppHostError("python interpreter not found for script app. Run 'delivery-gate doctor' or install Python 3.", "BLOCKED_INFRA", "", "", err)
+			}
+			cmd = []string{py, absTgt}
+		}
+	}
+	return ResolvedApp{
+		AppName:      appName,
+		Source:       src,
+		Kind:         kind,
+		Entrypoint:   strVal(lockEnt["entrypoint"]),
+		AppDir:       appDir,
+		Command:      cmd,
+		EnvAllowlist: toStringSlice(mf["env_allowlist"]),
+		EnvPrefixes:  toStringSlice(mf["env_prefixes"]),
+	}, nil
+}
+
+func (r *AppRegistry) loadManifest(appName string, lockData map[string]any) (map[string]any, error) {
+	r.mu.Lock()
+	if mf, ok := r.manifests[appName]; ok {
+		r.mu.Unlock()
+		return mf, nil
+	}
+	r.mu.Unlock()
+
+	mf, err := LoadVerifiedAppManifest(r.homeDir, appName, lockData)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.manifests[appName] = mf
+	r.mu.Unlock()
+	return mf, nil
+}
+
+func (r *AppRegistry) aliasMap(lockData map[string]any) map[string]string {
+	appsMap, _ := lockData["apps"].(map[string]any)
+	names := make([]string, 0, len(appsMap))
+	for nm := range appsMap {
+		names = append(names, nm)
+	}
+	sort.Strings(names)
+	am := make(map[string]string, len(names))
+	for _, nm := range names {
+		am[nm] = nm
+	}
+	for _, nm := range names {
+		mf, err := r.loadManifest(nm, lockData)
+		if err != nil {
+			continue
+		}
+		for _, al := range toStringSlice(mf["aliases"]) {
+			if _, exists := am[al]; !exists {
+				am[al] = nm
+			}
+		}
+	}
+	return am
+}
+
+// CollectSensitiveKeys gathers guard.sensitive_keys globally across all installed apps in apps.lock.json.
+func (r *AppRegistry) CollectSensitiveKeys() ([]string, error) {
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	appsMap, _ := lockData["apps"].(map[string]any)
+	names := make([]string, 0, len(appsMap))
+	for nm := range appsMap {
+		names = append(names, nm)
+	}
+	sort.Strings(names)
+
+	seen := map[string]bool{}
+	var out []string
+	for _, nm := range names {
+		mf, err := r.loadManifest(nm, lockData)
+		if err != nil {
+			return nil, err
+		}
+		gd, _ := mf["guard"].(map[string]any)
+		for _, k := range toStringSlice(gd["sensitive_keys"]) {
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, k)
+			}
+		}
+	}
+	return out, nil
+}
+
+func normCmdName(token string) string {
+	s := strings.ReplaceAll(token, "\\", "/")
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.ToLower(s)
+	for _, ext := range cmdNormExts {
+		if strings.HasSuffix(s, ext) {
+			return strings.TrimSuffix(s, ext)
+		}
+	}
+	return s
+}
+
+// GuardMatchesTriggers reports whether manifest's declarative guard triggers match toolName or commandSegments.
+func GuardMatchesTriggers(manifest map[string]any, toolName string, commandSegments [][]string) bool {
+	gd, _ := manifest["guard"].(map[string]any)
+	_, hasTT := gd["trigger_tools"]
+	_, hasTC := gd["trigger_commands"]
+	if !hasTT && !hasTC {
+		return true
+	}
+	if toolName != "" {
+		for _, tt := range toStringSlice(gd["trigger_tools"]) {
+			if tt == toolName {
+				return true
+			}
+		}
+	}
+	var triggerCmds [][]string
+	for _, raw := range toStringSlice(gd["trigger_commands"]) {
+		if parts := strings.Fields(strings.ToLower(raw)); len(parts) > 0 {
+			triggerCmds = append(triggerCmds, parts)
+		}
+	}
+	if len(triggerCmds) > 0 && len(commandSegments) > 0 {
+		for _, seg := range commandSegments {
+			if len(seg) == 0 {
+				continue
+			}
+			norm0 := normCmdName(seg[0])
+			lows := make([]string, len(seg))
+			lows[0] = norm0
+			for i := 1; i < len(seg); i++ {
+				lows[i] = strings.ToLower(seg[i])
+			}
+			for _, parts := range triggerCmds {
+				if len(parts) == 1 && norm0 == parts[0] {
+					return true
+				}
+				if len(parts) > 1 && len(lows) >= len(parts) && slices.Equal(lows[:len(parts)], parts) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// NeedsTickets reports whether any active matching guard app declares guard.needs_tickets: true.
+func (r *AppRegistry) NeedsTickets(toolName string, commandSegments [][]string) bool {
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return false
+	}
+	am := r.aliasMap(lockData)
+	filterActive := toolName != "" || len(commandSegments) > 0
+	for _, b := range r.apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "guard") {
+			continue
+		}
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, err := r.loadManifest(canon, lockData)
+		if err != nil {
+			continue
+		}
+		gd, _ := mf["guard"].(map[string]any)
+		if needs, ok := gd["needs_tickets"].(bool); !ok || !needs {
+			continue
+		}
+		if !filterActive || GuardMatchesTriggers(mf, toolName, commandSegments) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseGuardDecision(res any) *core.GuardDecision {
+	rm, ok := res.(map[string]any)
+	if !ok {
+		return nil
+	}
+	dm, ok := rm["decision"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	action := strings.TrimSpace(strVal(dm["action"]))
+	if action == "" {
+		return nil
+	}
+	out := &core.GuardDecision{
+		Action: core.GuardAction(action),
+		Reason: strVal(dm["reason"]),
+	}
+	if rc, ok := dm["rewritten_command"].(string); ok {
+		rcCopy := rc
+		out.RewrittenCommand = &rcCopy
+	}
+	if ra, ok := dm["rewritten_args"].(map[string]any); ok {
+		out.RewrittenArgs = maps.Clone(ra)
+	}
+	return out
+}
+
+func cloneGuardDecision(d *core.GuardDecision) *core.GuardDecision {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	if d.RewrittenCommand != nil {
+		s := *d.RewrittenCommand
+		cp.RewrittenCommand = &s
+	}
+	if d.RewrittenArgs != nil {
+		cp.RewrittenArgs = maps.Clone(d.RewrittenArgs)
+	}
+	return &cp
+}
+
+type guardTarget struct {
+	canonApp string
+	binding  core.AppBinding
+	needCmd  bool
+	needMCP  bool
+}
+
+// CollectGuardRules evaluates matching guard apps concurrently under a shared budget in deterministic order.
+func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPayload) ([]core.CommandGuardRule, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	am := r.aliasMap(lockData)
+	filterActive := payload.ToolName != "" || len(payload.CommandSegments) > 0
+
+	var targets []guardTarget
+	for _, b := range r.apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "guard") {
+			continue
+		}
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, err := r.loadManifest(canon, lockData)
+		if err != nil {
+			return nil, err
+		}
+		if filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments) {
+			continue
+		}
+		gd, _ := mf["guard"].(map[string]any)
+		_, hasTT := gd["trigger_tools"]
+		_, hasTC := gd["trigger_commands"]
+		hasTrig := hasTT || hasTC
+		targets = append(targets, guardTarget{
+			canonApp: canon,
+			binding:  b,
+			needCmd:  !hasTrig || len(toStringSlice(gd["trigger_commands"])) > 0,
+			needMCP:  !hasTrig || len(toStringSlice(gd["trigger_tools"])) > 0,
+		})
+	}
+	if len(targets) == 0 {
+		return nil, nil
+	}
+
+	evalCtx, cancel := context.WithTimeout(ctx, r.guardBudget)
+	defer cancel()
+	evalDeadline, _ := evalCtx.Deadline()
+
+	type outcome struct {
+		dec *core.GuardDecision
+		err error
+	}
+	outcomes := make([]outcome, len(targets))
+	var wg sync.WaitGroup
+	for i, tgt := range targets {
+		wg.Add(1)
+		go func(idx int, t guardTarget) {
+			defer wg.Done()
+			tokens := make([]string, len(payload.Tokens))
+			copy(tokens, payload.Tokens)
+			optsCopy := map[string]any{}
+			maps.Copy(optsCopy, t.binding.Options)
+			reqParams := map[string]any{
+				"tool_name": payload.ToolName,
+				"tokens":    tokens,
+				"args":      maps.Clone(payload.Args),
+				"context":   maps.Clone(payload.Context),
+				"options":   optsCopy,
+			}
+			rem := time.Until(evalDeadline)
+			if rem <= 0 {
+				outcomes[idx].err = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", context.DeadlineExceeded)
+				return
+			}
+			res, callErr := r.host.Call(evalCtx, t.canonApp, t.binding.Options, "guard.eval", reqParams, CallOptions{Timeout: rem})
+			if callErr != nil {
+				if errors.Is(evalCtx.Err(), context.DeadlineExceeded) && !IsInfraError(callErr) {
+					callErr = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", callErr)
+				}
+				outcomes[idx].err = wrapHostErr(callErr, t.canonApp, "")
+				return
+			}
+			outcomes[idx].dec = parseGuardDecision(res)
+		}(i, tgt)
+	}
+	wg.Wait()
+
+	rules := make([]core.CommandGuardRule, 0, len(targets))
+	for i, tgt := range targets {
+		if outcomes[i].err != nil {
+			return nil, outcomes[i].err
+		}
+		dec := outcomes[i].dec
+		rule := core.CommandGuardRule{Name: tgt.canonApp + ":guard"}
+		if tgt.needCmd {
+			rule.Matcher = func(_ string, _ map[string]any) *core.GuardDecision {
+				return cloneGuardDecision(dec)
+			}
+		}
+		if tgt.needMCP {
+			rule.MCPMatcher = func(_ string, _ map[string]any) *core.GuardDecision {
+				return cloneGuardDecision(dec)
+			}
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}

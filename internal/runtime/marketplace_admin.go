@@ -1,0 +1,447 @@
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+// CoreReleaseAPI is the default GitHub Releases endpoint for delivery-gate core upgrades.
+const CoreReleaseAPI = "https://api.github.com/repos/hanzhad/delivery-gate/releases/latest"
+
+// SetupOptions configures Setup behavior.
+type SetupOptions struct {
+	SourceURL string
+	Apps      []string
+	Net       MarketplaceNet
+}
+
+// SetupResult summarizes apps and presets installed by Setup.
+type SetupResult struct {
+	OK      bool
+	Apps    []string
+	Presets []string
+}
+
+// DoctorCheck records a single diagnostic check outcome.
+type DoctorCheck struct {
+	ID      string
+	OK      bool
+	Message string
+}
+
+// DoctorAction records a remediation action for a failed diagnostic check.
+type DoctorAction struct {
+	ID, Severity, Message, Command string
+}
+
+// DoctorResult summarizes home trust, lockfile, and binary diagnostics.
+type DoctorResult struct {
+	OK      bool
+	Checks  []DoctorCheck
+	Actions []DoctorAction
+}
+
+// UpgradeOptions configures Upgrade behavior.
+type UpgradeOptions struct {
+	CurrentVersion, CoreReleaseURL string
+	CheckOnly                      bool
+	Net                            MarketplaceNet
+	ReplaceFn                      func(oldPath, newPath string) error
+}
+
+// UpgradeResult summarizes a core upgrade or read-only version check.
+type UpgradeResult struct {
+	OK                                      bool
+	CurrentVersion, LatestVersion, Platform string
+	UpdateAvailable                         bool
+	UpgradedApps                            []string
+}
+
+// ResolveCoreReleaseURL resolves the core release API URL with optional environment override.
+func ResolveCoreReleaseURL(coreReleaseURL string, env map[string]string) (string, error) {
+	envVal := strings.TrimSpace(os.Getenv("DELIVERY_GATE_RELEASE_URL"))
+	if env != nil {
+		envVal = strings.TrimSpace(env["DELIVERY_GATE_RELEASE_URL"])
+	}
+	raw := firstNonEmptyRT(strings.TrimSpace(coreReleaseURL), envVal)
+	if raw == "" {
+		return CoreReleaseAPI, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return "", mktErr("TRUST_ERROR", fmt.Sprintf("bad release URL:%q", raw), err)
+	}
+	return raw, nil
+}
+
+// PruneOldFiles removes leftover *.old rotated binary files inside dir.
+func PruneOldFiles(dir string) {
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+		if werr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".old") {
+			_ = ClearReadonly(p)
+			_ = os.Remove(p)
+		}
+		return nil
+	})
+}
+
+func uniqueOldPath(dp string) string {
+	pid, ts := os.Getpid(), time.Now().UnixNano()
+	base := fmt.Sprintf("%s.%d.%d.old", dp, pid, ts)
+	if !pathExists(base) {
+		return base
+	}
+	for seq := 1; ; seq++ {
+		cand := fmt.Sprintf("%s.%d.%d.%d.old", dp, pid, ts, seq)
+		if !pathExists(cand) {
+			return cand
+		}
+	}
+}
+
+// ReplaceTreeWindowsSafe atomically replaces files in dstDir from srcDir, rotating locked files to *.old on permission errors.
+func ReplaceTreeWindowsSafe(srcDir, dstDir string, replaceFn func(oldPath, newPath string) error) error {
+	if replaceFn == nil {
+		replaceFn = os.Rename
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return err
+	}
+	PruneOldFiles(dstDir)
+	return filepath.WalkDir(srcDir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return werr
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		dp := filepath.Join(dstDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dp), 0o700); err != nil {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		tmp := filepath.Join(filepath.Dir(dp), fmt.Sprintf(".tmp-%d-%s", os.Getpid(), filepath.Base(dp)))
+		if err := os.WriteFile(tmp, b, 0o700); err != nil {
+			return err
+		}
+		_ = ClearReadonly(dp)
+		if err := replaceFn(tmp, dp); err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				old := dp + ".old"
+				if pathExists(old) {
+					_ = ClearReadonly(old)
+					_ = os.Remove(old)
+				}
+				rotated := false
+				if !pathExists(old) {
+					if rerr := replaceFn(dp, old); rerr == nil {
+						rotated = true
+					}
+				}
+				if !rotated {
+					if rerr := replaceFn(dp, uniqueOldPath(dp)); rerr != nil {
+						_ = ClearReadonly(tmp)
+						_ = os.Remove(tmp)
+						return rerr
+					}
+				}
+				if rerr := replaceFn(tmp, dp); rerr != nil {
+					_ = ClearReadonly(tmp)
+					_ = os.Remove(tmp)
+					return rerr
+				}
+			} else {
+				_ = ClearReadonly(tmp)
+				_ = os.Remove(tmp)
+				return err
+			}
+		}
+		ext := strings.ToLower(filepath.Ext(dp))
+		_ = SetReadonly(dp, ext == ".exe" || ext == ".sh" || ext == "")
+		return nil
+	})
+}
+
+func parseChecksum(stxt, aname string) string {
+	for _, ln := range strings.Split(stxt, "\n") {
+		fields := strings.Fields(strings.TrimSpace(ln))
+		if len(fields) == 0 {
+			continue
+		}
+		h := strings.ToLower(fields[0])
+		if len(fields) == 1 {
+			if trustHex64Re.MatchString(h) {
+				return h
+			}
+			continue
+		}
+		fname := strings.TrimPrefix(strings.TrimLeft(fields[1], "*"), "./")
+		if fname == aname {
+			return h
+		}
+	}
+	return ""
+}
+
+// Setup initializes homeDir, verifies home trust, installs default or requested apps, and installs default presets.
+func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return SetupResult{}, err
+	}
+	if err := VerifyHomeEnvClean(homeDir); err != nil {
+		return SetupResult{}, mktFromTrust(err)
+	}
+	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
+		return SetupResult{}, mktFromTrust(err)
+	}
+	offIdx, err := loadSourceIndex(nil, opts.Net)
+	if err != nil {
+		return SetupResult{}, err
+	}
+	want := opts.Apps
+	if len(want) == 0 {
+		if defs, ok := offIdx["default_apps"].([]any); ok {
+			for _, item := range defs {
+				if nm := strings.TrimSpace(strVal(item)); nm != "" {
+					if _, _, found := lookupIndexApp(offIdx, nm); found {
+						want = append(want, nm)
+					}
+				}
+			}
+		}
+	}
+	var installedApps, installedPresets []string
+	for _, nm := range want {
+		ent, err := InstallApp(homeDir, nm, InstallAppOptions{Net: opts.Net})
+		if err != nil {
+			return SetupResult{}, err
+		}
+		installedApps = append(installedApps, strVal(ent["name"]))
+	}
+	installSeeds := func(prov string, idx, src map[string]any, fallbackAll bool) error {
+		pMap, _ := idx["presets"].(map[string]any)
+		var names []string
+		if defs, ok := idx["default_presets"].([]any); ok && len(defs) > 0 {
+			for _, d := range defs {
+				if pn := strings.TrimSpace(strVal(d)); pn != "" {
+					names = append(names, pn)
+				}
+			}
+		} else if fallbackAll {
+			names = slices.Sorted(maps.Keys(pMap))
+		}
+		for _, pn := range names {
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			ent, err := installPresetFromMeta(homeDir, prov, pn, pm, src, opts.Net)
+			if err != nil {
+				return err
+			}
+			installedPresets = append(installedPresets, ent.Ref)
+		}
+		return nil
+	}
+	if err := installSeeds("official", offIdx, nil, false); err != nil {
+		return SetupResult{}, err
+	}
+	if strings.TrimSpace(opts.SourceURL) != "" {
+		spec, err := AddSource(homeDir, opts.SourceURL, "", "main")
+		if err != nil {
+			return SetupResult{}, err
+		}
+		var repoVal any
+		if spec.Repo != nil {
+			repoVal = *spec.Repo
+		}
+		srcObj := map[string]any{"name": spec.Name, "url": spec.URL, "repo": repoVal, "ref": spec.Ref, "auth": spec.Auth}
+		sIdx, err := loadSourceIndex(srcObj, opts.Net)
+		if err != nil {
+			return SetupResult{}, err
+		}
+		if err := installSeeds(spec.Name, sIdx, srcObj, true); err != nil {
+			return SetupResult{}, err
+		}
+	}
+	return SetupResult{OK: true, Apps: installedApps, Presets: installedPresets}, nil
+}
+
+// Doctor verifies home trust, global env cleanliness, lockfile integrity, installed apps, presets, and binary presence.
+func Doctor(homeDir string) DoctorResult {
+	var checks []DoctorCheck
+	var actions []DoctorAction
+	add := func(id string, ok bool, msg, sev, cmd string) {
+		checks = append(checks, DoctorCheck{ID: id, OK: ok, Message: msg})
+		if !ok {
+			actions = append(actions, DoctorAction{ID: id, Severity: sev, Message: msg, Command: cmd})
+		}
+	}
+	binName := "delivery-gate"
+	if goruntime.GOOS == "windows" {
+		binName = "delivery-gate.exe"
+	}
+	bx := filepath.Join(homeDir, "bin", binName)
+	st, err := os.Stat(bx)
+	binOK := err == nil && st.Mode().IsRegular()
+	if binOK {
+		add("binary", true, "binary at "+bx, "warn", "")
+	} else {
+		add("binary", false, "binary missing", "warn", "delivery-gate upgrade")
+	}
+	if err := VerifyHomeEnvClean(homeDir); err != nil {
+		add("home_env", false, err.Error(), "error", "Remove global .env from DELIVERY_GATE_HOME")
+	} else {
+		add("home_env", true, "no global .env", "error", "")
+	}
+	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
+		add("home_trust", false, err.Error(), "error", "Move DELIVERY_GATE_HOME outside git checkouts and project configs")
+	} else {
+		add("home_trust", true, "home path trusted", "error", "")
+	}
+	lock, err := ReadAppsLock(homeDir)
+	if err != nil {
+		add("lockfile", false, err.Error(), "error", "delivery-gate setup --json")
+	} else {
+		appsMap, _ := lock["apps"].(map[string]any)
+		presetsMap, _ := lock["presets"].(map[string]any)
+		var vErr error
+		for _, an := range slices.Sorted(maps.Keys(appsMap)) {
+			if _, vErr = VerifyInstalledApp(homeDir, an, lock); vErr != nil {
+				break
+			}
+		}
+		if vErr == nil {
+			for _, pk := range slices.Sorted(maps.Keys(presetsMap)) {
+				parts := strings.SplitN(pk, "/", 2)
+				if len(parts) == 2 {
+					if _, vErr = VerifyInstalledPreset(homeDir, parts[0], parts[1], lock, nil); vErr != nil {
+						break
+					}
+				}
+			}
+		}
+		if vErr != nil {
+			add("lockfile", false, vErr.Error(), "error", "delivery-gate setup --json")
+		} else {
+			add("lockfile", true, fmt.Sprintf("%d apps, %d presets verified", len(appsMap), len(presetsMap)), "error", "")
+		}
+	}
+	ok := !slices.ContainsFunc(actions, func(a DoctorAction) bool { return a.Severity != "warn" })
+	return DoctorResult{OK: ok, Checks: checks, Actions: actions}
+}
+
+// Upgrade checks for or installs a verified core release archive and updates non-local installed apps.
+func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
+	relURL, err := ResolveCoreReleaseURL(opts.CoreReleaseURL, nil)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	rawRel, err := mktHTTPGet(relURL, opts.Net, 30*time.Second)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	rel, err := parseJSONObject(rawRel, "release", "BLOCKED_INFRA")
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	latest := strings.TrimPrefix(strings.TrimSpace(strVal(rel["tag_name"])), "v")
+	plat := CurrentPlatform("", "")
+	if opts.CheckOnly {
+		return UpgradeResult{
+			OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
+			UpdateAvailable: latest != "" && latest != opts.CurrentVersion, Platform: plat,
+		}, nil
+	}
+	binDir := filepath.Join(homeDir, "bin")
+	PruneOldFiles(binDir)
+	assets := map[string]map[string]any{}
+	if rawAssets, ok := rel["assets"].([]any); ok {
+		for _, item := range rawAssets {
+			if m, ok := item.(map[string]any); ok {
+				if nm := strVal(m["name"]); nm != "" {
+					assets[nm] = m
+				}
+			}
+		}
+	}
+	aname := ""
+	for _, nm := range slices.Sorted(maps.Keys(assets)) {
+		low := strings.ToLower(nm)
+		if strings.Contains(nm, plat) && (strings.HasSuffix(low, ".zip") || strings.HasSuffix(low, ".tar.gz") || strings.HasSuffix(low, ".tgz")) {
+			aname = nm
+			break
+		}
+	}
+	if aname == "" {
+		return UpgradeResult{}, mktErr("BLOCKED_INFRA", "no archive:"+plat, nil)
+	}
+	if _, err := trustID(aname, "asset", "TAMPER_DETECTED"); err != nil {
+		return UpgradeResult{}, mktFromTrust(err)
+	}
+	sname := ""
+	for _, cand := range []string{aname + ".sha256", "SHA256SUMS.txt", "SHA256SUMS", "checksums.txt"} {
+		if _, ok := assets[cand]; ok {
+			sname = cand
+			break
+		}
+	}
+	if sname == "" {
+		return UpgradeResult{}, mktErr("TAMPER_DETECTED", "missing sha256 asset", nil)
+	}
+	sBytes, err := mktHTTPGet(strVal(assets[sname]["browser_download_url"]), opts.Net, 30*time.Second)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	exp := parseChecksum(string(sBytes), aname)
+	ab, err := mktHTTPGet(strVal(assets[aname]["browser_download_url"]), opts.Net, 30*time.Second)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	if _, err := verifyDataSHA256(ab, exp, aname); err != nil {
+		return UpgradeResult{}, err
+	}
+	tmp, err := os.MkdirTemp("", "dg-upgrade-*")
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	defer func() { _ = ClearReadonlyTree(tmp); _ = os.RemoveAll(tmp) }()
+	arc, stg := filepath.Join(tmp, aname), filepath.Join(tmp, "stg")
+	if err := os.WriteFile(arc, ab, 0o600); err != nil {
+		return UpgradeResult{}, err
+	}
+	if _, err := SafeExtractArchive(arc, stg); err != nil {
+		return UpgradeResult{}, mktFromTrust(err)
+	}
+	if err := ReplaceTreeWindowsSafe(stg, binDir, opts.ReplaceFn); err != nil {
+		return UpgradeResult{}, err
+	}
+	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{Net: opts.Net})
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	upgraded := make([]string, 0, len(upRes.Updated))
+	for _, u := range upRes.Updated {
+		upgraded = append(upgraded, strVal(u["name"]))
+	}
+	return UpgradeResult{
+		OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
+		Platform: plat, UpgradedApps: upgraded,
+	}, nil
+}

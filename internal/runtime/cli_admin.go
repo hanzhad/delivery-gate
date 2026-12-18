@@ -1,0 +1,599 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
+)
+
+// Version is the semantic version of delivery-gate matching core/__init__.py.
+var Version = "3.0.0"
+
+// CLIContext holds I/O streams, working directory, resolved runtime paths, and hooks for CLI handlers.
+type CLIContext struct {
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+	Cwd            string
+	Env            RuntimeEnv
+	Net            MarketplaceNet
+	Now            *time.Time
+}
+
+func (c *CLIContext) normalized() CLIContext {
+	out := CLIContext{}
+	if c != nil {
+		out = *c
+	}
+	if out.Stdin == nil {
+		out.Stdin = os.Stdin
+	}
+	if out.Stdout == nil {
+		out.Stdout = os.Stdout
+	}
+	if out.Stderr == nil {
+		out.Stderr = os.Stderr
+	}
+	if out.Cwd == "" {
+		out.Cwd, _ = os.Getwd()
+	}
+	if out.Env.HomeDir == "" {
+		out.Env = ResolveRuntimeEnv(nil)
+	}
+	return out
+}
+
+func (c CLIContext) parseOpts() core.ParseOptions {
+	lockData, _ := ReadAppsLock(c.Env.HomeDir)
+	return core.ParseOptions{
+		AppManifestLoader: func(appName string) (map[string]any, error) {
+			return LoadVerifiedAppManifest(c.Env.HomeDir, appName, lockData)
+		},
+		PresetLoader: func(provider, name string) (map[string]any, error) {
+			pPath, err := VerifyInstalledPreset(c.Env.HomeDir, provider, name, lockData, nil)
+			if err != nil {
+				return nil, err
+			}
+			return core.ReadConfigJSON(pPath, "CONFIG_ERROR")
+		},
+		Now: c.Now,
+	}
+}
+
+func extractCLIFormat(args []string, inherited string) (string, []string, error) {
+	before, after := args, []string(nil)
+	if idx := slices.Index(args, "--"); idx >= 0 {
+		before, after = args[:idx], args[idx:]
+	}
+	var out, fmts []string
+	sawJSON := false
+	for i := 0; i < len(before); i++ {
+		t := before[i]
+		switch {
+		case t == "--json":
+			sawJSON = true
+		case t == "--format" && i+1 < len(before):
+			fmts = append(fmts, before[i+1])
+			i++
+		case strings.HasPrefix(t, "--format="):
+			fmts = append(fmts, strings.TrimPrefix(t, "--format="))
+		default:
+			out = append(out, t)
+		}
+	}
+	for _, f := range fmts {
+		if f != "text" && f != "json" && f != "ndjson" {
+			return "text", nil, fmt.Errorf("invalid --format %q", f)
+		}
+		if sawJSON && f != "json" {
+			return "json", nil, errors.New("--json conflicts with --format")
+		}
+	}
+	resolved := inherited
+	if len(fmts) > 0 {
+		resolved = fmts[len(fmts)-1]
+	} else if sawJSON {
+		resolved = "json"
+	}
+	return firstNonEmptyRT(resolved, "text"), append(out, after...), nil
+}
+
+type parsedFlags struct {
+	str  map[string]*string
+	flag map[string]*bool
+	pos  []string
+}
+
+func (p parsedFlags) s(k string) string {
+	if ptr := p.str[k]; ptr != nil {
+		return *ptr
+	}
+	return ""
+}
+func (p parsedFlags) b(k string) bool { return p.flag[k] != nil && *p.flag[k] }
+func (p parsedFlags) arg(i int) string {
+	if i < len(p.pos) {
+		return p.pos[i]
+	}
+	return ""
+}
+
+func parseSubFlags(name string, rest []string, strNames, boolNames string) (parsedFlags, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	res := parsedFlags{str: map[string]*string{}, flag: map[string]*bool{}}
+	vf := map[string]bool{}
+	for _, spec := range strings.Fields(strNames) {
+		k, def, _ := strings.Cut(spec, "=")
+		res.str[k] = fs.String(k, def, "")
+		vf["-"+k], vf["--"+k] = true, true
+	}
+	for _, k := range strings.Fields(boolNames) {
+		res.flag[k] = fs.Bool(k, false, "")
+	}
+	var flags, pos []string
+	for i := 0; i < len(rest); i++ {
+		t := rest[i]
+		if t == "--" {
+			pos = append(pos, rest[i:]...)
+			break
+		}
+		if strings.HasPrefix(t, "-") && t != "-" {
+			flags = append(flags, t)
+			if !strings.Contains(t, "=") && vf[t] && i+1 < len(rest) {
+				flags = append(flags, rest[i+1])
+				i++
+			}
+			continue
+		}
+		pos = append(pos, t)
+	}
+	if err := fs.Parse(append(flags, pos...)); err != nil {
+		return res, err
+	}
+	res.pos = fs.Args()
+	return res, nil
+}
+
+func readStdinJSON(r io.Reader) (map[string]any, error) {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	var raw map[string]any
+	return raw, json.Unmarshal(b, &raw)
+}
+
+func emitCLI(cli CLIContext, format string, payload map[string]any, rc int, text string) int {
+	if format == "json" || format == "ndjson" || (rc == 0 && text == "") {
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintln(cli.Stdout, string(b))
+		return rc
+	}
+	if rc == 0 {
+		_, _ = fmt.Fprintln(cli.Stdout, text)
+		return 0
+	}
+	_, _ = fmt.Fprintf(cli.Stderr, "1|ERROR|0|%s\n", firstNonEmptyRT(strVal(payload["error"]), "error"))
+	return rc
+}
+
+func cliErrCodeAndMsg(err error) (string, string) {
+	code := "ERROR"
+	var ce *core.ConfigError
+	var te *TrustError
+	var me *MarketplaceError
+	var ae *AppHostError
+	var se *json.SyntaxError
+	var ue *json.UnmarshalTypeError
+	switch {
+	case errors.As(err, &ce) && ce.Code != "":
+		code = ce.Code
+	case errors.As(err, &te) && te.Code != "":
+		code = te.Code
+	case errors.As(err, &me) && me.Code != "":
+		code = me.Code
+	case errors.As(err, &ae) && ae.Code != "":
+		code = ae.Code
+	case errors.As(err, &se) || errors.As(err, &ue):
+		code = "INVALID_JSON"
+	}
+	msg := err.Error()
+	if code == "BLOCKED_INFRA" && !strings.Contains(msg, "delivery-gate ") {
+		msg += ". Run 'delivery-gate doctor --json' or 'delivery-gate setup'."
+	} else if code == "TAMPER_DETECTED" && !strings.Contains(msg, "delivery-gate ") {
+		msg += ". Run 'delivery-gate app update' or 'delivery-gate setup'."
+	}
+	return code, msg
+}
+
+func resolveRootArg(flagRoot, cwd string) string {
+	if strings.TrimSpace(flagRoot) != "" {
+		return expandHomePath(flagRoot)
+	}
+	if found, ok := core.FindProjectRoot(cwd); ok && found != "" {
+		return found
+	}
+	return cwd
+}
+
+// RunAdminSubcommand dispatches config, override, app, preset, and rules CLI subcommands.
+func RunAdminSubcommand(ctx context.Context, c *CLIContext, subcommand string, args []string, inheritedFormat string) int {
+	cli := c.normalized()
+	format, rem, err := extractCLIFormat(args, inheritedFormat)
+	if err != nil {
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": err.Error()}, 1, "")
+	}
+	var pay map[string]any
+	var txt string
+	switch subcommand {
+	case "config":
+		pay, txt, err = runConfigSub(ctx, cli, rem)
+	case "override":
+		pay, txt, err = runOverrideSub(cli, rem)
+	case "app":
+		pay, txt, err = runAppSub(ctx, cli, rem)
+	case "preset":
+		pay, txt, err = runPresetSub(cli, rem)
+	case "rules":
+		pay, txt, err = runRulesSub(ctx, cli, rem)
+	default:
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": "NOT_IMPLEMENTED", "command": subcommand, "error": fmt.Sprintf("unknown subcommand %q", subcommand)}, 1, "")
+	}
+	if err != nil {
+		code, msg := cliErrCodeAndMsg(err)
+		if code == "BLOCKED_INFRA" {
+			return emitCLI(cli, format, map[string]any{"ok": false, "code": code, "error": msg}, 7, "")
+		}
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": code, "error": msg}, 1, "")
+	}
+	if okVal, exists := pay["ok"].(bool); exists && !okVal {
+		return emitCLI(cli, format, pay, 1, txt)
+	}
+	return emitCLI(cli, format, pay, 0, txt)
+}
+
+func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("config requires action: get|set")
+	}
+	if args[0] == "set" {
+		pf, err := parseSubFlags("config set", args[1:], "project-root", "stdin-json")
+		if err != nil || strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
+			return nil, "", firstErr(err, errors.New("config set requires --project-root and --stdin-json"))
+		}
+		raw, err := readStdinJSON(cli.Stdin)
+		if err != nil {
+			return nil, "", err
+		}
+		cfg, err := core.WriteConfig(expandHomePath(pf.s("project-root")), raw, cli.parseOpts())
+		if err != nil {
+			return nil, "", err
+		}
+		if _, sErr := SyncProjectRules(ctx, cfg.ProjectRoot, SyncRulesOptions{Env: &cli.Env}); sErr != nil {
+			var te *TrustError
+			if errors.As(sErr, &te) && te.Code == "TAMPER_DETECTED" {
+				return nil, "", sErr
+			}
+		}
+		return map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg)}, "wrote " + filepath.Join(cfg.ProjectRoot, ".delivery-gate", "config.json"), nil
+	}
+	if args[0] != "get" {
+		return nil, "", fmt.Errorf("unknown config action %q", args[0])
+	}
+	pf, err := parseSubFlags("config get", args[1:], "project-root repo pr task session", "files-stdin resolved")
+	if err != nil {
+		return nil, "", err
+	}
+	cfg, err := core.LoadConfig(resolveRootArg(pf.s("project-root"), cli.Cwd), cli.parseOpts())
+	if err != nil {
+		return nil, "", err
+	}
+	if repo := strings.TrimSpace(pf.s("repo")); repo != "" && cfg.Repo != repo {
+		return nil, "", core.NewConfigError("CONFIG_ERROR", fmt.Sprintf("repo mismatch: %s != %s", repo, cfg.Repo))
+	}
+	var files []string
+	if pf.b("files-stdin") {
+		b, err := io.ReadAll(cli.Stdin)
+		if err != nil {
+			return nil, "", err
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			if s := strings.TrimSpace(ln); s != "" {
+				files = append(files, s)
+			}
+		}
+	}
+	rOpts := core.ResolveOptions{ChangedFiles: files, Now: cli.Now}
+	if ps := strings.TrimSpace(pf.s("pr")); ps != "" {
+		n, err := strconv.Atoi(ps)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid --pr: %w", err)
+		}
+		rOpts.PRNumber = &n
+	}
+	if tk := pf.s("task"); tk != "" {
+		rOpts.TaskID = &tk
+	}
+	if ss := pf.s("session"); ss != "" {
+		rOpts.SessionID = &ss
+	}
+	eff, meta, err := core.ResolveEffectiveConfig(ctx, cfg, rOpts)
+	if err != nil {
+		return nil, "", err
+	}
+	effApps := make([]map[string]any, len(eff.Apps))
+	for i, b := range eff.Apps {
+		effApps[i] = core.AppBindingToDict(b)
+	}
+	pay := map[string]any{"ok": true, "resolved": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(eff), "pr_gate_required": eff.Gates.PRGateRequired, "reviewer_health": map[string]any{}}
+	for k, v := range meta {
+		pay[k] = v
+	}
+	return pay, fmt.Sprintf("repo=%s pr_gate_required=%v", cfg.Repo, eff.Gates.PRGateRequired), nil
+}
+
+func runOverrideSub(cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("override requires action: add|clear|list")
+	}
+	switch args[0] {
+	case "add":
+		pf, err := parseSubFlags("override add", args[1:], "project-root session", "stdin-json")
+		if err != nil || strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
+			return nil, "", firstErr(err, errors.New("override add requires --project-root and --stdin-json"))
+		}
+		raw, err := readStdinJSON(cli.Stdin)
+		if err != nil {
+			return nil, "", err
+		}
+		var sessPtr *string
+		if s := strings.TrimSpace(pf.s("session")); s != "" {
+			sessPtr = &s
+		}
+		ovr, err := core.AddOverride(expandHomePath(pf.s("project-root")), raw, sessPtr, cli.parseOpts())
+		return map[string]any{"ok": true, "override": core.OverrideToDict(ovr)}, "added " + ovr.ID, err
+	case "clear":
+		pf, err := parseSubFlags("override clear", args[1:], "project-root id", "")
+		if err != nil || strings.TrimSpace(pf.s("project-root")) == "" || strings.TrimSpace(pf.s("id")) == "" {
+			return nil, "", firstErr(err, errors.New("override clear requires --project-root and --id"))
+		}
+		cleared, err := core.ClearOverride(expandHomePath(pf.s("project-root")), strings.TrimSpace(pf.s("id")))
+		return map[string]any{"ok": true, "cleared_id": cleared}, "cleared " + cleared, err
+	case "list":
+		pf, err := parseSubFlags("override list", args[1:], "project-root", "")
+		if err != nil {
+			return nil, "", err
+		}
+		cfg, err := core.LoadConfig(resolveRootArg(pf.s("project-root"), cli.Cwd), cli.parseOpts())
+		if err != nil {
+			return nil, "", err
+		}
+		items, ids := make([]map[string]any, len(cfg.Overrides)), make([]string, len(cfg.Overrides))
+		for i, o := range cfg.Overrides {
+			items[i], ids[i] = core.OverrideToDict(o), o.ID
+		}
+		return map[string]any{"ok": true, "overrides": items}, firstNonEmptyRT(strings.Join(ids, "\n"), "no overrides"), nil
+	}
+	return nil, "", fmt.Errorf("unknown override action %q", args[0])
+}
+
+func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("app requires action: install|update|remove|register|list|source")
+	}
+	switch args[0] {
+	case "source":
+		return runAppSourceSub(cli, args[1:])
+	case "install":
+		pf, err := parseSubFlags("app install", args[1:], "source version", "offline")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("app install requires target"))
+		}
+		netCfg := cli.Net
+		netCfg.Offline = netCfg.Offline || pf.b("offline")
+		app, err := InstallApp(cli.Env.HomeDir, pf.arg(0), InstallAppOptions{SourceName: pf.s("source"), Version: pf.s("version"), Net: netCfg})
+		return map[string]any{"ok": true, "app": app}, "ok", err
+	case "register":
+		pf, err := parseSubFlags("app register", args[1:], "name", "confirm-owner force")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("app register requires path"))
+		}
+		ent, err := RegisterLocalApp(cli.Env.HomeDir, pf.arg(0), RegisterLocalAppOptions{Name: pf.s("name"), ConfirmOwner: pf.b("confirm-owner"), Force: pf.b("force")})
+		return map[string]any{"ok": true, "app": ent}, fmt.Sprintf("registered %s [local]", strVal(ent["name"])), err
+	case "remove":
+		pf, err := parseSubFlags("app remove", args[1:], "", "confirm-owner")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("app remove requires name"))
+		}
+		removed, err := RemoveApp(cli.Env.HomeDir, pf.arg(0), pf.b("confirm-owner"))
+		return map[string]any{"ok": true, "removed": removed}, "removed " + removed, err
+	case "update":
+		pf, err := parseSubFlags("app update", args[1:], "", "offline")
+		if err != nil {
+			return nil, "", err
+		}
+		netCfg := cli.Net
+		netCfg.Offline = netCfg.Offline || pf.b("offline")
+		res, err := UpdateApps(cli.Env.HomeDir, UpdateAppsOptions{Name: pf.arg(0), Net: netCfg})
+		if err != nil {
+			return nil, "", err
+		}
+		if len(res.Updated) > 0 {
+			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env})
+		}
+		pay, lines := map[string]any{"ok": true, "updated": res.Updated}, []string(nil)
+		for _, u := range res.Updated {
+			lines = append(lines, "updated "+strVal(u["name"]))
+		}
+		if len(res.SkippedLocal) > 0 {
+			pay["skipped_local"] = res.SkippedLocal
+			lines = append(lines, "skipped local: "+strings.Join(res.SkippedLocal, ", "))
+		}
+		return pay, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps updated"), nil
+	case "list":
+		if _, err := parseSubFlags("app list", args[1:], "project-root", ""); err != nil {
+			return nil, "", err
+		}
+		return listAppsPayload(cli.Env.HomeDir)
+	}
+	return nil, "", fmt.Errorf("unknown app action %q", args[0])
+}
+
+func runAppSourceSub(cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("app source requires action: add|remove|list")
+	}
+	switch args[0] {
+	case "add":
+		pf, err := parseSubFlags("app source add", args[1:], "name ref=main", "")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("app source add requires url"))
+		}
+		spec, err := AddSource(cli.Env.HomeDir, pf.arg(0), pf.s("name"), pf.s("ref"))
+		return map[string]any{"ok": true, "source": spec}, "ok", err
+	case "list":
+		srcs, err := ListSources(cli.Env.HomeDir)
+		return map[string]any{"ok": true, "sources": srcs}, "ok", err
+	case "remove":
+		pf, err := parseSubFlags("app source remove", args[1:], "", "")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("app source remove requires name"))
+		}
+		removed, err := RemoveSource(cli.Env.HomeDir, pf.arg(0))
+		return map[string]any{"ok": true, "removed": removed}, "ok", err
+	}
+	return nil, "", fmt.Errorf("unknown app source action %q", args[0])
+}
+
+func listAppsPayload(homeDir string) (map[string]any, string, error) {
+	installed, err := ListApps(homeDir)
+	if err != nil {
+		return nil, "", err
+	}
+	lk, err := ReadAppsLock(homeDir)
+	if err != nil {
+		return nil, "", err
+	}
+	apps, harnesses, lines := make([]map[string]any, 0, len(installed)), []string{}, []string{}
+	for _, info := range installed {
+		mf := map[string]any{}
+		if b, err := os.ReadFile(filepath.Join(homeDir, "apps", info.Name, "app.json")); err == nil {
+			_ = json.Unmarshal(b, &mf)
+		}
+		src, srcType := firstNonEmptyRT(info.Source, "official"), "private"
+		if src == "local" || src == "official" {
+			srcType = src
+		}
+		roles := append([]string{}, asStrSliceRT(mf["provides"])...)
+		if slices.Contains(roles, "harness") {
+			harnesses = append(harnesses, info.Name)
+		}
+		actions := []string{}
+		if am, ok := mf["actions"].(map[string]any); ok {
+			for k := range am {
+				actions = append(actions, k)
+			}
+			sort.Strings(actions)
+		}
+		apps = append(apps, map[string]any{"name": info.Name, "source": src, "source_type": srcType, "version": info.Version, "roles": roles, "actions": actions, "description": strVal(mf["summary"])})
+		lines = append(lines, fmt.Sprintf("%s\t[%s]\t%s\t%s", info.Name, src, info.Version, firstNonEmptyRT(strings.Join(roles, ","), "-")))
+	}
+	providers := []string{}
+	if presetsMap, ok := lk["presets"].(map[string]any); ok {
+		for k := range presetsMap {
+			if p, _, ok := strings.Cut(k, "/"); ok && !slices.Contains(providers, p) {
+				providers = append(providers, p)
+			}
+		}
+		sort.Strings(providers)
+	}
+	return map[string]any{"ok": true, "apps": apps, "preset_providers": providers, "harnesses": harnesses}, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps installed"), nil
+}
+
+func runPresetSub(cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 {
+		return nil, "", errors.New("preset requires action: import|update|list|export|remove")
+	}
+	switch args[0] {
+	case "list":
+		ps, err := ListPresets(cli.Env.HomeDir)
+		return map[string]any{"ok": true, "presets": ps}, "ok", err
+	case "import":
+		pf, err := parseSubFlags("preset import", args[1:], "name", "")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("preset import requires file"))
+		}
+		info, err := ImportLocalPreset(cli.Env.HomeDir, pf.arg(0), pf.s("name"))
+		return map[string]any{"ok": true, "preset": info}, "ok", err
+	case "update":
+		pf, err := parseSubFlags("preset update", args[1:], "source", "offline")
+		if err != nil {
+			return nil, "", err
+		}
+		netCfg := cli.Net
+		netCfg.Offline = netCfg.Offline || pf.b("offline")
+		updated, err := UpdatePresets(cli.Env.HomeDir, UpdatePresetsOptions{Ref: pf.arg(0), SourceName: pf.s("source"), Net: netCfg})
+		if err != nil {
+			return nil, "", err
+		}
+		lines := make([]string, len(updated))
+		for i, u := range updated {
+			lines[i] = fmt.Sprintf("%s\t%s", u.Ref, u.Version)
+		}
+		return map[string]any{"ok": true, "updated": updated}, firstNonEmptyRT(strings.Join(lines, "\n"), "no presets updated"), nil
+	case "export":
+		pf, err := parseSubFlags("preset export", args[1:], "output o", "")
+		dst := firstNonEmptyRT(pf.s("output"), pf.s("o"))
+		if err != nil || len(pf.pos) != 1 || dst == "" {
+			return nil, "", firstErr(err, errors.New("preset export requires ref and -o/--output"))
+		}
+		written, err := ExportPreset(cli.Env.HomeDir, pf.arg(0), dst)
+		return map[string]any{"ok": true, "path": written}, "ok", err
+	case "remove":
+		pf, err := parseSubFlags("preset remove", args[1:], "", "")
+		if err != nil || len(pf.pos) != 1 {
+			return nil, "", firstErr(err, errors.New("preset remove requires ref"))
+		}
+		removed, err := RemovePreset(cli.Env.HomeDir, pf.arg(0))
+		return map[string]any{"ok": true, "removed": removed}, "removed " + removed, err
+	}
+	return nil, "", fmt.Errorf("unknown preset action %q", args[0])
+}
+
+func runRulesSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
+	if len(args) == 0 || args[0] != "sync" {
+		return nil, "", errors.New("rules requires action: sync")
+	}
+	pf, err := parseSubFlags("rules sync", args[1:], "project-root", "")
+	if err != nil {
+		return nil, "", err
+	}
+	rt := resolveRootArg(pf.s("project-root"), cli.Cwd)
+	res, err := SyncProjectRules(ctx, rt, SyncRulesOptions{Env: &cli.Env})
+	if err != nil {
+		return nil, "", err
+	}
+	b, _ := json.Marshal(res)
+	var pay map[string]any
+	_ = json.Unmarshal(b, &pay)
+	return pay, "synced rules for " + rt, nil
+}
+
+func firstErr(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
+}

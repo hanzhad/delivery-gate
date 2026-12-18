@@ -1,0 +1,222 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestCLI(t *testing.T, homeDir, cwd, stdinText string) (*CLIContext, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	var out, errBuf bytes.Buffer
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cli := &CLIContext{
+		Stdin:  strings.NewReader(stdinText),
+		Stdout: &out,
+		Stderr: &errBuf,
+		Cwd:    cwd,
+		Env: RuntimeEnv{
+			HomeDir:    homeDir,
+			StateDir:   filepath.Join(homeDir, "state"),
+			AppsDir:    filepath.Join(homeDir, "apps"),
+			PresetsDir: filepath.Join(homeDir, "presets"),
+		},
+		Now: &now,
+	}
+	return cli, &out, &errBuf
+}
+
+func decodeCLIJSON(t *testing.T, buf *bytes.Buffer) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+		t.Fatalf("invalid JSON output %q: %v", buf.String(), err)
+	}
+	return m
+}
+
+func TestCLIConfigAndOverrideSubcommands(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge", "")
+
+	// config set --project-root <dir> --stdin-json --json
+	cfgJSON := `{"version":3,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, cfgJSON)
+	rc := RunAdminSubcommand(context.Background(), cli, "config", []string{"set", "--project-root", projRoot, "--stdin-json", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("config set rc=%d out=%s", rc, out.String())
+	}
+	resSet := decodeCLIJSON(t, out)
+	if resSet["ok"] != true {
+		t.Fatalf("config set = %v", resSet)
+	}
+
+	// config get --resolved --json
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "config", []string{"get", "--project-root", projRoot, "--resolved", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("config get rc=%d out=%s", rc, out.String())
+	}
+	resGet := decodeCLIJSON(t, out)
+	if resGet["ok"] != true || resGet["resolved"] != true {
+		t.Fatalf("config get = %v", resGet)
+	}
+
+	// Conflicting --json and --format text returns exit code 1.
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "config", []string{"get", "--json", "--format", "text"}, "")
+	if rc != 1 {
+		t.Errorf("expected rc=1 on --json/--format conflict, got %d (%s)", rc, out.String())
+	}
+
+	// override add + list + clear
+	ovrJSON := `{"id":"ovr-cli","scope":{"pr":7},"reason":"testing","expires_at":"2026-12-16T14:00:00Z","pr_gate_required":false}`
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, ovrJSON)
+	rc = RunAdminSubcommand(context.Background(), cli, "override", []string{"add", "--project-root", projRoot, "--stdin-json", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("override add rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["ok"] != true {
+		t.Fatalf("override add = %v", m)
+	}
+
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "override", []string{"list", "--project-root", projRoot, "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("override list rc=%d out=%s", rc, out.String())
+	}
+	resList := decodeCLIJSON(t, out)
+	ovrs, _ := resList["overrides"].([]any)
+	if len(ovrs) != 1 {
+		t.Fatalf("override list expected 1 entry, got %v", resList)
+	}
+
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "override", []string{"clear", "--project-root", projRoot, "--id", "ovr-cli", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("override clear rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["cleared_id"] != "ovr-cli" {
+		t.Errorf("override clear = %v", m)
+	}
+}
+
+func TestCLIAppPresetAndRulesSubcommands(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+
+	// Create local app folder to register.
+	localAppDir := filepath.Join(t.TempDir(), "my-local-app")
+	if err := os.MkdirAll(localAppDir, 0o755); err != nil {
+		t.Fatalf("mkdir local app: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localAppDir, "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
+		t.Fatalf("write run.sh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(localAppDir, "app.json"), []byte(`{"schema":1,"name":"my-local-app","api_version":1,"version":"0.1.0","provides":["forge"],"entrypoint":"run.sh"}`), 0o600); err != nil {
+		t.Fatalf("write app.json: %v", err)
+	}
+
+	// app register <path> --confirm-owner --json
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, "")
+	rc := RunAdminSubcommand(context.Background(), cli, "app", []string{"register", localAppDir, "--confirm-owner", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app register rc=%d out=%s", rc, out.String())
+	}
+
+	// app list --json
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"list", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app list rc=%d out=%s", rc, out.String())
+	}
+	listRes := decodeCLIJSON(t, out)
+	apps, _ := listRes["apps"].([]any)
+	if len(apps) != 1 {
+		t.Fatalf("app list expected 1 app, got %v", listRes)
+	}
+
+	// app update skips local app cleanly.
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"update", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app update rc=%d out=%s", rc, out.String())
+	}
+	updRes := decodeCLIJSON(t, out)
+	if skipped, _ := updRes["skipped_local"].([]any); len(skipped) != 1 {
+		t.Errorf("expected skipped_local=[my-local-app], got %v", updRes)
+	}
+
+	// app source add / list / remove
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"source", "add", "https://example.com/index.json", "--name", "team", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app source add rc=%d out=%s", rc, out.String())
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"source", "list", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app source list rc=%d out=%s", rc, out.String())
+	}
+	if srcs, _ := decodeCLIJSON(t, out)["sources"].([]any); len(srcs) != 1 {
+		t.Fatalf("expected 1 source, got %v", srcs)
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"source", "remove", "team", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app source remove rc=%d out=%s", rc, out.String())
+	}
+
+	// preset import / list / export / remove
+	presetFile := filepath.Join(t.TempDir(), "base.json")
+	if err := os.WriteFile(presetFile, []byte(`{"pr_gate_required":true}`), 0o600); err != nil {
+		t.Fatalf("write preset file: %v", err)
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "preset", []string{"import", presetFile, "--name", "base", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("preset import rc=%d out=%s", rc, out.String())
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "preset", []string{"list", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("preset list rc=%d out=%s", rc, out.String())
+	}
+	if ps, _ := decodeCLIJSON(t, out)["presets"].([]any); len(ps) != 1 {
+		t.Fatalf("expected 1 preset, got %v", ps)
+	}
+	expOut := filepath.Join(t.TempDir(), "exported.json")
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "preset", []string{"export", "local/base", "-o", expOut, "--json"}, "")
+	if rc != 0 || !pathExists(expOut) {
+		t.Fatalf("preset export rc=%d out=%s", rc, out.String())
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "preset", []string{"remove", "local/base", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("preset remove rc=%d out=%s", rc, out.String())
+	}
+
+	// rules sync on unconfigured project returns ok + skipped.
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "rules", []string{"sync", "--project-root", projRoot, "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("rules sync rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["ok"] != true || m["skipped"] != true {
+		t.Errorf("rules sync = %v", m)
+	}
+
+	// app remove <name> --confirm-owner
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "app", []string{"remove", "my-local-app", "--confirm-owner", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("app remove rc=%d out=%s", rc, out.String())
+	}
+}
