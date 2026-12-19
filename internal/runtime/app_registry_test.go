@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,8 +42,15 @@ func TestGuardHelperProcess(t *testing.T) {
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"guard"}}})
 		case "guard.eval":
 			opts, _ := params["options"].(map[string]any)
-			if ms, ok := asIntStrict(opts["sleep_ms"]); ok && ms > 0 {
-				time.Sleep(time.Duration(ms) * time.Millisecond)
+			if hang, _ := opts["hang"].(bool); hang {
+				_, _ = reader.ReadByte()
+				os.Exit(0)
+			}
+			if barrierAddr := strVal(opts["barrier_addr"]); barrierAddr != "" {
+				if conn, dialErr := net.Dial("tcp", barrierAddr); dialErr == nil {
+					_, _ = io.ReadAll(conn)
+					_ = conn.Close()
+				}
 			}
 			if cbMethod := strVal(opts["callback_method"]); cbMethod != "" {
 				cbParams, _ := opts["callback_params"].(map[string]any)
@@ -274,6 +283,30 @@ func TestAppRegistryConcurrentCollectGuardRulesRewriteAndOrder(t *testing.T) {
 	}, lockApps)
 	writeTestLockfile(t, home, lockApps)
 
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen parallel barrier: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	barrierDone := make(chan error, 1)
+	go func() {
+		c1, err := ln.Accept()
+		if err != nil {
+			barrierDone <- err
+			return
+		}
+		c2, err := ln.Accept()
+		if err != nil {
+			_ = c1.Close()
+			barrierDone <- err
+			return
+		}
+		_ = c1.Close()
+		_ = c2.Close()
+		barrierDone <- nil
+	}()
+	barrierAddr := ln.Addr().String()
+
 	var skippedResolved atomic.Int32
 	reg := NewAppRegistry(AppRegistryOptions{
 		HomeDir:     home,
@@ -295,7 +328,7 @@ func TestAppRegistryConcurrentCollectGuardRulesRewriteAndOrder(t *testing.T) {
 			{
 				ID: "guard-a", App: "guard-a", Enabled: true, Provides: []string{"guard"},
 				Options: map[string]any{
-					"sleep_ms": 80, "action": "rewrite", "reason": "normalize push",
+					"barrier_addr": barrierAddr, "action": "rewrite", "reason": "normalize push",
 					"rewritten_command": "git push origin feat/x",
 					"rewritten_args":    map[string]any{"safe": true},
 				},
@@ -306,7 +339,7 @@ func TestAppRegistryConcurrentCollectGuardRulesRewriteAndOrder(t *testing.T) {
 			},
 			{
 				ID: "guard-b", App: "guard-b", Enabled: true, Provides: []string{"guard"},
-				Options: map[string]any{"sleep_ms": 80, "action": "ask", "reason": "confirm git"},
+				Options: map[string]any{"barrier_addr": barrierAddr, "action": "ask", "reason": "confirm git"},
 			},
 		},
 	})
@@ -319,6 +352,9 @@ func TestAppRegistryConcurrentCollectGuardRulesRewriteAndOrder(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CollectGuardRules failed: %v", err)
+	}
+	if bErr := <-barrierDone; bErr != nil {
+		t.Fatalf("parallel barrier failed: %v", bErr)
 	}
 	if skippedResolved.Load() != 0 {
 		t.Errorf("non-matching guard-skipped was resolved %d times, want 0", skippedResolved.Load())
@@ -355,7 +391,7 @@ func TestAppRegistryCollectGuardRulesBudgetTimeoutAndTamper(t *testing.T) {
 
 	reg := NewAppRegistry(AppRegistryOptions{
 		HomeDir:     home,
-		GuardBudget: 150 * time.Millisecond,
+		GuardBudget: 50 * time.Millisecond,
 		Environ:     map[string]string{"PATH": os.Getenv("PATH"), "DG_GUARD_HELPER": "1"},
 		Resolver: func(hd, appName string) (ResolvedApp, error) {
 			return ResolvedApp{
@@ -366,7 +402,7 @@ func TestAppRegistryCollectGuardRulesBudgetTimeoutAndTamper(t *testing.T) {
 			}, nil
 		},
 		Apps: []core.AppBinding{
-			{ID: "slow-guard", App: "slow-guard", Enabled: true, Provides: []string{"guard"}, Options: map[string]any{"sleep_ms": 1500, "action": "allow"}},
+			{ID: "slow-guard", App: "slow-guard", Enabled: true, Provides: []string{"guard"}, Options: map[string]any{"hang": true, "action": "allow"}},
 		},
 	})
 	defer reg.Close()

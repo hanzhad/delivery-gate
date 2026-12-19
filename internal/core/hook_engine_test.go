@@ -84,15 +84,11 @@ func TestDispatchHooksSyncTimeoutErrorAndResolution(t *testing.T) {
 
 	hSlow := HookSpec{ID: "slow", Stage: "open_pr", When: "before", Mode: "sync", App: "ext", Action: "slow", TimeoutSec: 1, Enabled: true}
 	resTO := DispatchHooks(context.Background(), []HookSpec{hSlow}, ev, HookDispatchOptions{
-		TimeoutOverride: 40 * time.Millisecond,
+		TimeoutOverride: 10 * time.Millisecond,
 		ActionResolver: func(_, _ string) (HookAction, error) {
 			return HookAction{Fn: func(ctx context.Context, _ StageHookEvent) (HookOutcome, error) {
-				select {
-				case <-time.After(300 * time.Millisecond):
-					return HookOutcome{Decision: HookDecisionContinue}, nil
-				case <-ctx.Done():
-					return HookOutcome{}, ctx.Err()
-				}
+				<-ctx.Done()
+				return HookOutcome{}, ctx.Err()
 			}}, nil
 		},
 	})
@@ -179,15 +175,18 @@ func TestDispatchHooksReadOnlySuppressesAsyncAndMutating(t *testing.T) {
 }
 
 func TestDispatchHooksAsyncReapingAndOptionPrecedence(t *testing.T) {
+	started := make(chan struct{})
 	canceled := make(chan struct{}, 1)
 	hAsync := HookSpec{ID: "bg", Stage: "merge", When: "after", Mode: "async", App: "ext", Action: "bg", TimeoutSec: 1, Enabled: true}
 	ev := StageHookEvent{Stage: "merge", When: "after", Repo: "acme/api", ReadOnly: false}
 
-	start := time.Now()
-	res := DispatchHooks(context.Background(), []HookSpec{hAsync}, ev, HookDispatchOptions{
-		TimeoutOverride: 60 * time.Millisecond,
+	asyncCtx, asyncCancel := context.WithCancel(context.Background())
+	defer asyncCancel()
+	res := DispatchHooks(asyncCtx, []HookSpec{hAsync}, ev, HookDispatchOptions{
+		TimeoutOverride: 5 * time.Second,
 		ActionResolver: func(_, _ string) (HookAction, error) {
 			return HookAction{Fn: func(ctx context.Context, _ StageHookEvent) (HookOutcome, error) {
+				close(started)
 				<-ctx.Done()
 				canceled <- struct{}{}
 				return HookOutcome{}, ctx.Err()
@@ -197,10 +196,14 @@ func TestDispatchHooksAsyncReapingAndOptionPrecedence(t *testing.T) {
 	if !res.OK || len(res.AsyncHandles) != 1 {
 		t.Fatalf("async dispatch = %#v, want OK with 1 handle", res)
 	}
-	if time.Since(start) > 250*time.Millisecond {
-		t.Errorf("async dispatch blocked for %v", time.Since(start))
+	<-started
+	select {
+	case <-res.AsyncHandles[0].Done():
+		t.Fatalf("async handle finished before cancellation")
+	default:
 	}
-	wait := 500 * time.Millisecond
+	asyncCancel()
+	wait := 5 * time.Second
 	ReapAsyncHooks(res.AsyncHandles, &wait)
 	select {
 	case <-res.AsyncHandles[0].Done():
@@ -209,8 +212,8 @@ func TestDispatchHooksAsyncReapingAndOptionPrecedence(t *testing.T) {
 	}
 	select {
 	case <-canceled:
-	case <-time.After(500 * time.Millisecond):
-		t.Errorf("async hook context was not canceled on timeout")
+	default:
+		t.Errorf("async hook context was not canceled on reap")
 	}
 
 	var seenOpts map[string]any

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,8 +49,11 @@ func TestHelperProcess(t *testing.T) {
 		}
 		switch method {
 		case "initialize":
-			if os.Getenv("DG_SLOW_INIT") == "1" {
-				time.Sleep(150 * time.Millisecond)
+			if gateAddr := os.Getenv("DG_INIT_GATE_ADDR"); gateAddr != "" {
+				if conn, dialErr := net.Dial("tcp", gateAddr); dialErr == nil {
+					_, _ = io.ReadAll(conn)
+					_ = conn.Close()
+				}
 			}
 			initialized = true
 			_ = enc.Encode(map[string]any{
@@ -109,8 +114,8 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "%s ghp_%s Bearer secret.jwt.tok api_key=supersecret999 TAIL_MARKER_END\n", noise, strings.Repeat("a", 36))
 			os.Exit(1)
 		case "hang":
-			time.Sleep(5 * time.Second)
-			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{}})
+			_, _ = reader.ReadByte()
+			os.Exit(0)
 		case "bad_json":
 			_, _ = os.Stdout.WriteString("{not-valid-json\n")
 		case "echo_eof_no_newline":
@@ -359,18 +364,13 @@ func TestAppProcessCrash4KiBRedactedStderrAndRecovery(t *testing.T) {
 
 func TestAppProcessTimeoutKillsSubprocess(t *testing.T) {
 	proc := newHelperAppProcess(t, nil)
-	start := time.Now()
-	_, err := proc.Call(context.Background(), "hang", nil, CallOptions{Timeout: 150 * time.Millisecond})
-	elapsed := time.Since(start)
+	_, err := proc.Call(context.Background(), "hang", nil, CallOptions{Timeout: 50 * time.Millisecond})
 	var he *AppHostError
 	if !errors.As(err, &he) {
 		t.Fatalf("expected *AppHostError on timeout, got %T (%v)", err, err)
 	}
 	if he.Code != "BLOCKED_INFRA" || !strings.Contains(he.Error(), "timeout:") {
 		t.Errorf("expected BLOCKED_INFRA timeout error, got code=%q msg=%q", he.Code, he.Error())
-	}
-	if elapsed > 3*time.Second {
-		t.Errorf("timeout took too long: %v", elapsed)
 	}
 
 	// Respawns cleanly after timeout kill.
@@ -508,7 +508,13 @@ func TestAppHostPoolWarmReuseAndRepoEnvInjection(t *testing.T) {
 }
 
 func TestAppProcessConcurrentCallWaitsForInitialize(t *testing.T) {
-	proc := newHelperAppProcess(t, map[string]string{"DG_SLOW_INIT": "1"})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen init gate: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	proc := newHelperAppProcess(t, map[string]string{"DG_INIT_GATE_ADDR": ln.Addr().String()})
 
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
@@ -528,6 +534,12 @@ func TestAppProcessConcurrentCallWaitsForInitialize(t *testing.T) {
 			metas[idx] = proc.Metadata()["pid"]
 		}(i)
 	}
+
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("accept init gate: %v", err)
+	}
+	_ = conn.Close()
 	wg.Wait()
 
 	for i, err := range errs {

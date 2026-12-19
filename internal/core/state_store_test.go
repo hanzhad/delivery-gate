@@ -368,6 +368,7 @@ func TestStateStoreMergeLockSerialization(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
 	started := make(chan struct{})
+	entered := make(chan struct{})
 	done := make(chan struct{})
 
 	go func() {
@@ -381,18 +382,25 @@ func TestStateStoreMergeLockSerialization(t *testing.T) {
 		mu.Lock()
 		events = append(events, "g2_entered")
 		mu.Unlock()
+		close(entered)
 		_ = u2()
 		close(done)
 	}()
 
 	<-started
-	time.Sleep(40 * time.Millisecond)
+	runtime.Gosched()
+	select {
+	case <-entered:
+		t.Fatalf("second MergeLock entered before first lock released")
+	default:
+	}
 	mu.Lock()
 	events = append(events, "g1_exit")
 	mu.Unlock()
 	if err := unlock(); err != nil {
 		t.Fatalf("unlock: %v", err)
 	}
+	<-entered
 	<-done
 
 	mu.Lock()
