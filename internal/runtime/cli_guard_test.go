@@ -423,3 +423,53 @@ func TestRunGuardPayloadMappingObjectFormMCPWrapperAndResponseMapping(t *testing
 		t.Errorf("stop flat deny = %v, want action=deny decision=halt", m)
 	}
 }
+
+func TestRunGuardCLIStripsUTF8BOMFromStdin(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	homeDir := t.TempDir()
+	repo := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	// guard check with leading UTF-8 BOM parses JSON and allows read_file.
+	checkPay := bom + `{"tool_name":"read_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repo, "README.md")) + `"},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repo, checkPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check with BOM rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("guard check with BOM = %v, want allow", m)
+	}
+
+	// guard resolve-root with leading UTF-8 BOM resolves layer_b.
+	rrPay := bom + `{"tool_name":"read_file","args":{},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repo, rrPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"resolve-root", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard resolve-root with BOM rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["mode"] != "layer_b" {
+		t.Errorf("guard resolve-root with BOM = %v, want layer_b", m)
+	}
+
+	// guard stop with leading UTF-8 BOM parses JSON and allows unconfigured dir.
+	unconfDir := t.TempDir()
+	stopPay := bom + `{"session_id":"s-bom","cwd":"` + filepath.ToSlash(unconfDir) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, unconfDir, stopPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop with BOM rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("guard stop with BOM = %v, want allow", m)
+	}
+
+	// BOM followed only by whitespace behaves as empty payload (deny: missing tool_name, not parse error).
+	cli, out, _ = newTestCLI(t, homeDir, repo, bom+"  \n")
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check BOM+whitespace rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
+		t.Errorf("guard check BOM+whitespace = %v, want deny", m)
+	}
+}

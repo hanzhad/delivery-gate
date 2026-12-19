@@ -43,6 +43,55 @@ func TestGuardHelperProcess(t *testing.T) {
 			if ms, ok := asIntStrict(opts["sleep_ms"]); ok && ms > 0 {
 				time.Sleep(time.Duration(ms) * time.Millisecond)
 			}
+			if cbMethod := strVal(opts["callback_method"]); cbMethod != "" {
+				cbParams, _ := opts["callback_params"].(map[string]any)
+				if cbParams == nil {
+					cbParams = map[string]any{}
+				}
+				_ = enc.Encode(map[string]any{
+					"api_version": 1,
+					"id":          "cb-1",
+					"parent_id":   id,
+					"method":      cbMethod,
+					"params":      cbParams,
+				})
+				cbLine, cbErr := reader.ReadString('\n')
+				if cbErr != nil {
+					os.Exit(3)
+				}
+				var cbResp map[string]any
+				if err := json.Unmarshal([]byte(cbLine), &cbResp); err != nil {
+					os.Exit(4)
+				}
+				if okVal, _ := cbResp["ok"].(bool); !okVal {
+					errMap, _ := cbResp["error"].(map[string]any)
+					_ = enc.Encode(map[string]any{
+						"api_version": 1,
+						"id":          id,
+						"ok":          false,
+						"error": map[string]any{
+							"code":    strVal(errMap["code"]),
+							"message": strVal(errMap["message"]),
+						},
+					})
+					continue
+				}
+				resMap, _ := cbResp["result"].(map[string]any)
+				commits, _ := resMap["commits"].([]any)
+				reason := "commits=0"
+				if len(commits) > 0 {
+					if cm, ok := commits[0].(map[string]any); ok {
+						reason = "commit:" + strVal(cm["message"])
+					}
+				}
+				_ = enc.Encode(map[string]any{
+					"api_version": 1,
+					"id":          id,
+					"ok":          true,
+					"result":      map[string]any{"decision": map[string]any{"action": "allow", "reason": reason}},
+				})
+				continue
+			}
 			dec := map[string]any{"action": strVal(opts["action"]), "reason": strVal(opts["reason"])}
 			if rc := strVal(opts["rewritten_command"]); rc != "" {
 				dec["rewritten_command"] = rc
@@ -51,6 +100,17 @@ func TestGuardHelperProcess(t *testing.T) {
 				dec["rewritten_args"] = ra
 			}
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"decision": dec}})
+		case "workspace.commit_log":
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          true,
+				"result": map[string]any{
+					"commits": []map[string]any{
+						{"sha": "1111111111111111111111111111111111111111", "message": "[test-writer] add regression tests"},
+					},
+				},
+			})
 		case "shutdown":
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{}})
 			os.Exit(0)
@@ -332,5 +392,67 @@ func TestAppRegistryCollectGuardRulesBudgetTimeoutAndTamper(t *testing.T) {
 	var he *AppHostError
 	if !((errors.As(err, &te) && te.Code == "TAMPER_DETECTED") || (errors.As(err, &he) && he.Code == "TAMPER_DETECTED")) {
 		t.Fatalf("expected TAMPER_DETECTED on modified app.json, got %v", err)
+	}
+}
+
+func TestAppRegistryCollectGuardRulesWorkspaceCommitLogCallback(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	lockApps := map[string]any{}
+	installLockedTestApp(t, home, "ws-app", map[string]any{
+		"name": "ws-app", "api_version": 1, "kind": "script", "provides": []any{"workspace"},
+	}, lockApps)
+	installLockedTestApp(t, home, "tw-guard", map[string]any{
+		"name": "tw-guard", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{"trigger_tools": []any{"edit_file"}},
+	}, lockApps)
+	writeTestLockfile(t, home, lockApps)
+
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:       home,
+		ProjectRoot:   t.TempDir(),
+		DefaultBranch: "main",
+		GuardOnly:     true,
+		GuardBudget:   3500 * time.Millisecond,
+		Environ:       map[string]string{"PATH": os.Getenv("PATH"), "DG_GUARD_HELPER": "1"},
+		Resolver: func(hd, appName string) (ResolvedApp, error) {
+			return ResolvedApp{
+				AppName:      appName,
+				AppDir:       filepath.Join(hd, "apps", appName),
+				Command:      []string{os.Args[0], "-test.run=^TestGuardHelperProcess$"},
+				EnvAllowlist: []string{"DG_GUARD_HELPER"},
+			}, nil
+		},
+		Apps: []core.AppBinding{
+			{ID: "ws-app", App: "ws-app", Enabled: true, Provides: []string{"workspace"}},
+			{
+				ID: "tw-guard", App: "tw-guard", Enabled: true, Provides: []string{"guard"},
+				Options: map[string]any{
+					"callback_method": "host.workspace_commit_log",
+					"callback_params": map[string]any{"workspace_id": "ws-1"},
+				},
+			},
+		},
+	})
+	defer reg.Close()
+
+	rules, err := reg.CollectGuardRules(context.Background(), GuardEvalPayload{
+		ToolName: "edit_file",
+		Context: map[string]any{
+			"workspace_id": "ws-1",
+			"project_root": t.TempDir(),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CollectGuardRules with host.workspace_commit_log callback failed: %v", err)
+	}
+	if len(rules) != 1 || rules[0].MCPMatcher == nil {
+		t.Fatalf("unexpected rules: %#v", rules)
+	}
+	dec := rules[0].MCPMatcher("edit_file", nil)
+	if dec == nil || dec.Action != core.GuardActionAllow || dec.Reason != "commit:[test-writer] add regression tests" {
+		t.Fatalf("guard decision = %+v, want allow with commit subject", dec)
 	}
 }
