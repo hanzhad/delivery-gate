@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "name": "antigravity",
+  "version": "0.6.2",
+  "api_version": 1,
+  "kind": "harness",
+  "provides": [
+    "harness",
+    "guard"
+  ],
+  "summary": "Install the Antigravity plugin bundle, MCP server definitions, and standalone guard binary.",
+  "tags": [
+    "antigravity",
+    "harness",
+    "plugin",
+    "mcp",
+    "guard"
+  ],
+  "license": "MIT",
+  "env_allowlist": [],
+  "env_prefixes": [],
+  "guard": {
+    "protected_paths": [
+      ".gemini/config/plugins/delivery-gate/**",
+      ".agents/rules/dg-*.md",
+      ".agents/skills/dg-*/**"
+    ],
+    "mutating_tools": [
+      "write_file",
+      "edit_file",
+      "write_to_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "delete_file",
+      "move_file",
+      "create_file",
+      "notebook_edit"
+    ],
+    "coordinator_blocked_tools": [],
+    "payload_mapping": {
+      "session_id_keys": [
+        "session_id",
+        "conversationId",
+        "sessionId"
+      ],
+      "root_session_id_keys": [
+        "root_session_id"
+      ],
+      "tool_call": {
+        "keys": [
+          "toolCall"
+        ],
+        "name_keys": [
+          "name"
+        ],
+        "args_keys": [
+          "args"
+        ]
+      },
+      "mcp_wrapper": {
+        "tool": "call_mcp_tool",
+        "name_keys": [
+          "ToolName",
+          "tool_name",
+          "name"
+        ],
+        "args_keys": [
+          "Arguments",
+          "arguments"
+        ]
+      }
+    },
+    "response_mapping": {
+      "check": {
+        "ask": "force_ask"
+      },
+      "stop": {
+        "deny": "continue",
+        "allow": "allow"
+      }
+    }
+  },
+  "harness": {
+    "bundle_dir": "bundle"
+  },
+  "artifacts": {
+    "windows-amd64": {
+      "url": "https://github.com/hanzhad/delivery-gate-apps/releases/download/v0.6.2/antigravity-0.6.2-windows-amd64.zip",
+      "sha256": "1dcd890c4b812754103714bfd0f82272b3b1af72fbb8a326cea2e86dd811e3a9",
+      "entrypoint": "antigravity.exe"
+    },
+    "linux-amd64": {
+      "url": "https://github.com/hanzhad/delivery-gate-apps/releases/download/v0.6.2/antigravity-0.6.2-linux-amd64.tar.gz",
+      "sha256": "5bcacb989c44ddc1bb39f00eba5e692d7d770320ab94dd0f0804c8f13999a2f5",
+      "entrypoint": "antigravity"
+    },
+    "darwin-arm64": {
+      "url": "https://github.com/hanzhad/delivery-gate-apps/releases/download/v0.6.2/antigravity-0.6.2-darwin-arm64.tar.gz",
+      "sha256": "35577a54be2dc4dd4d66c77a2d0e3a713415cdf8ef154266a75458d667c472e3",
+      "entrypoint": "antigravity"
+    }
+  },
+  "agent": {
+    "when_to_use": "Use antigravity when integrating delivery-gate hooks, MCP tools, rules, and skills into Antigravity IDE.",
+    "prerequisites": [
+      "delivery-gate binary installed in $DELIVERY_GATE_HOME/bin"
+    ],
+    "options_schema": {
+      "type": "object",
+      "properties": {
+        "target_dir": {
+          "type": "string",
+          "description": "Optional relative plugin installation directory override."
+        }
+      },
+      "additionalProperties": false
+    },
+    "config_example": {
+      "version": 3
+    }
+  }
+}
