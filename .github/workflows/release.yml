@@ -40,7 +40,7 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
-  release:
+  build:
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +85,131 @@ jobs:
               > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            release-assets/delivery-gate-linux-amd64.tar.gz
+            release-assets/delivery-gate-darwin-arm64.tar.gz
+            release-assets/delivery-gate-windows-amd64.zip
+            release-assets/SHA256SUMS.txt
+          if-no-files-found: error
+
+  smoke-linux:
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify checksums and run Linux binary smoke checks
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          mkdir -p smoke
+          tar -xzf release-assets/delivery-gate-linux-amd64.tar.gz -C smoke
+          chmod 0755 smoke/delivery-gate
+
+          VERSION="${RELEASE_TAG#v}"
+          export DELIVERY_GATE_HOME="$(mktemp -d)"
+          cd smoke
+
+          VERSION_OUT="$(./delivery-gate --version --json)"
+          echo "${VERSION_OUT}" | jq -e --arg ver "${VERSION}" '.ok == true and .version == $ver' >/dev/null
+
+          DOCTOR_OUT="$(./delivery-gate doctor --json)"
+          echo "${DOCTOR_OUT}" | jq -e '.ok == true' >/dev/null
+
+          GUARD_OUT="$(printf '%s\n' '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo smoke"}}' | ./delivery-gate guard check --stdin-json)"
+          echo "${GUARD_OUT}" | jq -e '.ok == true and .decision == "allow"' >/dev/null
+
+  smoke-windows:
+    needs: [build]
+    runs-on: windows-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify checksum and run Windows binary smoke checks
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = Join-Path (Get-Location) "release-assets/delivery-gate-windows-amd64.zip"
+          $sumLine = Select-String -Path "release-assets/SHA256SUMS.txt" -Pattern "delivery-gate-windows-amd64\.zip$" | Select-Object -First 1
+          if (-not $sumLine) {
+            throw "Missing delivery-gate-windows-amd64.zip entry in SHA256SUMS.txt"
+          }
+          $expectedHash = ($sumLine.Line.Trim() -split "\s+")[0].ToLowerInvariant()
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA256 mismatch: expected $expectedHash, got $actualHash"
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath "smoke" -Force
+          $env:DELIVERY_GATE_HOME = Join-Path $env:RUNNER_TEMP "dg-smoke-home"
+          New-Item -ItemType Directory -Force -Path $env:DELIVERY_GATE_HOME | Out-Null
+
+          $expectedVersion = $env:RELEASE_TAG -replace '^v', ''
+          Push-Location "smoke"
+          try {
+            $verRaw = .\delivery-gate.exe --version --json
+            if ($LASTEXITCODE -ne 0) {
+              throw "delivery-gate.exe --version --json failed with exit $LASTEXITCODE"
+            }
+            $ver = $verRaw | ConvertFrom-Json
+            if (-not $ver.ok -or $ver.version -ne $expectedVersion) {
+              throw "Unexpected --version --json output: $verRaw"
+            }
+
+            $docRaw = .\delivery-gate.exe doctor --json
+            if ($LASTEXITCODE -ne 0) {
+              throw "delivery-gate.exe doctor --json failed with exit $LASTEXITCODE"
+            }
+            $doc = $docRaw | ConvertFrom-Json
+            if (-not $doc.ok) {
+              throw "Unexpected doctor --json output: $docRaw"
+            }
+
+            $payloadFile = Join-Path $env:RUNNER_TEMP "guard-bom-payload.json"
+            $bomBytes = [byte[]](0xEF, 0xBB, 0xBF)
+            $jsonBytes = [System.Text.Encoding]::UTF8.GetBytes('{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo smoke"}}')
+            [System.IO.File]::WriteAllBytes($payloadFile, $bomBytes + $jsonBytes)
+            $guardRaw = cmd /c "delivery-gate.exe guard check --stdin-json < `"$payloadFile`""
+            if ($LASTEXITCODE -ne 0) {
+              throw "delivery-gate.exe guard check --stdin-json failed with exit $LASTEXITCODE"
+            }
+            $guard = $guardRaw | ConvertFrom-Json
+            if (-not $guard.ok -or $guard.decision -ne "allow") {
+              throw "Unexpected guard check output: $guardRaw"
+            }
+          } finally {
+            Pop-Location
+          }
+
+  publish:
+    needs: [build, smoke-linux, smoke-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
