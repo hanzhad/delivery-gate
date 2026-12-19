@@ -138,7 +138,7 @@ class BuildNuitkaTests(unittest.TestCase):
             "scripts/scan.py --history",
             "compileall -q core runtime scripts tests",
             "shellcheck bin/pr-gate bin/delivery-gate install.sh",
-            "tests/test_core_purity.py",
+            "unittest discover -s tests -v",
         ):
             self.assertIn(token, ci_txt)
 
