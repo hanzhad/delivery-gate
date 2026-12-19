@@ -44,6 +44,12 @@ func (t *stubTracker) ExtractRefs(_ context.Context, _ string, _ map[string]any)
 func (t *stubTracker) ValidateOpen(_ context.Context, _ TaskRef, _ map[string]any) (TrackerValidation, error) {
 	return t.val, nil
 }
+func (t *stubTracker) Health(_ context.Context, _ ProjectConfig) (map[string]any, error) {
+	return map[string]any{"ok": true}, nil
+}
+func (t *stubTracker) GetTickets(_ context.Context, _ []TaskRef, _ map[string]any) (TrackerValidation, error) {
+	return t.val, nil
+}
 
 type stubBypassReviewer struct {
 	stubReviewer

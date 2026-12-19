@@ -69,6 +69,30 @@ func (w *stubLifecycleWorkspace) Release(_ context.Context, req ReleaseOptions) 
 	w.releasedReqs = append(w.releasedReqs, req)
 	return w.releaseErr
 }
+func (w *stubLifecycleWorkspace) Resume(_ context.Context, _, wsID, _ string, _ *string) (WorkspaceLease, error) {
+	l := w.lease
+	if wsID != "" {
+		l.WorkspaceID = wsID
+	}
+	return l, nil
+}
+func (w *stubLifecycleWorkspace) VerifySessionLease(_ context.Context, _, _, _ string) (bool, error) {
+	return true, nil
+}
+func (w *stubLifecycleWorkspace) Exec(_ context.Context, _, _ string, _ []string, _ ExecOptions) (ExecResult, error) {
+	return ExecResult{ExitCode: 0, Stdout: "ok\n"}, nil
+}
+func (w *stubLifecycleWorkspace) FSDiff(_ context.Context, _, _ string, _ *string) (map[string]any, error) {
+	return map[string]any{"diff": ""}, nil
+}
+func (w *stubLifecycleWorkspace) CompareCommits(_ context.Context, _, _, _, _ string) ([]ChangedFile, error) {
+	return []ChangedFile{{Path: "a.go", Additions: 1}}, nil
+}
+func (w *stubLifecycleWorkspace) Park(_ context.Context, _, wsID, _ string, _ *string) (WorkspaceLease, error) {
+	return WorkspaceLease{WorkspaceID: wsID, State: LeaseStateParked}, nil
+}
+func (w *stubLifecycleWorkspace) GuardRules() []CommandGuardRule  { return nil }
+func (w *stubLifecycleWorkspace) WritableRoots(_ string) []string { return nil }
 
 func TestWatchPRPollsDriftsAndCapsInfraFailures(t *testing.T) {
 	root := t.TempDir()

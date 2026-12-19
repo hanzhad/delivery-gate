@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/runtime/contracttest"
 )
 
 func TestHelperProcess(t *testing.T) {
@@ -125,6 +127,26 @@ func TestHelperProcess(t *testing.T) {
 				"api_version": 1,
 				"id":          901,
 				"parent_id":   id,
+				"method":      "host.forge_compare",
+				"params":      map[string]any{"repo": "acme/demo"},
+			})
+			cbLine, err := reader.ReadString('\n')
+			if err != nil {
+				os.Exit(3)
+			}
+			var cbResp map[string]any
+			_ = json.Unmarshal([]byte(cbLine), &cbResp)
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          true,
+				"result":      map[string]any{"cb_resp": cbResp},
+			})
+		case "callback_no_parent_id":
+			// Omit parent_id to match sdk.App.CallHost wire format.
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          903,
 				"method":      "host.forge_compare",
 				"params":      map[string]any{"repo": "acme/demo"},
 			})
@@ -537,4 +559,40 @@ func TestAppProcessEOFWithoutNewlineRespawns(t *testing.T) {
 	if pid2 := r2.(map[string]any)["pid"]; pid2 == pid1 {
 		t.Fatalf("expected respawn with new pid after EOF without newline, got same pid %v", pid1)
 	}
+}
+
+func newAppProcessProtocolHarness(proc *AppProcess) contracttest.ProtocolHarness {
+	return contracttest.ProtocolHarness{
+		Call: func(ctx context.Context, method string, params map[string]any, opts contracttest.CallOptions) (any, error) {
+			var cb CallbackHandler
+			if opts.CallbackHandler != nil {
+				cb = func(cbCtx context.Context, cbMethod string, cbParams map[string]any) (any, error) {
+					return opts.CallbackHandler(cbCtx, cbMethod, cbParams)
+				}
+			}
+			return proc.Call(ctx, method, params, CallOptions{
+				MaxCallbacks:    opts.MaxCallbacks,
+				CallbackHandler: cb,
+			})
+		},
+		Close:    proc.Close,
+		Metadata: proc.Metadata,
+		ClassifyError: func(err error) (contracttest.ErrorInfo, bool) {
+			var he *AppHostError
+			if !errors.As(err, &he) {
+				return contracttest.ErrorInfo{}, false
+			}
+			return contracttest.ErrorInfo{
+				Code:    he.Code,
+				IsInfra: IsInfraError(err),
+				Message: he.Error(),
+			}, true
+		},
+	}
+}
+
+func TestAppProcessSatisfiesProtocolContract(t *testing.T) {
+	contracttest.RunAppProtocolContract(t, func(t *testing.T) contracttest.ProtocolHarness {
+		return newAppProcessProtocolHarness(newHelperAppProcess(t, nil))
+	})
 }

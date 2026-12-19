@@ -16,6 +16,11 @@ type stubForge struct {
 
 func (f *stubForge) ProtectedPathGlobs() []string                   { return f.protectedGlobs }
 func (f *stubForge) CurrentActor(_ context.Context) (string, error) { return f.actor, nil }
+func (f *stubForge) CompareCommits(_ context.Context, _, _, _ string) ([]ChangedFile, error) {
+	return []ChangedFile{{Path: "a.go", Additions: 1}}, nil
+}
+func (f *stubForge) AssignPR(_ context.Context, _ string, _ int, _ []string) error { return nil }
+func (f *stubForge) GuardRules() []CommandGuardRule                                { return nil }
 
 type stubReviewer struct {
 	id                  string

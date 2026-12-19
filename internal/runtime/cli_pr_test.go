@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
+	"github.com/hanzhad/delivery-gate/internal/runtime/contracttest"
 )
 
 // TestPRCLIHelperProcess acts as a cross-platform JSON-RPC subprocess for CLI PR and workspace tests.
@@ -34,11 +35,56 @@ func TestPRCLIHelperProcess(t *testing.T) {
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
 			continue
 		}
+		if mode == "contract" && handlePRCLIContractCallback(sc, req.ID, req.Method) {
+			continue
+		}
 		resp := handlePRCLIHelperRPC(mode, stateFile, req.ID, req.Method, req.Params)
 		b, _ := json.Marshal(resp)
 		_, _ = fmt.Fprintln(os.Stdout, string(b))
+		if req.Method == "shutdown" {
+			os.Exit(0)
+		}
 	}
 	os.Exit(0)
+}
+
+func handlePRCLIContractCallback(sc *bufio.Scanner, id any, method string) bool {
+	emit := func(v map[string]any) {
+		b, _ := json.Marshal(v)
+		_, _ = fmt.Fprintln(os.Stdout, string(b))
+	}
+	readCB := func() map[string]any {
+		if !sc.Scan() {
+			os.Exit(0)
+		}
+		var cbResp map[string]any
+		_ = json.Unmarshal(sc.Bytes(), &cbResp)
+		return cbResp
+	}
+	switch method {
+	case "callback_allowed":
+		emit(map[string]any{"api_version": 1, "id": 801, "parent_id": id, "method": "host.forge_compare", "params": map[string]any{"repo": "acme/demo"}})
+		emit(rpcOK(id, map[string]any{"cb_resp": readCB()}))
+		return true
+	case "callback_no_parent_id":
+		emit(map[string]any{"api_version": 1, "id": 802, "method": "host.forge_compare", "params": map[string]any{"repo": "acme/demo"}})
+		emit(rpcOK(id, map[string]any{"cb_resp": readCB()}))
+		return true
+	case "callback_forbidden":
+		emit(map[string]any{"api_version": 1, "id": 803, "method": "host.evil_op", "params": map[string]any{}})
+		emit(rpcOK(id, map[string]any{"cb_resp": readCB()}))
+		return true
+	case "callback_budget":
+		for i := 1; i <= 3; i++ {
+			emit(map[string]any{"api_version": 1, "id": 810 + i, "method": "host.forge_compare", "params": map[string]any{"step": i}})
+			if !sc.Scan() {
+				os.Exit(0)
+			}
+		}
+		emit(rpcOK(id, map[string]any{}))
+		return true
+	}
+	return false
 }
 
 func rpcOK(id, result any) map[string]any {
@@ -64,6 +110,18 @@ func handlePRCLIHelperRPC(mode, stateFile string, id any, method string, params 
 	}
 	if mode == "workspace" {
 		return handleWorkspaceHelperRPC(id, method, params)
+	}
+	if mode == "contract" {
+		switch method {
+		case "echo":
+			return rpcOK(id, map[string]any{"params": params})
+		case "return_blocked":
+			return rpcErr(id, "BLOCKED_INFRA", "forge offline")
+		case "return_invalid":
+			return rpcErr(id, "INVALID", "missing ticket ref")
+		case "return_findings":
+			return rpcErr(id, "FINDINGS", "review findings")
+		}
 	}
 	return rpcErr(id, "INVALID", "unknown mode")
 }
@@ -530,4 +588,21 @@ func TestRunWorkspaceCLI(t *testing.T) {
 	if rc := RunWorkspaceCLI(cli12, []string{"release", "--workspace-id", "ws-1"}); rc != 1 || !strings.Contains(err12.String(), "--holder required") {
 		t.Fatalf("release missing holder rc=%d err=%q", rc, err12.String())
 	}
+}
+
+func TestPRCLIHelperSatisfiesProtocolContract(t *testing.T) {
+	contracttest.RunAppProtocolContract(t, func(t *testing.T) contracttest.ProtocolHarness {
+		proc := NewAppProcess(AppProcessConfig{
+			AppName: "pr-cli-contract",
+			Command: []string{os.Args[0], "-test.run=^TestPRCLIHelperProcess$"},
+			Env: map[string]string{
+				"PATH":             os.Getenv("PATH"),
+				"DG_PR_CLI_HELPER": "1",
+				"DG_PR_CLI_MODE":   "contract",
+			},
+			Timeout: 5 * time.Second,
+		})
+		t.Cleanup(proc.Close)
+		return newAppProcessProtocolHarness(proc)
+	})
 }
