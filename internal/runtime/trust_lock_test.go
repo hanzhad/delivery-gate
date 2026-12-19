@@ -1,11 +1,13 @@
 package runtime
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAppsLockReadWriteUpdateAndConcurrentMutex(t *testing.T) {
@@ -237,5 +239,113 @@ func TestResolvePresetPathVerifyAndLoadVerifiedPreset(t *testing.T) {
 	assertTrustErr(t, pErr, "TAMPER_DETECTED")
 	if !strings.Contains(pErr.Error(), "delivery-gate preset update official/base") {
 		t.Errorf("missing preset recovery hint: %v", pErr)
+	}
+}
+
+func TestAppsLockMutexStaleReclaimAndTimeout(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	lockPath := AppsLockMutexPath(home)
+	emptyLock := map[string]any{"schema": 1, "apps": map[string]any{}, "presets": map[string]any{}}
+
+	// Legacy 1-byte Python lock file is reclaimed immediately and removed on release.
+	if err := os.WriteFile(lockPath, []byte{0}, 0o600); err != nil {
+		t.Fatalf("write 1-byte lock: %v", err)
+	}
+	if _, err := WriteAppsLock(home, emptyLock); err != nil {
+		t.Fatalf("WriteAppsLock over legacy 1-byte lock failed: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Errorf("lockPath should be removed after WriteAppsLock, stat err=%v", err)
+	}
+
+	// Legacy 0-byte lock file older than 1s is reclaimed.
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatalf("write 0-byte lock: %v", err)
+	}
+	oldTime := time.Now().Add(-2 * time.Second)
+	if err := os.Chtimes(lockPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes 0-byte lock: %v", err)
+	}
+	if _, err := WriteAppsLock(home, emptyLock); err != nil {
+		t.Fatalf("WriteAppsLock over legacy 0-byte lock failed: %v", err)
+	}
+
+	// Corrupt non-JSON lock file older than 1s is reclaimed.
+	if err := os.WriteFile(lockPath, []byte("not-json"), 0o600); err != nil {
+		t.Fatalf("write non-JSON lock: %v", err)
+	}
+	if err := os.Chtimes(lockPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes non-JSON lock: %v", err)
+	}
+	if _, err := WriteAppsLock(home, emptyLock); err != nil {
+		t.Fatalf("WriteAppsLock over corrupt lock failed: %v", err)
+	}
+
+	// Expired-TTL JSON lock file is reclaimed even when PID is alive.
+	expired, _ := json.Marshal(map[string]any{
+		"pid":        os.Getpid(),
+		"created_at": time.Now().Add(-10 * time.Minute).Unix(),
+		"token":      "old-ttl",
+	})
+	if err := os.WriteFile(lockPath, expired, 0o600); err != nil {
+		t.Fatalf("write expired lock: %v", err)
+	}
+	if _, err := WriteAppsLock(home, emptyLock); err != nil {
+		t.Fatalf("WriteAppsLock over expired TTL lock failed: %v", err)
+	}
+
+	// Dead-PID JSON lock file is reclaimed immediately.
+	dead, _ := json.Marshal(map[string]any{
+		"pid":        9999999,
+		"created_at": time.Now().Unix(),
+		"token":      "dead-pid",
+	})
+	if err := os.WriteFile(lockPath, dead, 0o600); err != nil {
+		t.Fatalf("write dead-pid lock: %v", err)
+	}
+	if _, err := WriteAppsLock(home, emptyLock); err != nil {
+		t.Fatalf("WriteAppsLock over dead-pid lock failed: %v", err)
+	}
+
+	// Lock metadata written during critical section contains valid JSON {pid, created_at, token}.
+	if _, err := UpdateAppsLock(home, func(d map[string]any) error {
+		raw, rErr := os.ReadFile(lockPath)
+		if rErr != nil {
+			t.Fatalf("read held lockfile: %v", rErr)
+		}
+		var meta struct {
+			PID       int    `json:"pid"`
+			CreatedAt int64  `json:"created_at"`
+			Token     string `json:"token"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil || meta.PID != os.Getpid() || meta.CreatedAt <= 0 || meta.Token == "" {
+			t.Fatalf("held lockfile metadata invalid: %q (err=%v)", string(raw), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateAppsLock metadata check failed: %v", err)
+	}
+
+	// Active fresh lock owned by a live PID is not stolen and times out with TRUST_ERROR.
+	live, _ := json.Marshal(map[string]any{
+		"pid":        os.Getpid(),
+		"created_at": time.Now().Unix(),
+		"token":      "active-other",
+	})
+	if err := os.WriteFile(lockPath, live, 0o600); err != nil {
+		t.Fatalf("write live lock: %v", err)
+	}
+	_, err := WriteAppsLock(home, emptyLock)
+	assertTrustErr(t, err, "TRUST_ERROR")
+	afterRaw, rErr := os.ReadFile(lockPath)
+	if rErr != nil {
+		t.Fatalf("active live lock was unexpectedly removed: %v", rErr)
+	}
+	if !strings.Contains(string(afterRaw), "active-other") {
+		t.Errorf("active live lock was overwritten: %q", string(afterRaw))
 	}
 }

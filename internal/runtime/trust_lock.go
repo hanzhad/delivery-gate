@@ -1,12 +1,16 @@
 package runtime
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -15,11 +19,126 @@ import (
 )
 
 var (
-	trustIgnoredMeta = rtSet(".DS_Store Thumbs.db desktop.ini")
-	trustDocFiles    = []string{"AGENTS.md", "SKILL.md"}
-	lockMuGuard      sync.Mutex
-	lockMuMap        = map[string]*sync.Mutex{}
+	trustIgnoredMeta    = rtSet(".DS_Store Thumbs.db desktop.ini")
+	trustDocFiles       = []string{"AGENTS.md", "SKILL.md"}
+	lockMuGuard         sync.Mutex
+	lockMuMap           = map[string]*sync.Mutex{}
+	trustLockStaleTTL   = 120 * time.Second
+	trustLockTimeout    = 5 * time.Second
+	isTrustLockPIDAlive = defaultIsTrustLockPIDAlive
 )
+
+type trustLockMeta struct {
+	PID       int    `json:"pid"`
+	CreatedAt int64  `json:"created_at"`
+	Token     string `json:"token"`
+}
+
+func defaultIsTrustLockPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if pid == os.Getpid() {
+		return true
+	}
+	if goruntime.GOOS == "windows" {
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			return false
+		}
+		_ = p.Release()
+		return true
+	}
+	if _, err := os.Stat("/proc/self"); err == nil {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStaleTrustLock(lockPath string, now time.Time, staleTTL time.Duration) bool {
+	info, err := os.Lstat(lockPath)
+	if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return false
+	}
+	if len(raw) == 1 {
+		return true
+	}
+	age := now.Sub(info.ModTime())
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return age >= time.Second
+	}
+	var meta trustLockMeta
+	if json.Unmarshal(trimmed, &meta) != nil || meta.PID <= 0 || meta.CreatedAt <= 0 {
+		return age >= time.Second
+	}
+	if staleTTL > 0 && now.Unix()-meta.CreatedAt >= int64(staleTTL.Seconds()) {
+		return true
+	}
+	return !isTrustLockPIDAlive(meta.PID)
+}
+
+func trustLockToken() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%d-%s", os.Getpid(), hex.EncodeToString(b[:]))
+}
+
+func createTrustLockFile(lockPath, token string) error {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(trustLockMeta{PID: os.Getpid(), CreatedAt: time.Now().Unix(), Token: token})
+	_, wErr := f.Write(payload)
+	_ = f.Chmod(0o600)
+	cErr := f.Close()
+	if wErr != nil {
+		_ = os.Remove(lockPath)
+		return wErr
+	}
+	return cErr
+}
+
+// tryReclaimTrustLock serializes stale lock removal behind an exclusive .reclaim sentinel
+// and re-validates staleness before unlinking so a concurrent contender cannot delete a fresh lock.
+func tryReclaimTrustLock(lockPath, token string, staleTTL time.Duration) (bool, error) {
+	reclaimPath := lockPath + ".reclaim"
+	if err := trustNoSym(reclaimPath); err != nil {
+		return false, err
+	}
+	rf, err := os.OpenFile(reclaimPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if info, sErr := os.Lstat(reclaimPath); sErr == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 && time.Since(info.ModTime()) >= 5*time.Second {
+				_ = os.Remove(reclaimPath)
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	_ = rf.Close()
+	defer func() { _ = os.Remove(reclaimPath) }()
+	if !isStaleTrustLock(lockPath, time.Now(), staleTTL) {
+		return false, nil
+	}
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err := createTrustLockFile(lockPath, token); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
 
 func withHint(msg, hint string) string {
 	if strings.Contains(msg, "delivery-gate ") {
@@ -49,19 +168,47 @@ func withLockfileMutex(homeDir string, fn func() error) error {
 	lockMuGuard.Unlock()
 	mu.Lock()
 	defer mu.Unlock()
-	deadline := time.Now().Add(5 * time.Second)
+	token := trustLockToken()
+	deadline := time.Now().Add(trustLockTimeout)
 	for {
-		fh, err := os.OpenFile(lp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		err := createTrustLockFile(lp, token)
 		if err == nil {
-			_ = fh.Close()
-			defer os.Remove(lp)
-			return fn()
+			break
 		}
-		if !errors.Is(err, os.ErrExist) || time.Now().After(deadline) {
-			return err
+		if !errors.Is(err, os.ErrExist) {
+			return trustErr("TRUST_ERROR", fmt.Sprintf("apps.lock mutex acquire failed: %v", err), err)
+		}
+		if isStaleTrustLock(lp, time.Now(), trustLockStaleTTL) {
+			acquired, rErr := tryReclaimTrustLock(lp, token, trustLockStaleTTL)
+			if rErr != nil {
+				var te *TrustError
+				if errors.As(rErr, &te) {
+					return rErr
+				}
+				return trustErr("TRUST_ERROR", fmt.Sprintf("apps.lock mutex reclaim failed: %v", rErr), rErr)
+			}
+			if acquired {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			return trustErr("TRUST_ERROR", fmt.Sprintf("apps.lock mutex acquire timeout: %s", lp), os.ErrExist)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	defer func() {
+		shouldRemove := true
+		if raw, err := os.ReadFile(lp); err == nil {
+			var cur trustLockMeta
+			if json.Unmarshal(bytes.TrimSpace(raw), &cur) == nil && cur.Token != "" && cur.Token != token {
+				shouldRemove = false
+			}
+		}
+		if shouldRemove {
+			_ = os.Remove(lp)
+		}
+	}()
+	return fn()
 }
 
 func validateLock(raw any) (map[string]any, error) {
