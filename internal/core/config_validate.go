@@ -33,7 +33,7 @@ var (
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version presets pr_gate_required roles apps path_rules tags")
+	PresetKeys          = keySet("version presets pr_gate_required roles apps path_rules tags replaces_guidance suppress_guidance")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness")
 	WeakeningModes      = keySet("increase decrease true false subset_of_base superset_of_base any_change never")
@@ -241,6 +241,24 @@ func ValidateRepoKey(v any, name, code string) (string, error) {
 	return s, nil
 }
 
+// ValidatePresetRefString validates a "<provider>/<name>" preset reference string.
+func ValidatePresetRefString(v any, name, code string) (string, error) {
+	s, err := requireString(v, name, code)
+	if err != nil || hasControlChar(s, false) || strings.Count(s, "/") != 1 {
+		return "", NewConfigError(code, "bad "+name)
+	}
+	parts := strings.SplitN(s, "/", 2)
+	p, err := ValidateIdent(parts[0], name, code)
+	if err != nil || p != parts[0] {
+		return "", NewConfigError(code, "bad "+name)
+	}
+	n, err := ValidateIdent(parts[1], name, code)
+	if err != nil || n != parts[1] {
+		return "", NewConfigError(code, "bad "+name)
+	}
+	return p + "/" + n, nil
+}
+
 // ValidateTags validates that raw is a list of non-empty strings.
 func ValidateTags(raw any, code string) error {
 	return eachSliceItem(raw, "bad tags", code, func(item any) error { _, err := requireString(item, "tags", code); return err })
@@ -351,11 +369,27 @@ func validateRuleOrOverrideList(raw any, listKey, code string) error {
 	})
 }
 
-// ValidateUntrustedFields validates v3 structural fields on an untrusted config map.
+// ValidateUntrustedFields validates v3 structural fields on an untrusted repo or workspace config map.
 func ValidateUntrustedFields(m map[string]any, code string, inheritedVersion *int) error {
+	return validateUntrustedFields(m, code, inheritedVersion, false)
+}
+
+// ValidatePresetUntrustedFields validates v3 structural fields on an untrusted preset map.
+func ValidatePresetUntrustedFields(m map[string]any, code string, inheritedVersion *int) error {
+	return validateUntrustedFields(m, code, inheritedVersion, true)
+}
+
+func validateUntrustedFields(m map[string]any, code string, inheritedVersion *int, allowPresetGuidance bool) error {
 	for lk := range LegacyTopKeys {
 		if _, exists := m[lk]; exists {
 			return NewConfigError(code, lk)
+		}
+	}
+	if !allowPresetGuidance {
+		for _, pk := range []string{"replaces_guidance", "suppress_guidance"} {
+			if _, exists := m[pk]; exists {
+				return NewConfigError(code, "preset-only key: "+pk)
+			}
 		}
 	}
 	if err := firstErr(
@@ -363,6 +397,13 @@ func ValidateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		checkKey(m, "repo", true, func(v any) error { _, e := ValidateSlug(v, "repo", code); return e }),
 		checkKey(m, "default_branch", true, func(v any) error { _, e := ValidateRelSlash(v, "dbr", code); return e }),
 		checkKey(m, "pr_gate_required", false, checkBool("pr", code)),
+		checkKey(m, "replaces_guidance", false, checkBool("replaces_guidance", code)),
+		checkKey(m, "suppress_guidance", false, func(v any) error {
+			return eachSliceItem(v, "suppress_guidance", code, func(it any) error {
+				_, e := ValidatePresetRefString(it, "suppress_guidance", code)
+				return e
+			})
+		}),
 		checkKey(m, "roles", false, func(v any) error { return validateRolesMap(v, "roles", code) }),
 		checkKey(m, "apps", false, func(v any) error { return validateAppsMap(v, "apps", code) }),
 		checkKey(m, "path_rules", false, func(v any) error { return validateRuleOrOverrideList(v, "path_rules", code) }),
@@ -385,7 +426,7 @@ func ValidateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 				return err
 			}
 			if rvm, ok := rv.(map[string]any); ok {
-				if err := ValidateUntrustedFields(rvm, code, inheritedVersion); err != nil {
+				if err := validateUntrustedFields(rvm, code, inheritedVersion, false); err != nil {
 					return err
 				}
 			}

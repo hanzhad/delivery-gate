@@ -158,17 +158,18 @@ type GateOverride struct {
 
 // ProjectConfig holds the resolved v3 delivery-gate configuration for a project.
 type ProjectConfig struct {
-	Version       int                     `json:"version"`
-	Kind          ProjectKind             `json:"kind"`
-	ProjectRoot   string                  `json:"project_root"`
-	Repo          string                  `json:"repo"`
-	DefaultBranch string                  `json:"default_branch"`
-	Gates         GatePolicy              `json:"gates"`
-	Apps          []AppBinding            `json:"apps,omitempty"`
-	PathRules     []PathRule              `json:"path_rules,omitempty"`
-	Overrides     []GateOverride          `json:"overrides,omitempty"`
-	Presets       []PresetRef             `json:"presets,omitempty"`
-	Roles         map[string]RoleOverride `json:"roles,omitempty"`
+	Version         int                     `json:"version"`
+	Kind            ProjectKind             `json:"kind"`
+	ProjectRoot     string                  `json:"project_root"`
+	Repo            string                  `json:"repo"`
+	DefaultBranch   string                  `json:"default_branch"`
+	Gates           GatePolicy              `json:"gates"`
+	Apps            []AppBinding            `json:"apps,omitempty"`
+	PathRules       []PathRule              `json:"path_rules,omitempty"`
+	Overrides       []GateOverride          `json:"overrides,omitempty"`
+	Presets         []PresetRef             `json:"presets,omitempty"`
+	Roles           map[string]RoleOverride `json:"roles,omitempty"`
+	GuidancePresets []PresetRef             `json:"guidance_presets,omitempty"`
 }
 
 // Hooks returns hooks from enabled app bindings with merged app and hook options.

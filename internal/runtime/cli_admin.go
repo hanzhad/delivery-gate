@@ -281,7 +281,7 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 		if err != nil {
 			return nil, "", err
 		}
-		if _, sErr := SyncProjectRules(ctx, cfg.ProjectRoot, SyncRulesOptions{Env: &cli.Env}); sErr != nil {
+		if _, sErr := SyncProjectRules(ctx, cfg.ProjectRoot, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)}); sErr != nil {
 			var te *TrustError
 			if errors.As(sErr, &te) && te.Code == "TAMPER_DETECTED" {
 				return nil, "", sErr
@@ -431,7 +431,7 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 			return nil, "", err
 		}
 		if len(res.Updated) > 0 {
-			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env})
+			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)})
 		}
 		pay, lines := map[string]any{"ok": true, "updated": res.Updated}, []string(nil)
 		for _, u := range res.Updated {
@@ -554,10 +554,15 @@ func runPresetSub(cli CLIContext, args []string) (map[string]any, string, error)
 		}
 		return map[string]any{"ok": true, "updated": updated}, firstNonEmptyRT(strings.Join(lines, "\n"), "no presets updated"), nil
 	case "export":
-		pf, err := parseSubFlags("preset export", args[1:], "output o", "")
+		pf, err := parseSubFlags("preset export", args[1:], "output o", "dir")
 		dst := firstNonEmptyRT(pf.s("output"), pf.s("o"))
 		if err != nil || len(pf.pos) != 1 || dst == "" {
 			return nil, "", firstErr(err, errors.New("preset export requires ref and -o/--output"))
+		}
+		if pf.b("dir") {
+			if err := os.MkdirAll(dst, 0o700); err != nil {
+				return nil, "", err
+			}
 		}
 		written, err := ExportPreset(cli.Env.HomeDir, pf.arg(0), dst)
 		return map[string]any{"ok": true, "path": written}, "ok", err
@@ -581,7 +586,7 @@ func runRulesSub(ctx context.Context, cli CLIContext, args []string) (map[string
 		return nil, "", err
 	}
 	rt := resolveRootArg(pf.s("project-root"), cli.Cwd)
-	res, err := SyncProjectRules(ctx, rt, SyncRulesOptions{Env: &cli.Env})
+	res, err := SyncProjectRules(ctx, rt, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)})
 	if err != nil {
 		return nil, "", err
 	}

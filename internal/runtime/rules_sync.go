@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -21,6 +22,8 @@ import (
 const (
 	// ManagedMarkerPrefix marks rule files owned by delivery-gate.
 	ManagedMarkerPrefix = "<!-- delivery-gate:managed app="
+	// PresetManagedMarkerPrefix marks preset rule files owned by delivery-gate.
+	PresetManagedMarkerPrefix = "<!-- delivery-gate:managed preset="
 	// ManagedMarkerSuffix terminates the managed rule file marker.
 	ManagedMarkerSuffix = " -->"
 	// KnownProjectsFilename stores known synced project roots in the state directory.
@@ -50,10 +53,19 @@ type RuleDoc struct {
 	SkillMD  string `json:"skill_md,omitempty"`
 }
 
+// PresetRuleDoc carries verified AGENTS.md guidance content for an active preset.
+type PresetRuleDoc struct {
+	Preset   string `json:"preset"`
+	Provider string `json:"provider"`
+	Name     string `json:"name"`
+	AgentsMD string `json:"agents_md"`
+}
+
 // HarnessSyncRequest carries rule projection inputs for a harness adapter.
 type HarnessSyncRequest struct {
 	ProjectRoot, Repo, DefaultBranch string
 	Rules                            []RuleDoc
+	Presets                          []PresetRuleDoc
 	ActiveApps                       []string
 	DeliveryGateBin, OSName          string
 }
@@ -90,6 +102,59 @@ type SyncProjectResult struct {
 
 // ManagedMarker returns the HTML comment marker identifying managed rules for appName.
 func ManagedMarker(appName string) string { return ManagedMarkerPrefix + appName + ManagedMarkerSuffix }
+
+// PresetManagedMarker returns the HTML comment marker identifying managed rules for presetRef.
+func PresetManagedMarker(presetRef string) string {
+	return PresetManagedMarkerPrefix + presetRef + ManagedMarkerSuffix
+}
+
+func buildHarnessSyncParams(req HarnessSyncRequest) map[string]any {
+	activeApps, apps, presets := req.ActiveApps, req.Rules, req.Presets
+	if activeApps == nil {
+		activeApps = []string{}
+	}
+	if apps == nil {
+		apps = []RuleDoc{}
+	}
+	if presets == nil {
+		presets = []PresetRuleDoc{}
+	}
+	return map[string]any{
+		"scope":             "project",
+		"project_root":      req.ProjectRoot,
+		"repo":              req.Repo,
+		"default_branch":    req.DefaultBranch,
+		"delivery_gate_bin": firstNonEmptyRT(strings.TrimSpace(req.DeliveryGateBin), "delivery-gate"),
+		"os_name":           firstNonEmptyRT(strings.TrimSpace(req.OSName), goruntime.GOOS),
+		"active_apps":       activeApps,
+		"apps":              apps,
+		"presets":           presets,
+	}
+}
+
+// DefaultHarnessSync returns an AppHost-backed HarnessSyncFunc invoking harness.sync_rules over stdio.
+func DefaultHarnessSync(env RuntimeEnv) HarnessSyncFunc {
+	return func(ctx context.Context, harnessName string, req HarnessSyncRequest) (map[string]any, error) {
+		host := NewAppHost(AppHostConfig{
+			HomeDir:       env.HomeDir,
+			StateDir:      env.StateDir,
+			ProjectRoot:   req.ProjectRoot,
+			Repo:          req.Repo,
+			DefaultBranch: req.DefaultBranch,
+			Resolver:      resolveVerifiedApp,
+		})
+		defer host.Close()
+		raw, err := host.Call(ctx, harnessName, nil, "harness.sync_rules", buildHarnessSyncParams(req), CallOptions{})
+		if err != nil {
+			return nil, err
+		}
+		res, ok := raw.(map[string]any)
+		if !ok || res == nil {
+			return nil, newAppHostError("bad harness.sync_rules result:"+harnessName, "BLOCKED_INFRA", harnessName, "", nil)
+		}
+		return res, nil
+	}
+}
 
 // KnownProjectsPath returns the path to known-projects.json under stateDir.
 func KnownProjectsPath(stateDir string) string { return filepath.Join(stateDir, KnownProjectsFilename) }
@@ -282,7 +347,23 @@ func renderManagedRule(appName, agentsMD, skillMD string) string {
 	return strings.Join(parts, "\n") + "\n"
 }
 
-func pruneSlugDir(rulesDir, slug string, keepApps map[string]bool) ([]string, error) {
+func writeManagedRuleFile(target, marker, body string) error {
+	if err := checkPathNotLink(target); err != nil {
+		return err
+	}
+	if info, err := os.Stat(target); err == nil {
+		if info.IsDir() {
+			return trustErr("TAMPER_DETECTED", "refusing to overwrite unmanaged rule file:"+target, nil)
+		}
+		b, rErr := os.ReadFile(target)
+		if rErr != nil || !strings.Contains(string(b), marker) {
+			return trustErr("TAMPER_DETECTED", "refusing to overwrite unmanaged rule file:"+target, rErr)
+		}
+	}
+	return os.WriteFile(target, []byte(body), 0o600)
+}
+
+func pruneSlugDir(rulesDir, slug string, keepApps, keepPresets map[string]bool) ([]string, error) {
 	if err := checkPathNotLink(rulesDir); err != nil {
 		return nil, err
 	}
@@ -303,22 +384,32 @@ func pruneSlugDir(rulesDir, slug string, keepApps map[string]bool) ([]string, er
 		if info, err := os.Stat(entry); err != nil || info.IsDir() {
 			continue
 		}
-		appName := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(entry), "dg-"), ".md")
-		if keepApps != nil && keepApps[appName] {
-			continue
+		base, marker := filepath.Base(entry), ""
+		if strings.HasPrefix(base, "dg-preset-") {
+			prov, name, ok := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(base, "dg-preset-"), ".md"), "--")
+			if !ok || prov == "" || name == "" || (keepPresets != nil && keepPresets[prov+"/"+name]) {
+				continue
+			}
+			marker = PresetManagedMarker(prov + "/" + name)
+		} else {
+			appName := strings.TrimSuffix(strings.TrimPrefix(base, "dg-"), ".md")
+			if keepApps != nil && keepApps[appName] {
+				continue
+			}
+			marker = ManagedMarker(appName)
 		}
 		b, err := os.ReadFile(entry)
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(string(b), ManagedMarker(appName)) {
+		if strings.Contains(string(b), marker) {
 			if err := os.Remove(entry); err != nil {
 				return nil, err
 			}
 			pruned = append(pruned, entry)
 		}
 	}
-	if keepApps == nil {
+	if keepApps == nil && keepPresets == nil {
 		if entries, err := os.ReadDir(slugDir); err == nil && len(entries) == 0 {
 			_ = os.Remove(slugDir)
 		}
@@ -326,7 +417,7 @@ func pruneSlugDir(rulesDir, slug string, keepApps map[string]bool) ([]string, er
 	return pruned, nil
 }
 
-func syncRulesDirFallback(rulesDir, slug string, rules []RuleDoc) ([]string, []string, error) {
+func syncRulesDirFallback(rulesDir, slug string, rules []RuleDoc, presets []PresetRuleDoc) ([]string, []string, error) {
 	if err := trustNoSym(rulesDir); err != nil {
 		return nil, nil, err
 	}
@@ -344,31 +435,30 @@ func syncRulesDirFallback(rulesDir, slug string, rules []RuleDoc) ([]string, []s
 		return nil, nil, err
 	}
 	var written []string
-	active := map[string]bool{}
+	activeApps, activePresets := map[string]bool{}, map[string]bool{}
 	for _, r := range rules {
 		if strings.TrimSpace(r.AgentsMD) == "" && strings.TrimSpace(r.SkillMD) == "" {
 			continue
 		}
-		active[r.App] = true
+		activeApps[r.App] = true
 		target := filepath.Join(slugDir, "dg-"+r.App+".md")
-		if err := checkPathNotLink(target); err != nil {
-			return nil, nil, err
-		}
-		if info, err := os.Stat(target); err == nil {
-			if info.IsDir() {
-				return nil, nil, trustErr("TAMPER_DETECTED", "refusing to overwrite unmanaged rule file:"+target, nil)
-			}
-			b, rErr := os.ReadFile(target)
-			if rErr != nil || !strings.Contains(string(b), ManagedMarker(r.App)) {
-				return nil, nil, trustErr("TAMPER_DETECTED", "refusing to overwrite unmanaged rule file:"+target, rErr)
-			}
-		}
-		if err := os.WriteFile(target, []byte(renderManagedRule(r.App, r.AgentsMD, r.SkillMD)), 0o600); err != nil {
+		if err := writeManagedRuleFile(target, ManagedMarker(r.App), renderManagedRule(r.App, r.AgentsMD, r.SkillMD)); err != nil {
 			return nil, nil, err
 		}
 		written = append(written, target)
 	}
-	pruned, err := pruneSlugDir(rulesDir, slug, active)
+	for _, p := range presets {
+		if strings.TrimSpace(p.AgentsMD) == "" {
+			continue
+		}
+		activePresets[p.Preset] = true
+		target := filepath.Join(slugDir, fmt.Sprintf("dg-preset-%s--%s.md", p.Provider, p.Name))
+		if err := writeManagedRuleFile(target, PresetManagedMarker(p.Preset), PresetManagedMarker(p.Preset)+"\n\n"+strings.TrimSpace(p.AgentsMD)+"\n"); err != nil {
+			return nil, nil, err
+		}
+		written = append(written, target)
+	}
+	pruned, err := pruneSlugDir(rulesDir, slug, activeApps, activePresets)
 	return written, pruned, err
 }
 
@@ -515,21 +605,49 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 		}
 	}
 
+	var presetDocs []PresetRuleDoc
+	for _, pref := range cfg.GuidancePresets {
+		pPath, err := VerifyInstalledPreset(env.HomeDir, pref.App, pref.Name, lockData, nil)
+		if err != nil {
+			return SyncProjectResult{}, err
+		}
+		if filepath.Base(pPath) != "preset.json" {
+			continue
+		}
+		agentsMD, err := readOptionalDoc(filepath.Join(filepath.Dir(pPath), "AGENTS.md"))
+		if err != nil {
+			return SyncProjectResult{}, err
+		}
+		if agentsMD != "" {
+			presetDocs = append(presetDocs, PresetRuleDoc{
+				Preset:   pref.App + "/" + pref.Name,
+				Provider: pref.App,
+				Name:     pref.Name,
+				AgentsMD: agentsMD,
+			})
+		}
+	}
+
 	harnesses, err := installedHarnesses(env.HomeDir, lockData, homeCfg.Harnesses)
 	if err != nil {
 		return SyncProjectResult{}, err
 	}
 	written, pruned, excludes, harnessResults := []string{}, []string{}, []string{}, map[string]map[string]any{}
-	if len(harnesses) > 0 && opts.HarnessSync != nil {
+	if len(harnesses) > 0 {
+		harnessSync := opts.HarnessSync
+		if harnessSync == nil {
+			harnessSync = DefaultHarnessSync(env)
+		}
 		dgBin := firstNonEmptyRT(strings.TrimSpace(opts.DeliveryGateBin), "delivery-gate")
+		osName := firstNonEmptyRT(strings.TrimSpace(opts.OSName), goruntime.GOOS)
 		for _, hName := range harnesses {
 			mf, err := LoadVerifiedAppManifest(env.HomeDir, hName, lockData)
 			if err != nil {
 				return SyncProjectResult{}, err
 			}
-			hRes, err := opts.HarnessSync(ctx, hName, HarnessSyncRequest{
+			hRes, err := harnessSync(ctx, hName, HarnessSyncRequest{
 				ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch,
-				Rules: rules, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: opts.OSName,
+				Rules: rules, Presets: presetDocs, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: osName,
 			})
 			if err != nil {
 				return SyncProjectResult{}, err
@@ -548,14 +666,14 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 			}
 		}
 		if homeCfg.RulesDir != "" && pathExists(homeCfg.RulesDir) {
-			extraPruned, err := pruneSlugDir(homeCfg.RulesDir, ProjectSlug(cfg.ProjectRoot, cfg.Repo), nil)
+			extraPruned, err := pruneSlugDir(homeCfg.RulesDir, ProjectSlug(cfg.ProjectRoot, cfg.Repo), nil, nil)
 			if err != nil {
 				return SyncProjectResult{}, err
 			}
 			pruned = append(pruned, extraPruned...)
 		}
 	} else if homeCfg.RulesDir != "" {
-		wr, pr, err := syncRulesDirFallback(homeCfg.RulesDir, ProjectSlug(cfg.ProjectRoot, cfg.Repo), rules)
+		wr, pr, err := syncRulesDirFallback(homeCfg.RulesDir, ProjectSlug(cfg.ProjectRoot, cfg.Repo), rules, presetDocs)
 		if err != nil {
 			return SyncProjectResult{}, err
 		}

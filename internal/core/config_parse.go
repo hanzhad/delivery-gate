@@ -427,8 +427,9 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	}
 	var pls []configLayer
 	var refs []PresetRef
+	var guidance []PresetRef
 	if rawP, exists := m["presets"]; exists {
-		if pls, refs, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+		if pls, refs, guidance, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
 			return ProjectConfig{}, err
 		}
 	}
@@ -437,10 +438,10 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	if kindStr == "workspace" {
 		pRaw = m
 	}
-	return parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, opts, pls, pRaw)
+	return parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, guidance, opts, pls, pRaw)
 }
 
-func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, refs []PresetRef, opts ParseOptions, presetLayers []configLayer, pRaw map[string]any) (ProjectConfig, error) {
+func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, refs, guidance []PresetRef, opts ParseOptions, presetLayers []configLayer, pRaw map[string]any) (ProjectConfig, error) {
 	ts := time.Now().UTC()
 	if opts.Now != nil {
 		ts = opts.Now.UTC()
@@ -539,7 +540,7 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	cfg := ProjectConfig{
 		Version: ConfigVersion, Kind: kind, ProjectRoot: projectRoot,
 		Repo: repo, DefaultBranch: dbr, Gates: GatePolicy{PRGateRequired: prReq},
-		Apps: ordered, PathRules: rules, Presets: refs, Roles: rmap,
+		Apps: ordered, PathRules: rules, Presets: refs, GuidancePresets: guidance, Roles: rmap,
 	}
 	seenOvr := map[string]bool{}
 	for _, rawO := range orw {

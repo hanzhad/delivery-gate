@@ -240,7 +240,7 @@ func SyncKnownProjects(ctx context.Context, opts SyncRulesOptions) (SyncKnownRes
 			res.Warnings = append(res.Warnings, "pruned missing project: "+projPath)
 			if homeCfg.RulesDir != "" && pathExists(homeCfg.RulesDir) {
 				slug := firstNonEmptyRT(entry.ProjectSlug, ProjectSlug(projPath, entry.Repo))
-				if _, err := pruneSlugDir(homeCfg.RulesDir, slug, nil); err != nil {
+				if _, err := pruneSlugDir(homeCfg.RulesDir, slug, nil, nil); err != nil {
 					return SyncKnownResult{}, err
 				}
 			}
