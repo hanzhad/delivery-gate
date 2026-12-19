@@ -473,3 +473,104 @@ func TestRunGuardCLIStripsUTF8BOMFromStdin(t *testing.T) {
 		t.Errorf("guard check BOM+whitespace = %v, want deny", m)
 	}
 }
+
+func TestRunGuardAntigravityGoldenNestedResponseMappingAndBOM(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	rawManifest, err := os.ReadFile(filepath.Join("testdata", "antigravity_app.json"))
+	if err != nil {
+		t.Fatalf("read golden antigravity manifest: %v", err)
+	}
+	var mf map[string]any
+	if err := json.Unmarshal(rawManifest, &mf); err != nil {
+		t.Fatalf("unmarshal golden antigravity manifest: %v", err)
+	}
+	guardSpec, ok := mf["guard"].(map[string]any)
+	if !ok {
+		t.Fatalf("golden antigravity manifest missing guard object")
+	}
+
+	homeDir := t.TempDir()
+	repo := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+	installTestGuardManifest(t, homeDir, "antigravity", []string{"harness", "guard"}, guardSpec)
+
+	// Nested check.ask maps ask -> force_ask for both plain JSON and UTF-8 BOM stdin.
+	askPay := `{"conversationId":"conv-1","toolCall":{"name":"run_command","args":{"CommandLine":"delivery-gate app install demo-app"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{name: "plain", prefix: ""},
+		{name: "utf8-bom", prefix: bom},
+	} {
+		cli, out, _ := newTestCLI(t, homeDir, repo, tc.prefix+askPay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check ask (%s) rc=%d out=%s", tc.name, rc, out.String())
+		}
+		res := decodeCLIJSON(t, out)
+		if res["action"] != "ask" || res["decision"] != "force_ask" {
+			t.Errorf("guard check ask (%s) = %v, want action=ask decision=force_ask", tc.name, res)
+		}
+	}
+
+	// Unmapped nested check actions (allow, deny, rewrite) pass through unchanged.
+	allowPay := `{"conversationId":"conv-1","toolCall":{"name":"read_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repo, "README.md")) + `"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repo, allowPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check allow rc=%d out=%s", rc, out.String())
+	}
+	if res := decodeCLIJSON(t, out); res["action"] != "allow" || res["decision"] != "allow" {
+		t.Errorf("guard check allow = %v, want action=allow decision=allow", res)
+	}
+
+	denyPay := `{"conversationId":"conv-1","toolCall":{"name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repo, ".agents", "rules", "dg-test.md")) + `"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repo, denyPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check deny rc=%d out=%s", rc, out.String())
+	}
+	if res := decodeCLIJSON(t, out); res["action"] != "deny" || res["decision"] != "deny" {
+		t.Errorf("guard check deny = %v, want action=deny decision=deny", res)
+	}
+
+	rewritePay := `{"conversationId":"child-9","root_session_id":"root-9","toolCall":{"name":"call_mcp_tool","args":{"ToolName":"gate_merge","Arguments":{"pr":7,"project_root":"` + filepath.ToSlash(repo) + `"}}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repo, rewritePay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check rewrite rc=%d out=%s", rc, out.String())
+	}
+	rwRes := decodeCLIJSON(t, out)
+	if rwRes["action"] != "rewrite" || rwRes["decision"] != "rewrite" {
+		t.Errorf("guard check rewrite = %v, want action=rewrite decision=rewrite", rwRes)
+	}
+	if rwa, ok := rwRes["rewritten_args"].(map[string]any); !ok || rwa["session"] != "root-9" {
+		t.Errorf("guard check rewrite rewritten_args = %v, want session=root-9", rwRes)
+	}
+
+	// Nested stop.deny maps deny -> continue and stop.allow maps allow -> allow, including with UTF-8 BOM.
+	for _, tc := range []struct {
+		name   string
+		prefix string
+	}{
+		{name: "plain", prefix: ""},
+		{name: "utf8-bom", prefix: bom},
+	} {
+		stopDenyPay := `{"conversationId":"s-ag-deny-` + tc.name + `","head_sha":"cccccccccccccccccccccccccccccccccccccccc","max_retries":1,"events":[{"workspace_id":"ws-2","action":"acquire"}]}`
+		cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), tc.prefix+stopDenyPay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard stop deny (%s) rc=%d out=%s", tc.name, rc, out.String())
+		}
+		if res := decodeCLIJSON(t, out); res["action"] != "deny" || res["decision"] != "continue" {
+			t.Errorf("guard stop deny (%s) = %v, want action=deny decision=continue", tc.name, res)
+		}
+	}
+
+	cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), bom+`{"conversationId":"s-ag-allow"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop allow rc=%d out=%s", rc, out.String())
+	}
+	if res := decodeCLIJSON(t, out); res["action"] != "allow" || res["decision"] != "allow" {
+		t.Errorf("guard stop allow = %v, want action=allow decision=allow", res)
+	}
+}

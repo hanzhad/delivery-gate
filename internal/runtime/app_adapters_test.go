@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
+	"github.com/hanzhad/delivery-gate/internal/core/coretest"
 )
 
 var (
@@ -98,8 +99,9 @@ func TestAdapterHelperProcess(t *testing.T) {
 		case "tracker.get_tickets":
 			ok(id, map[string]any{"status": "INVALID", "error": "closed ticket", "tickets": []any{map[string]any{"key": "#168"}}})
 		case "reviewer.evaluate":
+			// Omit parent_id to match sdk.App.CallHost wire format.
 			_ = enc.Encode(map[string]any{
-				"api_version": 1, "id": 701, "parent_id": id,
+				"api_version": 1, "id": 701,
 				"method": "host.forge_compare",
 				"params": map[string]any{"repo": "acme/demo", "base_oid": "111", "head_oid": "222"},
 			})
@@ -334,4 +336,50 @@ func TestSubprocessHookActionResolverAndCallbacks(t *testing.T) {
 	if err != nil || rwOut.Decision != core.HookDecisionContinue || rwOut.Reason != "assigned" {
 		t.Fatalf("rw assign_pr = (%+v, %v), want continue/assigned", rwOut, err)
 	}
+}
+
+func TestSubprocessAdaptersSatisfyPortContracts(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "ws", App: "ws-app", Enabled: true, Provides: []string{"workspace"}},
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "tr", App: "tr-app", Enabled: true, Provides: []string{"tracker"}, Options: map[string]any{"repos": []string{"acme/demo"}}},
+		{ID: "rev", App: "rev-app", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"priority": 20}},
+	})
+
+	t.Run("forge", func(t *testing.T) {
+		coretest.RunForgePortContract(t, func(t *testing.T) core.ForgePort {
+			fg, err := reg.Forge()
+			if err != nil || fg == nil {
+				t.Fatalf("Forge() = (%v, %v)", fg, err)
+			}
+			return fg
+		})
+	})
+	t.Run("tracker", func(t *testing.T) {
+		coretest.RunTrackerPortContract(t, func(t *testing.T) core.TrackerPort {
+			trs, err := reg.Trackers()
+			if err != nil || len(trs) == 0 {
+				t.Fatalf("Trackers() = (%v, %v)", trs, err)
+			}
+			return trs[0]
+		})
+	})
+	t.Run("workspace", func(t *testing.T) {
+		coretest.RunWorkspacePortContract(t, func(t *testing.T) core.WorkspacePort {
+			ws, err := reg.Workspace()
+			if err != nil || ws == nil {
+				t.Fatalf("Workspace() = (%v, %v)", ws, err)
+			}
+			return ws
+		})
+	})
+	t.Run("reviewer", func(t *testing.T) {
+		coretest.RunReviewerPortContract(t, func(t *testing.T) core.ReviewerPort {
+			revs, err := reg.Reviewers()
+			if err != nil || len(revs) == 0 {
+				t.Fatalf("Reviewers() = (%v, %v)", revs, err)
+			}
+			return revs[0]
+		})
+	})
 }

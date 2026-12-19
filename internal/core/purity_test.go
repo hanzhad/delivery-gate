@@ -163,6 +163,9 @@ func listCoreProdGoFiles(t *testing.T) []string {
 			return err
 		}
 		if d.IsDir() {
+			if d.Name() == "coretest" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if strings.HasSuffix(d.Name(), ".go") && !strings.HasSuffix(d.Name(), "_test.go") {
