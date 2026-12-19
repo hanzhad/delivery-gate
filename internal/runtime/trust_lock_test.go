@@ -349,3 +349,173 @@ func TestAppsLockMutexStaleReclaimAndTimeout(t *testing.T) {
 		t.Errorf("active live lock was overwritten: %q", string(afterRaw))
 	}
 }
+
+func TestDirectoryPresetTrustAndTamperMatrix(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	presetDir := filepath.Join(home, "presets", "official", "strict")
+	if err := os.MkdirAll(presetDir, 0o700); err != nil {
+		t.Fatalf("mkdir presetDir: %v", err)
+	}
+	presetJSONPath := filepath.Join(presetDir, "preset.json")
+	agentsMDPath := filepath.Join(presetDir, "AGENTS.md")
+	if err := os.WriteFile(presetJSONPath, []byte(`{"version":3,"roles":{}}`), 0o600); err != nil {
+		t.Fatalf("write preset.json: %v", err)
+	}
+	if err := os.WriteFile(agentsMDPath, []byte("# Strict Guidance\n"), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+	presetSHA, err := SHA256File(presetJSONPath)
+	if err != nil {
+		t.Fatalf("sha preset.json: %v", err)
+	}
+	agentsSHA, err := SHA256File(agentsMDPath)
+	if err != nil {
+		t.Fatalf("sha AGENTS.md: %v", err)
+	}
+
+	lock, err := UpdateAppsLock(home, func(d map[string]any) error {
+		d["presets"].(map[string]any)["official/strict"] = map[string]any{
+			"version": "3",
+			"source":  "official",
+			"path":    "presets/official/strict/preset.json",
+			"sha256":  presetSHA,
+			"files": map[string]any{
+				"preset.json": presetSHA,
+				"AGENTS.md":   agentsSHA,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateAppsLock directory preset: %v", err)
+	}
+
+	// Verify lockfile preserved the files map.
+	reRead, err := ReadAppsLock(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLock: %v", err)
+	}
+	lockedFiles, ok := reRead["presets"].(map[string]any)["official/strict"].(map[string]any)["files"].(map[string]any)
+	if !ok || lockedFiles["preset.json"] != presetSHA || lockedFiles["AGENTS.md"] != agentsSHA {
+		t.Fatalf("lockfile did not preserve preset files map: %#v", reRead["presets"])
+	}
+
+	// ResolvePresetPath, VerifyInstalledPreset, LoadVerifiedPreset succeed.
+	key, resolvedPath, err := ResolvePresetPath(home, "official", "strict", nil)
+	if err != nil || key != "official/strict" || resolvedPath != presetJSONPath {
+		t.Fatalf("ResolvePresetPath dir = (%q, %q, %v)", key, resolvedPath, err)
+	}
+	gotPath, err := VerifyInstalledPreset(home, "official", "strict", lock, nil)
+	if err != nil || gotPath != presetJSONPath {
+		t.Fatalf("VerifyInstalledPreset dir = (%q, %v)", gotPath, err)
+	}
+	loaded, err := LoadVerifiedPreset(home, "official", "strict", lock, nil)
+	if err != nil || loaded["version"] != float64(3) {
+		t.Fatalf("LoadVerifiedPreset dir = (%#v, %v)", loaded, err)
+	}
+
+	// Regular OS metadata file in preset dir is ignored.
+	dsStore := filepath.Join(presetDir, ".DS_Store")
+	if err := os.WriteFile(dsStore, []byte("meta"), 0o600); err != nil {
+		t.Fatalf("write .DS_Store: %v", err)
+	}
+	if _, err := VerifyInstalledPreset(home, "official", "strict", lock, nil); err != nil {
+		t.Fatalf("VerifyInstalledPreset with .DS_Store failed: %v", err)
+	}
+	_ = os.Remove(dsStore)
+
+	// Dirty-world 1: ambiguous co-existing flat .json and directory preset.json -> TAMPER_DETECTED.
+	flatConflict := filepath.Join(home, "presets", "official", "strict.json")
+	if err := os.WriteFile(flatConflict, []byte(`{"version":3}`), 0o600); err != nil {
+		t.Fatalf("write flat conflict: %v", err)
+	}
+	_, _, ambErr := ResolvePresetPath(home, "official", "strict", nil)
+	assertTrustErr(t, ambErr, "TAMPER_DETECTED")
+	_, ambVerifyErr := VerifyInstalledPreset(home, "official", "strict", lock, nil)
+	assertTrustErr(t, ambVerifyErr, "TAMPER_DETECTED")
+	_ = os.Remove(flatConflict)
+
+	// Dirty-world 2: extra rogue file in preset directory -> TAMPER_DETECTED.
+	rogue := filepath.Join(presetDir, "rogue.md")
+	if err := os.WriteFile(rogue, []byte("rogue\n"), 0o600); err != nil {
+		t.Fatalf("write rogue: %v", err)
+	}
+	_, rogueErr := VerifyInstalledPreset(home, "official", "strict", lock, nil)
+	assertTrustErr(t, rogueErr, "TAMPER_DETECTED")
+	_ = os.Remove(rogue)
+
+	// Dirty-world 3: 1-byte modification in AGENTS.md -> TAMPER_DETECTED.
+	if err := os.WriteFile(agentsMDPath, []byte("# Strict GuidancE\n"), 0o600); err != nil {
+		t.Fatalf("tamper AGENTS.md: %v", err)
+	}
+	_, tamperErr := VerifyInstalledPreset(home, "official", "strict", lock, nil)
+	assertTrustErr(t, tamperErr, "TAMPER_DETECTED")
+	if err := os.WriteFile(agentsMDPath, []byte("# Strict Guidance\n"), 0o600); err != nil {
+		t.Fatalf("restore AGENTS.md: %v", err)
+	}
+
+	// Dirty-world 4: symlinked AGENTS.md -> TAMPER_DETECTED.
+	targetOutside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(targetOutside, []byte("# Strict Guidance\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	_ = os.Remove(agentsMDPath)
+	if err := os.Symlink(targetOutside, agentsMDPath); err == nil {
+		_, symErr := VerifyInstalledPreset(home, "official", "strict", lock, nil)
+		assertTrustErr(t, symErr, "TAMPER_DETECTED")
+		_ = os.Remove(agentsMDPath)
+	}
+
+	// validateLock rejects invalid preset files maps.
+	badLocks := []map[string]any{
+		{
+			"schema": 1, "apps": map[string]any{},
+			"presets": map[string]any{
+				"official/bad1": map[string]any{
+					"path":   "presets/official/bad1/preset.json",
+					"sha256": presetSHA,
+					"files":  map[string]any{"preset.json": strings.Repeat("a", 64)},
+				},
+			},
+		},
+		{
+			"schema": 1, "apps": map[string]any{},
+			"presets": map[string]any{
+				"official/bad2": map[string]any{
+					"path":   "presets/official/bad2.json",
+					"sha256": presetSHA,
+					"files":  map[string]any{"preset.json": presetSHA},
+				},
+			},
+		},
+		{
+			"schema": 1, "apps": map[string]any{},
+			"presets": map[string]any{
+				"official/bad3": map[string]any{
+					"path":   "presets/official/bad3/preset.json",
+					"sha256": presetSHA,
+					"files":  map[string]any{"preset.json": presetSHA, "../escape.md": agentsSHA},
+				},
+			},
+		},
+		{
+			"schema": 1, "apps": map[string]any{},
+			"presets": map[string]any{
+				"official/bad4": map[string]any{
+					"path":   "presets/official/bad4/preset.json",
+					"sha256": presetSHA,
+					"files":  map[string]any{"preset.json": presetSHA, "AGENTS.md": "not-hex"},
+				},
+			},
+		},
+	}
+	for i, bl := range badLocks {
+		if _, err := validateLock(bl); err == nil {
+			t.Errorf("validateLock badLocks[%d] succeeded, want TAMPER_DETECTED", i)
+		} else {
+			assertTrustErr(t, err, "TAMPER_DETECTED")
+		}
+	}
+}
