@@ -9,5 +9,8 @@ while [ -L "$SCRIPT" ]; do
   esac
 done
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$SCRIPT")/.." && pwd)
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec python3 -B -m runtime.cli "$@"
+BIN="${TMPDIR:-/tmp}/delivery-gate-dev-$(id -u)"
+TMP="${BIN}.$$"
+(CDPATH='' cd -- "$ROOT" && go build -o "$TMP" ./cmd/delivery-gate)
+mv -f "$TMP" "$BIN"
+exec "$BIN" "$@"

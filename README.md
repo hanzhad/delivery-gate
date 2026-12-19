@@ -18,13 +18,13 @@ delivery-gate doctor --json
 
 ## Architecture
 
-- `core/` holds stdlib-only domain logic (`config`, `gate_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
-- `runtime/` holds host execution (`trust`, `marketplace`, `app_host`, `cli_env`, `local_sync`, `cli`).
+- `internal/core/` holds stdlib-only domain logic (`config`, `gate_engine`, `guard_engine`, `mcp_engine`, `diff_policy`, `hook_engine`, `state_store`).
+- `internal/runtime/` holds host execution (`trust`, `marketplace`, `app_host`, `cli_env`, `local_sync`, `cli`).
 - External apps run as isolated JSON-over-stdio (`api_version: 1`) subprocesses.
 
 ## Trust Model
 
-1. **Tier 1 (Official Anchor):** `runtime/trust.py` pins `OFFICIAL_INDEX_URL` and verifies every app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
+1. **Tier 1 (Official Anchor):** `internal/runtime/trust.go` pins `OFFICIAL_INDEX_URL` and verifies every app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
 2. **Tier 2 (Owner Sources):** `$DELIVERY_GATE_HOME/sources.json` stores owner-approved private indexes managed with `setup --source` and `app source` commands.
 3. **Tier 3 (Untrusted Repo Config):** `.delivery-gate/config.json` rejects URLs, home paths, forbidden keys, and unknown apps before execution.
 4. **Local Snapshots:** `app register` copies validated local app files into `$DELIVERY_GATE_HOME/apps/<name>/` as read-only snapshots with `sha256` lock entries.
@@ -102,9 +102,10 @@ All commands support non-interactive `--json` output and emit structured errors 
 ## Verification
 
 ```sh
+go vet ./...
+go test -race ./...
 python3 -m unittest discover -s tests -v
-python3 -m unittest tests/test_core_purity.py -v
-python3 -m compileall -q core runtime scripts tests
+python3 -m compileall -q scripts tests
 shellcheck bin/pr-gate bin/delivery-gate install.sh
 python3 scripts/scan.py --tree .
 python3 scripts/scan.py --history

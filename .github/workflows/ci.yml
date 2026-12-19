@@ -33,7 +33,7 @@ jobs:
         run: |
           python scripts/scan.py --tree .
           python scripts/scan.py --history
-          python -m compileall -q core runtime scripts tests
+          python -m compileall -q scripts tests
 
       - name: Shellcheck
         run: shellcheck bin/pr-gate bin/delivery-gate install.sh
