@@ -4,14 +4,14 @@ Merge gate and policy engine for pull requests in isolated workspaces.
 
 ## Architectural Principles
 
-1. **Pure Core (`core/`):** Keep `core/` strictly stdlib-only without vendor, IDE, forge, tracker, or app names.
-   - Maintain pure domain logic in `core/` (`models.py`, `ports.py`, `config.py`, `gate_engine.py`, `hook_engine.py`, `mcp_engine.py`, `state_store.py`, `diff_policy.py`, `guard_engine.py`).
-   - Never import `runtime`, `tests`, `subprocess`, `shutil`, `urllib`, `socket`, `gh`, `ssh`, or vendor tokens into `core/`.
-   - Never introduce domain concepts (`docs_only`, `.github/workflows/**`, `[test-writer] `, `Acceptance Criteria`, `EXECUTORS`, `gitlab`, `sentry`, `task-spec`) into `core/`.
-   - Declare only live `HOOK_STAGES` and `Protocol` methods invoked by production code.
-   - Verify core purity with `tests/test_core_purity.py`.
-2. **Pure Adapters (`runtime/` + external apps):** Keep `runtime/` a generic `api_version: 1` host, trust, and CLI layer without app names, vendor tokens, or domain logic.
-   - Maintain the stdlib host layer in `runtime/` (`trust.py`, `marketplace.py`, `app_host.py`, `cli_env.py`, `local_sync.py`, `cli.py`).
+1. **Pure Core (`internal/core/`):** Keep `internal/core/` strictly stdlib-only without vendor, IDE, forge, tracker, or app names.
+   - Maintain pure domain logic in `internal/core/` (`models.go`, `ports.go`, `config.go`, `gate_engine.go`, `hook_engine.go`, `mcp_engine.go`, `state_store.go`, `diff_policy.go`, `guard_engine.go`).
+   - Never import `internal/runtime`, `os/exec`, `net`, `net/http`, `gh`, `ssh`, or vendor tokens into `internal/core/`.
+   - Never introduce domain concepts (`docs_only`, `.github/workflows/**`, `[test-writer] `, `Acceptance Criteria`, `EXECUTORS`, `gitlab`, `sentry`, `task-spec`) into `internal/core/`.
+   - Declare only live hook stages and port methods invoked by production code.
+   - Verify core purity with `internal/core/purity_test.go`.
+2. **Pure Adapters (`internal/runtime/` + external apps):** Keep `internal/runtime/` a generic `api_version: 1` host, trust, and CLI layer without app names, vendor tokens, or domain logic.
+   - Maintain the stdlib host layer in `internal/runtime/` (`trust.go`, `marketplace.go`, `app_host.go`, `cli_env.go`, `local_sync.go`, `cli.go`).
    - Execute external workspace, forge, tracker, reviewer, hook, and harness apps as `api_version: 1` JSON-over-stdio subprocesses.
    - Verify every installed app and preset by `sha256` against `$DELIVERY_GATE_HOME/apps.lock.json`.
    - Expose five pure gate MCP tools (`delivery-gate-ro`: `pr_gate_status`, `gate_config_get`; `delivery-gate-rw`: `gate_merge`, `gate_config_set`, `gate_override_set`).
@@ -49,7 +49,7 @@ Choose one of three sources based on scope, then reference installed apps identi
 - Editing files in the original source folder does not take effect until you re-run `delivery-gate app register <path> --confirm-owner`.
 - **Warning:** Modifying registered files inside `$DELIVERY_GATE_HOME/apps/<name>/` without re-registration blocks every run with `TAMPER_DETECTED`.
 - `delivery-gate app update` skips local apps; `delivery-gate preset update` refreshes `official` and `sources.json` presets without reinstalling running apps.
-- `core/guard_engine.py` returns `ask` on `app register`, `app remove`, `app install`, `app update`, `app source add|remove`, and `preset import|update`, even with `--confirm-owner`.
+- `internal/core/guard_engine.go` returns `ask` on `app register`, `app remove`, `app install`, `app update`, `app source add|remove`, and `preset import|update`, even with `--confirm-owner`.
 
 ## Delivery & Safety Rules
 
@@ -64,9 +64,10 @@ Choose one of three sources based on scope, then reference installed apps identi
 Run these commands inside the leased workspace before opening a pull request:
 
 ```bash
+go vet ./...
+go test -race ./...
 python3 -m unittest discover -s tests -v
-python3 -m unittest tests/test_core_purity.py -v
-python3 -m compileall -q core runtime scripts tests
+python3 -m compileall -q scripts tests
 shellcheck bin/pr-gate bin/delivery-gate install.sh
 python3 scripts/scan.py --tree .
 python3 scripts/scan.py --history

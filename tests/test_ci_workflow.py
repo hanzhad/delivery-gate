@@ -47,7 +47,7 @@ class TestCiWorkflow(unittest.TestCase):
             'python-version: "3.12"',
             "python scripts/scan.py --tree .",
             "python scripts/scan.py --history",
-            "python -m compileall -q core runtime scripts tests",
+            "python -m compileall -q scripts tests",
             "shellcheck bin/pr-gate bin/delivery-gate install.sh",
             "python -m unittest discover -s tests -v",
             "go vet ./...",
@@ -58,6 +58,7 @@ class TestCiWorkflow(unittest.TestCase):
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.linux_job)
         self.assertNotIn("tests/test_core_purity.py", self.linux_job)
+        self.assertNotIn("core runtime", self.linux_job)
         self.assertNotRegex(self.linux_job, r"(?m)^\s*go test \./\.\.\.\s*$")
 
     def test_windows_job_runs_slim_go_smoke(self) -> None:
