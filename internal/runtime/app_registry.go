@@ -43,11 +43,13 @@ type GuardEvalPayload struct {
 
 // AppRegistry manages verified installed app manifests, warm subprocesses, and guard evaluation.
 type AppRegistry struct {
-	homeDir     string
-	guardOnly   bool
-	guardBudget time.Duration
-	apps        []core.AppBinding
-	host        *AppHost
+	homeDir       string
+	projectRoot   string
+	defaultBranch string
+	guardOnly     bool
+	guardBudget   time.Duration
+	apps          []core.AppBinding
+	host          *AppHost
 
 	mu        sync.Mutex
 	manifests map[string]map[string]any
@@ -77,12 +79,14 @@ func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
 		})
 	}
 	return &AppRegistry{
-		homeDir:     opts.HomeDir,
-		guardOnly:   opts.GuardOnly,
-		guardBudget: budget,
-		apps:        append([]core.AppBinding(nil), opts.Apps...),
-		host:        host,
-		manifests:   map[string]map[string]any{},
+		homeDir:       opts.HomeDir,
+		projectRoot:   opts.ProjectRoot,
+		defaultBranch: opts.DefaultBranch,
+		guardOnly:     opts.GuardOnly,
+		guardBudget:   budget,
+		apps:          append([]core.AppBinding(nil), opts.Apps...),
+		host:          host,
+		manifests:     map[string]map[string]any{},
 	}
 }
 
@@ -375,6 +379,29 @@ type guardTarget struct {
 	needMCP  bool
 }
 
+func (r *AppRegistry) buildGuardCallback(payload GuardEvalPayload) CallbackHandler {
+	projectRoot := firstNonEmptyRT(strings.TrimSpace(strVal(payload.Context["project_root"])), r.projectRoot)
+	wsID := strings.TrimSpace(strVal(payload.Context["workspace_id"]))
+	baseBranch := firstNonEmptyRT(strings.TrimSpace(strVal(payload.Context["base_branch"])), r.defaultBranch)
+	var wsOnce sync.Once
+	var ws core.WorkspacePort
+	return func(cbCtx context.Context, method string, params kv) (any, error) {
+		if method == "host.workspace_commit_log" || method == "host.workspace_compare" {
+			wsOnce.Do(func() {
+				ws, _ = r.Workspace()
+			})
+		}
+		ev := core.StageHookEvent{
+			ProjectRoot: projectRoot,
+			WorkspaceID: wsID,
+			BaseBranch:  baseBranch,
+			ReadOnly:    true,
+			Workspace:   ws,
+		}
+		return buildHookCallback(ev, nil)(cbCtx, method, params)
+	}
+}
+
 // CollectGuardRules evaluates matching guard apps concurrently under a shared budget in deterministic order.
 func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPayload) ([]core.CommandGuardRule, error) {
 	if ctx == nil {
@@ -418,6 +445,7 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 	evalCtx, cancel := context.WithTimeout(ctx, r.guardBudget)
 	defer cancel()
 	evalDeadline, _ := evalCtx.Deadline()
+	guardCB := r.buildGuardCallback(payload)
 
 	type outcome struct {
 		dec *core.GuardDecision
@@ -445,7 +473,7 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 				outcomes[idx].err = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", context.DeadlineExceeded)
 				return
 			}
-			res, callErr := r.host.Call(evalCtx, t.canonApp, t.binding.Options, "guard.eval", reqParams, CallOptions{Timeout: rem})
+			res, callErr := r.host.Call(evalCtx, t.canonApp, t.binding.Options, "guard.eval", reqParams, CallOptions{Timeout: rem, CallbackHandler: guardCB})
 			if callErr != nil {
 				if errors.Is(evalCtx.Err(), context.DeadlineExceeded) && !IsInfraError(callErr) {
 					callErr = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", callErr)
