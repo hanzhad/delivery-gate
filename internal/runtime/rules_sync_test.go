@@ -534,3 +534,59 @@ for line in sys.stdin:
 		t.Fatalf("defaultHarnessSync written = %v, want [.agents/rules/dg-preset-official--strict.md]", res.Written)
 	}
 }
+
+func TestSyncProjectRulesFallbackPrunesDoubleHyphenProviderPreset(t *testing.T) {
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(homeDir, "state")
+	projRoot := t.TempDir()
+	rulesDir := filepath.Join(projRoot, ".managed-rules")
+	env := &RuntimeEnv{HomeDir: homeDir, StateDir: stateDir, AppsDir: filepath.Join(homeDir, "apps"), PresetsDir: filepath.Join(homeDir, "presets")}
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	hcBytes, _ := json.Marshal(map[string]any{"rules_dir": rulesDir, "harnesses": []string{}})
+	if err := os.WriteFile(filepath.Join(homeDir, "config.json"), hcBytes, 0o600); err != nil {
+		t.Fatalf("write home config: %v", err)
+	}
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge\n", "")
+	installTestDirPreset(t, homeDir, "my--org", "strict", map[string]any{
+		"version": 3,
+		"apps":    map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
+	}, "# Double Hyphen Provider Guidance\n")
+
+	dgDir := filepath.Join(projRoot, ".delivery-gate")
+	if err := os.MkdirAll(dgDir, 0o755); err != nil {
+		t.Fatalf("mkdir .delivery-gate: %v", err)
+	}
+	cfgWithPreset, _ := json.Marshal(map[string]any{
+		"version": 3, "repo": "owner/repo", "default_branch": "main",
+		"presets": []any{map[string]any{"app": "my--org", "name": "strict"}},
+	})
+	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), cfgWithPreset, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	slug := ProjectSlug(projRoot, "owner/repo")
+	presetFile := filepath.Join(rulesDir, slug, "dg-preset-my--org--strict.md")
+
+	// Tick 1: sync writes dg-preset-my--org--strict.md.
+	res1, err := SyncProjectRules(context.Background(), projRoot, SyncRulesOptions{Env: env})
+	if err != nil || !pathExists(presetFile) {
+		t.Fatalf("Tick 1 sync = (%+v, %v); presetFile exists=%v", res1, err, pathExists(presetFile))
+	}
+
+	// Tick 2: remove preset from config; re-sync must prune dg-preset-my--org--strict.md.
+	cfgWithoutPreset, _ := json.Marshal(map[string]any{
+		"version": 3, "repo": "owner/repo", "default_branch": "main",
+		"apps": map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
+	})
+	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), cfgWithoutPreset, 0o600); err != nil {
+		t.Fatalf("write config.json without preset: %v", err)
+	}
+	res2, err := SyncProjectRules(context.Background(), projRoot, SyncRulesOptions{Env: env})
+	if err != nil || len(res2.Pruned) != 1 || res2.Pruned[0] != presetFile {
+		t.Fatalf("Tick 2 sync = (%+v, %v), want pruned [%s]", res2, err, presetFile)
+	}
+	if pathExists(presetFile) {
+		t.Fatalf("stale double-hyphen provider preset file was not pruned: %s", presetFile)
+	}
+}

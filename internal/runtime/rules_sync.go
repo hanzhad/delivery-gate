@@ -384,25 +384,25 @@ func pruneSlugDir(rulesDir, slug string, keepApps, keepPresets map[string]bool) 
 		if info, err := os.Stat(entry); err != nil || info.IsDir() {
 			continue
 		}
-		base, marker := filepath.Base(entry), ""
-		if strings.HasPrefix(base, "dg-preset-") {
-			prov, name, ok := strings.Cut(strings.TrimSuffix(strings.TrimPrefix(base, "dg-preset-"), ".md"), "--")
-			if !ok || prov == "" || name == "" || (keepPresets != nil && keepPresets[prov+"/"+name]) {
-				continue
-			}
-			marker = PresetManagedMarker(prov + "/" + name)
-		} else {
-			appName := strings.TrimSuffix(strings.TrimPrefix(base, "dg-"), ".md")
-			if keepApps != nil && keepApps[appName] {
-				continue
-			}
-			marker = ManagedMarker(appName)
-		}
+		base := filepath.Base(entry)
 		b, err := os.ReadFile(entry)
 		if err != nil {
 			return nil, err
 		}
-		if strings.Contains(string(b), marker) {
+		text, shouldPrune := string(b), false
+		if strings.HasPrefix(base, "dg-preset-") {
+			if _, rest, ok := strings.Cut(text, PresetManagedMarkerPrefix); ok {
+				if ref, _, ok2 := strings.Cut(rest, ManagedMarkerSuffix); ok2 {
+					if prov, name, ok3 := strings.Cut(ref, "/"); ok3 && prov != "" && name != "" && base == fmt.Sprintf("dg-preset-%s--%s.md", prov, name) && (keepPresets == nil || !keepPresets[ref]) {
+						shouldPrune = true
+					}
+				}
+			}
+		} else {
+			appName := strings.TrimSuffix(strings.TrimPrefix(base, "dg-"), ".md")
+			shouldPrune = (keepApps == nil || !keepApps[appName]) && strings.Contains(text, ManagedMarker(appName))
+		}
+		if shouldPrune {
 			if err := os.Remove(entry); err != nil {
 				return nil, err
 			}
