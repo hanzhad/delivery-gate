@@ -53,6 +53,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.workflow_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.jobs = _parse_job_blocks(self.workflow_text)
 
+    def test_verify_job_omits_legacy_python_targets(self) -> None:
+        verify_job = self.jobs["verify"]
+        self.assertIn("python -m compileall -q scripts tests", verify_job)
+        self.assertNotIn("core runtime", verify_job)
+        self.assertNotIn("tests/test_core_purity.py", verify_job)
+
     def test_no_legacy_nuitka_or_macos_runners(self) -> None:
         lower = self.workflow_text.lower()
         for forbidden in ("nuitka", "build_nuitka", "patchelf", "macos-latest"):
