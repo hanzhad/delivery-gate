@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--own-repo must be OWNER/REPO")
     try:
         findings = scan_tree(args.tree, deny, own_repo=own_repo) if args.tree else scan_history(
-            [args.range] if args.range else ["--all"], deny, own_repo=own_repo
+            [args.range] if args.range else ["HEAD"], deny, own_repo=own_repo
         )
     except (OSError, RuntimeError) as err:
         print(f"scan failed: {err}", file=sys.stderr)
