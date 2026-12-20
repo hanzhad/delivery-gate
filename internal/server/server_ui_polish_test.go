@@ -2,11 +2,14 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/runtime"
 )
@@ -101,5 +104,354 @@ func TestInspectorReturnsAgentsAndSkillMarkdown(t *testing.T) {
 	}
 	if ver, _ := app0["version"].(string); strings.TrimSpace(ver) == "" {
 		t.Fatalf("expected version metadata in inspector app, got %#v", app0)
+	}
+}
+
+func registerTestApp(t *testing.T, home string, manifest map[string]any, files map[string]string) {
+	t.Helper()
+	name, _ := manifest["name"].(string)
+	srcDir := filepath.Join(t.TempDir(), name)
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mb, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "app.json"), mb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(srcDir, rel), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := runtime.RegisterLocalApp(home, srcDir, runtime.RegisterLocalAppOptions{
+		Name:         name,
+		ConfirmOwner: true,
+	}); err != nil {
+		t.Fatalf("RegisterLocalApp(%s): %v", name, err)
+	}
+}
+
+func assertStrictlySorted(t *testing.T, label string, items []string) {
+	t.Helper()
+	if len(items) < 2 {
+		t.Fatalf("%s: expected at least 2 items to verify sorting, got %v", label, items)
+	}
+	if !slices.IsSorted(items) {
+		t.Fatalf("%s not sorted alphabetically: %v", label, items)
+	}
+	for i := 1; i < len(items); i++ {
+		if items[i-1] == items[i] {
+			t.Fatalf("%s contains duplicate entry %q: %v", label, items[i], items)
+		}
+	}
+}
+
+func TestStoreCatalogAndGlobalDeterministicSort(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	// Register multiple local skills, guards, and harnesses in non-alphabetical order.
+	for _, name := range []string{"zeta-app", "alpha-app", "mid-app"} {
+		registerTestApp(t, env.HomeDir, map[string]any{
+			"schema":      1,
+			"api_version": 1,
+			"name":        name,
+			"version":     "1.0.0",
+			"description": "Skill " + name,
+			"provides":    []string{"skill"},
+			"scopes":      []string{"global"},
+		}, map[string]string{
+			"SKILL.md": "# " + name + "\n",
+		})
+	}
+	for _, name := range []string{"zeta-guard", "alpha-guard", "mid-guard"} {
+		registerTestApp(t, env.HomeDir, map[string]any{
+			"schema":      1,
+			"api_version": 1,
+			"name":        name,
+			"version":     "1.0.0",
+			"description": "Guard " + name,
+			"provides":    []string{"guard"},
+			"scopes":      []string{"global"},
+			"guard": map[string]any{
+				"ask_rules": []map[string]any{
+					{"regex": "danger-" + name, "action": "ask", "reason": "confirm", "exec_only": true},
+				},
+			},
+		}, nil)
+	}
+	for _, name := range []string{"zeta-harness", "alpha-harness", "mid-harness"} {
+		registerTestApp(t, env.HomeDir, map[string]any{
+			"schema":       1,
+			"api_version":  1,
+			"name":         name,
+			"version":      "1.0.0",
+			"description":  "Harness " + name,
+			"provides":     []string{"harness"},
+			"scopes":       []string{"global"},
+			"command":      []string{"true"},
+			"capabilities": []string{"global_rules_sync"},
+		}, nil)
+	}
+
+	globalCfg := map[string]any{
+		"version": 3,
+		"apps": map[string]any{
+			"zeta-app":    map[string]any{"enabled": true},
+			"alpha-app":   map[string]any{"enabled": true},
+			"mid-app":     map[string]any{"enabled": true},
+			"zeta-guard":  map[string]any{"enabled": true},
+			"alpha-guard": map[string]any{"enabled": true},
+			"mid-guard":   map[string]any{"enabled": true},
+		},
+	}
+	if _, _, err := runtime.SaveHomeConfig(env.HomeDir, globalCfg); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	// Import multiple local presets in non-alphabetical order.
+	for _, pname := range []string{"zeta-preset", "alpha-preset", "mid-preset"} {
+		pfile := filepath.Join(t.TempDir(), pname+".json")
+		if err := os.WriteFile(pfile, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.ImportLocalPreset(env.HomeDir, pfile, pname); err != nil {
+			t.Fatalf("ImportLocalPreset(%s): %v", pname, err)
+		}
+	}
+
+	// Serve a multi-entry official catalog index to expose Go map iteration order bugs.
+	officialIdx, err := json.Marshal(map[string]any{
+		"schema": 1,
+		"apps": map[string]any{
+			"zeta-off":  map[string]any{"name": "zeta-off", "version": "1.0.0"},
+			"alpha-off": map[string]any{"name": "alpha-off", "version": "1.0.0"},
+			"mid-off":   map[string]any{"name": "mid-off", "version": "1.0.0"},
+			"beta-off":  map[string]any{"name": "beta-off", "version": "1.0.0"},
+			"delta-off": map[string]any{"name": "delta-off", "version": "1.0.0"},
+		},
+		"presets": map[string]any{
+			"zeta-pre":  map[string]any{"version": "1.0.0"},
+			"alpha-pre": map[string]any{"version": "1.0.0"},
+			"mid-pre":   map[string]any{"version": "1.0.0"},
+			"beta-pre":  map[string]any{"version": "1.0.0"},
+			"delta-pre": map[string]any{"version": "1.0.0"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netCfg := runtime.MarketplaceNet{
+		OfficialIndexURL: "https://official.example/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if rawURL == "https://official.example/index.json" {
+				return officialIdx, nil
+			}
+			return nil, errors.New("unexpected URL")
+		},
+	}
+
+	srv := newTestServer(t, env, netCfg)
+	h := srv.Handler()
+
+	var baselineCatApps, baselineCatPresets []string
+	for iter := 0; iter < 10; iter++ {
+		rec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/catalog", "", nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("iter %d GET /api/v1/store/catalog failed: %d %s", iter, rec.Code, rec.Body.String())
+		}
+		var cat struct {
+			Apps    []map[string]any `json:"apps"`
+			Presets []map[string]any `json:"presets"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &cat); err != nil {
+			t.Fatalf("unmarshal catalog: %v", err)
+		}
+
+		var allApps, offApps, locApps []string
+		for _, a := range cat.Apps {
+			name, _ := a["name"].(string)
+			src, _ := a["source"].(string)
+			allApps = append(allApps, src+":"+name)
+			if src == "official" {
+				offApps = append(offApps, name)
+			} else if src == "local" {
+				locApps = append(locApps, name)
+			}
+		}
+		assertStrictlySorted(t, "catalog official apps", offApps)
+		assertStrictlySorted(t, "catalog local apps", locApps)
+
+		var allPresets, offPresets, locPresets []string
+		for _, p := range cat.Presets {
+			ref, _ := p["ref"].(string)
+			src, _ := p["source"].(string)
+			allPresets = append(allPresets, src+":"+ref)
+			if src == "official" {
+				offPresets = append(offPresets, ref)
+			} else if src == "local" {
+				locPresets = append(locPresets, ref)
+			}
+		}
+		assertStrictlySorted(t, "catalog official presets", offPresets)
+		assertStrictlySorted(t, "catalog local presets", locPresets)
+
+		if iter == 0 {
+			baselineCatApps = allApps
+			baselineCatPresets = allPresets
+		} else {
+			if !slices.Equal(allApps, baselineCatApps) {
+				t.Fatalf("iter %d catalog apps order drifted:\ngot:  %v\nwant: %v", iter, allApps, baselineCatApps)
+			}
+			if !slices.Equal(allPresets, baselineCatPresets) {
+				t.Fatalf("iter %d catalog presets order drifted:\ngot:  %v\nwant: %v", iter, allPresets, baselineCatPresets)
+			}
+		}
+
+		gRec := doJSONReq(t, h, http.MethodGet, "/api/v1/global", "", nil, nil)
+		if gRec.Code != http.StatusOK {
+			t.Fatalf("iter %d GET /api/v1/global failed: %d %s", iter, gRec.Code, gRec.Body.String())
+		}
+		var gl struct {
+			Apps      []map[string]any `json:"apps"`
+			Skills    []string         `json:"skills"`
+			Guards    []map[string]any `json:"guards"`
+			RulesSync struct {
+				Harnesses []map[string]any `json:"harnesses"`
+			} `json:"rules_sync"`
+		}
+		if err := json.Unmarshal(gRec.Body.Bytes(), &gl); err != nil {
+			t.Fatalf("unmarshal global: %v", err)
+		}
+
+		var appNames, guardNames, harnessNames []string
+		for _, a := range gl.Apps {
+			n, _ := a["name"].(string)
+			appNames = append(appNames, n)
+		}
+		for _, g := range gl.Guards {
+			n, _ := g["app"].(string)
+			guardNames = append(guardNames, n)
+		}
+		for _, hr := range gl.RulesSync.Harnesses {
+			n, _ := hr["app"].(string)
+			harnessNames = append(harnessNames, n)
+		}
+		assertStrictlySorted(t, "global apps", appNames)
+		assertStrictlySorted(t, "global skills", gl.Skills)
+		assertStrictlySorted(t, "global guards", guardNames)
+		assertStrictlySorted(t, "global harnesses", harnessNames)
+	}
+}
+
+func TestGlobalReturnsMetadataForGuardsAndHarnesses(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	registerTestApp(t, env.HomeDir, map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "disabled-guard",
+		"version":     "2.1.0",
+		"description": "Disabled global guard",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"global"},
+		"guard": map[string]any{
+			"ask_rules": []map[string]any{
+				{"regex": "danger-cmd", "action": "ask", "reason": "confirm", "exec_only": true},
+			},
+		},
+	}, map[string]string{
+		"README.md": "# Disabled Guard\n\nGuard documentation.\n",
+		"AGENTS.md": "# Disabled Guard Rules\n\nNever bypass guard.\n",
+	})
+
+	registerTestApp(t, env.HomeDir, map[string]any{
+		"schema":       1,
+		"api_version":  1,
+		"name":         "custom-harness",
+		"version":      "1.4.0",
+		"description":  "Custom rules harness",
+		"provides":     []string{"harness"},
+		"scopes":       []string{"global"},
+		"command":      []string{"true"},
+		"capabilities": []string{"global_rules_sync"},
+	}, map[string]string{
+		"README.md": "# Custom Harness\n\nHarness documentation.\n",
+		"AGENTS.md": "# Custom Harness Rules\n\nSync rules safely.\n",
+	})
+
+	globalCfg := map[string]any{
+		"version": 3,
+		"apps": map[string]any{
+			"demo-guard":     map[string]any{"enabled": true},
+			"disabled-guard": map[string]any{"enabled": false},
+		},
+	}
+	if _, _, err := runtime.SaveHomeConfig(env.HomeDir, globalCfg); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	rec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/global", "", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/global failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var gl struct {
+		Apps []map[string]any `json:"apps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &gl); err != nil {
+		t.Fatalf("unmarshal /api/v1/global: %v", err)
+	}
+
+	byName := map[string]map[string]any{}
+	for _, a := range gl.Apps {
+		if n, _ := a["name"].(string); n != "" {
+			byName[n] = a
+		}
+	}
+
+	wantApps := []struct {
+		name      string
+		version   string
+		desc      string
+		readmeSub string
+		agentsSub string
+	}{
+		{
+			name:      "disabled-guard",
+			version:   "2.1.0",
+			desc:      "Disabled global guard",
+			readmeSub: "Guard documentation.",
+			agentsSub: "Never bypass guard.",
+		},
+		{
+			name:      "custom-harness",
+			version:   "1.4.0",
+			desc:      "Custom rules harness",
+			readmeSub: "Harness documentation.",
+			agentsSub: "Sync rules safely.",
+		},
+	}
+	for _, w := range wantApps {
+		got, ok := byName[w.name]
+		if !ok {
+			t.Errorf("expected %q in /api/v1/global apps[], got keys %v", w.name, byName)
+			continue
+		}
+		if ver, _ := got["version"].(string); ver != w.version {
+			t.Errorf("%s version = %q, want %q", w.name, ver, w.version)
+		}
+		if desc, _ := got["description"].(string); desc != w.desc {
+			t.Errorf("%s description = %q, want %q", w.name, desc, w.desc)
+		}
+		if rm, _ := got["readme"].(string); !strings.Contains(rm, w.readmeSub) {
+			t.Errorf("%s readme = %q, want substring %q", w.name, rm, w.readmeSub)
+		}
+		if ag, _ := got["agents_md"].(string); !strings.Contains(ag, w.agentsSub) {
+			t.Errorf("%s agents_md = %q, want substring %q", w.name, ag, w.agentsSub)
+		}
 	}
 }
