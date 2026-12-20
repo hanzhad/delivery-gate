@@ -473,3 +473,121 @@ func TestGlobalStoreAndUpdatesEndpoints(t *testing.T) {
 		t.Fatalf("ui --help returned %d, stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestGlobalGetReturnsAllInstalledGlobalGuardsWithStatus(t *testing.T) {
+	base := t.TempDir()
+	ensureWritableCleanup(t, base)
+	home := filepath.Join(base, "home")
+	state := filepath.Join(base, "state")
+	for _, d := range []string{home, state} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	registerGuard := func(name string, scopes []string) {
+		t.Helper()
+		srcDir := filepath.Join(base, "src-"+name)
+		if err := os.MkdirAll(srcDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		manifest := map[string]any{
+			"schema":      1,
+			"api_version": 1,
+			"name":        name,
+			"version":     "1.0.0",
+			"provides":    []string{"guard"},
+			"scopes":      scopes,
+			"guard": map[string]any{
+				"ask_rules": []map[string]any{
+					{"regex": "danger-" + name, "action": "ask", "reason": "confirm " + name, "exec_only": true},
+				},
+			},
+		}
+		mb, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "app.json"), mb, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtime.RegisterLocalApp(home, srcDir, runtime.RegisterLocalAppOptions{
+			Name:         name,
+			ConfirmOwner: true,
+		}); err != nil {
+			t.Fatalf("RegisterLocalApp(%s) failed: %v", name, err)
+		}
+	}
+
+	registerGuard("zeta-guard", []string{"project", "global"})
+	registerGuard("alpha-guard", []string{"global"})
+	registerGuard("mid-guard", []string{"project", "global"})
+	registerGuard("project-only-guard", []string{"project"})
+
+	globalCfg := map[string]any{
+		"version": 3,
+		"apps": map[string]any{
+			"zeta-guard": map[string]any{"enabled": true},
+			"mid-guard":  map[string]any{"enabled": false},
+		},
+	}
+	if _, _, err := runtime.SaveHomeConfig(home, globalCfg); err != nil {
+		t.Fatalf("SaveHomeConfig failed: %v", err)
+	}
+
+	env := runtime.RuntimeEnv{
+		HomeDir:    home,
+		StateDir:   state,
+		AppsDir:    filepath.Join(home, "apps"),
+		PresetsDir: filepath.Join(home, "presets"),
+	}
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	rec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/global", "", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/global failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Guards []map[string]any `json:"guards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal /api/v1/global: %v", err)
+	}
+
+	want := []struct {
+		app     string
+		enabled bool
+	}{
+		{app: "alpha-guard", enabled: false},
+		{app: "mid-guard", enabled: false},
+		{app: "zeta-guard", enabled: true},
+	}
+	if len(resp.Guards) != len(want) {
+		t.Fatalf("guards count = %d, want %d; got=%+v", len(resp.Guards), len(want), resp.Guards)
+	}
+	for i, w := range want {
+		g := resp.Guards[i]
+		gotApp, _ := g["app"].(string)
+		if gotApp != w.app {
+			t.Errorf("guards[%d].app = %q, want %q (sorted by app name)", i, gotApp, w.app)
+		}
+		enabledRaw, hasEnabled := g["enabled"]
+		if !hasEnabled {
+			t.Errorf("guards[%d] (%s) missing explicit boolean \"enabled\" field", i, gotApp)
+			continue
+		}
+		gotEnabled, isBool := enabledRaw.(bool)
+		if !isBool {
+			t.Errorf("guards[%d] (%s) \"enabled\" is %T, want bool", i, gotApp, enabledRaw)
+			continue
+		}
+		if gotEnabled != w.enabled {
+			t.Errorf("guards[%d] (%s) enabled = %v, want %v", i, gotApp, gotEnabled, w.enabled)
+		}
+	}
+	for _, g := range resp.Guards {
+		if g["app"] == "project-only-guard" {
+			t.Errorf("project-only-guard must be excluded from global guards")
+		}
+	}
+}
