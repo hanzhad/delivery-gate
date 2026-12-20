@@ -1,0 +1,117 @@
+﻿/* Zone A0: Delivery Gate Control Plane Design Tokens (DESIGN.md) */
+:root,
+[data-theme="light"] {
+  --primary: #004C22;
+  --on-primary: #FFFFFF;
+  --primary-container: #166534;
+  --on-primary-container: #93E0A2;
+  --primary-tint: #EAF4E7;
+  --on-primary-tint: #003918;
+  --secondary: #A53C19;
+  --on-secondary: #FFFFFF;
+  --secondary-container: #FFDBD1;
+  --on-secondary-container: #5F1600;
+  --tertiary: #722736;
+  --on-tertiary: #FFFFFF;
+  --tertiary-container: #FFD9DD;
+  --on-tertiary-container: #5C1626;
+  --error: #BA1A1A;
+  --on-error: #FFFFFF;
+  --error-container: #FFDAD6;
+  --on-error-container: #93000A;
+  --background: #F8F9FB;
+  --on-background: #191C1E;
+  --surface: #F8F9FB;
+  --surface-dim: #D8DADC;
+  --surface-bright: #FFFFFF;
+  --surface-container-lowest: #FFFFFF;
+  --surface-container-low: #F2F4F6;
+  --surface-container: #ECEEF0;
+  --surface-container-high: #E6E8EA;
+  --surface-container-highest: #E0E3E5;
+  --on-surface: #191C1E;
+  --surface-variant: #DBE5D9;
+  --on-surface-variant: #404940;
+  --outline: #707A6F;
+  --outline-variant: #C4C7C9;
+  --inverse-surface: #2D3133;
+  --inverse-on-surface: #EFF1F3;
+  --inverse-primary: #8BD79B;
+  --shadow-card: 0 1px 3px rgba(16, 20, 21, 0.06), 0 4px 12px rgba(16, 20, 21, 0.04);
+  --shadow-drawer: 0 12px 32px rgba(16, 20, 21, 0.08);
+  --scrim: rgba(16, 20, 21, 0.32);
+  --font-heading: "Albert Sans", system-ui, -apple-system, sans-serif;
+  --font-body: "Commissioner", system-ui, -apple-system, sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+  --rail-width: 72px;
+  --drawer-width: 480px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 9999px;
+  --motion-state: 120ms ease-out;
+  --motion-drawer-enter: 220ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-drawer-exit: 150ms cubic-bezier(0.3, 0, 1, 1);
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --primary: #8BD79B;
+  --on-primary: #003918;
+  --primary-container: #166534;
+  --on-primary-container: #93E0A2;
+  --primary-tint: #15281C;
+  --on-primary-tint: #A6F4B5;
+  --secondary: #FFB59F;
+  --on-secondary: #5F1600;
+  --secondary-container: #5F1600;
+  --on-secondary-container: #FFDBD1;
+  --tertiary: #FFB2BB;
+  --on-tertiary: #5C1626;
+  --tertiary-container: #5C1626;
+  --on-tertiary-container: #FFD9DD;
+  --error: #FFB4AB;
+  --on-error: #690005;
+  --error-container: #93000A;
+  --on-error-container: #FFDAD6;
+  --background: #101415;
+  --on-background: #E0E3E5;
+  --surface: #101415;
+  --surface-dim: #0B0F10;
+  --surface-bright: #363A3B;
+  --surface-container-lowest: #0B0F10;
+  --surface-container-low: #191C1E;
+  --surface-container: #1D2022;
+  --surface-container-high: #272A2C;
+  --surface-container-highest: #323537;
+  --on-surface: #E0E3E5;
+  --surface-variant: #404940;
+  --on-surface-variant: #BFC9BD;
+  --outline: #899388;
+  --outline-variant: #404940;
+  --inverse-surface: #E0E3E5;
+  --inverse-on-surface: #2D3133;
+  --inverse-primary: #1F6C3A;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-drawer: 0 12px 32px rgba(0, 0, 0, 0.36);
+  --scrim: rgba(0, 0, 0, 0.56);
+  color-scheme: dark;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-state: 0.01ms linear;
+    --motion-drawer-enter: 0.01ms linear;
+    --motion-drawer-exit: 0.01ms linear;
+  }
+}
