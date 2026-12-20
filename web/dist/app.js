@@ -67,7 +67,7 @@ const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",classNa
   div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
   div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
 
-function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved}){
+function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,onSaved}){
   set(hdr,crumb(crumbs,back));set(main,Skeleton({lines:5}));
   ctx.api(getUrl).then((d)=>{
     let mode="form",draft=JSON.stringify(d[rawKey]||{},null,2),res=d.resolved,msg="",err="",saving=false;
@@ -81,7 +81,7 @@ function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveU
       body.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
-        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
+        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});if(onSaved)onSaved();ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
       set(host,div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
     };
     draw();set(main,host);

@@ -9,7 +9,7 @@ export function renderProjects({ctx,route,header,main}){
 const [,slug,s,item]=route.parts;
 if(!slug)return list(ctx,header,main);
 const e=U.enc(slug),title=U.projName(slug);
-if(s==="config")return U.configPage(ctx,header,main,{crumbs:[["Projects","#/projects"],[title,`#/projects/${e}`,slug],["Config"]],back:`#/projects/${e}`,title:`${title} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`/api/v1/projects/${e}/config`,rawKey:"raw",saveUrl:`/api/v1/projects/${e}/config`,valUrl:`/api/v1/projects/${e}/config/validate`,renderResolved:(obj)=>JsonView({data:obj,projectSlug:slug,onNavigate:ctx.navigate})});
+if(s==="config")return U.configPage(ctx,header,main,{crumbs:[["Projects","#/projects"],[title,`#/projects/${e}`,slug],["Config"]],back:`#/projects/${e}`,title:`${title} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`/api/v1/projects/${e}/config`,rawKey:"raw",saveUrl:`/api/v1/projects/${e}/config`,valUrl:`/api/v1/projects/${e}/config/validate`,renderResolved:(obj)=>JsonView({data:obj,projectSlug:slug,onNavigate:ctx.navigate}),onSaved:()=>{cache.ins.delete(slug);cache.cfg.delete(slug);cache.gl=null;}});
 return s==="item"&&item?detail(ctx,slug,item,header,main):overview(ctx,slug,header,main);
 }
 
@@ -73,6 +73,7 @@ diff?U.crd("Diff check",U.row(U.bdg(diff.verdict||"OK",diff.verdict==="OK"?"prim
 U.crd("Installed",U.div("dg-scroll-list",U.listState(l,s,items,{icon:"layers",title:"No items"},(it)=>U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`)))),{subtitle:`${items.length} active`}),
 envCard(ins?.env_status));
 };
+cache.cfg.delete(slug);
 Promise.all([ctx.api(`${p}/inspector`),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,g])=>{ins=i;gl=g;cache.ins.set(slug,i);if(g)cache.gl=g;}).catch(x=>{err=x.message;}).finally(()=>{l=false;draw();});
 draw();
 }
@@ -143,7 +144,7 @@ U.set(main,scopeHost,U.div("dg-split",leftCol,rightDetail));
 drawHeader();
 if(ins&&gl){
 mountSplit();
-if(!cache.cfg.has(slug))ctx.api(`${p}/config`).then((cfg)=>{if(cfg){cache.cfg.set(slug,cfg);presets=cfg?.provenance?.presets||[];if(tab==="settings")drawRight();}}).catch(()=>null);
+ctx.api(`${p}/config`).then((cfg)=>{if(cfg){cache.cfg.set(slug,cfg);presets=cfg?.provenance?.presets||[];if(tab==="settings")drawRight();}}).catch(()=>null);
 return;
 }
 U.set(main,Skeleton({lines:5}));

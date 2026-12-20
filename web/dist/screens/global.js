@@ -6,7 +6,7 @@ import { U } from "../app.js";
 let glCache=null;
 
 export function renderGlobal({ctx,route,header,main}){
-  if(route.parts[1]==="config")return U.configPage(ctx,header,main,{crumbs:[["Global","#/global"],["Config"]],back:"#/global",title:"Global config",getUrl:"/api/v1/global",rawKey:"config",saveUrl:"/api/v1/global/config",renderResolved:(obj)=>JsonView({data:obj,onNavigate:ctx.navigate})});
+  if(route.parts[1]==="config")return U.configPage(ctx,header,main,{crumbs:[["Global","#/global"],["Config"]],back:"#/global",title:"Global config",getUrl:"/api/v1/global",rawKey:"config",saveUrl:"/api/v1/global/config",renderResolved:(obj)=>JsonView({data:obj,onNavigate:ctx.navigate}),onSaved:()=>{glCache=null;}});
   if(route.parts[1]==="item"&&route.parts[2])return detail(ctx,route.parts[2],header,main);
   return overview(ctx,header,main);
 }
