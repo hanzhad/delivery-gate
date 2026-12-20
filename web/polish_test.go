@@ -66,3 +66,23 @@ func TestStickyHeaderInnerScrollSplitPaneAndResponsive(t *testing.T) {
 		}
 	}
 }
+
+func TestScrollListsFillViewportAndHeaderAligns(t *testing.T) {
+	appCSS := readDistFile(t, "app.css")
+	if strings.Contains(appCSS, "540px") {
+		t.Errorf("web/dist/app.css must not cap .dg-scroll-list at fixed 540px")
+	}
+	for _, want := range []string{".dg-scroll-list--full", "calc(100vh", ".dg-header>.dg-rb"} {
+		if !strings.Contains(appCSS, want) {
+			t.Errorf("web/dist/app.css missing viewport-height/header-alignment rule %q", want)
+		}
+	}
+	proj := readDistFile(t, "screens/projects.js")
+	if !strings.Contains(proj, "dg-scroll-list--full") {
+		t.Errorf("web/dist/screens/projects.js must use dg-scroll-list--full for Projects list")
+	}
+	store := readDistFile(t, "screens/store.js")
+	if !strings.Contains(store, "dg-scroll-list--full") {
+		t.Errorf("web/dist/screens/store.js must use dg-scroll-list--full for Store catalog")
+	}
+}

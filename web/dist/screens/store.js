@@ -12,11 +12,18 @@ let path="",name="";
 ctx.openModal({title:"Register local",subtitle:"Snapshot folder.",body:U.stk(U.fld("dg-rp","Path",U.el("input",{id:"dg-rp",className:"dg-i",type:"text",onInput:(e)=>{path=e.target.value;}})),U.fld("dg-rn","Name",U.el("input",{id:"dg-rn",className:"dg-i",type:"text",onInput:(e)=>{name=e.target.value;}}))),footer:[U.btn("Cancel",()=>ctx.closeModal(),null,"ghost"),U.btn("Register local",()=>ctx.ownerPost("Register local","Confirm.","/api/v1/store/register",{path,name},"Registered.",done),"plus","tonal")]});
 }
 
+function allCatalogItems(cat){
+return[
+...(cat?.apps||[]).map((a)=>[a.name,a.source,"app",a.kind||a.meta?.provides?.[0]||"layers",a.meta?.description||a.version||""]),
+...(cat?.presets||[]).map((p)=>[p.ref,p.source,"preset","preset",p.meta?.description||p.version||""]),
+];
+}
+
 function catalog(ctx,header,main){
 let l=true,s=false,tab="official",q="",tf="all",cat=null,err="";
-const th=U.div(""),results=U.div("dg-scroll-list");
+const th=U.div(""),results=U.div("dg-scroll-list dg-scroll-list--full");
 const drawRes=()=>{
-const all=[...(cat?.apps||[]).map((a)=>[a.name,a.source,"app",a.kind||a.meta?.provides?.[0]||"layers",a.meta?.description||a.version||""]),...(cat?.presets||[]).map((p)=>[p.ref,p.source,"preset","preset",p.meta?.description||p.version||""])];
+const all=allCatalogItems(cat);
 const inTab=(x)=>(tab==="official"?x==="official":tab==="local"?x==="local":x!=="official"&&x!=="local");
 const items=all.filter(([n,x,,k])=>inTab(x)&&(tf==="all"||k===tf)&&(!q||n.toLowerCase().includes(q.toLowerCase())));
 U.set(th,U.tabs("Sources",tab,[["official","Official"],["private","My Repos (Private)"],["local","Local"]],(id)=>{tab=id;drawRes();}));
@@ -31,15 +38,29 @@ load();
 }
 
 function detail(ctx,src,kind,name,header,main){
-let l=true,md="",err="";
+let l=true,md="",cat=null,err="";
 const draw=()=>{
 U.set(header,U.crumb([["Store","#/store"],[src],[name]],"#/store"),U.row(
 U.btn("Remove",()=>ctx.ownerPost(`Remove ${name}`,"Delete.","/api/v1/store/remove",{name},"Removed.",()=>ctx.navigate("#/store")),"trash","ghost"),
 Button({label:"Install",variant:"primary",icon:"plus",onClick:()=>ctx.ownerPost(`Install ${name}`,`From ${src}.`,"/api/v1/store/install",{name,source:src},"Installed.")})));
 if(l){U.set(main,Skeleton({lines:5}));return;}
-U.set(main,U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(kind),{size:20})),U.h1(name),U.bdg(src,"primary")),err?U.Err(err):null,U.crd("README",md?MarkdownView({source:md}):EmptyState({icon:"file-text",title:"No README"})));
+const sameSrc=(x)=>(src==="official"?x==="official":src==="local"?x==="local":x!=="official"&&x!=="local");
+const sideItems=allCatalogItems(cat).filter(([,x])=>sameSrc(x));
+const leftCol=U.div("dg-side-col",U.el("aside",{className:"dg-side-list","aria-label":"Store catalog"},
+U.div("dg-side-head",`${src} (${sideItems.length})`),
+sideItems.map(([n,x,t,k])=>U.el("button",{type:"button",className:"dg-side-item","aria-current":n===name&&x===src?"true":null,title:`${n} (${k})`,onClick:()=>ctx.navigate(`#/store/${U.enc(x)}/${U.enc(t)}/${U.enc(n)}`)},
+Icon(U.ti(k),{size:16}),
+U.el("span",{className:"dg-side-name",title:n},n)))));
+const rightDetail=U.div("dg-split-main",
+U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(kind),{size:20})),U.h1(name),U.bdg(kind,"neutral"),U.bdg(src,"primary")),
+err?U.Err(err):null,
+U.crd("README",md?MarkdownView({source:md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No README"})));
+U.set(main,U.div("dg-split",leftCol,rightDetail));
 };
 const rel=kind==="preset"?`presets/${name.split("/").pop()}/README.md`:`apps/${name}/README.md`;
-ctx.api(`/api/v1/store/readme?source=${U.enc(src)}&path=${U.enc(rel)}`).then((r)=>{md=r.content||"";}).catch((e)=>{err=e.message;}).finally(()=>{l=false;draw();});
+Promise.all([
+ctx.api(`/api/v1/store/readme?source=${U.enc(src)}&path=${U.enc(rel)}`).then((r)=>{md=r.content||"";}).catch((e)=>{err=e.message;}),
+ctx.api("/api/v1/store/catalog").then((c)=>{cat=c;}).catch(()=>null),
+]).finally(()=>{l=false;draw();});
 draw();
 }

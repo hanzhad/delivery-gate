@@ -1,21 +1,66 @@
-import { Button, EmptyState, Skeleton } from "../kit.js";
+import { Icon } from "../icons.js";
+import { Button, EmptyState, MarkdownView, Skeleton } from "../kit.js";
 import { U } from "../app.js";
 
 export function renderUpdates({ctx,header,main}){
-  let l=true,s=false,d=null,err="";
+  let l=true,s=false,tab="apps",sel=null,md="",mdLoading=false,reqId=0,d=null,err="";
+  const loadReadme=(it)=>{
+    const id=++reqId;
+    md="";mdLoading=false;
+    if(!it){draw();return;}
+    mdLoading=true;draw();
+    const isPre=tab==="presets",name=isPre?it.ref:it.name,src=it.source||"official";
+    const rel=isPre?`presets/${String(name).split("/").pop()}/README.md`:`apps/${name}/README.md`;
+    ctx.api(`/api/v1/store/readme?source=${U.enc(src)}&path=${U.enc(rel)}`).then((r)=>{if(id!==reqId)return;md=r.content||"";}).catch(()=>{if(id!==reqId)return;md="";}).finally(()=>{if(id!==reqId)return;mdLoading=false;draw();});
+  };
+  const pick=(it)=>{sel=it;loadReadme(it);};
   const draw=()=>{
     const up=d?.upgrade||{};
     U.set(header,U.h1("Updates"),Button({label:up.update_available?`Upgrade ${up.latest_version}`:"Upgrade",variant:"primary",icon:"refresh",onClick:()=>ctx.ownerPost("Upgrade","Install release.","/api/v1/updates/upgrade",{},"Upgraded.",load)}));
     if(l||s){U.set(main,Skeleton({lines:5}));return;}
     if(err){U.set(main,U.Err(err));return;}
     const apps=d?.apps||[],pre=d?.presets||[],loc=d?.local_apps||[];
+    const items=tab==="apps"?apps:tab==="presets"?pre:loc;
+    const itemName=(x)=>tab==="presets"?(x.ref||"Unknown preset"):(x.name||"Unknown app");
+    const itemKind=(x)=>tab==="presets"?"preset":(x.kind||"layers");
+    const tabAct=tab==="apps"
+      ?U.btn("Update apps",()=>ctx.ownerPost("Update apps","Refresh.","/api/v1/updates/apps",{},"Updated.",load),"refresh")
+      :tab==="presets"
+      ?U.btn("Update presets",()=>ctx.ownerPost("Update presets","Refresh.","/api/v1/updates/presets",{},"Updated.",load),"refresh")
+      :null;
+    const tabTitle=tab==="apps"?"Installed apps":tab==="presets"?"Installed presets":"Local apps";
+    let body=null;
+    if(sel){
+      const sName=itemName(sel),sKind=itemKind(sel),sSrc=sel.source||"official",isPre=tab==="presets";
+      const leftCol=U.div("dg-side-col",U.el("aside",{className:"dg-side-list","aria-label":tabTitle},
+        U.div("dg-side-head",`${tabTitle} (${items.length})`),
+        items.map((it)=>{const nm=itemName(it);return U.el("button",{type:"button",className:"dg-side-item","aria-current":nm===sName?"true":null,title:`${nm} (${it.version||"0.0.0"})`,onClick:()=>pick(it)},
+          Icon(U.ti(itemKind(it)),{size:16}),
+          U.el("span",{className:"dg-side-name",title:nm},nm));})));
+      const acts=U.row(
+        tab==="local"
+          ?U.btn("Re-register",()=>ctx.ownerPost(`Re-register ${sName}`,"Refresh.","/api/v1/store/register",{name:sName,path:sel.source_path||"",force:true},"Done.",load),"refresh","tonal")
+          :isPre
+          ?U.btn("Update preset",()=>ctx.ownerPost(`Update ${sName}`,"Refresh.","/api/v1/updates/presets",{ref:sName,source:sSrc},"Updated.",load),"refresh","tonal")
+          :U.btn("Update app",()=>ctx.ownerPost(`Update ${sName}`,"Refresh.","/api/v1/updates/apps",{name:sName},"Updated.",load),"refresh","tonal"),
+        U.btn("Open in Store",()=>ctx.navigate(`#/store/${U.enc(sSrc)}/${isPre?"preset":"app"}/${U.enc(sName)}`),"external-link","ghost"),
+        U.btn("Close",()=>{reqId++;sel=null;md="";mdLoading=false;draw();},"close","ghost"));
+      const rightDetail=U.div("dg-split-main",
+        U.div("dg-rb",U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(sKind),{size:20})),U.h1(sName),U.bdg(sel.version||"0.0.0","neutral"),U.bdg(sSrc,sSrc==="local"?"secondary":"primary")),acts),
+        tab==="local"?U.div("dg-hb",Icon("alert-triangle",{size:16}),"Source changed? Re-register to refresh local snapshot."):null,
+        U.crd("README",mdLoading?Skeleton({lines:4}):md?MarkdownView({source:md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No README"})));
+      body=U.div("dg-split",leftCol,rightDetail);
+    }else if(tab==="local"){
+      body=U.crd("Local apps",loc.length?U.div("dg-scroll-list",U.div("dg-l",loc.map((a)=>U.div("dg-rb",U.row(U.bdg("Source changed","secondary","alert-triangle"),U.el("strong",{},a.name)),U.row(U.btn("Inspect",()=>pick(a),"eye","ghost"),U.btn("Re-register",()=>ctx.ownerPost(`Re-register ${a.name}`,"Refresh.","/api/v1/store/register",{name:a.name,path:a.source_path||"",force:true},"Done.",load),"refresh","tonal")))))):EmptyState({icon:"layers",title:"No local apps"}),{subtitle:`${loc.length} local`});
+    }else{
+      body=U.crd(tabTitle,U.div("dg-scroll-list",U.listState(l,s,items,{icon:U.ti(tab==="presets"?"preset":"layers"),title:tab==="presets"?"No presets":"No apps"},(it)=>U.itemRow(U.ti(itemKind(it)),itemName(it),it.version||"0.0.0",[[it.source||"official",it.source==="local"?"secondary":"primary"]],()=>pick(it)))),{subtitle:`${items.length} installed`,actions:tabAct});
+    }
     U.set(main,
       d?.upgrade_error?U.Err(d.upgrade_error):null,
-      U.crd("Engine",U.row(U.bdg(up.update_available?"Update available":"Up to date",up.update_available?"secondary":"primary"),up.platform?U.bdg(up.platform):null),{subtitle:`${up.current_version||"dev"} -> ${up.latest_version||up.current_version||"?"}`}),
-      U.crd("Installed apps",U.div("dg-scroll-list",U.listState(l,s,apps,{icon:"layers",title:"No apps"},(a)=>U.itemRow(U.ti(a.kind),a.name||"Unknown app",a.version||"0.0.0",[[a.source||"official",a.source==="local"?"secondary":"primary"]],()=>ctx.navigate(`#/store/${U.enc(a.source||"official")}/app/${U.enc(a.name)}`)))),{subtitle:`${apps.length} installed`,actions:U.btn("Update apps",()=>ctx.ownerPost("Update apps","Refresh.","/api/v1/updates/apps",{},"Updated.",load),"refresh")}),
-      U.crd("Installed presets",pre.length?U.div("dg-scroll-list",U.div("dg-l",pre.map((p)=>U.itemRow(U.ti("preset"),p.ref||"Unknown preset",p.version||"0.0.0",[[p.source||"official","neutral"]],()=>ctx.navigate(`#/store/${U.enc(p.source||"official")}/preset/${U.enc(p.ref)}`))))) : EmptyState({icon:U.ti("preset"),title:"No presets"}),{subtitle:`${pre.length} installed`,actions:U.btn("Update presets",()=>ctx.ownerPost("Update presets","Refresh.","/api/v1/updates/presets",{},"Updated.",load),"refresh")}),
-      U.crd("Local apps",loc.length?U.div("dg-l",loc.map((a)=>U.div("dg-rb",U.row(U.bdg("Source changed","secondary","alert-triangle"),U.el("strong",{},a.name)),U.btn("Re-register",()=>ctx.ownerPost(`Re-register ${a.name}`,"Refresh.","/api/v1/store/register",{name:a.name,path:a.source_path||"",force:true},"Done.",load),"refresh","tonal")))):U.sub("None."),{tone:"low"}));
+      U.crd("Engine",U.row(U.bdg(up.update_available?"Update available":"Up to date",up.update_available?"secondary":"primary"),up.platform?U.bdg(up.platform):null),{subtitle:`${up.current_version||"dev"} -> ${up.latest_version||up.current_version||"?"}`,tone:"low"}),
+      U.tabs("Updates sections",tab,[["apps",`Installed apps (${apps.length})`],["presets",`Installed presets (${pre.length})`],["local",`Local apps (${loc.length})`]],(id)=>{reqId++;tab=id;sel=null;md="";mdLoading=false;draw();}),
+      body);
   };
-  const load=async()=>{l=true;err="";draw();try{d=await ctx.api("/api/v1/updates");}catch(e){err=e.message;}l=false;draw();};
+  const load=async()=>{reqId++;l=true;err="";sel=null;md="";mdLoading=false;draw();try{d=await ctx.api("/api/v1/updates");}catch(e){err=e.message;}l=false;draw();};
   load();
 }
