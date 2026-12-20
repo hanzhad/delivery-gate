@@ -106,10 +106,11 @@ function detail(ctx,name,header,main){
     return null;
   };
   const drawHeader=()=>{
+    const isInstalledApp=(data?.installed_apps||[]).some((a)=>a.name===curName);
     U.set(header,U.crumb([["Global","#/global"],[curName]],"#/global"),U.row(
       healthBtn(ctx,data),
-      U.btn("Add to project",()=>U.addToProjectModal(ctx,{name:curName,kind:"app"}),"plus","tonal"),
-      U.btn("Uninstall",()=>U.uninstallAppModal(ctx,curName,()=>{glCache=null;ctx.navigate("#/global");}),"trash","ghost"),
+      isInstalledApp?U.btn("Add to project",()=>U.addToProjectModal(ctx,{name:curName,kind:"app"}),"plus","tonal"):null,
+      isInstalledApp?U.btn("Uninstall",()=>U.uninstallAppModal(ctx,curName,()=>{glCache=null;ctx.navigate("#/global");}),"trash","ghost"):null,
       U.btn("Sync rules",async()=>{try{await ctx.api("/api/v1/global/rules-sync",{method:"POST"});ctx.toast("Synced.");glCache=await ctx.api("/api/v1/global");data=glCache;drawHeader();drawRight();}catch(e){ctx.toast(e.message);}},"refresh","ghost"),
       U.btn("Edit config",()=>ctx.navigate("#/global/config"),"edit")));
   };
