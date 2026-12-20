@@ -178,7 +178,7 @@ export function renderMarkdown({ source = "", onNavigate, onLink } = {}, codeWel
     if (listMatch) {
       const indent = listMatch[1].replace(/\t/g, "  ").length;
       const tag = /\d+\./.test(listMatch[2]) ? "ol" : "ul";
-      while (listStack.length > 0 && indent < listStack[listStack.length - 1].indent) listStack.pop();
+      while (listStack.length > 0 && (indent < listStack[listStack.length - 1].indent || (indent === listStack[listStack.length - 1].indent && listStack[listStack.length - 1].tag !== tag))) listStack.pop();
       if (listStack.length === 0 || indent > listStack[listStack.length - 1].indent || listStack[listStack.length - 1].tag !== tag) {
         const listEl = el(tag);
         if (listStack.length > 0 && listStack[listStack.length - 1].lastLi) {

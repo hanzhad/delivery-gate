@@ -162,3 +162,11 @@ func TestWave2BJsonViewDrillDownWiring(t *testing.T) {
 		t.Errorf("web/dist/screens/global.js must wire JsonView")
 	}
 }
+
+func TestWave2BMarkdownSameIndentListSwitching(t *testing.T) {
+	richJS := readDistFile(t, "rich.js")
+	want := "indent < listStack[listStack.length - 1].indent || (indent === listStack[listStack.length - 1].indent && listStack[listStack.length - 1].tag !== tag)"
+	if !strings.Contains(richJS, want) {
+		t.Errorf("web/dist/rich.js listStack pop loop must pop same-indent mismatched ul/ol lists so they render as siblings")
+	}
+}
