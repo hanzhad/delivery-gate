@@ -312,3 +312,27 @@ func TestStoreSearchPreservesInputFocus(t *testing.T) {
 		t.Errorf("store.js #dg-sq input must trigger drawRes()")
 	}
 }
+
+func TestGlobalGuardsEnabledStatusUI(t *testing.T) {
+	globalSrc := readDistFile(t, "screens/global.js")
+	if !strings.Contains(globalSrc, "g.enabled") {
+		t.Errorf("web/dist/screens/global.js must inspect g.enabled for Global Guards status")
+	}
+	for _, label := range []string{`"Enabled"`, `"Disabled"`} {
+		if !strings.Contains(globalSrc, label) {
+			t.Errorf("web/dist/screens/global.js must render %s status in Global Guards card", label)
+		}
+	}
+
+	projectsSrc := readDistFile(t, "screens/projects.js")
+	start := strings.Index(projectsSrc, "function collectItems(")
+	end := strings.Index(projectsSrc, "function overview(")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate collectItems() in screens/projects.js")
+	}
+	collectBody := projectsSrc[start:end]
+	reEnabledFilter := regexp.MustCompile(`gl\?\.guards[^\n;]*g\.enabled\s*!==\s*false|gl\?\.guards[^\n;]*g\.enabled`)
+	if !reEnabledFilter.MatchString(collectBody) {
+		t.Errorf("web/dist/screens/projects.js collectItems() must filter gl?.guards for enabled guards (g.enabled !== false)")
+	}
+}
