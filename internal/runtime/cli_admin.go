@@ -30,6 +30,7 @@ type CLIContext struct {
 	Net            MarketplaceNet
 	Now            *time.Time
 	HarnessSync    HarnessSyncFunc
+	UIServer       func(ctx context.Context, c *CLIContext, args []string) int
 }
 
 func (c CLIContext) harnessSync() HarnessSyncFunc {

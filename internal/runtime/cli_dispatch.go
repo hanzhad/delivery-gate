@@ -28,6 +28,7 @@ Commands:
   receipt       Verify a merge-gate receipt
   guard         Evaluate pre-tool or stop-hook guard checks
   mcp           Run the delivery-gate MCP server over stdio
+  ui            Run the local Control Plane web UI server
 `
 
 func isPositiveIntToken(s string) bool {
@@ -160,6 +161,11 @@ dispatch:
 		return RunGuardCLI(context.Background(), &nc, sysArgs)
 	case "mcp":
 		return RunMCPCLI(context.Background(), &nc, rest)
+	case "ui", "serve":
+		if nc.UIServer != nil {
+			return nc.UIServer(context.Background(), &nc, rest)
+		}
+		return 2
 	case "pr":
 		if len(rest) > 0 && (rest[0] == "open" || rest[0] == "create") {
 			return RunOpenPRCLI(&nc, sysArgs[1:])
