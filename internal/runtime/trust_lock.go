@@ -240,7 +240,7 @@ func validateLock(raw any) (map[string]any, error) {
 		av, okV := asIntStrict(em["api_version"])
 		kd := strVal(em["kind"])
 		fMap, okF := em["files"].(map[string]any)
-		if !ok || !okV || av != 1 || (kd != "artifact" && kd != "script" && kd != "presets") || !okF {
+		if !ok || !okV || av != 1 || (kd != "artifact" && kd != "script" && kd != "presets" && kd != "skill") || !okF {
 			return nil, trustErr("TAMPER_DETECTED", "bad app:"+an, nil)
 		}
 		files := map[string]any{}
@@ -256,6 +256,9 @@ func validateLock(raw any) (map[string]any, error) {
 			files[rr] = hh
 		}
 		ep := strVal(em["entrypoint"])
+		if kd == "skill" && ep != "" {
+			return nil, trustErr("TAMPER_DETECTED", "skill app cannot have entrypoint:"+an, nil)
+		}
 		if ep != "" {
 			if _, err := trustRel(ep, an); err != nil {
 				return nil, err
@@ -552,6 +555,11 @@ func VerifyInstalledApp(homeDir, appName string, lockData map[string]any) (map[s
 		mf, err := ValidateAppManifest(raw, an)
 		if err != nil {
 			return nil, wrap(err)
+		}
+		if strVal(ent["kind"]) == "skill" || isPureSkillManifest(mf) {
+			if err := ValidateSkillTree(ad); err != nil {
+				return nil, wrap(err)
+			}
 		}
 		if mfFiles, ok := mf["files"].(map[string]any); ok {
 			for _, doc := range trustDocFiles {

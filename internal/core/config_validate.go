@@ -35,7 +35,8 @@ var (
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
 	PresetKeys          = keySet("version presets pr_gate_required roles apps path_rules tags replaces_guidance suppress_guidance")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
-	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness")
+	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
+	ValidScopes         = keySet("global project")
 	WeakeningModes      = keySet("increase decrease true false subset_of_base superset_of_base any_change never")
 	ScopeKeys           = keySet("repo pr task session session_sha256")
 	HookRequiredKeys    = keySet("stage when mode action")
@@ -262,6 +263,28 @@ func ValidatePresetRefString(v any, name, code string) (string, error) {
 // ValidateTags validates that raw is a list of non-empty strings.
 func ValidateTags(raw any, code string) error {
 	return eachSliceItem(raw, "bad tags", code, func(item any) error { _, err := requireString(item, "tags", code); return err })
+}
+
+// ValidateScopes validates an app manifest scopes list drawn strictly from ValidScopes.
+func ValidateScopes(raw any, code string) ([]string, error) {
+	items, ok := asAnySlice(raw)
+	if !ok || len(items) == 0 {
+		return nil, NewConfigError(code, "bad scopes: expected non-empty array")
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok || !ValidScopes[s] {
+			return nil, NewConfigError(code, fmt.Sprintf("bad scopes: invalid scope %q", fmt.Sprint(item)))
+		}
+		if seen[s] {
+			return nil, NewConfigError(code, "bad scopes: duplicate scope "+s)
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // WalkUntrusted recursively rejects forbidden keys, URLs, host paths, and control characters.

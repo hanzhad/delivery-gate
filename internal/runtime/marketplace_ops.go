@@ -100,7 +100,15 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 		return nil, mktFromTrust(err)
 	}
 	version := firstNonEmptyRT(strings.TrimSpace(strVal(mf["version"])), "local")
+	isPureSkill := isPureSkillManifest(mf)
+	isDeclGuard := isDeclarativeOnlyGuard(mf)
 	ep, hasTarget := "", false
+	if isPureSkill {
+		if err := ValidateSkillTree(srcDir); err != nil {
+			return nil, mktFromTrust(err)
+		}
+		hasTarget = true
+	}
 	if cmdRaw, has := mf["command"]; has && cmdRaw != nil {
 		cmd, ok := cmdRaw.([]any)
 		if !ok || len(cmd) == 0 {
@@ -126,7 +134,7 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 		}
 		hasTarget = true
 	}
-	if !hasTarget {
+	if !hasTarget && !isDeclGuard {
 		return nil, mktErr("CONFIG_ERROR", "bad app.json:"+cn+": missing entrypoint or command", nil)
 	}
 	if sfiles, ok := mf["files"].(map[string]any); ok {
@@ -182,9 +190,14 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 	if err := swapInstalledDir(stg, dstDir); err != nil {
 		return nil, err
 	}
+	kind := "script"
+	if isPureSkill {
+		kind = "skill"
+		ep = ""
+	}
 	le := map[string]any{
 		"version": version, "api_version": 1, "source": "local", "source_url": "local",
-		"kind": "script", "platform": CurrentPlatform("", ""), "entrypoint": ep,
+		"kind": kind, "platform": CurrentPlatform("", ""), "entrypoint": ep,
 		"files": fmap, "installed_at": time.Now().UTC().Format(time.RFC3339),
 	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error { d["apps"].(map[string]any)[cn] = le; return nil }); err != nil {
