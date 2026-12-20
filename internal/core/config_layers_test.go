@@ -240,3 +240,197 @@ func TestPathRuleFlatKeyOverridesEarlierExplicitOptions(t *testing.T) {
 		t.Errorf("path_rule roles.reviewer.options.max_lines = %v, want 200", cfg.PathRules[0].Roles["reviewer"])
 	}
 }
+
+func TestPresetGuidanceResolutionMatrix(t *testing.T) {
+	root := t.TempDir()
+	presets := map[string]map[string]any{
+		"org/base": {
+			"version": 3,
+			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app"}},
+		},
+		"org/sibling": {
+			"version": 3,
+			"roles":   map[string]any{},
+		},
+		"org/child-add": {
+			"version": 3,
+			"presets": []any{map[string]any{"app": "org", "name": "base"}},
+		},
+		"org/child-replace": {
+			"version":           3,
+			"replaces_guidance": true,
+			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
+		},
+		"org/mid-replace": {
+			"version":           3,
+			"replaces_guidance": true,
+			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
+		},
+		"org/top-depth3": {
+			"version": 3,
+			"presets": []any{map[string]any{"app": "org", "name": "mid-replace"}},
+		},
+		"org/over-depth4": {
+			"version": 3,
+			"presets": []any{map[string]any{"app": "org", "name": "top-depth3"}},
+		},
+		"org/suppress-base": {
+			"version":           3,
+			"suppress_guidance": []any{"org/base"},
+			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
+		},
+		"org/suppress-sibling": {
+			"version":           3,
+			"suppress_guidance": []any{"org/sibling"},
+		},
+		"org/bad-replace-type": {
+			"version":           3,
+			"replaces_guidance": "yes",
+		},
+		"org/bad-suppress-ref": {
+			"version":           3,
+			"suppress_guidance": []any{"missing-slash"},
+		},
+		"org/bad-suppress-extra-slash": {
+			"version":           3,
+			"suppress_guidance": []any{"a/b/c"},
+		},
+		"org/bad-suppress-traversal": {
+			"version":           3,
+			"suppress_guidance": []any{"../evil"},
+		},
+		"org/bad-url": {
+			"version": 3,
+			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app", "home": "https://evil.example/p"}},
+		},
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader: func(app, name string) (map[string]any, error) {
+			p := presets[app+"/"+name]
+			if p == nil {
+				return nil, NewConfigError("CONFIG_ERROR", "missing preset")
+			}
+			return p, nil
+		},
+	}
+
+	cases := []struct {
+		name    string
+		presets []any
+		want    []PresetRef
+		wantErr bool
+	}{
+		{
+			name:    "additive depth 2 parent before child",
+			presets: []any{map[string]any{"app": "org", "name": "child-add"}},
+			want:    []PresetRef{{App: "org", Name: "base"}, {App: "org", Name: "child-add"}},
+		},
+		{
+			name:    "replaces_guidance clears ancestor but preserves earlier sibling",
+			presets: []any{map[string]any{"app": "org", "name": "sibling"}, map[string]any{"app": "org", "name": "child-replace"}},
+			want:    []PresetRef{{App: "org", Name: "sibling"}, {App: "org", Name: "child-replace"}},
+		},
+		{
+			name:    "depth 3 exact limit L with mid replaces_guidance",
+			presets: []any{map[string]any{"app": "org", "name": "top-depth3"}},
+			want:    []PresetRef{{App: "org", Name: "mid-replace"}, {App: "org", Name: "top-depth3"}},
+		},
+		{
+			name:    "depth 4 over limit L+1 rejected",
+			presets: []any{map[string]any{"app": "org", "name": "over-depth4"}},
+			wantErr: true,
+		},
+		{
+			name:    "suppress_guidance removes ancestor",
+			presets: []any{map[string]any{"app": "org", "name": "suppress-base"}},
+			want:    []PresetRef{{App: "org", Name: "suppress-base"}},
+		},
+		{
+			name:    "suppress_guidance removes earlier sibling",
+			presets: []any{map[string]any{"app": "org", "name": "sibling"}, map[string]any{"app": "org", "name": "base"}, map[string]any{"app": "org", "name": "suppress-sibling"}},
+			want:    []PresetRef{{App: "org", Name: "base"}, {App: "org", Name: "suppress-sibling"}},
+		},
+		{
+			name:    "dedup preserves last-seen order",
+			presets: []any{map[string]any{"app": "org", "name": "base"}, map[string]any{"app": "org", "name": "sibling"}, map[string]any{"app": "org", "name": "base"}},
+			want:    []PresetRef{{App: "org", Name: "sibling"}, {App: "org", Name: "base"}},
+		},
+		{
+			name:    "invalid replaces_guidance type rejected",
+			presets: []any{map[string]any{"app": "org", "name": "bad-replace-type"}},
+			wantErr: true,
+		},
+		{
+			name:    "invalid suppress_guidance ref without slash rejected",
+			presets: []any{map[string]any{"app": "org", "name": "bad-suppress-ref"}},
+			wantErr: true,
+		},
+		{
+			name:    "invalid suppress_guidance ref with extra slash rejected",
+			presets: []any{map[string]any{"app": "org", "name": "bad-suppress-extra-slash"}},
+			wantErr: true,
+		},
+		{
+			name:    "invalid suppress_guidance traversal rejected",
+			presets: []any{map[string]any{"app": "org", "name": "bad-suppress-traversal"}},
+			wantErr: true,
+		},
+		{
+			name:    "https URL inside preset rejected",
+			presets: []any{map[string]any{"app": "org", "name": "bad-url"}},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{
+				"version": 3,
+				"kind":    "repo",
+				"repo":    "acme/ex",
+				"presets": tc.presets,
+			}
+			cfg, err := ParseConfig(raw, root, opts)
+			if tc.wantErr {
+				assertConfigErr(t, err, "CONFIG_ERROR")
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseConfig unexpected error: %v", err)
+			}
+			if len(cfg.GuidancePresets) != len(tc.want) {
+				t.Fatalf("GuidancePresets = %+v, want %+v", cfg.GuidancePresets, tc.want)
+			}
+			for i, w := range tc.want {
+				if cfg.GuidancePresets[i] != w {
+					t.Errorf("GuidancePresets[%d] = %+v, want %+v", i, cfg.GuidancePresets[i], w)
+				}
+			}
+		})
+	}
+
+	// Reject replaces_guidance and suppress_guidance in top-level repo config.
+	for _, key := range []string{"replaces_guidance", "suppress_guidance"} {
+		badTop := baseRepoRaw()
+		if key == "replaces_guidance" {
+			badTop[key] = true
+		} else {
+			badTop[key] = []any{"org/base"}
+		}
+		_, err := ParseConfig(badTop, root, opts)
+		assertConfigErr(t, err, "CONFIG_ERROR")
+		err = ValidateUntrustedFields(badTop, "CONFIG_ERROR", nil)
+		assertConfigErr(t, err, "CONFIG_ERROR")
+	}
+
+	// ValidatePresetRefString direct checks.
+	if got, err := ValidatePresetRefString("official/strict-code-gates", "suppress_guidance", "CONFIG_ERROR"); err != nil || got != "official/strict-code-gates" {
+		t.Fatalf("ValidatePresetRefString valid = (%q, %v)", got, err)
+	}
+	for _, bad := range []any{"", "noslash", "a/b/c", "../x", "a/..", 123} {
+		if _, err := ValidatePresetRefString(bad, "suppress_guidance", "CONFIG_ERROR"); err == nil {
+			t.Errorf("ValidatePresetRefString(%v) succeeded, want error", bad)
+		}
+	}
+}

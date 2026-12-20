@@ -407,13 +407,14 @@ func validateWorkspaceChildren(root string, pRaw map[string]any, presetLayers []
 		}
 		var ep []configLayer
 		var er []PresetRef
+		var eg []PresetRef
 		if rawEP, exists := ent["presets"]; exists {
-			if ep, er, err = expandPresets(rawEP, opts.PresetLoader, 1, nil); err != nil {
+			if ep, er, eg, err = expandPresets(rawEP, opts.PresetLoader, 1, nil); err != nil {
 				return err
 			}
 		}
 		cl := append(append(append([]configLayer(nil), presetLayers...), ep...), configLayer{data: wsOwn}, configLayer{data: excludeKeys(ent, "presets")})
-		if _, err := parseV3Layers(cl, filepath.Join(root, filepath.FromSlash(rk)), ProjectKindRepo, append(append([]PresetRef(nil), refs...), er...), opts, nil, nil); err != nil {
+		if _, err := parseV3Layers(cl, filepath.Join(root, filepath.FromSlash(rk)), ProjectKindRepo, append(append([]PresetRef(nil), refs...), er...), appendPresetRefDedup(append([]PresetRef(nil), refs...), eg...), opts, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -478,13 +479,15 @@ func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions)
 	}
 	var layers []configLayer
 	var refs []PresetRef
+	var guidance []PresetRef
 	for _, src := range []map[string]any{parent, ent, m} {
 		if rawP, exists := src["presets"]; exists {
-			sl, sr, err := expandPresets(rawP, opts.PresetLoader, 1, nil)
+			sl, sr, sg, err := expandPresets(rawP, opts.PresetLoader, 1, nil)
 			if err != nil {
 				return ProjectConfig{}, err
 			}
 			layers, refs = append(layers, sl...), append(refs, sr...)
+			guidance = appendPresetRefDedup(guidance, sg...)
 		}
 	}
 	layers = append(layers,
@@ -492,5 +495,5 @@ func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions)
 		configLayer{data: excludeKeys(ent, "presets")},
 		configLayer{data: excludeKeys(m, "inherit", "presets")},
 	)
-	return parseV3Layers(layers, projectRoot, ProjectKindRepo, refs, opts, nil, nil)
+	return parseV3Layers(layers, projectRoot, ProjectKindRepo, refs, guidance, opts, nil, nil)
 }

@@ -289,10 +289,33 @@ func validateLock(raw any) (map[string]any, error) {
 		if err != nil {
 			return nil, err
 		}
-		presets[cp+"/"+pn] = map[string]any{
+		ent := map[string]any{
 			"version": strVal(pm["version"]), "source": strVal(pm["source"]),
 			"path": rp, "sha256": sh, "installed_at": strVal(pm["installed_at"]),
 		}
+		if rawFiles, hasFiles := pm["files"]; hasFiles && rawFiles != nil {
+			fMap, okF := rawFiles.(map[string]any)
+			if !okF || !strings.HasSuffix(rp, "/preset.json") {
+				return nil, trustErr("TAMPER_DETECTED", fmt.Sprintf("bad preset files:%q", key), nil)
+			}
+			files := map[string]any{}
+			for r, h := range fMap {
+				rr, err := trustRel(r, key)
+				if err != nil {
+					return nil, err
+				}
+				hh, err := trustHex64(h, key+"/"+rr)
+				if err != nil {
+					return nil, err
+				}
+				files[rr] = hh
+			}
+			if strVal(files["preset.json"]) != sh {
+				return nil, trustErr("TAMPER_DETECTED", fmt.Sprintf("preset sha256 mismatch:%q", key), nil)
+			}
+			ent["files"] = files
+		}
+		presets[cp+"/"+pn] = ent
 	}
 	return map[string]any{"schema": 1, "apps": apps, "presets": presets}, nil
 }
@@ -377,9 +400,22 @@ func ResolvePresetPath(homeDir, provider, name string, sources []map[string]any)
 	if err != nil {
 		return "", "", err
 	}
-	pf := filepath.Join(homeDir, "presets", c, pn+".json")
+	existsOrLink := func(p string) bool { return pathExists(p) || core.IsPathLink(p) }
+	resolvePair := func(dirFile, flatFile string) (string, error) {
+		hasDir, hasFlat := existsOrLink(dirFile), existsOrLink(flatFile)
+		if hasDir && hasFlat {
+			return "", trustErr("TAMPER_DETECTED", fmt.Sprintf("ambiguous preset:%s/%s", c, pn), nil)
+		}
+		if hasDir {
+			return dirFile, nil
+		}
+		return flatFile, nil
+	}
+	dirFile := filepath.Join(homeDir, "presets", c, pn, "preset.json")
+	flatFile := filepath.Join(homeDir, "presets", c, pn+".json")
 	if c == "official" || c == "local" {
-		return c + "/" + pn, pf, nil
+		p, err := resolvePair(dirFile, flatFile)
+		return c + "/" + pn, p, err
 	}
 	if sources == nil {
 		if sources, err = LoadSources(homeDir); err != nil {
@@ -392,14 +428,17 @@ func ResolvePresetPath(homeDir, provider, name string, sources []map[string]any)
 			srcs[nm] = true
 		}
 	}
-	af := filepath.Join(homeDir, "apps", c, "presets", pn+".json")
-	if srcs[c] || pathExists(pf) {
-		return c + "/" + pn, pf, nil
+	if srcs[c] || existsOrLink(dirFile) || existsOrLink(flatFile) {
+		p, err := resolvePair(dirFile, flatFile)
+		return c + "/" + pn, p, err
 	}
-	if pathExists(af) || pathExists(filepath.Join(homeDir, "apps", c)) {
-		return c + "/" + pn, af, nil
+	appDirFile := filepath.Join(homeDir, "apps", c, "presets", pn, "preset.json")
+	appFlatFile := filepath.Join(homeDir, "apps", c, "presets", pn+".json")
+	if existsOrLink(appDirFile) || existsOrLink(appFlatFile) || pathExists(filepath.Join(homeDir, "apps", c)) {
+		p, err := resolvePair(appDirFile, appFlatFile)
+		return c + "/" + pn, p, err
 	}
-	return c + "/" + pn, pf, nil
+	return c + "/" + pn, flatFile, nil
 }
 
 // VerifyInstalledApp verifies every file and manifest digest of an installed app against apps.lock.json.
@@ -558,18 +597,18 @@ func LoadVerifiedAppManifest(homeDir, appName string, lockData map[string]any) (
 	return ValidateAppManifest(raw, an)
 }
 
-// VerifyInstalledPreset verifies an installed preset file against apps.lock.json.
+// VerifyInstalledPreset verifies an installed preset file (flat or directory) against apps.lock.json.
 func VerifyInstalledPreset(homeDir, provider, name string, lockData map[string]any, sources []map[string]any) (string, error) {
-	key, p, err := ResolvePresetPath(homeDir, provider, name, sources)
-	if err != nil {
-		return "", err
-	}
 	wrap := func(err error) error {
 		var te *TrustError
 		if errors.As(err, &te) && (te.Code == "TAMPER_DETECTED" || te.Code == "BLOCKED_INFRA") {
 			return trustErr(te.Code, withHint(te.Message, RecoveryHintForPreset(provider, name)), err)
 		}
 		return err
+	}
+	key, p, err := ResolvePresetPath(homeDir, provider, name, sources)
+	if err != nil {
+		return "", wrap(err)
 	}
 	var data map[string]any
 	if lockData != nil {
@@ -599,6 +638,56 @@ func VerifyInstalledPreset(homeDir, provider, name string, lockData map[string]a
 	got, err := SHA256File(p)
 	if err != nil || got != strVal(ent["sha256"]) {
 		return "", wrap(trustErr("TAMPER_DETECTED", "sha256 mismatch:"+key, err))
+	}
+	if exp, hasFiles := ent["files"].(map[string]any); hasFiles {
+		if !strings.HasSuffix(strVal(ent["path"]), "/preset.json") || strVal(exp["preset.json"]) != strVal(ent["sha256"]) {
+			return "", wrap(trustErr("TAMPER_DETECTED", "bad preset files:"+key, nil))
+		}
+		pd, ancCache := filepath.Dir(p), map[string]bool{}
+		if err := trustNoSym(pd); err != nil {
+			return "", wrap(err)
+		}
+		if err := AssertTrustedPath(pd, homeDir, true, ancCache); err != nil {
+			return "", wrap(err)
+		}
+		act := map[string]string{}
+		if walkErr := filepath.WalkDir(pd, func(wp string, d os.DirEntry, werr error) error {
+			if werr != nil {
+				return trustErr("TAMPER_DETECTED", "walk:"+wp, werr)
+			}
+			if wp != pd && core.IsPathLink(wp) {
+				return trustErr("TAMPER_DETECTED", "symlink:"+wp, nil)
+			}
+			if d.IsDir() {
+				return AssertTrustedPath(wp, homeDir, false, ancCache)
+			}
+			if trustIgnoredMeta[d.Name()] {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return trustErr("TAMPER_DETECTED", "non-regular file:"+wp, nil)
+			}
+			if err := AssertTrustedPath(wp, homeDir, false, ancCache); err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(pd, wp)
+			if err != nil {
+				return trustErr("TAMPER_DETECTED", "rel:"+wp, err)
+			}
+			act[filepath.ToSlash(rel)] = wp
+			return nil
+		}); walkErr != nil {
+			return "", wrap(walkErr)
+		}
+		if len(act) != len(exp) {
+			return "", wrap(trustErr("TAMPER_DETECTED", "preset file mismatch:"+key, nil))
+		}
+		for rel, sh := range exp {
+			fp, ok := act[rel]
+			if fgot, ferr := SHA256File(fp); !ok || ferr != nil || fgot != strVal(sh) {
+				return "", wrap(trustErr("TAMPER_DETECTED", "sha256 mismatch:"+key+"/"+rel, ferr))
+			}
+		}
 	}
 	return p, nil
 }

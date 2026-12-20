@@ -265,60 +265,88 @@ func parseHooks(raw any, defaultApp string) ([]HookSpec, error) {
 	return out, nil
 }
 
-func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, error) {
+func appendPresetRefDedup(dst []PresetRef, items ...PresetRef) []PresetRef {
+	for _, item := range items {
+		dst = slices.DeleteFunc(dst, func(existing PresetRef) bool { return existing == item })
+		dst = append(dst, item)
+	}
+	return dst
+}
+
+func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, []PresetRef, error) {
 	items, ok := asAnySlice(rawP)
 	if !ok {
-		return nil, nil, NewConfigError("", "presets")
+		return nil, nil, nil, NewConfigError("", "presets")
 	}
 	if len(items) > 0 && ldr == nil {
-		return nil, nil, NewConfigError("", "no preset_loader")
+		return nil, nil, nil, NewConfigError("", "no preset_loader")
 	}
 	var layers []configLayer
 	var refs []PresetRef
+	var guidance []PresetRef
 	v3, presetRefKeys := ConfigVersion, keySet("app name")
 	for _, it := range items {
 		pm, err := requireMap(it, "p", "")
 		if err != nil || hasUnknownKeys(pm, presetRefKeys) {
-			return nil, nil, NewConfigError("", "p")
+			return nil, nil, nil, NewConfigError("", "p")
 		}
 		nm, err := ValidateIdent(pm["name"], "p", "")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		ap := "local"
 		if pm["app"] != nil {
 			if ap, err = ValidateIdent(pm["app"], "p", ""); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		ref := PresetRef{App: ap, Name: nm}
 		if depth > MaxPresetDepth || slices.Contains(stack, ref) {
-			return nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
 		}
 		pd, err := ldr(ap, nm)
 		if err != nil || pd == nil || hasUnknownKeys(pd, PresetKeys) {
-			return nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
 		}
 		for fk := range PresetForbiddenKeys {
 			if _, exists := pd[fk]; exists {
-				return nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+				return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
 			}
 		}
-		if err := firstErr(WalkUntrusted(pd, "p", "CONFIG_ERROR", false), ValidateUntrustedFields(pd, "CONFIG_ERROR", &v3)); err != nil {
-			return nil, nil, err
+		if err := firstErr(WalkUntrusted(pd, "p", "CONFIG_ERROR", false), ValidatePresetUntrustedFields(pd, "CONFIG_ERROR", &v3)); err != nil {
+			return nil, nil, nil, err
 		}
 		if ver, exists := pd["version"]; exists && !isSupportedVersion(ver) {
-			return nil, nil, NewConfigError("", "ver")
+			return nil, nil, nil, NewConfigError("", "ver")
 		}
+		var branchGuidance []PresetRef
 		if subP, exists := pd["presets"]; exists {
-			sl, sr, err := expandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
+			sl, sr, sg, err := expandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
-			layers, refs = append(layers, sl...), append(refs, sr...)
+			layers, refs, branchGuidance = append(layers, sl...), append(refs, sr...), sg
 		}
-		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags"), inPreset: true})
+		replacesGuidance, _ := pd["replaces_guidance"].(bool)
+		if !replacesGuidance {
+			guidance = appendPresetRefDedup(guidance, branchGuidance...)
+		}
+		if rawSup, exists := pd["suppress_guidance"]; exists {
+			if supItems, ok := asAnySlice(rawSup); ok && len(supItems) > 0 {
+				supSet := make(map[string]bool, len(supItems))
+				for _, s := range supItems {
+					if refStr, err := ValidatePresetRefString(s, "suppress_guidance", "CONFIG_ERROR"); err == nil {
+						supSet[refStr] = true
+					}
+				}
+				guidance = slices.DeleteFunc(guidance, func(g PresetRef) bool {
+					return supSet[g.App+"/"+g.Name]
+				})
+			}
+		}
+		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags", "replaces_guidance", "suppress_guidance"), inPreset: true})
 		refs = append(refs, ref)
+		guidance = appendPresetRefDedup(guidance, ref)
 	}
-	return layers, refs, nil
+	return layers, refs, guidance, nil
 }

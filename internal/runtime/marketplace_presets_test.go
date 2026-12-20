@@ -150,3 +150,214 @@ func TestUpdatePresetsOfficialAndRejections(t *testing.T) {
 	_, unkErr := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/nonexistent", Net: netCfg})
 	assertMktErr(t, unkErr, "NOT_FOUND")
 }
+
+func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	// Create valid directory preset source with replaces_guidance and AGENTS.md.
+	srcDir := filepath.Join(tmp, "team-strict")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatalf("mkdir srcDir: %v", err)
+	}
+	presetBody := `{"version":3,"pr_gate_required":true,"replaces_guidance":true,"suppress_guidance":["official/base"]}`
+	agentsBody := "# Team Strict Rules\nFollow strict checks.\n"
+	if err := os.WriteFile(filepath.Join(srcDir, "preset.json"), []byte(presetBody), 0o600); err != nil {
+		t.Fatalf("write preset.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "AGENTS.md"), []byte(agentsBody), 0o600); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+
+	ent, err := ImportLocalPreset(home, srcDir, "")
+	if err != nil || ent.Ref != "local/team-strict" || ent.Path != "presets/local/team-strict/preset.json" {
+		t.Fatalf("ImportLocalPreset dir = (%#v, %v)", ent, err)
+	}
+	verifiedPath, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil)
+	if err != nil || filepath.Base(verifiedPath) != "preset.json" {
+		t.Fatalf("VerifyInstalledPreset dir = (%q, %v)", verifiedPath, err)
+	}
+
+	// Reject bad directory imports and keep existing locked preset intact (failure atomicity).
+	badDirCases := []struct {
+		name  string
+		files map[string]string
+		code  string
+	}{
+		{"missing preset.json", map[string]string{"AGENTS.md": "# Only agents\n"}, "NOT_FOUND"},
+		{"unexpected extra file", map[string]string{"preset.json": `{"version":3}`, "extra.txt": "nope"}, "CONFIG_ERROR"},
+		{"CRLF AGENTS.md", map[string]string{"preset.json": `{"version":3}`, "AGENTS.md": "# Line 1\r\n"}, "CONFIG_ERROR"},
+		{"empty AGENTS.md", map[string]string{"preset.json": `{"version":3}`, "AGENTS.md": "   \n"}, "CONFIG_ERROR"},
+	}
+	for _, tc := range badDirCases {
+		badDir := filepath.Join(tmp, "bad-"+strings.ReplaceAll(tc.name, " ", "-"))
+		if err := os.MkdirAll(badDir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", badDir, err)
+		}
+		for fn, body := range tc.files {
+			if err := os.WriteFile(filepath.Join(badDir, fn), []byte(body), 0o600); err != nil {
+				t.Fatalf("write %s: %v", fn, err)
+			}
+		}
+		_, bErr := ImportLocalPreset(home, badDir, "team-strict")
+		assertMktErr(t, bErr, tc.code)
+	}
+	// Existing preset remains verified and unchanged after failed imports.
+	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err != nil {
+		t.Fatalf("existing preset corrupted after failed import: %v", err)
+	}
+
+	// ExportPreset to a directory writes both preset.json and AGENTS.md.
+	expDir := filepath.Join(tmp, "exported-dir")
+	if err := os.MkdirAll(expDir, 0o700); err != nil {
+		t.Fatalf("mkdir expDir: %v", err)
+	}
+	if _, err := ExportPreset(home, "local/team-strict", expDir); err != nil {
+		t.Fatalf("ExportPreset dir: %v", err)
+	}
+	expAgents, err := os.ReadFile(filepath.Join(expDir, "AGENTS.md"))
+	if err != nil || string(expAgents) != agentsBody {
+		t.Fatalf("exported AGENTS.md = (%q, %v), want %q", string(expAgents), err, agentsBody)
+	}
+	if !pathExists(filepath.Join(expDir, "preset.json")) {
+		t.Fatalf("exported preset.json missing in %s", expDir)
+	}
+
+	// Atomic dir -> flat swap removes directory layout so VerifyInstalledPreset succeeds cleanly.
+	flatSrc := filepath.Join(tmp, "team-strict.json")
+	if err := os.WriteFile(flatSrc, []byte(`{"version":3,"pr_gate_required":false}`), 0o600); err != nil {
+		t.Fatalf("write flatSrc: %v", err)
+	}
+	flatEnt, err := ImportLocalPreset(home, flatSrc, "team-strict")
+	if err != nil || flatEnt.Path != "presets/local/team-strict.json" {
+		t.Fatalf("ImportLocalPreset dir->flat = (%#v, %v)", flatEnt, err)
+	}
+	if pathExists(filepath.Join(home, "presets", "local", "team-strict")) {
+		t.Fatalf("old directory preset was not removed during dir->flat swap")
+	}
+	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err != nil {
+		t.Fatalf("VerifyInstalledPreset after dir->flat swap: %v", err)
+	}
+
+	// Atomic flat -> dir swap removes flat file so VerifyInstalledPreset succeeds cleanly.
+	dirEnt2, err := ImportLocalPreset(home, srcDir, "team-strict")
+	if err != nil || dirEnt2.Path != "presets/local/team-strict/preset.json" {
+		t.Fatalf("ImportLocalPreset flat->dir = (%#v, %v)", dirEnt2, err)
+	}
+	if pathExists(filepath.Join(home, "presets", "local", "team-strict.json")) {
+		t.Fatalf("old flat preset was not removed during flat->dir swap")
+	}
+	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err != nil {
+		t.Fatalf("VerifyInstalledPreset after flat->dir swap: %v", err)
+	}
+
+	// RemovePreset removes directory preset and lockfile entry.
+	remRef, err := RemovePreset(home, "local/team-strict")
+	if err != nil || remRef != "local/team-strict" {
+		t.Fatalf("RemovePreset dir = (%q, %v)", remRef, err)
+	}
+	if pathExists(filepath.Join(home, "presets", "local", "team-strict")) {
+		t.Fatalf("directory preset still exists after RemovePreset")
+	}
+}
+
+func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	flatV1 := []byte(`{"version":3,"pr_gate_required":true}`)
+	dirV2 := []byte(`{"version":3,"pr_gate_required":true,"tags":["v2"]}`)
+	agentsV2 := []byte("# Strict Guidance v2\n")
+	flatV3 := []byte(`{"version":3,"pr_gate_required":true,"tags":["v3"]}`)
+
+	urls := map[string][]byte{
+		"https://cdn.example.test/presets/strict.json":        flatV1,
+		"https://cdn.example.test/presets/strict/preset.json": dirV2,
+		"https://cdn.example.test/presets/strict/AGENTS.md":   agentsV2,
+	}
+	netCfg := MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+
+	// Tick 1: install flat v1.
+	urls["https://cdn.example.test/index.json"], _ = json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{},
+		"presets": map[string]any{
+			"strict": map[string]any{"version": "1.0.0", "url": "presets/strict.json", "sha256": shaHex(flatV1)},
+		},
+	})
+	res1, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
+	if err != nil || len(res1) != 1 || res1[0].Path != "presets/official/strict.json" {
+		t.Fatalf("Tick 1 UpdatePresets = (%#v, %v)", res1, err)
+	}
+
+	// Tick 2: upgrade flat -> directory with AGENTS.md.
+	urls["https://cdn.example.test/index.json"], _ = json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{},
+		"presets": map[string]any{
+			"strict": map[string]any{
+				"version":          "2.0.0",
+				"url":              "presets/strict/preset.json",
+				"sha256":           shaHex(dirV2),
+				"agents_md_url":    "presets/strict/AGENTS.md",
+				"agents_md_sha256": shaHex(agentsV2),
+			},
+		},
+	})
+	res2, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
+	if err != nil || len(res2) != 1 || res2[0].Path != "presets/official/strict/preset.json" {
+		t.Fatalf("Tick 2 UpdatePresets = (%#v, %v)", res2, err)
+	}
+	if pathExists(filepath.Join(home, "presets", "official", "strict.json")) {
+		t.Fatalf("flat preset still exists after flat->dir UpdatePresets")
+	}
+	if _, err := VerifyInstalledPreset(home, "official", "strict", nil, nil); err != nil {
+		t.Fatalf("VerifyInstalledPreset after flat->dir UpdatePresets: %v", err)
+	}
+
+	// Tampered agents_md_sha256 fails atomically without mutating installed v2.
+	urls["https://cdn.example.test/index.json"], _ = json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{},
+		"presets": map[string]any{
+			"strict": map[string]any{
+				"version":          "2.1.0",
+				"url":              "presets/strict/preset.json",
+				"sha256":           shaHex(dirV2),
+				"agents_md_url":    "presets/strict/AGENTS.md",
+				"agents_md_sha256": strings.Repeat("0", 64),
+			},
+		},
+	})
+	_, badAgentsErr := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
+	assertMktErr(t, badAgentsErr, "TAMPER_DETECTED")
+	if _, err := VerifyInstalledPreset(home, "official", "strict", nil, nil); err != nil {
+		t.Fatalf("v2 preset corrupted after failed agents_md_sha256 check: %v", err)
+	}
+
+	// Tick 3: downgrade directory -> flat v3 removes directory layout cleanly.
+	urls["https://cdn.example.test/presets/strict.json"] = flatV3
+	urls["https://cdn.example.test/index.json"], _ = json.Marshal(map[string]any{
+		"schema": 1, "apps": map[string]any{},
+		"presets": map[string]any{
+			"strict": map[string]any{"version": "3.0.0", "url": "presets/strict.json", "sha256": shaHex(flatV3)},
+		},
+	})
+	res3, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
+	if err != nil || len(res3) != 1 || res3[0].Path != "presets/official/strict.json" {
+		t.Fatalf("Tick 3 UpdatePresets = (%#v, %v)", res3, err)
+	}
+	if pathExists(filepath.Join(home, "presets", "official", "strict")) {
+		t.Fatalf("directory preset still exists after dir->flat UpdatePresets")
+	}
+	if _, err := VerifyInstalledPreset(home, "official", "strict", nil, nil); err != nil {
+		t.Fatalf("VerifyInstalledPreset after dir->flat UpdatePresets: %v", err)
+	}
+}

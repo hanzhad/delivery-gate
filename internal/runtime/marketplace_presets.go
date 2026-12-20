@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
@@ -42,50 +45,146 @@ func validatePresetData(data map[string]any) error {
 	if err := core.WalkUntrusted(data, "preset", "CONFIG_ERROR", false); err != nil {
 		return mktErr("CONFIG_ERROR", err.Error(), err)
 	}
-	if err := core.ValidateUntrustedFields(data, "CONFIG_ERROR", nil); err != nil {
+	if err := core.ValidatePresetUntrustedFields(data, "CONFIG_ERROR", nil); err != nil {
 		return mktErr("CONFIG_ERROR", err.Error(), err)
 	}
 	return nil
 }
 
-func writeBytesAtomicReadonly(dst string, data []byte) error {
-	if err := trustNoSym(dst); err != nil {
-		return mktFromTrust(err)
+func validatePresetAgentsMD(raw []byte, label string) error {
+	switch {
+	case !utf8.Valid(raw):
+		return mktErr("CONFIG_ERROR", "non-UTF-8 AGENTS.md:"+label, nil)
+	case bytes.Contains(raw, []byte("\r")):
+		return mktErr("CONFIG_ERROR", "CRLF line endings in AGENTS.md:"+label, nil)
+	case len(bytes.TrimSpace(raw)) == 0:
+		return mktErr("CONFIG_ERROR", "empty AGENTS.md:"+label, nil)
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return err
+	return nil
+}
+
+func writeReadonlyAndHash(dst string, data []byte) (string, error) {
+	if err := os.WriteFile(dst, data, 0o444); err != nil {
+		return "", err
 	}
-	_ = ClearReadonly(dst)
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".t-*")
+	_ = SetReadonly(dst, false)
+	sh, err := SHA256File(dst)
 	if err != nil {
+		return "", mktFromTrust(err)
+	}
+	return sh, nil
+}
+
+func removePresetTarget(p string, isDir bool) error {
+	if core.IsPathLink(p) {
+		return os.Remove(p)
+	}
+	if !pathExists(p) {
+		return nil
+	}
+	if isDir {
+		_ = ClearReadonlyTree(p)
+		return os.RemoveAll(p)
+	}
+	_ = ClearReadonly(p)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
+	return nil
+}
+
+func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout bool) (InstalledPresetInfo, error) {
+	provDir := filepath.Join(homeDir, "presets", prov)
+	if err := trustNoSym(provDir); err != nil {
+		return InstalledPresetInfo{}, mktFromTrust(err)
+	}
+	if err := os.MkdirAll(provDir, 0o700); err != nil {
+		return InstalledPresetInfo{}, err
+	}
+	ref, now := prov+"/"+pn, time.Now().UTC().Format(time.RFC3339)
+	flatDst, dirDst := filepath.Join(provDir, pn+".json"), filepath.Join(provDir, pn)
+
+	var rel, sh, stagePath string
+	var filesMap map[string]any
+	cleanupStage := true
 	defer func() {
-		if cleanup {
-			_ = ClearReadonly(tmpPath)
-			_ = os.Remove(tmpPath)
+		if cleanupStage && stagePath != "" {
+			_ = ClearReadonlyTree(stagePath)
+			_ = os.RemoveAll(stagePath)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+
+	if dirLayout {
+		var err error
+		if stagePath, err = os.MkdirTemp(provDir, ".tmp-"+pn+"-*"); err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		if sh, err = writeReadonlyAndHash(filepath.Join(stagePath, "preset.json"), presetRaw); err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		filesMap = map[string]any{"preset.json": sh}
+		if len(agentsRaw) > 0 {
+			aSH, err := writeReadonlyAndHash(filepath.Join(stagePath, "AGENTS.md"), agentsRaw)
+			if err != nil {
+				return InstalledPresetInfo{}, err
+			}
+			filesMap["AGENTS.md"] = aSH
+		}
+		rel = fmt.Sprintf("presets/%s/%s/preset.json", prov, pn)
+	} else {
+		tmp, err := os.CreateTemp(provDir, ".tmp-"+pn+"-*")
+		if err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		stagePath = tmp.Name()
+		_, wErr := tmp.Write(presetRaw)
+		sErr := tmp.Sync()
+		cErr := tmp.Close()
+		if err := firstErr(wErr, firstErr(sErr, cErr)); err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		_ = SetReadonly(stagePath, false)
+		if sh, err = SHA256File(stagePath); err != nil {
+			return InstalledPresetInfo{}, mktFromTrust(err)
+		}
+		rel = fmt.Sprintf("presets/%s/%s.json", prov, pn)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+
+	ent := map[string]any{"version": version, "source": source, "path": rel, "sha256": sh, "installed_at": now}
+	if filesMap != nil {
+		ent["files"] = filesMap
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+		dst, opp, oppIsDir := flatDst, dirDst, true
+		if dirLayout {
+			dst, opp, oppIsDir = dirDst, flatDst, false
+		}
+		if err := trustNoSym(dst); err != nil {
+			return err
+		}
+		if dirLayout {
+			if err := removePresetTarget(dst, true); err != nil {
+				return err
+			}
+		} else {
+			_ = ClearReadonly(dst)
+		}
+		if err := os.Rename(stagePath, dst); err != nil {
+			return err
+		}
+		cleanupStage = false
+		if !dirLayout {
+			_ = SetReadonly(dst, false)
+		}
+		if err := removePresetTarget(opp, oppIsDir); err != nil {
+			return err
+		}
+		d["presets"].(map[string]any)[ref] = ent
+		return nil
+	}); err != nil {
+		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
-	_ = SetReadonly(tmpPath, false)
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	_ = SetReadonly(dst, false)
-	return nil
+	return InstalledPresetInfo{Ref: ref, Version: version, Source: source, Path: rel, SHA256: sh, InstalledAt: now}, nil
 }
 
 func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, netCfg MarketplaceNet) (InstalledPresetInfo, error) {
@@ -94,8 +193,7 @@ func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, n
 	if err != nil {
 		return InstalledPresetInfo{}, err
 	}
-	sh, err := verifyDataSHA256(raw, meta["sha256"], prov+"/"+pn)
-	if err != nil {
+	if _, err := verifyDataSHA256(raw, meta["sha256"], prov+"/"+pn); err != nil {
 		return InstalledPresetInfo{}, err
 	}
 	parsed, err := parseJSONObject(raw, "preset", "TAMPER_DETECTED")
@@ -105,37 +203,87 @@ func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, n
 	if err := validatePresetData(parsed); err != nil {
 		return InstalledPresetInfo{}, err
 	}
-	rel := fmt.Sprintf("presets/%s/%s.json", prov, pn)
-	if err := writeBytesAtomicReadonly(filepath.Join(homeDir, filepath.FromSlash(rel)), raw); err != nil {
-		return InstalledPresetInfo{}, err
+	agentsURL := strings.TrimSpace(strVal(meta["agents_md_url"]))
+	agentsSHA := strings.TrimSpace(strVal(meta["agents_md_sha256"]))
+	if (agentsURL == "") != (agentsSHA == "") {
+		return InstalledPresetInfo{}, mktErr("TAMPER_DETECTED", "incomplete agents_md metadata:"+prov+"/"+pn, nil)
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	ver := strVal(meta["version"])
-	ref := prov + "/" + pn
-	ent := map[string]any{
-		"version": ver, "source": prov, "path": rel, "sha256": sh, "installed_at": now,
+	var agentsRaw []byte
+	if agentsURL != "" {
+		agentsRaw, err = fetchRefBytes(src, agentsURL, netCfg)
+		if err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		if _, err := verifyDataSHA256(agentsRaw, agentsSHA, prov+"/"+pn+"/AGENTS.md"); err != nil {
+			return InstalledPresetInfo{}, err
+		}
+		if err := validatePresetAgentsMD(agentsRaw, prov+"/"+pn); err != nil {
+			return InstalledPresetInfo{}, err
+		}
 	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		d["presets"].(map[string]any)[ref] = ent
-		return nil
-	}); err != nil {
-		return InstalledPresetInfo{}, mktFromTrust(err)
-	}
-	return InstalledPresetInfo{Ref: ref, Version: ver, Source: prov, Path: rel, SHA256: sh, InstalledAt: now}, nil
+	dirLayout := len(agentsRaw) > 0 || strings.HasSuffix(pURL, "/preset.json")
+	return commitPresetInstall(homeDir, prov, pn, strVal(meta["version"]), prov, raw, agentsRaw, dirLayout)
 }
 
-// ImportLocalPreset validates and imports a local preset JSON file into homeDir under local/<name>.
+// ImportLocalPreset validates and imports a local preset file or directory into homeDir under local/<name>.
 func ImportLocalPreset(homeDir, srcPath, name string) (InstalledPresetInfo, error) {
 	if core.IsPathLink(srcPath) {
 		return InstalledPresetInfo{}, mktErr("NOT_FOUND", "missing:"+srcPath, nil)
 	}
 	st, err := os.Stat(srcPath)
-	if err != nil || !st.Mode().IsRegular() {
+	if err != nil {
 		return InstalledPresetInfo{}, mktErr("NOT_FOUND", "missing:"+srcPath, err)
 	}
-	rawBytes, err := os.ReadFile(srcPath)
-	if err != nil {
-		return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("bad JSON:%v", err), err)
+	var rawBytes, agentsRaw []byte
+	dirLayout := false
+	defaultName := ""
+	if st.IsDir() {
+		dirLayout = true
+		defaultName = filepath.Base(filepath.Clean(srcPath))
+		entries, err := os.ReadDir(srcPath)
+		if err != nil {
+			return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("read preset dir:%v", err), err)
+		}
+		hasPresetJSON := false
+		for _, entry := range entries {
+			ep := filepath.Join(srcPath, entry.Name())
+			if core.IsPathLink(ep) {
+				return InstalledPresetInfo{}, mktErr("TAMPER_DETECTED", "symlink:"+ep, nil)
+			}
+			if trustIgnoredMeta[entry.Name()] && !entry.IsDir() {
+				continue
+			}
+			if entry.IsDir() || !entry.Type().IsRegular() {
+				return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", "unexpected entry in preset dir:"+entry.Name(), nil)
+			}
+			switch entry.Name() {
+			case "preset.json":
+				hasPresetJSON = true
+				if rawBytes, err = os.ReadFile(ep); err != nil {
+					return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("bad JSON:%v", err), err)
+				}
+			case "AGENTS.md":
+				if agentsRaw, err = os.ReadFile(ep); err != nil {
+					return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("read AGENTS.md:%v", err), err)
+				}
+				if err := validatePresetAgentsMD(agentsRaw, srcPath); err != nil {
+					return InstalledPresetInfo{}, err
+				}
+			default:
+				return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", "unexpected file in preset dir:"+entry.Name(), nil)
+			}
+		}
+		if !hasPresetJSON {
+			return InstalledPresetInfo{}, mktErr("NOT_FOUND", "missing preset.json:"+srcPath, nil)
+		}
+	} else if st.Mode().IsRegular() {
+		defaultName = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+		rawBytes, err = os.ReadFile(srcPath)
+		if err != nil {
+			return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("bad JSON:%v", err), err)
+		}
+	} else {
+		return InstalledPresetInfo{}, mktErr("NOT_FOUND", "missing:"+srcPath, nil)
 	}
 	data, err := parseJSONObject(rawBytes, "JSON", "CONFIG_ERROR")
 	if err != nil {
@@ -144,32 +292,16 @@ func ImportLocalPreset(homeDir, srcPath, name string) (InstalledPresetInfo, erro
 	if err := validatePresetData(data); err != nil {
 		return InstalledPresetInfo{}, err
 	}
-	stem := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
-	pn, err := trustID(firstNonEmptyRT(strings.TrimSpace(name), stem), "preset", "CONFIG_ERROR")
+	pn, err := trustID(firstNonEmptyRT(strings.TrimSpace(name), defaultName), "preset", "CONFIG_ERROR")
 	if err != nil {
 		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
-	rel := fmt.Sprintf("presets/local/%s.json", pn)
-	dest, err := atomicWriteJSON(filepath.Join(homeDir, filepath.FromSlash(rel)), data, 0o444)
+	canonical, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
-		return InstalledPresetInfo{}, mktFromTrust(err)
+		return InstalledPresetInfo{}, err
 	}
-	sh, err := SHA256File(dest)
-	if err != nil {
-		return InstalledPresetInfo{}, mktFromTrust(err)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	ref := "local/" + pn
-	ent := map[string]any{
-		"version": "local", "source": "local", "path": rel, "sha256": sh, "installed_at": now,
-	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		d["presets"].(map[string]any)[ref] = ent
-		return nil
-	}); err != nil {
-		return InstalledPresetInfo{}, mktFromTrust(err)
-	}
-	return InstalledPresetInfo{Ref: ref, Version: "local", Source: "local", Path: rel, SHA256: sh, InstalledAt: now}, nil
+	canonical = append(canonical, '\n')
+	return commitPresetInstall(homeDir, "local", pn, "local", "local", canonical, agentsRaw, dirLayout)
 }
 
 // UpdatePresets fetches, verifies, and updates remote presets from official or configured sources.
@@ -321,7 +453,7 @@ func splitPresetRef(ref string) (string, string) {
 	return "local", ref
 }
 
-// ExportPreset verifies an installed preset and writes its contents to outputPath.
+// ExportPreset verifies an installed preset and writes its contents to outputPath (file or directory).
 func ExportPreset(homeDir, ref, outputPath string) (string, error) {
 	prov, pn := splitPresetRef(strings.TrimSpace(ref))
 	srcPath, err := VerifyInstalledPreset(homeDir, prov, pn, nil, nil)
@@ -332,6 +464,21 @@ func ExportPreset(homeDir, ref, outputPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if info, sErr := os.Stat(outputPath); sErr == nil && info.IsDir() {
+		if err := os.WriteFile(filepath.Join(outputPath, "preset.json"), raw, 0o600); err != nil {
+			return "", err
+		}
+		if agentsSrc := filepath.Join(filepath.Dir(srcPath), "AGENTS.md"); filepath.Base(srcPath) == "preset.json" && pathExists(agentsSrc) {
+			aRaw, err := os.ReadFile(agentsSrc)
+			if err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(filepath.Join(outputPath, "AGENTS.md"), aRaw, 0o600); err != nil {
+				return "", err
+			}
+		}
+		return outputPath, nil
+	}
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o700); err != nil {
 		return "", err
 	}
@@ -341,20 +488,20 @@ func ExportPreset(homeDir, ref, outputPath string) (string, error) {
 	return outputPath, nil
 }
 
-// RemovePreset deletes an installed preset file and removes its entry from apps.lock.json.
+// RemovePreset deletes an installed preset (flat file or directory) and removes its entry from apps.lock.json.
 func RemovePreset(homeDir, ref string) (string, error) {
 	rawProv, rawPN := splitPresetRef(strings.TrimSpace(ref))
 	key, p, err := ResolvePresetPath(homeDir, rawProv, rawPN, nil)
 	if err != nil {
 		return "", mktFromTrust(err)
 	}
-	if core.IsPathLink(p) {
-		_ = os.Remove(p)
-	} else if pathExists(p) {
-		_ = ClearReadonly(p)
-		if err := os.Remove(p); err != nil {
-			return "", err
-		}
+	isDir := filepath.Base(p) == "preset.json"
+	target := p
+	if isDir {
+		target = filepath.Dir(p)
+	}
+	if err := removePresetTarget(target, isDir); err != nil {
+		return "", err
 	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
 		delete(d["presets"].(map[string]any), key)
