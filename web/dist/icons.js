@@ -1,4 +1,4 @@
-﻿// Zone A0: Inline SVG Vector Icon Primitives
+// Zone A0: Inline SVG Vector Icon Primitives
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 export const ICONS = {
@@ -10,6 +10,7 @@ export const ICONS = {
   "terminal": ["M4 17l6-5-6-5", "M12 19h8"],
   "activity": ["M22 12h-4l-3 9-6-18-3 9H2"],
   "close": ["M18 6L6 18", "M6 6l12 12"],
+  "chevron-left": ["M15 18l-6-6 6-6"],
   "chevron-right": ["M9 18l6-6-6-6"],
   "chevron-down": ["M6 9l6 6 6-6"],
   "copy": ["M9 9h11v11H9z", "M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"],

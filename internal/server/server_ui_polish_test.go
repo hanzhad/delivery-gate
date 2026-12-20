@@ -1,4 +1,4 @@
-package server_test
+package server
 
 import (
 	"encoding/json"
@@ -19,7 +19,7 @@ func TestUpdatesLowercaseJSONFields(t *testing.T) {
 	if err := os.WriteFile(presetSrc, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.ImportPreset(env.HomeDir, presetSrc, "starter"); err != nil {
+	if _, err := runtime.ImportLocalPreset(env.HomeDir, presetSrc, "starter"); err != nil {
 		t.Fatalf("ImportPreset: %v", err)
 	}
 

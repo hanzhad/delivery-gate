@@ -20,11 +20,30 @@ function el(t,p,...ch){
   ch.forEach(add);return n;
 }
 
+function nodes(...ch){
+  const flat=[];
+  const push=(c)=>{if(c!=null&&c!==false)Array.isArray(c)?c.forEach(push):flat.push(typeof c==="string"||typeof c==="number"?document.createTextNode(String(c)):c);};
+  ch.forEach(push);
+  return flat;
+}
+const set=(node,...ch)=>node.replaceChildren(...nodes(...ch));
+
+function projName(slug,root){
+  const s=String(slug||"").trim();
+  if(s){
+    const clean=s.replace(/--[0-9a-f]{6,12}$/i,"").replace(/__/g,"/");
+    if(clean)return clean;
+  }
+  const r=String(root||"").replace(/[\\/]+$/,"");
+  const parts=r.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length-1]||s||r||"Project";
+}
+
 const div=(c,...ch)=>el("div",{className:c},...ch),row=(...c)=>div("dg-r",...c),stk=(...c)=>div("dg-s",...c);
 const h1=(t)=>el("h1",{className:"dg-t"},t),sub=(t)=>el("p",{className:"dg-card-sub"},t);
 const fld=(id,l,i)=>div("dg-f",el("label",{className:"dg-lb",for:id},l),i);
 const btn=(l,f,i,v="secondary")=>Button({label:l,variant:v,icon:i,onClick:f});
-const bdg=(l,t="neutral",i)=>Badge({label:l,tone:t,icon:i});
+const bdg=(l,t="neutral",i,title)=>el("span",{className:`dg-badge dg-badge--${t}`,title},i?Icon(i,{size:13}):null,l);
 const crd=(t,b,o={})=>Card({title:t,body:b,...o});
 const Err=(m)=>el("div",{className:"dg-eb",role:"alert"},Icon("alert-triangle",{size:18}),el("span",{},String(m||"Error")));
 const resetScroll=()=>{window.scrollTo(0, 0);const m=document.querySelector(".dg-main");if(m)m.scrollTop=0;};
@@ -32,8 +51,8 @@ const tabs=(a,id,ps,fn)=>Tabs({ariaLabel:a,activeId:id,items:ps.map(([i,l])=>({i
 
 function crumb(items,back){
   const nav=el("nav",{className:"dg-breadcrumb","aria-label":"Breadcrumb"});
-  if(back)nav.appendChild(btn("Back",()=>navTo(back),"chevron-right","ghost"));
-  items.forEach(([l,h],i)=>{if(i)nav.appendChild(el("span",{"aria-hidden":"true"},"/"));nav.appendChild(h&&i<items.length-1?el("button",{type:"button",className:"dg-cb",onClick:()=>navTo(h)},l):el("span",{className:"dg-cc"},l));});
+  if(back)nav.appendChild(btn("Back",()=>navTo(back),"chevron-left","ghost"));
+  items.forEach(([l,h,tip],i)=>{if(i)nav.appendChild(el("span",{"aria-hidden":"true"},"/"));nav.appendChild(h&&i<items.length-1?el("button",{type:"button",className:"dg-cb",title:tip||l,onClick:()=>navTo(h)},l):el("span",{className:"dg-cc",title:tip||l},l));});
   return nav;
 }
 
@@ -44,12 +63,12 @@ function listState(loading,settling,items,empty,fn){
   return div("dg-l",items.map(fn));
 }
 
-const itemRow=(i,t,s,bs,fn)=>el("button",{type:"button",className:"dg-ib",onClick:fn},
-  div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),el("div",{},div("dg-in",t),s?div("dg-im",s):null)),
-  row(bs.map(([l,tn])=>bdg(l,tn)),Icon("chevron-right",{size:16})));
+const itemRow=(i,t,s,bs,fn,tip)=>el("button",{type:"button",className:"dg-ib",onClick:fn},
+  div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
+  div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
 
 function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved}){
-  hdr.replaceChildren(crumb(crumbs,back));main.replaceChildren(Skeleton({lines:5}));
+  set(hdr,crumb(crumbs,back));set(main,Skeleton({lines:5}));
   ctx.api(getUrl).then((d)=>{
     let mode="form",draft=JSON.stringify(d[rawKey]||{},null,2),res=d.resolved,msg="",err="",saving=false;
     const host=div("dg-stack"),parse=()=>{try{return{ok:1,obj:JSON.parse(draft)};}catch(e){return{ok:0,err:e.message};}};
@@ -63,13 +82,13 @@ function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveU
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
         Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
-      host.replaceChildren(div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
+      set(host,div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
     };
-    draw();main.replaceChildren(host);
-  }).catch((e)=>main.replaceChildren(Err(e.message)));
+    draw();set(main,host);
+  }).catch((e)=>set(main,Err(e.message)));
 }
 
-export const U={el,div,row,stk,h1,sub,fld,btn,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configPage};
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configPage};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};
@@ -88,7 +107,7 @@ const navTo=(h)=>(location.hash===h?(resetScroll(),mount()):(location.hash=h));
 const NAV=[["projects","Projects","layers","#/projects"],["global","Global","shield","#/global"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
 
 function ov(){
-  const r=document.getElementById("dg-ov");if(!r)return;r.replaceChildren();
+  const r=document.getElementById("dg-ov");if(!r)return;set(r);
   if(st.modal)r.appendChild(Modal({...st.modal,open:true,onClose:()=>{st.modal=null;ov();}}));
   if(st.snack)r.appendChild(Snackbar({message:st.snack,onDismiss:()=>{st.snack=null;ov();}}));
 }
@@ -109,7 +128,7 @@ function mount(){
   const active=views[route.section]?route.section:"projects";
   views[active]({ctx,route,header,main});
   const app=document.getElementById("app");
-  if(app){app.replaceChildren(AppShell({navItems:NAV,activeId:active,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}
+  if(app){set(app,AppShell({navItems:NAV,activeId:active,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}
 }
 
 window.addEventListener("hashchange",mount);
