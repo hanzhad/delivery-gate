@@ -59,7 +59,7 @@ var (
 	guardGitValFlags        = wordSet("-c --git-dir --work-tree --namespace --super-prefix --exec-path")
 	guardCmdExts            = []string{".exe", ".cmd", ".bat", ".ps1", ".sh", ".py"}
 	guardPyCmdRe            = regexp.MustCompile(`^python(?:3(?:\.\d+)?)?$`)
-	guardPyMutatingRe       = regexp.MustCompile(`(?:\bopen\s*\([^)]*['"][^'"]*[wax+][^'"]*['"]|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|touch|chmod|symlink_to|hardlink_to|truncate)\s*\(|\bos\.(?:remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|symlink|link|truncate|utime|system|popen|exec\w*|spawn\w*)\s*\(|\bshutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)\s*\(|\bsubprocess\.|\btempfile\.|\b(?:exec|eval|__import__)\s*\()`)
+	guardPyMutatingRe       = regexp.MustCompile(`(?:\bopen\s*\([^,)]*,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+][^'"]*['"]|\bopen\s*\([^)]*\bmode\s*=\s*['"][^'"]*[wax+][^'"]*['"]|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|touch|chmod|symlink_to|hardlink_to|truncate)\s*\(|\bos\.(?:remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|symlink|link|truncate|utime|system|popen|exec\w*|spawn\w*)\s*\(|\bshutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)\s*\(|\bsubprocess\.|\btempfile\.|\b(?:exec|eval|__import__)\s*\()`)
 	guardFDDupRe            = regexp.MustCompile(`^[12]?&?>&\d+$|^[12]?>&\d+$`)
 	guardAttachedRD         = regexp.MustCompile(`^(?:[12]?>>?|&>)\S`)
 	guardRedirPfxRe         = regexp.MustCompile(`^(?:[12]?>>?|&>)`)
@@ -482,7 +482,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				} else if t == "-m" && i+1 < n && aliases[tk[i+1]] {
 					inline = append([]ShellToken{{Value: "pr-gate"}}, ps[i+2:]...)
 					break
-				} else if t == "-c" || t == "-m" {
+				} else if t == "-c" || t == "-m" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')) {
 					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx}
 				} else if strings.HasPrefix(t, "-") {
 					i++
@@ -582,14 +582,29 @@ func IsMutatingCommand(tokens []ShellToken, isWindows bool) bool {
 
 func isPythonInlineMutating(rest []string) bool {
 	for i := 0; i < len(rest); i++ {
-		if rest[i] == "-c" {
-			if i+1 >= len(rest) {
-				return true
-			}
-			return guardPyMutatingRe.MatchString(rest[i+1])
+		arg := rest[i]
+		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+			return false
 		}
-		if strings.HasPrefix(rest[i], "-c") && len(rest[i]) > 2 {
-			return guardPyMutatingRe.MatchString(rest[i][2:])
+		if arg == "-m" {
+			return false
+		}
+		if arg == "-W" || arg == "-X" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			continue
+		}
+		if idx := strings.IndexByte(arg[1:], 'c'); idx >= 0 {
+			code := arg[1+idx+1:]
+			if code == "" {
+				if i+1 >= len(rest) {
+					return true
+				}
+				code = rest[i+1]
+			}
+			return guardPyMutatingRe.MatchString(code)
 		}
 	}
 	return false
