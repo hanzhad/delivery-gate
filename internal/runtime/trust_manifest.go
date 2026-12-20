@@ -18,9 +18,10 @@ var (
 	trustHookStages    = rtSet("acquire open_pr release gate_evaluate merge")
 	trustHookReq       = rtSet("stage when mode action")
 	trustHookKeys      = rtSet("stage when mode action id app timeout_sec enabled options")
-	trustMigKeys       = rtSet("legacy_role gate_keys gate_key_aliases flag_disables")
-	trustActions       = rtSet("allow ask deny rewrite")
-	trustGuardListKeys = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools", "trigger_tools", "trigger_commands"}
+	trustMigKeys        = rtSet("legacy_role gate_keys gate_key_aliases flag_disables")
+	trustAskRuleActions = rtSet("ask deny")
+	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only tools")
+	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
 
 func rtSet(words string) map[string]bool {
@@ -295,9 +296,29 @@ func validateManifestGuard(raw any, l string) error {
 			if !ok {
 				return trustErr("TRUST_ERROR", l+"bad guard.ask_rules", nil)
 			}
-			if act, ok := r["action"]; ok && !trustActions[strVal(act)] {
-				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad action:%v", l, act), nil)
+			if err := checkKeys(r, trustAskRuleKeys, nil, l+"bad guard.ask_rules"); err != nil {
+				return err
 			}
+			if act, ok := r["action"]; ok {
+				as, ok := act.(string)
+				if !ok || !trustAskRuleActions[as] {
+					return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad action:%v", l, act), nil)
+				}
+			}
+			if eo, ok := r["exec_only"]; ok && !isBoolVal(eo) {
+				return trustErr("TRUST_ERROR", l+"bad guard.ask_rules.exec_only", nil)
+			}
+			if rsn, ok := r["reason"]; ok {
+				if _, ok := rsn.(string); !ok {
+					return trustErr("TRUST_ERROR", l+"bad guard.ask_rules.reason", nil)
+				}
+			}
+			if tls, ok := r["tools"]; ok {
+				if err := checkNonEmptyStrList(tls, l+"bad guard.ask_rules.tools"); err != nil {
+					return err
+				}
+			}
+			hasPat := false
 			for _, pk := range []string{"pattern", "regex", "command_regex"} {
 				if pv, ok := r[pk]; ok {
 					ps, ok := pv.(string)
@@ -307,7 +328,11 @@ func validateManifestGuard(raw any, l string) error {
 					if _, err := regexp.Compile(ps); err != nil {
 						return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad %s:%v", l, pk, err), err)
 					}
+					hasPat = true
 				}
+			}
+			if !hasPat {
+				return trustErr("TRUST_ERROR", l+"missing guard.ask_rules pattern", nil)
 			}
 		}
 	}

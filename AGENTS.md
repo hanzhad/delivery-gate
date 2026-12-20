@@ -1,6 +1,15 @@
 # hanzhad/delivery-gate
 
-Merge gate and policy engine for pull requests in isolated workspaces.
+Merge-gate, guard, and skill-policy engine for isolated workspaces and host-global agent environments.
+
+## Mental Model
+
+| Concept | Values | Role |
+|---|---|---|
+| `source` | `official`, `<source>`, `local` | Trust origin of an installed app or preset. |
+| `scope` | `project`, `global` | Activation target (`.delivery-gate/config.json` or `$DELIVERY_GATE_HOME/config.json`). |
+| `provides` | `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, `guard`, `harness`, `skill` | Capabilities declared in `app.json` (`skill` enforces zero code). |
+| `preset` | `<provider>/<name>` | Composes apps, defaults, and optional `AGENTS.md` guidance. |
 
 ## Architectural Principles
 
@@ -22,8 +31,10 @@ Merge gate and policy engine for pull requests in isolated workspaces.
 3. **Segregated Apps:** Each external app owns one domain and installs standalone under `$DELIVERY_GATE_HOME/apps/<name>/` and `apps.lock.json`.
    - Never add `extends`, `dependencies`, or `requires_apps` in `app.json`.
    - Never reference sibling apps, foreign kinds, or external domains inside an app.
-4. **Composition Only via Presets & Config:** Combine `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, and `guard` apps exclusively through `presets[]` (depth `<= 3`) and `.delivery-gate/config.json`.
+4. **Composition Only via Presets & Config:** Combine `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, `guard`, and `skill` apps exclusively through `presets[]` (depth `<= 3`), `.delivery-gate/config.json`, or `$DELIVERY_GATE_HOME/config.json`.
    - Keep reusable base blocks in `delivery-gate-apps` and personal compositions in `delivery-gate-personal-presets`.
+   - Enforce global guards in both Layer A and Layer B; never allow repository configs to disable or weaken global guards.
+   - Evaluate `guard.ask_rules` with `exec_only: true` strictly against unwrapped command segments of `exec_tools`.
 
 ## App and Preset Sources
 
@@ -49,7 +60,7 @@ Choose one of three sources based on scope, then reference installed apps identi
 - Editing files in the original source folder does not take effect until you re-run `delivery-gate app register <path> --confirm-owner`.
 - **Warning:** Modifying registered files inside `$DELIVERY_GATE_HOME/apps/<name>/` without re-registration blocks every run with `TAMPER_DETECTED`.
 - `delivery-gate app update` skips local apps; `delivery-gate preset update` refreshes `official` and `sources.json` presets without reinstalling running apps.
-- `internal/core/guard_engine.go` returns `ask` on `app register`, `app remove`, `app install`, `app update`, `app source add|remove`, and `preset import|update`, even with `--confirm-owner`.
+- `internal/core/guard_engine.go` returns `ask` on `app register`, `app remove`, `app install`, `app update`, `app source add|remove`, `config set`, and `preset import|update|remove`, even with `--confirm-owner` or `-g`/`--global`.
 
 ## Delivery & Safety Rules
 

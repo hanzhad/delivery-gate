@@ -287,6 +287,13 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 	}
 	gm, err := loadGlobalGuardMeta(cli.Env.HomeDir, action == "stop")
 	if err != nil {
+		if action == "check" {
+			return emitCLI(cli, format, map[string]any{
+				"ok": true, "action": "deny",
+				"decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping),
+				"reason":   "guard metadata failed: " + err.Error(),
+			}, 0, "deny")
+		}
 		code, msg := cliErrCodeAndMsg(err)
 		return emitCLI(cli, format, map[string]any{"ok": false, "code": code, "error": msg}, 1, "")
 	}
@@ -323,6 +330,78 @@ func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[
 		mode = "layer_b"
 	}
 	return map[string]any{"ok": true, "project_root": po, "target_roots": plan.TargetRoots, "cwd_root": cwdRoot, "enforce_layer_b": plan.EnforceLayerB, "has_explicit_paths": plan.HasExplicitPaths, "multi_root": len(plan.TargetRoots) > 1, "mode": mode}, txt
+}
+
+type globalGuardEval struct {
+	askRules     []core.AskRule
+	adapterRules []core.CommandGuardRule
+	dedupeKeys   map[string]bool
+}
+
+func guardBindingDedupeKey(b core.AppBinding) string {
+	opts := b.Options
+	if opts == nil {
+		opts = map[string]any{}
+	}
+	raw, err := json.Marshal(opts)
+	if err != nil {
+		return ""
+	}
+	return b.App + "\x00" + string(raw)
+}
+
+func filterProjectGuardApps(apps []core.AppBinding, dedupeKeys map[string]bool) []core.AppBinding {
+	if len(dedupeKeys) == 0 {
+		return apps
+	}
+	out := make([]core.AppBinding, 0, len(apps))
+	for _, b := range apps {
+		if b.Enabled && slices.Contains(b.Provides, "guard") && dedupeKeys[guardBindingDedupeKey(b)] {
+			rem := make([]string, 0, len(b.Provides))
+			for _, role := range b.Provides {
+				if role != "guard" {
+					rem = append(rem, role)
+				}
+			}
+			if len(rem) == 0 {
+				continue
+			}
+			b.Provides = rem
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
+	out := globalGuardEval{dedupeKeys: map[string]bool{}}
+	_, globalCfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil)
+	if err != nil {
+		return out, err
+	}
+	var guardApps []core.AppBinding
+	for _, b := range globalCfg.Apps {
+		if b.Enabled && slices.Contains(b.Provides, "guard") {
+			guardApps = append(guardApps, b)
+			if k := guardBindingDedupeKey(b); k != "" {
+				out.dedupeKeys[k] = true
+			}
+		}
+	}
+	if len(guardApps) == 0 {
+		return out, nil
+	}
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir: cli.Env.HomeDir, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: guardApps,
+	})
+	defer reg.Close()
+	if out.askRules, err = reg.CollectDeclarativeAskRules(); err != nil {
+		return out, err
+	}
+	if out.adapterRules, err = reg.CollectGuardRules(ctx, payload); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
@@ -376,6 +455,18 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	isMutCall := isMutCmd || slices.Contains(gm.mutatingTools, unwrapped.ToolName)
 	baseWSID, effSID := extractWSID(pay, ta, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
 
+	globalEval, gErr := loadGlobalGuardEvaluation(ctx, cli, GuardEvalPayload{
+		ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs,
+		Context: map[string]any{
+			"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
+			"project_root": "", "cwd": cwd, "repo": "",
+			"workspace_id": baseWSID, "branch": "", "task_id": strVal(pay["task_id"]),
+		},
+	})
+	if gErr != nil {
+		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "global guard eval failed: " + gErr.Error()}, "deny"
+	}
+
 	finalDec := core.GuardDecision{Action: core.GuardActionAllow}
 	actionRank := map[core.GuardAction]int{core.GuardActionAllow: 0, core.GuardActionRewrite: 1, core.GuardActionAsk: 2, core.GuardActionDeny: 3}
 
@@ -387,7 +478,8 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 		}
 		wsID, branch := baseWSID, ""
-		var adapterRules []core.CommandGuardRule
+		adapterRules := append([]core.CommandGuardRule(nil), globalEval.adapterRules...)
+		askRules := append([]core.AskRule(nil), globalEval.askRules...)
 		var stgBranches []string
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
@@ -422,14 +514,20 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			crossRepo := targetRepo != "" && !strings.EqualFold(targetRepo, hostRepo)
 			stgBranches = loadStagingBranches(cli.Env.StateDir, targetRepo, cfg.DefaultBranch)
 
+			projApps := filterProjectGuardApps(cfg.Apps, globalEval.dedupeKeys)
+			if crossRepo {
+				projApps = crossRepoGuardApps(projApps, targetRepo)
+			}
 			guardReg := reg
 			var trackerOpts map[string]any
-			if crossRepo {
+			if crossRepo || len(globalEval.dedupeKeys) > 0 {
 				guardReg = NewAppRegistry(AppRegistryOptions{
 					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: targetRepo,
 					DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true,
-					Apps: crossRepoGuardApps(cfg.Apps, targetRepo),
+					Apps: projApps,
 				})
+			}
+			if crossRepo {
 				trackerOpts = map[string]any{"repos": []string{targetRepo}}
 			}
 			var tickets []map[string]any
@@ -449,6 +547,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				"project_root": cfg.ProjectRoot, "cwd": cwd, "repo": targetRepo,
 				"workspace_id": wsID, "branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
+			pAskRules, aErr := guardReg.CollectDeclarativeAskRules()
 			rules, gErr := guardReg.CollectGuardRules(ctx, GuardEvalPayload{
 				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap,
 			})
@@ -456,10 +555,11 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				guardReg.Close()
 			}
 			reg.Close()
-			if gErr != nil {
-				return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "guard eval failed: " + gErr.Error()}, "deny"
+			if err := firstErr(aErr, gErr); err != nil {
+				return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "guard eval failed: " + err.Error()}, "deny"
 			}
-			adapterRules = rules
+			askRules = append(askRules, pAskRules...)
+			adapterRules = append(adapterRules, rules...)
 		}
 
 		enforceB, dgAction := cfg != nil, core.GuardActionAllow
@@ -477,7 +577,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			ProtectedEnvVars: []string{"DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"},
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
-			AdapterRules: adapterRules, EnforceLayerB: &enforceB, DeliveryGateAction: dgAction,
+			AdapterRules: adapterRules, AskRules: askRules, EnforceLayerB: &enforceB, DeliveryGateAction: dgAction,
 			ConfigLoader: func(r string) (*core.ProjectConfig, error) {
 				if cfg != nil && filepath.Clean(r) == filepath.Clean(cfg.ProjectRoot) {
 					return cfg, nil
