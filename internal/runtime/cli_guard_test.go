@@ -574,3 +574,36 @@ func TestRunGuardAntigravityGoldenNestedResponseMappingAndBOM(t *testing.T) {
 		t.Errorf("guard stop allow = %v, want action=allow decision=allow", res)
 	}
 }
+
+func TestRunGuardCoordinatorExternalPathAllowedAndRepoPathDenied(t *testing.T) {
+	homeDir := t.TempDir()
+	repo := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "brain")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+
+	outsidePay := `{"session_id":"coord-1","is_coordinator":true,"tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(outside, "plan.md")) + `"},"cwd":"` + filepath.ToSlash(repo) + `","project_root":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repo, outsidePay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check coordinator external path rc=%d out=%s", rc, out.String())
+	}
+	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
+		t.Errorf("coordinator write_file external path = %v, want action=allow", m)
+	}
+
+	insidePay := `{"session_id":"coord-1","is_coordinator":true,"tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repo, "app.go")) + `"},"cwd":"` + filepath.ToSlash(repo) + `","project_root":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repo, insidePay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check coordinator repo path rc=%d out=%s", rc, out.String())
+	}
+	res := decodeCLIJSON(t, out)
+	if res["action"] != "deny" || !strings.Contains(strVal(res["reason"]), "coordinator barrier") {
+		t.Errorf("coordinator write_file repo path = %v, want action=deny with coordinator barrier", res)
+	}
+}
