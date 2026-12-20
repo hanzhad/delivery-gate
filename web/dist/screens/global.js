@@ -113,11 +113,12 @@ function detail(ctx,name,header,main){
         g?U.row(...guardBadges()):null,
         U.row(U.btn("Edit config",()=>ctx.navigate("#/global/config"),"edit","tonal")),
         JsonView({data:g?{app:curName,enabled:g.enabled!==false,layer:g.layer||"A+B",ask_rules:g.ask_rules||[],triggers:g.triggers||[]}:item.harness?{app:curName,global_rules_sync:Boolean(item.harness.global_rules_sync)}:{app:curName,config:data?.config?.apps?.[curName]||{enabled:true}},onNavigate:ctx.navigate}))),
+      files:()=>U.crd("Files",U.appFilesView(ctx,curName)),
     };
     U.set(rightDetail,
-      U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(curName),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null,item.source?U.bdg(item.source,"secondary"):null),
+      U.div("dg-rb",U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(curName),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null,item.source?U.bdg(item.source,"secondary"):null),item.github_url?U.extLink("Open on GitHub",item.github_url):null),
       item.description?U.sub(item.description):null,
-      U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"]],(id)=>{tab=id;drawRight();}),
+      U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"],["files","Files"]],(id)=>{tab=id;drawRight();}),
       panels[cur]());
   };
   const selectItem=(nm)=>{
