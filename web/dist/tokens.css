@@ -37,6 +37,13 @@
   --inverse-surface: #2D3133;
   --inverse-on-surface: #EFF1F3;
   --inverse-primary: #8BD79B;
+  --syn-key: #004C22;
+  --syn-str: #0F5132;
+  --syn-num: #A53C19;
+  --syn-kw: #722736;
+  --syn-bool: #6B21A8;
+  --syn-com: #525B54;
+  --syn-punc: #404940;
   --shadow-card: 0 1px 3px rgba(16, 20, 21, 0.06), 0 4px 12px rgba(16, 20, 21, 0.04);
   --shadow-drawer: 0 12px 32px rgba(16, 20, 21, 0.08);
   --scrim: rgba(16, 20, 21, 0.32);
@@ -102,6 +109,13 @@
   --inverse-surface: #E0E3E5;
   --inverse-on-surface: #2D3133;
   --inverse-primary: #1F6C3A;
+  --syn-key: #8BD79B;
+  --syn-str: #A6F4B5;
+  --syn-num: #FFB59F;
+  --syn-kw: #FFB2BB;
+  --syn-bool: #D8B4FE;
+  --syn-com: #9AA59C;
+  --syn-punc: #BFC9BD;
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24);
   --shadow-drawer: 0 12px 32px rgba(0, 0, 0, 0.36);
   --scrim: rgba(0, 0, 0, 0.56);

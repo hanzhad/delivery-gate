@@ -1,5 +1,6 @@
 ﻿// Zone A1: Delivery Gate Control Plane UI Kit Primitives
 import { Icon } from "./icons.js";
+import { highlightCode, renderMarkdown } from "./rich.js";
 
 function add(parent, child) {
   if (child === null || child === undefined || child === false) return;
@@ -106,55 +107,11 @@ export function CodeWell({ code = "", language, onCopy } = {}) {
   });
   return el("div", { className: "dg-codewell" },
     el("div", { className: "dg-codewell-bar" }, el("span", { className: "dg-mono" }, language || "text"), copyBtn),
-    el("pre", {}, el("code", {}, String(code))));
+    el("pre", {}, el("code", {}, highlightCode(String(code), language))));
 }
 
-function inlineMd(parent, text) {
-  let last = 0;
-  for (const m of String(text).matchAll(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g)) {
-    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
-    const tok = m[0];
-    if (tok.startsWith("`")) parent.appendChild(el("code", {}, tok.slice(1, -1)));
-    else if (tok.startsWith("**")) parent.appendChild(el("strong", {}, tok.slice(2, -2)));
-    else {
-      const i = tok.indexOf("](");
-      const label = tok.slice(1, i), href = tok.slice(i + 2, -1).trim();
-      parent.appendChild(/^(https?:\/\/|\/|#)/.test(href) ? el("a", { href, rel: "noopener noreferrer" }, label) : document.createTextNode(label));
-    }
-    last = m.index + tok.length;
-  }
-  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
-}
-
-export function MarkdownView({ source = "" } = {}) {
-  const root = el("div", { className: "dg-md" });
-  const lines = String(source).replace(/\r\n/g, "\n").split("\n");
-  let ul = null;
-  const flush = () => { if (ul) { root.appendChild(ul); ul = null; } };
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.startsWith("```")) {
-      flush();
-      const lang = line.slice(3).trim(), buf = [];
-      for (i++; i < lines.length && !lines[i].startsWith("```"); i++) buf.push(lines[i]);
-      root.appendChild(CodeWell({ code: buf.join("\n"), language: lang }));
-      continue;
-    }
-    if (/^[-*]\s+/.test(line)) {
-      if (!ul) ul = el("ul");
-      const li = el("li"); inlineMd(li, line.replace(/^[-*]\s+/, "")); ul.appendChild(li);
-      continue;
-    }
-    flush();
-    const t = line.trim();
-    if (!t) continue;
-    const h = t.match(/^(#{1,3})\s+(.*)$/);
-    if (h) { const hd = el(`h${h[1].length + 1}`); inlineMd(hd, h[2]); root.appendChild(hd); }
-    else if (t.startsWith("> ")) { const bq = el("blockquote"); inlineMd(bq, t.slice(2)); root.appendChild(bq); }
-    else { const p = el("p"); inlineMd(p, t); root.appendChild(p); }
-  }
-  flush();
-  return root;
+export function MarkdownView(opts = {}) {
+  return renderMarkdown(opts, CodeWell);
 }
 
 export function AppShell({ navItems = [], activeId, onNavigate, theme = "light", onToggleTheme, header, main } = {}) {

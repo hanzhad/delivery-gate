@@ -77,6 +77,30 @@ code,pre,.dg-mono{font-family:var(--font-mono)}
 .dg-md ul{padding-left:var(--space-5);display:flex;flex-direction:column;gap:var(--space-1)}
 .dg-md blockquote{padding:var(--space-2) var(--space-4);background:var(--surface-container-low);border-radius:var(--radius-sm);color:var(--on-surface-variant)}
 .dg-md code{padding:1px 5px;border-radius:var(--radius-xs);background:var(--surface-container-high);font-size:12.5px}
+.dg-md ol{margin:0;padding-left:var(--space-5);display:flex;flex-direction:column;gap:var(--space-1)}
+.dg-md ul ul,.dg-md ul ol,.dg-md ol ul,.dg-md ol ol{margin-top:var(--space-1)}
+.dg-md-h{display:flex;align-items:center;gap:var(--space-2);scroll-margin-top:var(--space-4)}
+.dg-md-anchor{color:var(--on-surface-variant);text-decoration:none;opacity:0.45;font-weight:400;transition:opacity var(--motion-state),color var(--motion-state)}
+.dg-md-h:hover .dg-md-anchor,.dg-md-anchor:focus-visible{opacity:1;color:var(--primary)}
+.dg-md-link{color:var(--primary);text-decoration:underline;text-underline-offset:2px}
+.dg-md-link:hover{color:var(--on-primary-tint)}
+.dg-md-hr{border:0;height:2px;background:var(--surface-container-high);border-radius:var(--radius-full);margin:var(--space-2) 0}
+.dg-md-table-wrap{overflow-x:auto;border-radius:var(--radius-sm);background:var(--surface-container-low)}
+.dg-md-table{width:100%;border-collapse:collapse;font-size:13px}
+.dg-md-table th,.dg-md-table td{padding:var(--space-2) var(--space-3);text-align:left}
+.dg-md-table thead th{background:var(--surface-container);font-weight:600;color:var(--on-surface)}
+.dg-md-table tbody tr:nth-child(even){background:var(--surface-container-lowest)}
+.dg-align-center{text-align:center}
+.dg-align-right{text-align:right}
+.dg-tok-key{color:var(--syn-key);font-weight:500}
+.dg-tok-str{color:var(--syn-str)}
+.dg-tok-num{color:var(--syn-num);font-variant-numeric:tabular-nums}
+.dg-tok-kw{color:var(--syn-kw);font-weight:600}
+.dg-tok-bool{color:var(--syn-bool);font-weight:500}
+.dg-tok-com{color:var(--syn-com);font-style:italic}
+.dg-tok-punc{color:var(--syn-punc)}
+.dg-json-link{text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;cursor:pointer}
+.dg-json-link:hover{background:var(--primary-tint);border-radius:var(--radius-xs)}
 
 @keyframes dg-fade{from{opacity:0}to{opacity:1}}
 @keyframes dg-slide-in{from{transform:translateX(24px);opacity:0}to{transform:translateX(0);opacity:1}}
