@@ -108,7 +108,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			file: "screens/projects.js",
 			wants: []string{
 				"/api/v1/projects", "/config", "/config/validate", "/inspector", "/rules-sync", "/diff-check",
-				"Connect project", "All active", "This project", "Global",
+				"Connect project", "Presets", "Adapters", "Apps", "Skills", "Files", "Overridden",
 				".env", "README", "Rules", "Skill", "Settings",
 				"Override in this project", "Edit preset", "Push to GitHub",
 				"Form", "Raw JSON", "Resolved", "Skeleton", "EmptyState",
@@ -269,7 +269,7 @@ func TestServerServesEmbeddedWave2WithStrictCSP(t *testing.T) {
 	}
 }
 
-func TestProjectDetailResolvesGlobalItems(t *testing.T) {
+func TestProjectDetailResolvesProjectItems(t *testing.T) {
 	src := readDistFile(t, "screens/projects.js")
 	start := strings.Index(src, "function detail(")
 	if start < 0 {
@@ -277,14 +277,17 @@ func TestProjectDetailResolvesGlobalItems(t *testing.T) {
 	}
 	body := src[start:]
 	for _, want := range []string{
-		`"/api/v1/global"`,
-		`gl?.apps`,
-		`gl?.skills`,
-		`gl?.guards`,
+		`/inspector`,
+		`/config`,
+		`ins?.apps`,
+		`ins?.presets`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("projects.js detail() missing global item fallback %q", want)
+			t.Errorf("projects.js detail() missing project item resolution %q", want)
 		}
+	}
+	if strings.Contains(body, `"/api/v1/global"`) {
+		t.Errorf("projects.js detail() must not mix /api/v1/global items into project view")
 	}
 }
 
@@ -322,17 +325,5 @@ func TestGlobalGuardsEnabledStatusUI(t *testing.T) {
 		if !strings.Contains(globalSrc, label) {
 			t.Errorf("web/dist/screens/global.js must render %s status in Global Guards card", label)
 		}
-	}
-
-	projectsSrc := readDistFile(t, "screens/projects.js")
-	start := strings.Index(projectsSrc, "function collectItems(")
-	end := strings.Index(projectsSrc, "function overview(")
-	if start < 0 || end <= start {
-		t.Fatalf("could not locate collectItems() in screens/projects.js")
-	}
-	collectBody := projectsSrc[start:end]
-	reEnabledFilter := regexp.MustCompile(`gl\?\.guards[^\n;]*g\.enabled\s*!==\s*false|gl\?\.guards[^\n;]*g\.enabled`)
-	if !reEnabledFilter.MatchString(collectBody) {
-		t.Errorf("web/dist/screens/projects.js collectItems() must filter gl?.guards for enabled guards (g.enabled !== false)")
 	}
 }

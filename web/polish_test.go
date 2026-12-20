@@ -146,7 +146,7 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 		endMarker  string
 		cardPrefix string
 	}{
-		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd("Installed"`},
+		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd(`},
 		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
 		{rel: "screens/store.js", marker: "function detail(", cardPrefix: `U.crd(src`},
 	}
@@ -348,5 +348,55 @@ func TestGlobalAppRowsAndToolbarHealth(t *testing.T) {
 	}
 	if reSystemHealthCard.MatchString(gl) {
 		t.Errorf(`web/dist/screens/global.js must move System Health into a header modal instead of rendering U.crd("System Health", ...)`)
+	}
+}
+
+func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
+	proj := readDistFile(t, "screens/projects.js")
+	if strings.Contains(proj, `"All active"`) {
+		t.Errorf(`web/dist/screens/projects.js must remove the "All active" scope tab`)
+	}
+	if strings.Contains(proj, `{enabled:true}`) {
+		t.Errorf("web/dist/screens/projects.js must render real item.config instead of {enabled:true} fallback stub")
+	}
+	for _, want := range []string{
+		`"Presets"`,
+		`"Adapters"`,
+		`"Apps"`,
+		`"Skills"`,
+		`"Enabled"`,
+		`"Disabled"`,
+		`"Overridden"`,
+		"U.configEditor",
+		"item.config",
+		`"Files"`,
+		`"Open on GitHub"`,
+	} {
+		if !strings.Contains(proj, want) {
+			t.Errorf("web/dist/screens/projects.js missing %q", want)
+		}
+	}
+
+	gl := readDistFile(t, "screens/global.js")
+	for _, want := range []string{
+		`"Files"`,
+		"U.appFilesView",
+		`"Open on GitHub"`,
+	} {
+		if !strings.Contains(gl, want) {
+			t.Errorf("web/dist/screens/global.js missing %q", want)
+		}
+	}
+
+	app := readDistFile(t, "app.js")
+	for _, want := range []string{
+		"configEditor",
+		"appFilesView",
+		"/api/v1/apps/",
+		"/files",
+	} {
+		if !strings.Contains(app, want) {
+			t.Errorf("web/dist/app.js missing %q", want)
+		}
 	}
 }
