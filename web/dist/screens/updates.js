@@ -3,13 +3,15 @@ import { Button, EmptyState, MarkdownView, Skeleton } from "../kit.js";
 import { U } from "../app.js";
 
 export function renderUpdates({ctx,header,main}){
-  let l=true,s=false,tab="apps",sel=null,md="",mdLoading=false,d=null,err="";
+  let l=true,s=false,tab="apps",sel=null,md="",mdLoading=false,reqId=0,d=null,err="";
   const loadReadme=(it)=>{
-    md="";if(!it){draw();return;}
+    const id=++reqId;
+    md="";mdLoading=false;
+    if(!it){draw();return;}
     mdLoading=true;draw();
     const isPre=tab==="presets",name=isPre?it.ref:it.name,src=it.source||"official";
     const rel=isPre?`presets/${String(name).split("/").pop()}/README.md`:`apps/${name}/README.md`;
-    ctx.api(`/api/v1/store/readme?source=${U.enc(src)}&path=${U.enc(rel)}`).then((r)=>{md=r.content||"";}).catch(()=>{md="";}).finally(()=>{mdLoading=false;draw();});
+    ctx.api(`/api/v1/store/readme?source=${U.enc(src)}&path=${U.enc(rel)}`).then((r)=>{if(id!==reqId)return;md=r.content||"";}).catch(()=>{if(id!==reqId)return;md="";}).finally(()=>{if(id!==reqId)return;mdLoading=false;draw();});
   };
   const pick=(it)=>{sel=it;loadReadme(it);};
   const draw=()=>{
@@ -42,7 +44,7 @@ export function renderUpdates({ctx,header,main}){
           ?U.btn("Update preset",()=>ctx.ownerPost(`Update ${sName}`,"Refresh.","/api/v1/updates/presets",{ref:sName,source:sSrc},"Updated.",load),"refresh","tonal")
           :U.btn("Update app",()=>ctx.ownerPost(`Update ${sName}`,"Refresh.","/api/v1/updates/apps",{name:sName},"Updated.",load),"refresh","tonal"),
         U.btn("Open in Store",()=>ctx.navigate(`#/store/${U.enc(sSrc)}/${isPre?"preset":"app"}/${U.enc(sName)}`),"external-link","ghost"),
-        U.btn("Close",()=>{sel=null;draw();},"close","ghost"));
+        U.btn("Close",()=>{reqId++;sel=null;md="";mdLoading=false;draw();},"close","ghost"));
       const rightDetail=U.div("dg-split-main",
         U.div("dg-rb",U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(sKind),{size:20})),U.h1(sName),U.bdg(sel.version||"0.0.0","neutral"),U.bdg(sSrc,sSrc==="local"?"secondary":"primary")),acts),
         tab==="local"?U.div("dg-hb",Icon("alert-triangle",{size:16}),"Source changed? Re-register to refresh local snapshot."):null,
@@ -56,9 +58,9 @@ export function renderUpdates({ctx,header,main}){
     U.set(main,
       d?.upgrade_error?U.Err(d.upgrade_error):null,
       U.crd("Engine",U.row(U.bdg(up.update_available?"Update available":"Up to date",up.update_available?"secondary":"primary"),up.platform?U.bdg(up.platform):null),{subtitle:`${up.current_version||"dev"} -> ${up.latest_version||up.current_version||"?"}`,tone:"low"}),
-      U.tabs("Updates sections",tab,[["apps",`Installed apps (${apps.length})`],["presets",`Installed presets (${pre.length})`],["local",`Local apps (${loc.length})`]],(id)=>{tab=id;sel=null;md="";draw();}),
+      U.tabs("Updates sections",tab,[["apps",`Installed apps (${apps.length})`],["presets",`Installed presets (${pre.length})`],["local",`Local apps (${loc.length})`]],(id)=>{reqId++;tab=id;sel=null;md="";mdLoading=false;draw();}),
       body);
   };
-  const load=async()=>{l=true;err="";sel=null;draw();try{d=await ctx.api("/api/v1/updates");}catch(e){err=e.message;}l=false;draw();};
+  const load=async()=>{reqId++;l=true;err="";sel=null;md="";mdLoading=false;draw();try{d=await ctx.api("/api/v1/updates");}catch(e){err=e.message;}l=false;draw();};
   load();
 }
