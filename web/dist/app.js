@@ -136,7 +136,69 @@ function appFilesView(ctx,appName){
   return host;
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView};
+function addToProjectModal(ctx,{name,kind="app",onDone}={}){
+  ctx.openModal({title:`Add ${name} to project`,subtitle:"Loading projects...",body:Skeleton({lines:2}),footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost")]});
+  ctx.api("/api/v1/projects").then((res)=>{
+    const list=(res.projects||[]).slice().sort((a,b)=>String(a.project_slug||"").localeCompare(String(b.project_slug||"")));
+    if(!list.length){
+      ctx.openModal({title:`Add ${name} to project`,subtitle:"No connected projects.",body:EmptyState({icon:"layers",title:"No projects",description:"Connect a project first."}),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
+      return;
+    }
+    let slug=list[0].project_slug;
+    const sel=el("select",{id:"dg-atp",className:"dg-i",value:slug,onChange:(e)=>{slug=e.target.value;}},list.map((p)=>el("option",{value:p.project_slug},projName(p.project_slug,p.project_root))));
+    ctx.openModal({
+      title:`Add ${name} to project`,
+      subtitle:"Sends confirm_owner: true.",
+      body:fld("dg-atp","Project",sel),
+      footer:[
+        btn("Cancel",()=>ctx.closeModal(),null,"ghost"),
+        Button({label:"Add",variant:"primary",icon:"plus",onClick:async()=>{
+          ctx.closeModal();
+          try{
+            await ctx.api(`/api/v1/projects/${enc(slug)}/apps/add`,{method:"POST",body:{name,kind,confirm_owner:true}});
+            ctx.toast(`Added ${name}.`);
+            if(onDone)onDone(slug);
+          }catch(e){ctx.toast(e.message);}
+        }}),
+      ],
+    });
+  }).catch((e)=>{
+    ctx.openModal({title:`Add ${name} to project`,subtitle:"Failed to load projects.",body:Err(e.message),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
+  });
+}
+
+function uninstallAppModal(ctx,name,onDone,removeUrl="/api/v1/store/remove"){
+  ctx.openModal({title:`Uninstall ${name}`,subtitle:"Checking usage...",body:Skeleton({lines:2}),footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost")]});
+  const finish=async()=>{
+    ctx.closeModal();
+    try{
+      await ctx.api(removeUrl,{method:"POST",body:{name,confirm_owner:true}});
+      ctx.toast("Uninstalled.");
+      if(onDone)onDone();
+    }catch(e){ctx.toast(e.message);}
+  };
+  ctx.api(`/api/v1/apps/${enc(name)}/usage`).then((u)=>{
+    const deps=[];
+    if(u.global)deps.push("Global");
+    for(const p of (u.projects||[]))deps.push(projName(p.project_slug,p.project_root));
+    const warn=deps.length?div("dg-eb",Icon("alert-triangle",{size:18}),el("span",{},`In use by: ${deps.join(", ")}.`)):sub("Not used by Global or any project.");
+    ctx.openModal({
+      title:`Uninstall ${name}`,
+      subtitle:deps.length?"Active dependencies found.":"Remove local snapshot.",
+      body:stk(warn,sub("Sends confirm_owner: true.")),
+      footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),Button({label:"Uninstall",variant:"primary",icon:"trash",onClick:finish})],
+    });
+  }).catch((e)=>{
+    ctx.openModal({
+      title:`Uninstall ${name}`,
+      subtitle:"Usage check failed.",
+      body:stk(Err(e.message),sub("Sends confirm_owner: true.")),
+      footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),Button({label:"Uninstall",variant:"primary",icon:"trash",onClick:finish})],
+    });
+  });
+}
+
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};
