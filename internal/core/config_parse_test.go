@@ -1,9 +1,12 @@
 package core
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func testManifests() map[string]map[string]any {
@@ -271,4 +274,112 @@ func TestLoadConfigRoundTripAndSymlinkRejection(t *testing.T) {
 		_, err := LoadConfig(symRoot, baseParseOpts())
 		assertConfigErr(t, err, "CONFIG_ERROR")
 	}
+}
+
+func assertDescriptiveConfigErr(t *testing.T, err error, label string, forbiddenExact []string, wantAnySubstr []string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: expected *ConfigError, got nil", label)
+	}
+	var ce *ConfigError
+	if !errors.As(err, &ce) {
+		t.Fatalf("%s: expected *ConfigError, got %T: %v", label, err, err)
+	}
+	msg := strings.TrimSpace(ce.Message)
+	for _, bad := range forbiddenExact {
+		if msg == bad {
+			t.Errorf("%s: got cryptic error message %q, want descriptive message", label, msg)
+		}
+	}
+	low := strings.ToLower(msg)
+	matched := false
+	for _, sub := range wantAnySubstr {
+		if strings.Contains(low, strings.ToLower(sub)) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Errorf("%s: error message %q does not contain any of %v", label, msg, wantAnySubstr)
+	}
+}
+
+func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	opts := baseParseOpts()
+	opts.Now = &now
+	opts.RequireUnexpired = true
+
+	// ParseGlobalConfig: unknown top-level key and unsupported version.
+	_, err := ParseGlobalConfig(map[string]any{"version": 3, "bogus_key": true}, opts)
+	assertDescriptiveConfigErr(t, err, "global unknown key", []string{"hdr"}, []string{"unknown", "bogus_key", "key"})
+
+	_, err = ParseGlobalConfig(map[string]any{"version": 99}, opts)
+	assertDescriptiveConfigErr(t, err, "global unsupported version", []string{"hdr"}, []string{"version"})
+
+	// ParseConfig: unsupported version, invalid kind, non-string kind, unknown key, non-map apps.
+	badVer := baseRepoRaw()
+	badVer["version"] = 99
+	_, err = ParseConfig(badVer, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "repo unsupported version", []string{"hdr"}, []string{"version"})
+
+	badKind := baseRepoRaw()
+	badKind["kind"] = "invalid"
+	_, err = ParseConfig(badKind, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "repo invalid kind", []string{"hdr"}, []string{"kind"})
+
+	nonStrKind := baseRepoRaw()
+	nonStrKind["kind"] = 42
+	_, err = ParseConfig(nonStrKind, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "repo non-string kind", []string{"hdr"}, []string{"kind"})
+
+	unkKey := baseRepoRaw()
+	unkKey["extra_field"] = 1
+	_, err = ParseConfig(unkKey, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "repo unknown key", []string{"hdr"}, []string{"unknown", "extra_field", "key"})
+
+	badApps := baseRepoRaw()
+	badApps["apps"] = "not-a-map"
+	_, err = ParseConfig(badApps, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "repo non-map apps", []string{"a", "bad a", "bad apps"}, []string{"apps"})
+
+	// Override validation: missing expires_at, expired, exceeds MaxOverrideTTL, empty scope, unknown scope key.
+	missingExp := baseRepoRaw()
+	missingExp["overrides"] = []any{map[string]any{
+		"id": "ovr-no-exp", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+	}}
+	_, err = ParseConfig(missingExp, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "override missing expires_at", []string{"exp"}, []string{"expires_at", "expir"})
+
+	pastExp := baseRepoRaw()
+	pastExp["overrides"] = []any{map[string]any{
+		"id": "ovr-past", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+		"expires_at": now.Add(-time.Minute).Format(time.RFC3339),
+	}}
+	_, err = ParseConfig(pastExp, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "override expired", []string{"exp"}, []string{"expires_at", "expir"})
+
+	farExp := baseRepoRaw()
+	farExp["overrides"] = []any{map[string]any{
+		"id": "ovr-far", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+		"expires_at": now.Add(MaxOverrideTTL + time.Hour).Format(time.RFC3339),
+	}}
+	_, err = ParseConfig(farExp, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "override exceeds TTL", []string{"exp"}, []string{"expires_at", "expir", "ttl"})
+
+	emptyScope := baseRepoRaw()
+	emptyScope["overrides"] = []any{map[string]any{
+		"id": "ovr-empty-scope", "reason": "test", "scope": map[string]any{}, "pr_gate_required": false,
+		"expires_at": now.Add(time.Hour).Format(time.RFC3339),
+	}}
+	_, err = ParseConfig(emptyScope, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "override empty scope", []string{"ovr-empty-scope", "bad scope"}, []string{"scope"})
+
+	badScopeKey := baseRepoRaw()
+	badScopeKey["overrides"] = []any{map[string]any{
+		"id": "ovr-bad-scope", "reason": "test", "scope": map[string]any{"unknown_k": "v"}, "pr_gate_required": false,
+		"expires_at": now.Add(time.Hour).Format(time.RFC3339),
+	}}
+	_, err = ParseConfig(badScopeKey, "/repo", opts)
+	assertDescriptiveConfigErr(t, err, "override unknown scope key", []string{"ovr-bad-scope", "bad scope"}, []string{"scope"})
 }

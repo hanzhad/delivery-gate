@@ -55,7 +55,7 @@ func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 	}
 
 	for _, cmd := range []string{
-		`python3 -c "print(1)"`,
+		`python3 -c "open('x','w').write('y')"`,
 		`node -e "console.log(1)"`,
 		`ruby -e "puts 1"`,
 		`perl -e "print 1"`,
@@ -404,6 +404,81 @@ func TestEvaluatePreToolCoordinatorBarrierScopesToRepoAndWritableRoots(t *testin
 	}, ctx, opts)
 	if decBlockedTool.Action != GuardActionDeny || !strings.Contains(decBlockedTool.Reason, "coordinator barrier") {
 		t.Errorf("coordinator blocked tool write = %#v, want coordinator barrier deny", decBlockedTool)
+	}
+}
+
+func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	outside := filepath.Join(tmp, "outside")
+	for _, d := range []string{filepath.Join(repo, ".delivery-gate"), outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	ctx := GuardContext{
+		SessionID:     "sess-p4",
+		ProjectRoot:   repo,
+		Cwd:           repo,
+		MutatingTools: []string{"write_file", "edit_file"},
+		ExecTools:     []string{"run_command"},
+		ReadOnlyTools: []string{"read_file", "list_dir"},
+	}
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+
+	// 1. Host barrier skipped when explicit targets are outside ProjectRoot.
+	outsideFile := filepath.Join(outside, "notes.txt")
+	if dec := EvaluatePreTool("write_file", map[string]any{"Path": outsideFile}, ctx, opts); dec.Action != GuardActionAllow {
+		t.Errorf("write_file outside ProjectRoot = %#v, want allow", dec)
+	}
+	for _, cmd := range []string{
+		"rm -f " + outsideFile,
+		"mkdir -p " + filepath.Join(outside, "sub"),
+		"echo hi > " + outsideFile,
+		"git -C " + outside + ` commit -m "msg"`,
+		"set-content -Path " + outsideFile + " -Value hi",
+	} {
+		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts); dec.Action != GuardActionAllow {
+			t.Errorf("outside-target command %q = %#v, want allow", cmd, dec)
+		}
+	}
+	if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm -f app.go"}, ctx, opts); dec.Action != GuardActionDeny {
+		t.Errorf("in-repo mutating command = %#v, want deny", dec)
+	}
+
+	// 2. Read-only python -c and git tag allowed inside ProjectRoot.
+	for _, cmd := range []string{
+		`python3 -c "print(1)"`,
+		`git tag`,
+		`git tag -l "v*"`,
+	} {
+		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts); dec.Action != GuardActionAllow {
+			t.Errorf("read-only command %q = %#v, want allow", cmd, dec)
+		}
+	}
+
+	// 3. checkDGSubpath read-denial restricted to actual secret files (.env, .env.*, *.key, *.pem).
+	for _, tc := range []struct {
+		name string
+		tool string
+		args map[string]any
+		want GuardAction
+	}{
+		{"read .gitignore", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionAllow},
+		{"read .env.example template", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env.example")}, GuardActionAllow},
+		{"list_dir .delivery-gate", "list_dir", map[string]any{"DirectoryPath": filepath.Join(repo, ".delivery-gate")}, GuardActionAllow},
+		{"shell ls .delivery-gate", "run_command", map[string]any{"CommandLine": "ls .delivery-gate"}, GuardActionAllow},
+		{"shell cat .gitignore", "run_command", map[string]any{"CommandLine": "cat .delivery-gate/.gitignore"}, GuardActionAllow},
+		{"read .env denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env")}, GuardActionDeny},
+		{"read .env.local denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env.local")}, GuardActionDeny},
+		{"read .key denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", "custom.key")}, GuardActionDeny},
+		{"read .pem denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", "cert.pem")}, GuardActionDeny},
+		{"write .gitignore still denied", "write_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionDeny},
+	} {
+		if dec := EvaluatePreTool(tc.tool, tc.args, ctx, opts); dec.Action != tc.want {
+			t.Errorf("%s: got %#v, want %s", tc.name, dec, tc.want)
+		}
 	}
 }
 

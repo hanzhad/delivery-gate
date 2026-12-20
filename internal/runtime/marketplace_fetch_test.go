@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -265,5 +266,78 @@ func TestInstallAppScriptAndArtifactAndErrors(t *testing.T) {
 	})
 	if err != nil || pctEnt["name"] != "pct-art" {
 		t.Fatalf("InstallApp dist/100%%.zip = (%#v, %v)", pctEnt, err)
+	}
+}
+
+func TestSwapInstalledDirPreservesExistingOnStagingFailure(t *testing.T) {
+	tmp := t.TempDir()
+	appsRoot := filepath.Join(tmp, "apps")
+	dst := filepath.Join(appsRoot, "demo")
+	if err := os.MkdirAll(filepath.Join(dst, "bin"), 0o700); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "app.json"), []byte(`{"name":"demo","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatalf("write app.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "bin", "tool"), []byte("v1-binary"), 0o700); err != nil {
+		t.Fatalf("write tool: %v", err)
+	}
+	applyReadonlyTree(dst)
+	t.Cleanup(func() { _ = ClearReadonlyTree(appsRoot) })
+
+	if err := swapInstalledDir(filepath.Join(tmp, "nonexistent-stage"), dst); err == nil {
+		t.Fatalf("swapInstalledDir(missing stage) = nil, want error")
+	}
+
+	gotBin, err := os.ReadFile(filepath.Join(dst, "bin", "tool"))
+	if err != nil {
+		t.Fatalf("existing installed binary lost after failed swap: %v", err)
+	}
+	if string(gotBin) != "v1-binary" {
+		t.Errorf("existing installed binary = %q, want %q", string(gotBin), "v1-binary")
+	}
+	entries, err := os.ReadDir(appsRoot)
+	if err != nil {
+		t.Fatalf("readdir appsRoot: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Errorf("unexpected leftover entries in appsRoot after rollback: %v", entries)
+	}
+}
+
+func TestSwapInstalledDirReplacesCleanlyWithoutLeftoverBackup(t *testing.T) {
+	tmp := t.TempDir()
+	appsRoot := filepath.Join(tmp, "apps")
+	dst := filepath.Join(appsRoot, "demo")
+	stg := filepath.Join(tmp, "stage-demo")
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "version.txt"), []byte("v1"), 0o600); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	applyReadonlyTree(dst)
+	t.Cleanup(func() { _ = ClearReadonlyTree(appsRoot) })
+
+	if err := os.MkdirAll(stg, 0o700); err != nil {
+		t.Fatalf("mkdir stg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "version.txt"), []byte("v2"), 0o600); err != nil {
+		t.Fatalf("write v2: %v", err)
+	}
+
+	if err := swapInstalledDir(stg, dst); err != nil {
+		t.Fatalf("swapInstalledDir: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "version.txt"))
+	if err != nil || string(got) != "v2" {
+		t.Fatalf("swapped version.txt = (%q, %v), want v2", string(got), err)
+	}
+	entries, err := os.ReadDir(appsRoot)
+	if err != nil {
+		t.Fatalf("readdir appsRoot: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Errorf("unexpected leftover backup entries in appsRoot: %v", entries)
 	}
 }
