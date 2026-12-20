@@ -3,6 +3,8 @@ import{Button,CodeWell,EmptyState,MarkdownView,Skeleton}from"../kit.js";
 import{JsonView}from"../rich.js";
 import{U}from"../app.js";
 
+const cache={ins:new Map(),cfg:new Map(),gl:null};
+
 export function renderProjects({ctx,route,header,main}){
 const [,slug,s,item]=route.parts;
 if(!slug)return list(ctx,header,main);
@@ -18,7 +20,7 @@ const draw=()=>{
 U.set(header,U.h1("Projects"),Button({label:"Connect project",variant:"primary",icon:"plus",onClick:open}));
 U.set(main,err?U.Err(err):null,U.div("dg-scroll-list dg-scroll-list--full",U.listState(l,s,rows,{icon:"layers",title:"No projects"},(p)=>U.itemRow("layers",U.projName(p.project_slug,p.project_root),p.project_root,[["Connected","primary","Active delivery-gate project"]],()=>ctx.navigate(`#/projects/${U.enc(p.project_slug)}`),p.project_slug||p.project_root))));
 };
-const load=async()=>{l=true;err="";draw();try{rows=(await ctx.api("/api/v1/projects")).projects||[];}catch(x){err=x.message;}l=false;draw();};
+const load=async()=>{l=true;err="";draw();try{rows=((await ctx.api("/api/v1/projects")).projects||[]).sort((a,b)=>U.projName(a.project_slug,a.project_root).localeCompare(U.projName(b.project_slug,b.project_root)));}catch(x){err=x.message;}l=false;draw();};
 load();
 }
 
@@ -28,13 +30,15 @@ return["Project","primary","Configured directly in this project"];
 }
 
 function collectItems(ins,gl){
-const pIt=(ins?.apps||[]).map((a)=>({name:a.name,kind:a.provides?.[0]||"layers",badge:scopeBadge(a),scope:"project",desc:a.description||""}));
+const cmp=(a,b)=>String(a.name).localeCompare(String(b.name));
+const glByName=new Map((gl?.apps||[]).map((a)=>[a.name,a]));
+const pIt=(ins?.apps||[]).map((a)=>({name:a.name,kind:a.provides?.[0]||"layers",badge:scopeBadge(a),scope:"project",desc:a.description||""})).sort(cmp);
 const seen=new Set(pIt.map((x)=>x.name));
 const gIt=[
-...(gl?.skills||[]).filter((x)=>!seen.has(x)).map((x)=>({name:x,kind:"skill",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:""})),
-...(gl?.guards||[]).filter((g)=>g.enabled!==false&&!seen.has(g.app)).map((g)=>({name:g.app,kind:"guard",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:""})),
-];
-return{pIt,gIt,all:[...pIt,...gIt]};
+...(gl?.skills||[]).filter((x)=>!seen.has(x)).map((x)=>({name:x,kind:"skill",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:glByName.get(x)?.description||""})),
+...(gl?.guards||[]).filter((g)=>g.enabled!==false&&!seen.has(g.app)).map((g)=>({name:g.app,kind:"guard",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:glByName.get(g.app)?.description||""})),
+].sort(cmp);
+return{pIt,gIt,all:[...pIt,...gIt].sort(cmp)};
 }
 
 function dedupEnv(list){
@@ -69,53 +73,83 @@ diff?U.crd("Diff check",U.row(U.bdg(diff.verdict||"OK",diff.verdict==="OK"?"prim
 U.crd("Installed",U.div("dg-scroll-list",U.listState(l,s,items,{icon:"layers",title:"No items"},(it)=>U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`)))),{subtitle:`${items.length} active`}),
 envCard(ins?.env_status));
 };
-Promise.all([ctx.api(`${p}/inspector`),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,g])=>{ins=i;gl=g;}).catch(x=>{err=x.message;}).finally(()=>{l=false;draw();});
+Promise.all([ctx.api(`${p}/inspector`),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,g])=>{ins=i;gl=g;cache.ins.set(slug,i);if(g)cache.gl=g;}).catch(x=>{err=x.message;}).finally(()=>{l=false;draw();});
 draw();
 }
 
 function detail(ctx,slug,name,header,main){
-let l=true,sc="all",tab="",item=null,ins=null,gl=null,presets=[],err="";
+let curName=name,sc="all",tab="",ins=cache.ins.get(slug)||null,gl=cache.gl||null,presets=cache.cfg.get(slug)?.provenance?.presets||[],err="";
 const e=U.enc(slug),p=`/api/v1/projects/${e}`,title=U.projName(slug);
+const rowEls=new Map(),scopeHost=U.div(""),leftCol=U.div("dg-side-col"),rightDetail=U.div("dg-split-main");
 const pickTab=(it)=>{
 if(it?.readme)return"readme";
 if(it?.agents_md)return"rules";
 if(it?.skill_md)return"skill";
 return"settings";
 };
-const draw=()=>{
-U.set(header,U.crumb([["Projects","#/projects"],[title,`#/projects/${e}`,slug],[name]],`#/projects/${e}`),U.row(
+const resolveItem=(nm)=>{
+const f=(a)=>a.name===nm;
+return(ins?.apps||[]).find(f)||(gl?.apps||[]).find(f)||((gl?.skills||[]).includes(nm)?{name:nm,provides:["skill"],has_skill_md:true}:(gl?.guards||[]).some((x)=>x.app===nm)?{name:nm,provides:["guard"]}:null);
+};
+const drawHeader=()=>{
+U.set(header,U.crumb([["Projects","#/projects"],[title,`#/projects/${e}`,slug],[curName]],`#/projects/${e}`),U.row(
 U.btn("Sync rules",async()=>{try{await ctx.api(`${p}/rules-sync`,{method:"POST"});ctx.toast("Synced.");}catch(x){ctx.toast(x.message);}},"refresh","ghost"),
 U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit")));
-if(l){U.set(main,Skeleton({lines:5}));return;}
-if(err){U.set(main,U.Err(err));return;}
-if(!item){U.set(main,EmptyState({icon:"info",title:"Not found"}));return;}
+};
+const drawScope=()=>{
+U.set(scopeHost,U.tabs("Scope",sc,[["all","All active"],["project","This project"],["global","Global"]],(id)=>{sc=id;drawScope();drawLeft();}));
+};
+const drawLeft=()=>{
 const {pIt,gIt,all}=collectItems(ins,gl);
 const sideItems=sc==="project"?pIt:sc==="global"?gIt:all;
+rowEls.clear();
+U.set(leftCol,
+U.crd("Installed",U.div("dg-side-list",U.listState(false,false,sideItems,{icon:"layers",title:"No items"},(it)=>{
+const row=U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>selectItem(it.name),it.name,it.name===curName);
+rowEls.set(it.name,row);
+return row;
+})),{subtitle:`${sideItems.length} active`}),
+envCard(ins?.env_status));
+};
+const drawRight=()=>{
+const item=resolveItem(curName);
+if(!item){U.set(rightDetail,EmptyState({icon:"info",title:"Not found"}));return;}
 const k=item.provides?.[0]||"layers",cur=tab||pickTab(item);
 const panels={
 readme:()=>U.crd("README",item.readme?MarkdownView({source:item.readme,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No README",description:item.description||"Check Rules or Settings for details."})),
 rules:()=>U.crd("Rules",item.agents_md?MarkdownView({source:item.agents_md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No rules"})),
 skill:()=>U.crd("Skill",item.skill_md?MarkdownView({source:item.skill_md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No skill"})),
-settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,JsonView({data:{presets,apps:{[name]:item.config||{enabled:true}}},projectSlug:slug,onNavigate:ctx.navigate}))),
+settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,JsonView({data:{presets,apps:{[curName]:item.config||{enabled:true}}},projectSlug:slug,onNavigate:ctx.navigate}))),
 };
-const leftCol=U.div("dg-side-col",
-U.crd("Installed",U.div("dg-side-list",U.listState(false,false,sideItems,{icon:"layers",title:"No items"},(it)=>U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`),it.name,it.name===name))),{subtitle:`${sideItems.length} active`}),
-envCard(ins?.env_status));
-const rightDetail=U.div("dg-split-main",
-U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(name),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null),
+U.set(rightDetail,
+U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(curName),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null),
 item.description?U.sub(item.description):null,
-U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"]],(id)=>{tab=id;draw();}),
+U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"]],(id)=>{tab=id;drawRight();}),
 panels[cur]());
-U.set(main,
-U.tabs("Scope",sc,[["all","All active"],["project","This project"],["global","Global"]],(id)=>{sc=id;draw();}),
-U.div("dg-split",leftCol,rightDetail));
 };
+const selectItem=(nm)=>{
+if(nm===curName)return;
+const prev=rowEls.get(curName);if(prev)prev.removeAttribute("aria-current");
+const next=rowEls.get(nm);if(next)next.setAttribute("aria-current","true");
+curName=nm;tab=pickTab(resolveItem(nm));
+history.replaceState(null,"",`#/projects/${e}/item/${U.enc(nm)}`);
+drawHeader();rightDetail.scrollTop=0;drawRight();
+};
+const mountSplit=()=>{
+tab=pickTab(resolveItem(curName));
+drawHeader();drawScope();drawLeft();drawRight();
+U.set(main,scopeHost,U.div("dg-split",leftCol,rightDetail));
+};
+drawHeader();
+if(ins&&gl){
+mountSplit();
+if(!cache.cfg.has(slug))ctx.api(`${p}/config`).then((cfg)=>{if(cfg){cache.cfg.set(slug,cfg);presets=cfg?.provenance?.presets||[];if(tab==="settings")drawRight();}}).catch(()=>null);
+return;
+}
+U.set(main,Skeleton({lines:5}));
 Promise.all([ctx.api(`${p}/inspector`),ctx.api(`${p}/config`).catch(()=>null),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,cfg,g])=>{
-ins=i;gl=g;
-const f=(a)=>a.name===name;
-item=(ins.apps||[]).find(f)||(gl?.apps||[]).find(f)||((gl?.skills||[]).includes(name)?{name,provides:["skill"],has_skill_md:true}:(gl?.guards||[]).some((x)=>x.app===name)?{name,provides:["guard"]}:null);
+ins=i;gl=g;cache.ins.set(slug,i);if(cfg)cache.cfg.set(slug,cfg);if(g)cache.gl=g;
 presets=cfg?.provenance?.presets||[];
-tab=pickTab(item);
-}).catch(x=>{err=x.message;}).finally(()=>{l=false;draw();});
-draw();
+mountSplit();
+}).catch((x)=>{err=x.message;U.set(main,U.Err(err));});
 }

@@ -104,7 +104,7 @@ async function api(p,{method="GET",body}={}){
 }
 
 const navTo=(h)=>(location.hash===h?(resetScroll(),mount()):(location.hash=h));
-const NAV=[["projects","Projects","layers","#/projects"],["global","Global","shield","#/global"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
+const NAV=[["global","Global","shield","#/global"],["projects","Projects","layers","#/projects"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
 
 function ov(){
   const r=document.getElementById("dg-ov");if(!r)return;set(r);
@@ -122,10 +122,10 @@ const ctx={
 
 function mount(){
   applyTheme();resetScroll();
-  const parts=(location.hash||"#/projects").replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
-  const route={section:parts[0]||"projects",parts},header=div("dg-rb"),main=div("dg-stack");
+  const parts=(location.hash||"#/global").replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
+  const route={section:parts[0]||"global",parts},header=div("dg-rb"),main=div("dg-stack");
   const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates};
-  const active=views[route.section]?route.section:"projects";
+  const active=views[route.section]?route.section:"global";
   views[active]({ctx,route,header,main});
   const app=document.getElementById("app");
   if(app){set(app,AppShell({navItems:NAV,activeId:active,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}
