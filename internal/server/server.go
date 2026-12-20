@@ -301,8 +301,13 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			return M{"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion, "platform": res.Platform, "upgraded_apps": res.UpgradedApps}, err
 		}
 	}
-	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "files" {
-		return s.handleAppFiles(r, parts[0])
+	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet {
+		switch parts[1] {
+		case "files":
+			return s.handleAppFiles(r, parts[0])
+		case "usage":
+			return s.handleAppUsage(parts[0])
+		}
 	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "projects/"), "/", 2); strings.HasPrefix(p, "projects/") && len(parts) == 2 {
 		if _, err := runtime.SafeIdentifier(parts[0]); err != nil {
@@ -441,6 +446,66 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			return strings.Compare(strF(a, "key"), strF(b, "key"))
 		})
 		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "presets": presetsOut, "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
+	case "POST apps/add":
+		body, err := decodeBody(r, true)
+		if err != nil {
+			return nil, err
+		}
+		name, kind := strF(body, "name"), strings.ToLower(strF(body, "kind"))
+		if kind == "" {
+			kind = "app"
+		}
+		if name == "" {
+			return nil, core.NewConfigError("INVALID_ARGS", "missing name")
+		}
+		if kind != "app" && kind != "preset" {
+			return nil, core.NewConfigError("INVALID_ARGS", "invalid kind: "+kind)
+		}
+		if kind == "app" {
+			if _, err := runtime.SafeIdentifier(name); err != nil {
+				return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+			}
+		}
+		rawCfg, err := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		if err != nil {
+			return nil, err
+		}
+		if kind == "preset" {
+			presets, _ := rawCfg["presets"].([]any)
+			exists := false
+			for _, it := range presets {
+				if ps, ok := it.(string); ok && strings.TrimSpace(ps) == name {
+					exists = true
+					break
+				}
+				if pm := mapOrNil(it); pm != nil && strF(pm, "app")+"/"+strF(pm, "name") == name {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				presets = append(presets, name)
+			}
+			rawCfg["presets"] = presets
+		} else {
+			apps := mapOrNil(rawCfg["apps"])
+			if apps == nil {
+				apps = M{}
+				rawCfg["apps"] = apps
+			}
+			ent := mapOrNil(apps[name])
+			if ent == nil {
+				ent = M{}
+			}
+			ent["enabled"] = true
+			apps[name] = ent
+		}
+		cfg, err := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock))
+		if err != nil {
+			return nil, err
+		}
+		cfg, err = core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
+		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
 	case "GET diff-check":
@@ -512,6 +577,35 @@ func (s *Server) handleGlobalGet() (any, error) {
 			addAppMeta(name, mf, provs)
 		}
 	}
+	globalUsed, projUsed := s.appUsageIndex(lock)
+	installedList, _ := runtime.ListApps(s.Env.HomeDir)
+	installedOut := make([]M, 0, len(installedList))
+	for _, a := range installedList {
+		mf, _ := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, a.Name, lock)
+		provs := strSl(mf["provides"])
+		if len(provs) == 0 && a.Kind != "" {
+			provs = []string{a.Kind}
+		}
+		addAppMeta(a.Name, mf, provs)
+		usedSlugs := make([]string, 0, len(projUsed[a.Name]))
+		for _, pu := range projUsed[a.Name] {
+			if sl := strF(pu, "project_slug"); sl != "" {
+				usedSlugs = append(usedSlugs, sl)
+			}
+		}
+		slices.Sort(usedSlugs)
+		kind := a.Kind
+		if kind == "" && len(provs) > 0 {
+			kind = provs[0]
+		}
+		installedOut = append(installedOut, M{
+			"name": a.Name, "version": a.Version, "source": a.Source, "kind": kind,
+			"description": strF(mf, "description"),
+			"github_url": githubURLFromSource(a.SourceURL, "apps", a.Name),
+			"used_in_global": globalUsed[a.Name], "used_in_projects": usedSlugs,
+		})
+	}
+	slices.SortFunc(installedOut, func(a, b M) int { return strings.Compare(strF(a, "name"), strF(b, "name")) })
 	appNames := make([]string, 0, len(appByName))
 	for name := range appByName {
 		appNames = append(appNames, name)
@@ -530,7 +624,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 		guards = append(guards, guardByApp[name])
 	}
 	slices.SortFunc(harnesses, func(a, b M) int { return strings.Compare(strF(a, "app"), strF(b, "app")) })
-	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
+	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "installed_apps": installedOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
 	if cfgErr != nil {
 		resp["config_error"] = cfgErr.Error()
 	}
@@ -560,16 +654,24 @@ func (s *Server) handleStoreCatalog() (any, error) {
 			preOut = append(preOut, M{"ref": src + "/" + k, "source": src, "meta": v})
 		}
 	}
-	for _, a := range func() []runtime.InstalledAppInfo { v, _ := runtime.ListApps(s.Env.HomeDir); return v }() {
+	installedAppsList, _ := runtime.ListApps(s.Env.HomeDir)
+	installedApps := make([]string, 0, len(installedAppsList))
+	for _, a := range installedAppsList {
+		installedApps = append(installedApps, a.Name)
 		if a.Source == "local" {
 			appsOut = append(appsOut, M{"name": a.Name, "source": "local", "version": a.Version, "kind": a.Kind})
 		}
 	}
-	for _, p := range func() []runtime.InstalledPresetInfo { v, _ := runtime.ListPresets(s.Env.HomeDir); return v }() {
+	slices.Sort(installedApps)
+	installedPresetsList, _ := runtime.ListPresets(s.Env.HomeDir)
+	installedPresets := make([]string, 0, len(installedPresetsList))
+	for _, p := range installedPresetsList {
+		installedPresets = append(installedPresets, p.Ref)
 		if p.Source == "local" {
 			preOut = append(preOut, M{"ref": p.Ref, "source": "local", "version": p.Version})
 		}
 	}
+	slices.Sort(installedPresets)
 	slices.SortFunc(appsOut, func(a, b M) int {
 		if c := strings.Compare(strF(a, "source"), strF(b, "source")); c != 0 {
 			return c
@@ -582,7 +684,68 @@ func (s *Server) handleStoreCatalog() (any, error) {
 		}
 		return strings.Compare(strF(a, "ref"), strF(b, "ref"))
 	})
-	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut}, nil
+	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut, "installed_apps": installedApps, "installed_presets": installedPresets}, nil
+}
+
+func (s *Server) appUsageIndex(lock M) (map[string]bool, map[string][]M) {
+	globalUsed := map[string]bool{}
+	homeCfg, gCfg, _ := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
+	for _, b := range gCfg.Apps {
+		globalUsed[b.App] = true
+	}
+	for _, h := range homeCfg.Harnesses {
+		if n := strings.TrimSpace(h); n != "" {
+			globalUsed[n] = true
+		}
+	}
+	projUsed := map[string][]M{}
+	known, _ := runtime.LoadKnownProjects(s.Env.StateDir)
+	for _, kp := range known {
+		rawCfg, _ := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		rawApps := mapOrNil(rawCfg["apps"])
+		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
+		if err != nil {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, b := range cfg.Apps {
+			if seen[b.App] {
+				continue
+			}
+			seen[b.App] = true
+			_, direct := rawApps[b.App]
+			if !direct && b.ID != "" {
+				_, direct = rawApps[b.ID]
+			}
+			projUsed[b.App] = append(projUsed[b.App], M{
+				"project_slug": kp.ProjectSlug,
+				"project_root": kp.ProjectRoot,
+				"via_preset":   !direct && len(cfg.Presets) > 0,
+			})
+		}
+	}
+	for k := range projUsed {
+		slices.SortFunc(projUsed[k], func(a, b M) int {
+			return strings.Compare(strF(a, "project_slug"), strF(b, "project_slug"))
+		})
+	}
+	return globalUsed, projUsed
+}
+
+func (s *Server) handleAppUsage(name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	_, inLock := mapOrNil(lock["apps"])[name]
+	fi, statErr := os.Stat(filepath.Join(s.Env.HomeDir, "apps", name))
+	installed := inLock || (statErr == nil && fi.IsDir())
+	globalUsed, projUsed := s.appUsageIndex(lock)
+	projects := projUsed[name]
+	if projects == nil {
+		projects = []M{}
+	}
+	return M{"ok": true, "app": name, "installed": installed, "global": globalUsed[name], "projects": projects}, nil
 }
 
 func githubURLFromSource(sourceURL, kind, name string) string {

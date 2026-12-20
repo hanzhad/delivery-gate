@@ -400,3 +400,44 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 		}
 	}
 }
+
+func TestTwoStepInstallDependencyUninstallAndInstalledOnPC(t *testing.T) {
+	app := readDistFile(t, "app.js")
+	for _, want := range []string{
+		"addToProjectModal",
+		"uninstallAppModal",
+		"/apps/add",
+		"/usage",
+	} {
+		if !strings.Contains(app, want) {
+			t.Errorf("web/dist/app.js missing %q", want)
+		}
+	}
+
+	store := readDistFile(t, "screens/store.js")
+	for _, want := range []string{
+		"installed_apps",
+		"U.uninstallAppModal",
+		"U.addToProjectModal",
+		`"Uninstall"`,
+		`"Add to project"`,
+		`"Installed"`,
+	} {
+		if !strings.Contains(store, want) {
+			t.Errorf("web/dist/screens/store.js missing %q", want)
+		}
+	}
+
+	gl := readDistFile(t, "screens/global.js")
+	for _, want := range []string{
+		`"Installed on this PC"`,
+		"installed_apps",
+		"U.addToProjectModal",
+		"U.uninstallAppModal",
+	} {
+		if !strings.Contains(gl, want) {
+			t.Errorf("web/dist/screens/global.js missing %q", want)
+		}
+	}
+}
+

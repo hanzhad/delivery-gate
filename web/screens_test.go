@@ -128,7 +128,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 				"/api/v1/store/catalog", "/api/v1/store/readme",
 				"/api/v1/store/install", "/api/v1/store/register", "/api/v1/store/remove",
 				"Official", "My Repos (Private)", "Local",
-				"Register local", "Install", "Remove", "Skeleton", "EmptyState",
+				"Register local", "Install", "Uninstall", "Skeleton", "EmptyState",
 			},
 		},
 		{
@@ -163,7 +163,7 @@ func TestWave2ParityMatrixFast(t *testing.T) {
 	}{
 		{name: "projects", file: "screens/projects.js", maxPrimCT: 3},
 		{name: "global", file: "screens/global.js", maxPrimCT: 1},
-		{name: "store", file: "screens/store.js", maxPrimCT: 2},
+		{name: "store", file: "screens/store.js", maxPrimCT: 3},
 		{name: "updates", file: "screens/updates.js", maxPrimCT: 1},
 	}
 	states := []string{"populated", "loading", "settling", "empty", "filtered", "error"}
