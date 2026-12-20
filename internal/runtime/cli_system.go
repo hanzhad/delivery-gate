@@ -285,60 +285,22 @@ func RunDiffCheckCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions
 		return code
 	}
 	asJSON := sysIsJSON(*format, *jsonFlag)
-	diffFn := opts.GitDiff
-	if diffFn == nil {
-		diffFn = sysRunGitDiff
-	}
-	rawDiff, err := diffFn(*cwd, *revRange)
+	res, err := RunDiffCheck(DiffCheckOptions{
+		Cwd: *cwd, RevRange: *revRange, MaxProdLines: *maxProdLines, MaxProdBytes: *maxProdBytes,
+		MaxTestLines: *maxTestLines, MaxTestBytes: *maxTestBytes, MaxZeroBytes: *maxZeroBytes,
+		TestGlobs: testGlobs, GeneratedGlobs: genGlobs, FixtureGlobs: fixGlobs, GitDiff: opts.GitDiff,
+	})
 	if err != nil {
 		return sysEmitErr(stdout, stderr, asJSON, err)
 	}
-	files := core.ParseUnifiedDiff(rawDiff)
-	var prodL, prodB, testL, testB, zeroB int
-	for _, f := range files {
-		switch sysClassifyBucket(f.Path, testGlobs, genGlobs, fixGlobs) {
-		case "zero":
-			zeroB += f.AddedBytes
-		case "test":
-			testL += f.Additions
-			testB += f.AddedBytes
-		default:
-			prodL += f.Additions
-			prodB += f.AddedBytes
-		}
-	}
-	var breaches []string
-	if prodL > *maxProdLines {
-		breaches = append(breaches, fmt.Sprintf("prod_lines %d > %d", prodL, *maxProdLines))
-	}
-	if prodB > *maxProdBytes {
-		breaches = append(breaches, fmt.Sprintf("prod_bytes %d > %d", prodB, *maxProdBytes))
-	}
-	if testL > *maxTestLines {
-		breaches = append(breaches, fmt.Sprintf("test_lines %d > %d", testL, *maxTestLines))
-	}
-	if testB > *maxTestBytes {
-		breaches = append(breaches, fmt.Sprintf("test_bytes %d > %d", testB, *maxTestBytes))
-	}
-	if zeroB > *maxZeroBytes {
-		breaches = append(breaches, fmt.Sprintf("zero_bytes %d > %d", zeroB, *maxZeroBytes))
-	}
-	ok := len(breaches) == 0
-	status := "OK"
-	if !ok {
-		status = "SLICE_TOO_LARGE"
-	}
 	if asJSON {
-		sysWriteJSON(stdout, map[string]any{
-			"ok": ok, "status": status, "prod_lines": prodL, "prod_bytes": prodB,
-			"test_lines": testL, "test_bytes": testB, "zero_bytes": zeroB, "breaches": breaches,
-		})
-	} else if ok {
-		_, _ = fmt.Fprintf(stdout, "OK: prod=%dL/%dB test=%dL/%dB zero=%dB\n", prodL, prodB, testL, testB, zeroB)
+		sysWriteJSON(stdout, res)
+	} else if res.OK {
+		_, _ = fmt.Fprintf(stdout, "OK: prod=%dL/%dB test=%dL/%dB zero=%dB\n", res.ProdLines, res.ProdBytes, res.TestLines, res.TestBytes, res.ZeroBytes)
 	} else {
-		_, _ = fmt.Fprintf(stdout, "%s: %s\n", status, strings.Join(breaches, "; "))
+		_, _ = fmt.Fprintf(stdout, "%s: %s\n", res.Status, strings.Join(res.Breaches, "; "))
 	}
-	if !ok {
+	if !res.OK {
 		return 1
 	}
 	return 0

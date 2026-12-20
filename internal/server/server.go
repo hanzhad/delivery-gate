@@ -1,0 +1,430 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
+	"github.com/hanzhad/delivery-gate/internal/runtime"
+	"github.com/hanzhad/delivery-gate/web"
+)
+
+// StrictCSP enforces zero inline scripts/styles and blocks framing or external origins.
+const StrictCSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+type M = map[string]any
+
+// Options configures the local Control Plane HTTP/JSON server.
+type Options struct {
+	Env                            runtime.RuntimeEnv
+	Net                            runtime.MarketplaceNet
+	Version, Token, CoreReleaseURL string
+	StaticFS                       fs.FS
+	HarnessSync                    runtime.HarnessSyncFunc
+	GitDiff                        func(cwd, revRange string) (string, error)
+	ReplaceFn                      func(oldPath, newPath string) error
+}
+
+// Server serves the Control Plane API and embedded UI over loopback.
+type Server struct {
+	Options
+	handler http.Handler
+}
+
+// New creates a Control Plane Server with security middleware and all v1 routes.
+func New(opts Options) (*Server, error) {
+	if opts.Env.HomeDir == "" {
+		opts.Env = runtime.ResolveRuntimeEnv(nil)
+	}
+	if opts.StaticFS == nil {
+		opts.StaticFS = web.DistFS()
+	}
+	if opts.Version = strings.TrimSpace(opts.Version); opts.Version == "" {
+		opts.Version = runtime.Version
+	}
+	if opts.Token = strings.TrimSpace(opts.Token); opts.Token == "" {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		opts.Token = hex.EncodeToString(b[:])
+	}
+	s := &Server{Options: opts}
+	mux, fsSrv := http.NewServeMux(), http.FileServerFS(s.StaticFS)
+	mux.HandleFunc("/api/v1/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		if res, err := s.dispatchAPI(r); err != nil {
+			writeErr(w, err)
+		} else {
+			writeJSON(w, 200, res)
+		}
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSON(w, 404, M{"ok": false, "code": "NOT_FOUND", "error": "unknown endpoint"})
+			return
+		}
+		if clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/"); clean != "" {
+			if _, err := fs.Stat(s.StaticFS, clean); err != nil {
+				r.URL.Path = "/"
+			}
+		}
+		fsSrv.ServeHTTP(w, r)
+	})
+	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", StrictCSP)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
+			sfs, orig := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))), strings.TrimSpace(r.Header.Get("Origin"))
+			badOrig := orig != ""
+			if u, err := url.Parse(orig); badOrig && err == nil {
+				badOrig = !strings.Contains("|127.0.0.1|localhost|::1|", "|"+strings.ToLower(u.Hostname())+"|")
+			}
+			if (sfs != "" && sfs != "same-origin" && sfs != "none") || badOrig || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-DG-Token")), []byte(s.Options.Token)) != 1 {
+				writeJSON(w, 403, M{"ok": false, "code": "FORBIDDEN", "error": "CSRF or token check failed"})
+				return
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return s, nil
+}
+func (s *Server) Token() string         { return s.Options.Token }
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// ListenLoopback binds strictly to 127.0.0.1 or ::1.
+func ListenLoopback(host string, port int) (net.Listener, error) {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "" || h == "localhost" {
+		h = "127.0.0.1"
+	}
+	h = strings.Trim(h, "[]")
+	if port < 0 || port > 65535 || (h != "127.0.0.1" && h != "::1") {
+		return nil, fmt.Errorf("forbidden loopback bind %q:%d", host, port)
+	}
+	return net.Listen("tcp", net.JoinHostPort(h, fmt.Sprintf("%d", port)))
+}
+
+// RunUI implements the `delivery-gate ui` / `serve` CLI subcommand.
+func RunUI(ctx context.Context, c *runtime.CLIContext, args []string) int {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	fs.SetOutput(c.Stderr)
+	host, port := fs.String("host", "127.0.0.1", "Loopback host"), fs.Int("port", 0, "TCP port")
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil {
+		return 2
+	}
+	ln, err := ListenLoopback(*host, *port)
+	if err == nil {
+		defer ln.Close()
+		var srv *Server
+		if srv, err = New(Options{Env: c.Env, Net: c.Net, HarnessSync: c.HarnessSync}); err == nil {
+			hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+			_, _ = fmt.Fprintf(c.Stdout, "delivery-gate ui listening on http://%s/\n", ln.Addr().String())
+			sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+			defer stop()
+			go func() { <-sigCtx.Done(); _ = hs.Close() }()
+			err = hs.Serve(ln)
+		}
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_, _ = fmt.Fprintf(c.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+func writeErr(w http.ResponseWriter, err error) {
+	code, msg, status := "ERROR", err.Error(), 500
+	if me := (*runtime.MarketplaceError)(nil); errors.As(err, &me) {
+		code, msg = me.Code, me.Message
+	} else if te := (*runtime.TrustError)(nil); errors.As(err, &te) {
+		code, msg = te.Code, te.Message
+	} else if ce := (*core.ConfigError)(nil); errors.As(err, &ce) {
+		code, msg = ce.Code, ce.Message
+	}
+	if st := map[string]int{"NOT_FOUND": 404, "NEEDS_OWNER": 403, "INVALID_ARGS": 400, "CONFIG_ERROR": 400, "TAMPER_DETECTED": 400, "EXISTS": 400, "BLOCKED_INFRA": 502}[code]; st != 0 {
+		status = st
+	}
+	writeJSON(w, status, M{"ok": false, "code": code, "error": msg})
+}
+func decodeBody(r *http.Request, requireOwner bool) (M, error) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	body := M{}
+	if err != nil {
+		return nil, err
+	}
+	if s := strings.TrimSpace(string(raw)); s != "" && (json.Unmarshal([]byte(s), &body) != nil || body == nil) {
+		return nil, core.NewConfigError("INVALID_ARGS", "expected JSON object")
+	}
+	if ok, _ := body["confirm_owner"].(bool); requireOwner && !ok {
+		return nil, core.NewConfigError("NEEDS_OWNER", "confirm_owner: true required")
+	}
+	return body, nil
+}
+func strF(m M, k string) string { s, _ := m[k].(string); return strings.TrimSpace(s) }
+func mapOrNil(v any) M          { m, _ := v.(M); return m }
+func strSl(v any) []string {
+	arr, _ := v.([]any)
+	out := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+func (s *Server) parseOpts(lock M) core.ParseOptions {
+	return core.ParseOptions{
+		AppManifestLoader: func(a string) (M, error) { return runtime.LoadVerifiedAppManifest(s.Env.HomeDir, a, lock) },
+		PresetLoader: func(prov, name string) (M, error) {
+			if p, err := runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil); err != nil {
+				return nil, err
+			} else {
+				return core.ReadConfigJSON(p, "CONFIG_ERROR")
+			}
+		},
+	}
+}
+func (s *Server) dispatchAPI(r *http.Request) (any, error) {
+	p := strings.Trim(r.PathValue("path"), "/")
+	key := r.Method + " " + p
+	syncG := func() (runtime.SyncGlobalResult, error) {
+		return runtime.SyncGlobalRules(r.Context(), runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+	}
+	switch key {
+	case "GET health":
+		out := M{"ok": true, "api_version": 1, "version": s.Version, "home_dir": s.Env.HomeDir, "state_dir": s.Env.StateDir, "platform": runtime.CurrentPlatform("", "")}
+		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			out["session_token"] = s.Options.Token
+		}
+		return out, nil
+	case "GET projects":
+		projs, err := runtime.LoadKnownProjects(s.Env.StateDir)
+		return M{"ok": true, "projects": slices.Clone(projs)}, err
+	case "GET global":
+		return s.handleGlobalGet()
+	case "POST global/rules-sync":
+		return syncG()
+	case "GET store/catalog":
+		return s.handleStoreCatalog()
+	case "GET store/readme":
+		src, rel := strings.TrimSpace(r.URL.Query().Get("source")), strings.TrimSpace(r.URL.Query().Get("path"))
+		b, err := runtime.ReadCatalogDoc(s.Env.HomeDir, src, rel, s.Net)
+		return M{"ok": true, "source": src, "path": rel, "content": string(b)}, err
+	case "GET store/sources":
+		srcs, err := runtime.ListSources(s.Env.HomeDir)
+		return M{"ok": true, "sources": slices.Clone(srcs)}, err
+	case "GET updates":
+		apps, _ := runtime.ListApps(s.Env.HomeDir)
+		presets, _ := runtime.ListPresets(s.Env.HomeDir)
+		resp := M{"ok": true, "apps": apps, "presets": presets, "local_apps": slices.DeleteFunc(slices.Clone(apps), func(a runtime.InstalledAppInfo) bool { return a.Source != "local" })}
+		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
+			resp["upgrade_error"] = err.Error()
+		} else {
+			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
+		}
+		return resp, nil
+	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
+		b, err := decodeBody(r, true)
+		if err != nil {
+			return nil, err
+		}
+		switch key {
+		case "PUT global/config":
+			if rawCfg := mapOrNil(b["config"]); rawCfg == nil {
+				return nil, core.NewConfigError("INVALID_ARGS", "missing config object")
+			} else {
+				saved, _, err := runtime.SaveHomeConfig(s.Env.HomeDir, rawCfg)
+				return M{"ok": true, "config": saved}, err
+			}
+		case "POST store/install":
+			res, err := runtime.InstallApp(s.Env.HomeDir, strF(b, "name"), runtime.InstallAppOptions{SourceName: strF(b, "source"), Version: strF(b, "version"), Net: s.Net})
+			return M{"ok": true, "app": res}, err
+		case "POST store/register":
+			force, _ := b["force"].(bool)
+			res, err := runtime.RegisterLocalApp(s.Env.HomeDir, strF(b, "path"), runtime.RegisterLocalAppOptions{Name: strF(b, "name"), ConfirmOwner: true, Force: force})
+			return M{"ok": true, "app": res}, err
+		case "POST store/remove":
+			_, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
+			return M{"ok": true, "removed": strF(b, "name")}, err
+		case "POST updates/apps":
+			res, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{Name: strF(b, "name"), Net: s.Net})
+			if err == nil {
+				_, _ = syncG()
+			}
+			return M{"ok": true, "updated": res.Updated, "unchanged": res.Unchanged, "skipped_local": res.SkippedLocal}, err
+		case "POST updates/presets":
+			res, err := runtime.UpdatePresets(s.Env.HomeDir, runtime.UpdatePresetsOptions{Ref: strF(b, "ref"), SourceName: strF(b, "source"), Net: s.Net})
+			if err == nil {
+				_, _ = syncG()
+			}
+			return M{"ok": true, "updated": res}, err
+		default:
+			res, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, Net: s.Net, ReplaceFn: s.ReplaceFn})
+			return M{"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion, "platform": res.Platform, "upgraded_apps": res.UpgradedApps}, err
+		}
+	}
+	if parts := strings.SplitN(strings.TrimPrefix(p, "projects/"), "/", 2); strings.HasPrefix(p, "projects/") && len(parts) == 2 {
+		if _, err := runtime.SafeIdentifier(parts[0]); err != nil {
+			return nil, err
+		}
+		projects, err := runtime.LoadKnownProjects(s.Env.StateDir)
+		for _, kp := range projects {
+			if kp.ProjectSlug == parts[0] {
+				return s.handleProjRoute(r, kp, r.Method+" "+parts[1])
+			}
+		}
+		return nil, errors.Join(err, core.NewConfigError("NOT_FOUND", "unknown project:"+parts[0]))
+	}
+	return nil, core.NewConfigError("NOT_FOUND", "unknown endpoint")
+}
+func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route string) (any, error) {
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	switch route {
+	case "GET config":
+		raw, err := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		if err != nil {
+			return nil, err
+		}
+		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
+		return M{"ok": true, "project": kp, "raw": raw, "resolved": core.ConfigToDict(cfg), "provenance": M{"presets": cfg.Presets, "guidance_presets": cfg.GuidancePresets, "roles": core.EffectiveRolesDict(cfg), "path_rules": len(cfg.PathRules), "overrides": len(cfg.Overrides)}}, err
+	case "POST config/validate", "PUT config":
+		write := route == "PUT config"
+		body, err := decodeBody(r, write)
+		if err != nil {
+			return nil, err
+		}
+		rawCfg := mapOrNil(body["config"])
+		if rawCfg == nil {
+			return nil, core.NewConfigError("INVALID_ARGS", "missing config object")
+		}
+		cfg, err := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock))
+		if write && err == nil {
+			cfg, err = core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
+		}
+		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
+	case "GET inspector":
+		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
+		if err != nil {
+			return nil, err
+		}
+		appsOut, rulesOut, skillsOut, envSt, seen := []M{}, []string{}, []string{}, []M{}, map[string]bool{}
+		for _, b := range cfg.Apps {
+			if !b.Enabled || seen[b.App] {
+				continue
+			}
+			seen[b.App] = true
+			mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
+			appDir, provs, allow, pfxs := filepath.Join(s.Env.HomeDir, "apps", b.App), strSl(mf["provides"]), strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
+			loaded, _ := runtime.LoadRepoEnv(kp.ProjectRoot, allow, pfxs)
+			for k := range loaded {
+				if !slices.Contains(allow, k) {
+					allow = append(allow, k)
+				}
+			}
+			for _, k := range allow {
+				_, ok := loaded[k]
+				envSt = append(envSt, M{"app": b.App, "key": k, "present": ok})
+			}
+			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
+			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
+			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+			if len(ag) > 0 {
+				rulesOut = append(rulesOut, b.App)
+			}
+			if len(sk) > 0 || slices.Contains(provs, "skill") {
+				skillsOut = append(skillsOut, b.App)
+			}
+			ent := M{"name": b.App, "provides": provs, "readme": string(rm), "has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0}
+			if mErr != nil {
+				ent["error"] = mErr.Error()
+			}
+			appsOut = append(appsOut, ent)
+		}
+		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
+	case "POST rules-sync":
+		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+	case "GET diff-check":
+		return runtime.RunDiffCheck(runtime.DiffCheckOptions{Cwd: kp.ProjectRoot, RevRange: r.URL.Query().Get("range"), GitDiff: s.GitDiff})
+	}
+	return nil, core.NewConfigError("NOT_FOUND", "unknown project endpoint")
+}
+func (s *Server) handleGlobalGet() (any, error) {
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
+	skills, guards, harnesses := []string{}, []M{}, []M{}
+	for _, b := range cfg.Apps {
+		if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock); lock != nil && b.Enabled && err == nil {
+			if provs := strSl(mf["provides"]); slices.Contains(provs, "skill") {
+				skills = append(skills, b.App)
+			} else if slices.Contains(provs, "guard") {
+				gd := mapOrNil(mf["guard"])
+				guards = append(guards, M{"app": b.App, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]})
+			}
+		}
+	}
+	for name := range mapOrNil(lock["apps"]) {
+		if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock); err == nil && slices.Contains(strSl(mf["provides"]), "harness") {
+			harnesses = append(harnesses, M{"app": name, "global_rules_sync": slices.Contains(strSl(mf["capabilities"]), "global_rules_sync")})
+		}
+	}
+	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
+	if cfgErr != nil {
+		resp["config_error"] = cfgErr.Error()
+	}
+	return resp, nil
+}
+func (s *Server) handleStoreCatalog() (any, error) {
+	srcSt, errs, appsOut, preOut, names := []M{}, []M{}, []M{}, []M{}, []string{"official"}
+	for _, src := range func() []M { v, _ := runtime.ListSources(s.Env.HomeDir); return v }() {
+		names = append(names, strF(src, "name"))
+	}
+	for _, src := range names {
+		idx, err := runtime.LoadCatalogIndex(s.Env.HomeDir, src, s.Net)
+		if err != nil {
+			srcSt, errs = append(srcSt, M{"source": src, "ok": false, "error": err.Error()}), append(errs, M{"source": src, "error": err.Error()})
+			continue
+		}
+		srcSt = append(srcSt, M{"source": src, "ok": true})
+		for k, v := range mapOrNil(idx["apps"]) {
+			appsOut = append(appsOut, M{"name": k, "source": src, "meta": v})
+		}
+		for k, v := range mapOrNil(idx["presets"]) {
+			preOut = append(preOut, M{"ref": src + "/" + k, "source": src, "meta": v})
+		}
+	}
+	for _, a := range func() []runtime.InstalledAppInfo { v, _ := runtime.ListApps(s.Env.HomeDir); return v }() {
+		if a.Source == "local" {
+			appsOut = append(appsOut, M{"name": a.Name, "source": "local", "version": a.Version, "kind": a.Kind})
+		}
+	}
+	for _, p := range func() []runtime.InstalledPresetInfo { v, _ := runtime.ListPresets(s.Env.HomeDir); return v }() {
+		if p.Source == "local" {
+			preOut = append(preOut, M{"ref": p.Ref, "source": "local", "version": p.Version})
+		}
+	}
+	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut}, nil
+}

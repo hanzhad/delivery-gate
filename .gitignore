@@ -9,5 +9,5 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.egg-info/
-dist/
+/dist/
 build/
