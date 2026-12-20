@@ -75,7 +75,15 @@ func TestAdapterHelperProcess(t *testing.T) {
 		case "workspace.writable_roots":
 			fail(id, "METHOD_NOT_FOUND", "not implemented")
 		case "forge.fetch_pr_snapshot":
-			ok(id, map[string]any{"repo": params["repo"], "number": params["pr_number"], "state": "OPEN", "head_sha": "deadbeef", "files_status": "ok"})
+			snap := map[string]any{"repo": params["repo"], "number": params["pr_number"], "state": "OPEN", "head_sha": "deadbeef", "files_status": "ok"}
+			if n, okNum := asIntStrict(params["pr_number"]); okNum && n == 99 {
+				snap["commits"] = []any{
+					map[string]any{"sha": "aaa111", "message": "feat: signed", "verified": true, "verification_reason": "valid"},
+					map[string]any{"sha": "bbb222", "message": "fix: unsigned", "verified": false, "verification_reason": "unsigned"},
+					map[string]any{"sha": "ccc333", "message": "chore: legacy"},
+				}
+			}
+			ok(id, snap)
 		case "forge.find_open_prs_by_head":
 			ok(id, map[string]any{"prs": []any{map[string]any{"repo": params["repo"], "number": 7, "head_ref": params["head_ref"], "state": "OPEN", "files_status": "ok"}}})
 		case "forge.compare_commits":
@@ -109,10 +117,11 @@ func TestAdapterHelperProcess(t *testing.T) {
 			var cbResp map[string]any
 			_ = json.Unmarshal([]byte(cbLine), &cbResp)
 			cbOK, _ := cbResp["ok"].(bool)
+			prObj, _ := params["pr"].(map[string]any)
 			ok(id, map[string]any{
 				"status":  "FINDINGS",
 				"reason":  "1 issue found",
-				"details": map[string]any{"cb_ok": cbOK},
+				"details": map[string]any{"cb_ok": cbOK, "pr_commits": prObj["commits"]},
 			})
 		case "reviewer.health":
 			ok(id, map[string]any{"reviewer": "ok"})
@@ -382,4 +391,63 @@ func TestSubprocessAdaptersSatisfyPortContracts(t *testing.T) {
 			return revs[0]
 		})
 	})
+}
+
+func TestSubprocessForgeToReviewerPreservesCommitVerification(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "rev", App: "rev-app", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"priority": 20}},
+	})
+	ctx := context.Background()
+
+	fg, err := reg.Forge()
+	if err != nil || fg == nil {
+		t.Fatalf("Forge() = (%v, %v)", fg, err)
+	}
+	revs, err := reg.Reviewers()
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("Reviewers() = (%v, %v)", revs, err)
+	}
+
+	snap, err := fg.FetchPRSnapshot(ctx, "acme/demo", 99)
+	if err != nil {
+		t.Fatalf("FetchPRSnapshot: %v", err)
+	}
+	verdict, err := revs[0].Evaluate(ctx, snap, core.ReviewEvalContext{
+		Repo:     "acme/demo",
+		PRNumber: 99,
+		HeadSHA:  snap.HeadSHA,
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+
+	rawCommits, ok := verdict.Details["pr_commits"].([]any)
+	if !ok || len(rawCommits) != 3 {
+		t.Fatalf("reviewer pr_commits = %#v, want 3 commits", verdict.Details["pr_commits"])
+	}
+
+	c0, _ := rawCommits[0].(map[string]any)
+	if got, ok := c0["verified"].(bool); !ok || !got {
+		t.Errorf("pr.commits[0].verified = (%v, ok=%v), want (true, ok=true)", c0["verified"], ok)
+	}
+	if got, ok := c0["verification_reason"].(string); !ok || got != "valid" {
+		t.Errorf("pr.commits[0].verification_reason = (%v, ok=%v), want (\"valid\", ok=true)", c0["verification_reason"], ok)
+	}
+
+	c1, _ := rawCommits[1].(map[string]any)
+	if got, ok := c1["verified"].(bool); !ok || got {
+		t.Errorf("pr.commits[1].verified = (%v, ok=%v), want (false, ok=true)", c1["verified"], ok)
+	}
+	if got, ok := c1["verification_reason"].(string); !ok || got != "unsigned" {
+		t.Errorf("pr.commits[1].verification_reason = (%v, ok=%v), want (\"unsigned\", ok=true)", c1["verification_reason"], ok)
+	}
+
+	c2, _ := rawCommits[2].(map[string]any)
+	if val, exists := c2["verified"]; exists {
+		t.Errorf("pr.commits[2].verified present with %v, want omitted", val)
+	}
+	if val, exists := c2["verification_reason"]; exists {
+		t.Errorf("pr.commits[2].verification_reason present with %v, want omitted", val)
+	}
 }
