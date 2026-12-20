@@ -70,8 +70,14 @@ export function EmptyState({ icon = "info", title, description, action } = {}) {
 
 function overlay({ open, title = "", subtitle, onClose, body, footer, mode = "drawer" } = {}) {
   if (!open) return el("div", { hidden: true });
-  const close = () => onClose && onClose();
-  const onKey = (ev) => { if (ev.key === "Escape") { document.removeEventListener("keydown", onKey); close(); } };
+  let closed = false;
+  const onKey = (ev) => { if (ev.key === "Escape") close(); };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKey);
+    if (onClose) onClose();
+  };
   document.addEventListener("keydown", onKey);
   const panel = el("div", { className: mode === "modal" ? "dg-modal" : "dg-drawer", role: "dialog", "aria-modal": "true", "aria-label": title || "Inspector", onClick: (ev) => ev.stopPropagation() },
     el("div", { className: "dg-overlay-head" },

@@ -397,3 +397,43 @@ func TestZoneA1ExportsAndLayoutContract(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlayRemovesKeydownListenerOnAllClosePaths(t *testing.T) {
+	kitJS, err := os.ReadFile(filepath.Join("dist", "kit.js"))
+	if err != nil {
+		t.Fatalf("read web/dist/kit.js: %v", err)
+	}
+	src := string(kitJS)
+	start := strings.Index(src, "function overlay(")
+	end := strings.Index(src, "export function Drawer(")
+	if start < 0 || end <= start {
+		t.Fatalf("could not locate overlay() in web/dist/kit.js")
+	}
+	body := src[start:end]
+
+	closeStart := strings.Index(body, "const close = () => {")
+	if closeStart < 0 {
+		t.Fatalf("overlay() must define block close handler")
+	}
+	closeEnd := strings.Index(body[closeStart:], "};")
+	if closeEnd < 0 {
+		t.Fatalf("could not locate end of close handler in overlay()")
+	}
+	closeBody := body[closeStart : closeStart+closeEnd]
+
+	if !strings.Contains(closeBody, `document.removeEventListener("keydown", onKey)`) {
+		t.Errorf("overlay close() must remove keydown listener on every close path")
+	}
+	if !strings.Contains(closeBody, "if (closed) return;") {
+		t.Errorf("overlay close() must guard against double-close")
+	}
+	if !strings.Contains(body, `if (ev.key === "Escape") close()`) {
+		t.Errorf("overlay onKey must delegate Escape to close()")
+	}
+	if !strings.Contains(body, `icon: "close", ariaLabel: "Close", onClick: close`) {
+		t.Errorf("overlay close button must invoke close()")
+	}
+	if !strings.Contains(body, `dg-scrim", onClick: close`) {
+		t.Errorf("overlay scrim click must invoke close()")
+	}
+}
