@@ -395,6 +395,7 @@ type WorkspaceLease struct {
 	Branch        string     `json:"branch"`
 	State         LeaseState `json:"state"`
 	WorkspacePath *string    `json:"workspace_path,omitempty"`
+	Repo          string     `json:"repo,omitempty"`
 }
 
 // ExecResult captures the exit code and output streams of a workspace command.
