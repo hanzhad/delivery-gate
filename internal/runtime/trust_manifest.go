@@ -5,6 +5,8 @@ import (
 	"maps"
 	"regexp"
 	"strings"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
 var (
@@ -181,6 +183,14 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 				return nil, err
 			}
 		}
+	}
+	if raw, has := m["scopes"]; has {
+		if _, err := core.ValidateScopes(raw, "TRUST_ERROR"); err != nil {
+			return nil, trustErr("TRUST_ERROR", l+err.Error(), err)
+		}
+	}
+	if err := validatePureSkillManifest(m, l); err != nil {
+		return nil, err
 	}
 	return maps.Clone(m), nil
 }

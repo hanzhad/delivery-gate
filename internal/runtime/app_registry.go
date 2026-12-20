@@ -129,6 +129,9 @@ func resolveVerifiedApp(homeDir, appName string) (ResolvedApp, error) {
 	appDir := filepath.Join(homeDir, "apps", appName)
 	src := strVal(lockEnt["source"])
 	kind := strVal(lockEnt["kind"])
+	if kind == "skill" || isPureSkillManifest(mf) {
+		return ResolvedApp{}, trustErr("TRUST_ERROR", "skill app is non-executable:"+appName, nil)
+	}
 	var cmd []string
 	if kind == "script" {
 		cmd = toStringSlice(mf["command"])
@@ -423,6 +426,11 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 		mf, err := r.loadManifest(canon, lockData)
 		if err != nil {
 			return nil, err
+		}
+		appsMap, _ := lockData["apps"].(map[string]any)
+		lockEnt, _ := appsMap[canon].(map[string]any)
+		if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
+			continue
 		}
 		if filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments) {
 			continue

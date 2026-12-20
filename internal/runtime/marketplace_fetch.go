@@ -538,6 +538,42 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 				}
 			}
 		}
+	} else if isPureSkillManifest(mf) {
+		kind = "skill"
+		ep = ""
+		skillFiles := sfiles
+		if len(skillFiles) == 0 {
+			skillFiles, _ = im["files"].(map[string]any)
+		}
+		keys := slices.Sorted(maps.Keys(skillFiles))
+		for _, rp := range keys {
+			rel, err := trustRel(rp, cn)
+			if err != nil {
+				return nil, mktFromTrust(err)
+			}
+			fb, err := fetchRefBytes(so, resolveURLJoin(mbase, rel), opts.Net)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := verifyDataSHA256(fb, skillFiles[rp], cn+"/"+rel); err != nil {
+				return nil, err
+			}
+			tp := filepath.Join(stg, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(tp, fb, 0o600); err != nil {
+				return nil, err
+			}
+		}
+		if ap := filepath.Join(stg, "app.json"); !pathExists(ap) {
+			if err := os.WriteFile(ap, mb, 0o600); err != nil {
+				return nil, err
+			}
+		}
+		if err := ValidateSkillTree(stg); err != nil {
+			return nil, mktFromTrust(err)
+		}
 	} else if len(sfiles) > 0 {
 		kind = "script"
 		keys := slices.Sorted(maps.Keys(sfiles))
@@ -561,7 +597,18 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 				return nil, err
 			}
 		}
-		ep = firstNonEmptyRT(strVal(mf["entrypoint"]), keys[0])
+		if isDeclarativeOnlyGuard(mf) {
+			ep = ""
+		} else {
+			ep = strings.TrimSpace(strVal(mf["entrypoint"]))
+			if ep == "" && len(toStringSlice(mf["command"])) == 0 {
+				if !slices.Contains(trustDocFiles, keys[0]) {
+					ep = keys[0]
+				} else {
+					return nil, mktErr("CONFIG_ERROR", "bad app.json:"+cn+": missing entrypoint", nil)
+				}
+			}
+		}
 	} else if hasArt {
 		return nil, mktErr("TAMPER_DETECTED", "sha256 mismatch:"+cn+":"+plat, nil)
 	} else if len(arts) > 0 {

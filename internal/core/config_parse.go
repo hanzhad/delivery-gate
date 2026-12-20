@@ -16,12 +16,14 @@ type AppManifestLoader func(app string) (map[string]any, error)
 type ParseOptions struct {
 	Now               *time.Time
 	RequireUnexpired  bool
+	ActivationScope   string
 	PresetLoader      PresetLoader
 	AppManifestLoader AppManifestLoader
 }
 
 type validatedManifest struct {
 	provides        []string
+	scopes          []string
 	singleton       bool
 	priority        int
 	runLast         bool
@@ -163,7 +165,7 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 	if raw == nil {
 		return validatedManifest{}, NewConfigError("", "missing:"+appName)
 	}
-	mf := validatedManifest{priority: 100, optionWeakening: map[string]any{}}
+	mf := validatedManifest{priority: 100, scopes: []string{"project"}, optionWeakening: map[string]any{}}
 	if prRaw, exists := raw["provides"]; exists {
 		if err := eachSliceItem(prRaw, "prov", "", func(r any) error {
 			rn, err := ValidateIdent(r, "p", "")
@@ -175,6 +177,20 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 		}); err != nil {
 			return mf, err
 		}
+	}
+	if kindStr, _ := raw["kind"].(string); strings.TrimSpace(kindStr) == "skill" {
+		for _, r := range mf.provides {
+			if r != "skill" {
+				return mf, NewConfigError("", "pure skill app cannot combine executable roles")
+			}
+		}
+	}
+	if scRaw, exists := raw["scopes"]; exists {
+		sc, err := ValidateScopes(scRaw, "")
+		if err != nil {
+			return mf, err
+		}
+		mf.scopes = sc
 	}
 	var e1, e2, e3, e4 error
 	mf.singleton, e1 = optBool(raw, "singleton", false, "singleton")
@@ -528,6 +544,21 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	}
 	if err := checkCardinality(kind, ordered); err != nil {
 		return ProjectConfig{}, err
+	}
+	actScope := opts.ActivationScope
+	if actScope == "" {
+		actScope = "project"
+	}
+	if !ValidScopes[actScope] {
+		return ProjectConfig{}, NewConfigError("", "bad activation scope:"+actScope)
+	}
+	for _, r := range recs {
+		if !r.enabled {
+			continue
+		}
+		if !slices.Contains(r.scopes, actScope) {
+			return ProjectConfig{}, NewConfigError("", fmt.Sprintf("app '%s' does not allow %s scope", r.app, actScope))
+		}
 	}
 	rules, err := buildPathRules(rr)
 	if err != nil {
