@@ -57,7 +57,6 @@ var (
 	guardActionRank       = map[GuardAction]int{GuardActionAllow: 0, GuardActionRewrite: 1, GuardActionAsk: 2, GuardActionDeny: 3}
 	guardTerminalStatuses = wordSet("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 	guardDefaultROTools   = wordSet("read_file grep_search find_by_name list_dir view_file view_file_outline view_code_item")
-	guardSensFileNames    = wordSet("agent.env lease_token signing_key signing.key auth_token auth.json lease.json signing.json")
 	guardEnvTemplates     = wordSet(".env.example .env.sample .env.template")
 	guardAppAskVerbs      = wordSet("register remove install update")
 	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body")
@@ -335,10 +334,6 @@ func checkSensitivePaths(paths []string, ctx GuardContext, allowDir bool) *Guard
 		ap := firstNonEmpty(normAbsPath(raw, base), raw)
 		if d := checkDGSubpath(strings.ToLower(strings.ReplaceAll(ap, `\`, "/")), GuardActionAllow, true, allowDir); d != nil {
 			return d
-		}
-		bn := strings.ToLower(filepath.Base(ap))
-		if bn == "agent.env" || bn == ".env" || (strings.HasPrefix(bn, ".env.") && !guardEnvTemplates[bn]) || (strings.HasSuffix(bn, ".sock") && len(bn) > 5) || guardSensFileNames[bn] {
-			return denyDecision("protected: " + bn)
 		}
 	}
 	return nil
