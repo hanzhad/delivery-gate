@@ -29,6 +29,14 @@ type CLIContext struct {
 	Env            RuntimeEnv
 	Net            MarketplaceNet
 	Now            *time.Time
+	HarnessSync    HarnessSyncFunc
+}
+
+func (c CLIContext) harnessSync() HarnessSyncFunc {
+	if c.HarnessSync != nil {
+		return c.HarnessSync
+	}
+	return DefaultHarnessSync(c.Env)
 }
 
 func (c *CLIContext) normalized() CLIContext {
@@ -139,8 +147,13 @@ func parseSubFlags(name string, rest []string, strNames, boolNames string) (pars
 		res.str[k] = fs.String(k, def, "")
 		vf["-"+k], vf["--"+k] = true, true
 	}
-	for _, k := range strings.Fields(boolNames) {
-		res.flag[k] = fs.Bool(k, false, "")
+	for _, spec := range strings.Fields(boolNames) {
+		parts := strings.Split(spec, "|")
+		v := new(bool)
+		for _, alias := range parts {
+			fs.BoolVar(v, alias, false, "")
+		}
+		res.flag[parts[0]] = v
 	}
 	var flags, pos []string
 	for i := 0; i < len(rest); i++ {
@@ -245,7 +258,7 @@ func RunAdminSubcommand(ctx context.Context, c *CLIContext, subcommand string, a
 	case "app":
 		pay, txt, err = runAppSub(ctx, cli, rem)
 	case "preset":
-		pay, txt, err = runPresetSub(cli, rem)
+		pay, txt, err = runPresetSub(ctx, cli, rem)
 	case "rules":
 		pay, txt, err = runRulesSub(ctx, cli, rem)
 	default:
@@ -264,14 +277,47 @@ func RunAdminSubcommand(ctx context.Context, c *CLIContext, subcommand string, a
 	return emitCLI(cli, format, pay, 0, txt)
 }
 
+func rejectGlobalRootConflict(pf parsedFlags) error {
+	if strings.TrimSpace(pf.s("project-root")) != "" {
+		return core.NewConfigError("INVALID_ARGS", "--global conflicts with --project-root")
+	}
+	return nil
+}
+
 func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("config requires action: get|set")
 	}
 	if args[0] == "set" {
-		pf, err := parseSubFlags("config set", args[1:], "project-root", "stdin-json")
-		if err != nil || strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
-			return nil, "", firstErr(err, errors.New("config set requires --project-root and --stdin-json"))
+		pf, err := parseSubFlags("config set", args[1:], "project-root", "stdin-json global|g")
+		if err != nil {
+			return nil, "", err
+		}
+		if pf.b("global") {
+			if err := rejectGlobalRootConflict(pf); err != nil {
+				return nil, "", err
+			}
+			if !pf.b("stdin-json") {
+				return nil, "", errors.New("config set --global requires --stdin-json")
+			}
+			raw, err := readStdinJSON(cli.Stdin)
+			if err != nil {
+				return nil, "", err
+			}
+			hc, cfg, err := SaveHomeConfig(cli.Env.HomeDir, raw)
+			if err != nil {
+				return nil, "", err
+			}
+			if _, sErr := SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()}); sErr != nil {
+				var te *TrustError
+				if errors.As(sErr, &te) && te.Code == "TAMPER_DETECTED" {
+					return nil, "", sErr
+				}
+			}
+			return map[string]any{"ok": true, "scope": "global", "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir, "config": core.ConfigToDict(cfg)}, "wrote " + filepath.Join(cli.Env.HomeDir, "config.json"), nil
+		}
+		if strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
+			return nil, "", errors.New("config set requires --project-root and --stdin-json")
 		}
 		raw, err := readStdinJSON(cli.Stdin)
 		if err != nil {
@@ -281,7 +327,7 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 		if err != nil {
 			return nil, "", err
 		}
-		if _, sErr := SyncProjectRules(ctx, cfg.ProjectRoot, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)}); sErr != nil {
+		if _, sErr := SyncProjectRules(ctx, cfg.ProjectRoot, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()}); sErr != nil {
 			var te *TrustError
 			if errors.As(sErr, &te) && te.Code == "TAMPER_DETECTED" {
 				return nil, "", sErr
@@ -292,9 +338,27 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 	if args[0] != "get" {
 		return nil, "", fmt.Errorf("unknown config action %q", args[0])
 	}
-	pf, err := parseSubFlags("config get", args[1:], "project-root repo pr task session", "files-stdin resolved")
+	pf, err := parseSubFlags("config get", args[1:], "project-root repo pr task session", "files-stdin resolved global|g")
 	if err != nil {
 		return nil, "", err
+	}
+	if pf.b("global") {
+		if err := rejectGlobalRootConflict(pf); err != nil {
+			return nil, "", err
+		}
+		hc, cfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		effApps := make([]map[string]any, len(cfg.Apps))
+		for i, b := range cfg.Apps {
+			effApps[i] = core.AppBindingToDict(b)
+		}
+		cfgDict := core.ConfigToDict(cfg)
+		return map[string]any{
+			"ok": true, "scope": "global", "resolved": true, "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir,
+			"presets": cfgDict["presets"], "config": cfgDict, "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(cfg),
+		}, "scope=global", nil
 	}
 	cfg, err := core.LoadConfig(resolveRootArg(pf.s("project-root"), cli.Cwd), cli.parseOpts())
 	if err != nil {
@@ -397,14 +461,56 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 	case "source":
 		return runAppSourceSub(cli, args[1:])
 	case "install":
-		pf, err := parseSubFlags("app install", args[1:], "source version", "offline")
+		pf, err := parseSubFlags("app install", args[1:], "source version", "offline global|g")
 		if err != nil || len(pf.pos) != 1 {
 			return nil, "", firstErr(err, errors.New("app install requires target"))
 		}
 		netCfg := cli.Net
 		netCfg.Offline = netCfg.Offline || pf.b("offline")
 		app, err := InstallApp(cli.Env.HomeDir, pf.arg(0), InstallAppOptions{SourceName: pf.s("source"), Version: pf.s("version"), Net: netCfg})
-		return map[string]any{"ok": true, "app": app}, "ok", err
+		if err != nil {
+			return nil, "", err
+		}
+		if !pf.b("global") {
+			return map[string]any{"ok": true, "app": app}, "ok", nil
+		}
+		appName := firstNonEmptyRT(strVal(app["name"]), pf.arg(0))
+		mf, err := LoadVerifiedAppManifest(cli.Env.HomeDir, appName, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		scopes := []string{"project"}
+		if scRaw, has := mf["scopes"]; has && scRaw != nil {
+			if scopes, err = core.ValidateScopes(scRaw, "CONFIG_ERROR"); err != nil {
+				return nil, "", err
+			}
+		}
+		if !slices.Contains(scopes, "global") {
+			return nil, "", core.NewConfigError("CONFIG_ERROR", fmt.Sprintf("app '%s' does not allow global scope", appName))
+		}
+		rawHC, err := loadHomeConfigRaw(cli.Env.HomeDir)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, hasVer := rawHC["version"]; !hasVer {
+			rawHC["version"] = core.ConfigVersion
+		}
+		appsMap, _ := rawHC["apps"].(map[string]any)
+		if appsMap == nil {
+			appsMap = map[string]any{}
+			rawHC["apps"] = appsMap
+		}
+		if _, exists := appsMap[appName]; !exists {
+			appsMap[appName] = map[string]any{}
+		}
+		if _, _, err := SaveHomeConfig(cli.Env.HomeDir, rawHC); err != nil {
+			return nil, "", err
+		}
+		syncRes, err := SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"ok": true, "app": app, "global": true, "sync": syncRes}, "ok", nil
 	case "register":
 		pf, err := parseSubFlags("app register", args[1:], "name", "confirm-owner force")
 		if err != nil || len(pf.pos) != 1 {
@@ -418,7 +524,27 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 			return nil, "", firstErr(err, errors.New("app remove requires name"))
 		}
 		removed, err := RemoveApp(cli.Env.HomeDir, pf.arg(0), pf.b("confirm-owner"))
-		return map[string]any{"ok": true, "removed": removed}, "removed " + removed, err
+		if err != nil {
+			return nil, "", err
+		}
+		if rawHC, rErr := loadHomeConfigRaw(cli.Env.HomeDir); rErr == nil {
+			if appsMap, ok := rawHC["apps"].(map[string]any); ok {
+				changed := false
+				for id, v := range appsMap {
+					vm, _ := v.(map[string]any)
+					if id == removed || strVal(vm["app"]) == removed {
+						delete(appsMap, id)
+						changed = true
+					}
+				}
+				if changed {
+					if _, _, sErr := SaveHomeConfig(cli.Env.HomeDir, rawHC); sErr == nil {
+						_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
+					}
+				}
+			}
+		}
+		return map[string]any{"ok": true, "removed": removed}, "removed " + removed, nil
 	case "update":
 		pf, err := parseSubFlags("app update", args[1:], "", "offline")
 		if err != nil {
@@ -431,7 +557,8 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 			return nil, "", err
 		}
 		if len(res.Updated) > 0 {
-			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)})
+			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
+			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
 		}
 		pay, lines := map[string]any{"ok": true, "updated": res.Updated}, []string(nil)
 		for _, u := range res.Updated {
@@ -522,7 +649,7 @@ func listAppsPayload(homeDir string) (map[string]any, string, error) {
 	return map[string]any{"ok": true, "apps": apps, "preset_providers": providers, "harnesses": harnesses}, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps installed"), nil
 }
 
-func runPresetSub(cli CLIContext, args []string) (map[string]any, string, error) {
+func runPresetSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("preset requires action: import|update|list|export|remove")
 	}
@@ -547,6 +674,10 @@ func runPresetSub(cli CLIContext, args []string) (map[string]any, string, error)
 		updated, err := UpdatePresets(cli.Env.HomeDir, UpdatePresetsOptions{Ref: pf.arg(0), SourceName: pf.s("source"), Net: netCfg})
 		if err != nil {
 			return nil, "", err
+		}
+		if len(updated) > 0 {
+			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
+			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
 		}
 		lines := make([]string, len(updated))
 		for i, u := range updated {
@@ -581,12 +712,25 @@ func runRulesSub(ctx context.Context, cli CLIContext, args []string) (map[string
 	if len(args) == 0 || args[0] != "sync" {
 		return nil, "", errors.New("rules requires action: sync")
 	}
-	pf, err := parseSubFlags("rules sync", args[1:], "project-root", "")
+	pf, err := parseSubFlags("rules sync", args[1:], "project-root", "global|g")
 	if err != nil {
 		return nil, "", err
 	}
+	if pf.b("global") {
+		if err := rejectGlobalRootConflict(pf); err != nil {
+			return nil, "", err
+		}
+		res, err := SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
+		if err != nil {
+			return nil, "", err
+		}
+		b, _ := json.Marshal(res)
+		var pay map[string]any
+		_ = json.Unmarshal(b, &pay)
+		return pay, "synced global rules", nil
+	}
 	rt := resolveRootArg(pf.s("project-root"), cli.Cwd)
-	res, err := SyncProjectRules(ctx, rt, SyncRulesOptions{Env: &cli.Env, HarnessSync: DefaultHarnessSync(cli.Env)})
+	res, err := SyncProjectRules(ctx, rt, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
 	if err != nil {
 		return nil, "", err
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
@@ -30,12 +32,36 @@ const (
 	KnownProjectsFilename = "known-projects.json"
 )
 
-var ruleSlugRe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+var (
+	ruleSlugRe     = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	homeConfigKeys = rtSet("version harnesses rules_dir presets roles apps")
+)
 
-// HomeConfig holds validated Tier 2 settings from $DELIVERY_GATE_HOME/config.json.
+// HomeConfig holds validated Tier 2 settings and v3 global bindings from $DELIVERY_GATE_HOME/config.json.
 type HomeConfig struct {
-	RulesDir  string   `json:"rules_dir,omitempty"`
-	Harnesses []string `json:"harnesses,omitempty"`
+	Version   int            `json:"version,omitempty"`
+	RulesDir  string         `json:"rules_dir,omitempty"`
+	Harnesses []string       `json:"harnesses,omitempty"`
+	Presets   []any          `json:"presets,omitempty"`
+	Roles     map[string]any `json:"roles,omitempty"`
+	Apps      map[string]any `json:"apps,omitempty"`
+}
+
+func (h HomeConfig) globalCoreMap() map[string]any {
+	m := map[string]any{}
+	if h.Version != 0 {
+		m["version"] = h.Version
+	}
+	if h.Presets != nil {
+		m["presets"] = h.Presets
+	}
+	if h.Roles != nil {
+		m["roles"] = h.Roles
+	}
+	if h.Apps != nil {
+		m["apps"] = h.Apps
+	}
+	return m
 }
 
 // KnownProject records a synced project root and slug in known-projects.json.
@@ -46,11 +72,12 @@ type KnownProject struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
-// RuleDoc carries verified AGENTS.md and optional SKILL.md content for an active app.
+// RuleDoc carries verified AGENTS.md, optional SKILL.md, and static skill files for an active app.
 type RuleDoc struct {
-	App      string `json:"app"`
-	AgentsMD string `json:"agents_md"`
-	SkillMD  string `json:"skill_md,omitempty"`
+	App      string            `json:"app"`
+	AgentsMD string            `json:"agents_md"`
+	SkillMD  string            `json:"skill_md,omitempty"`
+	Files    map[string]string `json:"files,omitempty"`
 }
 
 // PresetRuleDoc carries verified AGENTS.md guidance content for an active preset.
@@ -63,6 +90,7 @@ type PresetRuleDoc struct {
 
 // HarnessSyncRequest carries rule projection inputs for a harness adapter.
 type HarnessSyncRequest struct {
+	Scope                            string
 	ProjectRoot, Repo, DefaultBranch string
 	Rules                            []RuleDoc
 	Presets                          []PresetRuleDoc
@@ -100,6 +128,20 @@ type SyncProjectResult struct {
 	ExcludeFile    string                    `json:"exclude_file,omitempty"`
 }
 
+// SyncGlobalResult reports the outcome of projecting global rules and skills to capable harnesses.
+type SyncGlobalResult struct {
+	OK             bool                      `json:"ok"`
+	Scope          string                    `json:"scope"`
+	ActiveApps     []string                  `json:"active_apps"`
+	RulesApps      []string                  `json:"rules_apps"`
+	Harnesses      []string                  `json:"harnesses"`
+	Skipped        []string                  `json:"skipped,omitempty"`
+	Warnings       []string                  `json:"warnings,omitempty"`
+	HarnessResults map[string]map[string]any `json:"harness_results,omitempty"`
+	Written        []string                  `json:"written"`
+	Pruned         []string                  `json:"pruned"`
+}
+
 // ManagedMarker returns the HTML comment marker identifying managed rules for appName.
 func ManagedMarker(appName string) string { return ManagedMarkerPrefix + appName + ManagedMarkerSuffix }
 
@@ -119,9 +161,12 @@ func buildHarnessSyncParams(req HarnessSyncRequest) map[string]any {
 	if presets == nil {
 		presets = []PresetRuleDoc{}
 	}
-	return map[string]any{
-		"scope":             "project",
-		"project_root":      req.ProjectRoot,
+	scope := strings.TrimSpace(req.Scope)
+	if scope == "" {
+		scope = "project"
+	}
+	params := map[string]any{
+		"scope":             scope,
 		"repo":              req.Repo,
 		"default_branch":    req.DefaultBranch,
 		"delivery_gate_bin": firstNonEmptyRT(strings.TrimSpace(req.DeliveryGateBin), "delivery-gate"),
@@ -130,6 +175,10 @@ func buildHarnessSyncParams(req HarnessSyncRequest) map[string]any {
 		"apps":              apps,
 		"presets":           presets,
 	}
+	if scope != "global" || req.ProjectRoot != "" {
+		params["project_root"] = req.ProjectRoot
+	}
+	return params
 }
 
 // DefaultHarnessSync returns an AppHost-backed HarnessSyncFunc invoking harness.sync_rules over stdio.
@@ -166,40 +215,27 @@ func checkPathNotLink(p string) error {
 	return nil
 }
 
-// LoadHomeConfig loads and validates Tier 2 $DELIVERY_GATE_HOME/config.json.
-func LoadHomeConfig(homeDir string) (HomeConfig, error) {
-	hd := expandHomePath(homeDir)
-	if err := trustNoSym(hd); err != nil {
-		return HomeConfig{}, err
+func parseHomeConfigRaw(raw map[string]any) (HomeConfig, error) {
+	if raw == nil {
+		return HomeConfig{}, trustErr("CONFIG_ERROR", "bad config.json: expected object", nil)
 	}
-	if pathExists(hd) {
-		if err := AssertTrustedPath(hd, hd, true, nil); err != nil {
-			return HomeConfig{}, err
+	for k := range raw {
+		if !homeConfigKeys[k] {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", fmt.Sprintf("unknown key %q in config.json", k), nil)
 		}
 	}
-	hc := filepath.Join(hd, "config.json")
-	if err := trustNoSym(hc); err != nil {
-		return HomeConfig{}, err
-	}
-	if !pathExists(hc) {
-		return HomeConfig{}, nil
-	}
-	if err := AssertTrustedPath(hc, hd, true, nil); err != nil {
-		return HomeConfig{}, err
-	}
-	st, err := os.Stat(hc)
-	if err != nil || st.IsDir() {
-		return HomeConfig{}, trustErr("CONFIG_ERROR", "bad config.json:"+hc, err)
-	}
-	b, err := os.ReadFile(hc)
-	if err != nil {
-		return HomeConfig{}, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(b, &raw); err != nil || raw == nil {
-		return HomeConfig{}, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)
-	}
 	var out HomeConfig
+	if vRaw, has := raw["version"]; has && vRaw != nil {
+		f, okF := vRaw.(float64)
+		n, okI := vRaw.(int)
+		if okF && float64(int(f)) == f {
+			n, okI = int(f), true
+		}
+		if !okI || n != core.ConfigVersion {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid version in config.json", nil)
+		}
+		out.Version = n
+	}
 	if rdRaw, has := raw["rules_dir"]; has && rdRaw != nil {
 		rd, ok := rdRaw.(string)
 		if !ok || strings.TrimSpace(rd) == "" {
@@ -223,7 +259,144 @@ func LoadHomeConfig(homeDir string) (HomeConfig, error) {
 			}
 		}
 	}
+	if pRaw, has := raw["presets"]; has && pRaw != nil {
+		var ok bool
+		if out.Presets, ok = pRaw.([]any); !ok {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid presets in config.json", nil)
+		}
+	}
+	if rRaw, has := raw["roles"]; has && rRaw != nil {
+		var ok bool
+		if out.Roles, ok = rRaw.(map[string]any); !ok {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid roles in config.json", nil)
+		}
+	}
+	if aRaw, has := raw["apps"]; has && aRaw != nil {
+		var ok bool
+		if out.Apps, ok = aRaw.(map[string]any); !ok {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid apps in config.json", nil)
+		}
+	}
 	return out, nil
+}
+
+func loadHomeConfigRaw(homeDir string) (map[string]any, error) {
+	hd := expandHomePath(homeDir)
+	hc := filepath.Join(hd, "config.json")
+	if err := firstErr(trustNoSym(hd), trustNoSym(hc)); err != nil {
+		return nil, err
+	}
+	if pathExists(hd) {
+		if err := AssertTrustedPath(hd, hd, true, nil); err != nil {
+			return nil, err
+		}
+	}
+	if !pathExists(hc) {
+		return map[string]any{}, nil
+	}
+	if err := AssertTrustedPath(hc, hd, true, nil); err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(hc); err != nil || st.IsDir() {
+		return nil, trustErr("CONFIG_ERROR", "bad config.json:"+hc, err)
+	}
+	b, err := os.ReadFile(hc)
+	if err != nil {
+		return nil, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil || raw == nil {
+		return nil, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)
+	}
+	return raw, nil
+}
+
+// LoadHomeConfig loads and validates Tier 2 and v3 global settings from $DELIVERY_GATE_HOME/config.json.
+func LoadHomeConfig(homeDir string) (HomeConfig, error) {
+	raw, err := loadHomeConfigRaw(homeDir)
+	if err != nil {
+		return HomeConfig{}, err
+	}
+	if len(raw) == 0 {
+		return HomeConfig{}, nil
+	}
+	return parseHomeConfigRaw(raw)
+}
+
+func parseGlobalWithLock(homeDir string, hc HomeConfig, lockData map[string]any) (core.ProjectConfig, error) {
+	if lockData == nil {
+		var err error
+		if lockData, err = ReadAppsLock(homeDir); err != nil {
+			return core.ProjectConfig{}, err
+		}
+	}
+	var tamperErr error
+	captureTamper := func(e error) {
+		var te *TrustError
+		if tamperErr == nil && errors.As(e, &te) && te.Code == "TAMPER_DETECTED" {
+			tamperErr = e
+		}
+	}
+	cfg, err := core.ParseGlobalConfig(hc.globalCoreMap(), core.ParseOptions{
+		AppManifestLoader: func(appName string) (map[string]any, error) {
+			mf, lErr := LoadVerifiedAppManifest(homeDir, appName, lockData)
+			captureTamper(lErr)
+			return mf, lErr
+		},
+		PresetLoader: func(provider, name string) (map[string]any, error) {
+			pPath, vErr := VerifyInstalledPreset(homeDir, provider, name, lockData, nil)
+			captureTamper(vErr)
+			if vErr != nil {
+				return nil, vErr
+			}
+			return core.ReadConfigJSON(pPath, "CONFIG_ERROR")
+		},
+	})
+	if tamperErr != nil {
+		return core.ProjectConfig{}, tamperErr
+	}
+	return cfg, err
+}
+
+// ResolveGlobalConfig loads $DELIVERY_GATE_HOME/config.json and resolves its global v3 bindings.
+func ResolveGlobalConfig(homeDir string, lockData map[string]any) (HomeConfig, core.ProjectConfig, error) {
+	hc, err := LoadHomeConfig(homeDir)
+	if err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	cfg, err := parseGlobalWithLock(homeDir, hc, lockData)
+	if err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	return hc, cfg, nil
+}
+
+// SaveHomeConfig validates and atomically writes $DELIVERY_GATE_HOME/config.json.
+func SaveHomeConfig(homeDir string, raw map[string]any) (HomeConfig, core.ProjectConfig, error) {
+	hd := expandHomePath(homeDir)
+	hcPath := filepath.Join(hd, "config.json")
+	if err := firstErr(trustNoSym(hd), os.MkdirAll(hd, 0o700)); err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	if err := firstErr(AssertTrustedPath(hd, hd, true, nil), trustNoSym(hcPath)); err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	hc, err := parseHomeConfigRaw(raw)
+	if err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	cfg, err := parseGlobalWithLock(hd, hc, nil)
+	if err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	out := maps.Clone(raw)
+	if hc.Version == 0 && (hc.Presets != nil || hc.Roles != nil || hc.Apps != nil) {
+		out["version"], hc.Version = core.ConfigVersion, core.ConfigVersion
+	}
+	if _, err := atomicWriteJSON(hcPath, out, 0o600); err != nil {
+		return HomeConfig{}, core.ProjectConfig{}, err
+	}
+	return hc, cfg, nil
 }
 
 // ResolveRulesDir returns the configured Tier 2 rules_dir path, or empty string when unset.
@@ -512,6 +685,177 @@ func asStrSliceRT(v any) []string {
 	return nil
 }
 
+func collectAppStaticFiles(appDir string) (map[string]string, error) {
+	files, total := map[string]string{}, int64(0)
+	for _, sub := range []string{"references", "templates", "assets"} {
+		dir := filepath.Join(appDir, sub)
+		if err := checkPathNotLink(dir); err != nil {
+			return nil, err
+		}
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+			continue
+		}
+		if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || checkPathNotLink(p) != nil {
+				return firstErr(werr, checkPathNotLink(p))
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(appDir, p)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			if !utf8.Valid(b) {
+				return trustErr("CONFIG_ERROR", "non-UTF-8 static file:"+relSlash, nil)
+			}
+			if int64(len(b)) > SkillMaxStaticFileBytes {
+				return trustErr("CONFIG_ERROR", fmt.Sprintf("static file %s exceeds %d byte limit", relSlash, SkillMaxStaticFileBytes), nil)
+			}
+			if total += int64(len(b)); total > SkillMaxTotalStaticBytes {
+				return trustErr("CONFIG_ERROR", fmt.Sprintf("static files exceed %d byte total limit", SkillMaxTotalStaticBytes), nil)
+			}
+			files[relSlash] = string(b)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+	return files, nil
+}
+
+func collectRuleAndPresetDocs(homeDir string, lockData map[string]any, cfg core.ProjectConfig) ([]string, []string, []RuleDoc, []PresetRuleDoc, error) {
+	activeApps, rulesApps := []string{}, []string{}
+	for _, b := range cfg.Apps {
+		if !b.Enabled {
+			continue
+		}
+		if !slices.Contains(activeApps, b.App) {
+			activeApps = append(activeApps, b.App)
+		}
+		for _, hk := range b.Hooks {
+			if hk.Enabled && !slices.Contains(activeApps, hk.App) {
+				activeApps = append(activeApps, hk.App)
+			}
+		}
+	}
+	var rules []RuleDoc
+	for _, appName := range activeApps {
+		if _, err := VerifyInstalledApp(homeDir, appName, lockData); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		appDir := filepath.Join(homeDir, "apps", appName)
+		agentsMD, err := readOptionalDoc(filepath.Join(appDir, "AGENTS.md"))
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if len(agentsMD) > SkillMaxAgentsMDBytes {
+			return nil, nil, nil, nil, trustErr("CONFIG_ERROR", fmt.Sprintf("AGENTS.md for %s exceeds %d byte limit", appName, SkillMaxAgentsMDBytes), nil)
+		}
+		skillMD, err := readOptionalDoc(filepath.Join(appDir, "SKILL.md"))
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		staticFiles, err := collectAppStaticFiles(appDir)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if agentsMD != "" || skillMD != "" || len(staticFiles) > 0 {
+			rules = append(rules, RuleDoc{App: appName, AgentsMD: agentsMD, SkillMD: skillMD, Files: staticFiles})
+			rulesApps = append(rulesApps, appName)
+		}
+	}
+	var presetDocs []PresetRuleDoc
+	for _, pref := range cfg.GuidancePresets {
+		pPath, err := VerifyInstalledPreset(homeDir, pref.App, pref.Name, lockData, nil)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if filepath.Base(pPath) != "preset.json" {
+			continue
+		}
+		agentsMD, err := readOptionalDoc(filepath.Join(filepath.Dir(pPath), "AGENTS.md"))
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if len(agentsMD) > SkillMaxAgentsMDBytes {
+			return nil, nil, nil, nil, trustErr("CONFIG_ERROR", fmt.Sprintf("AGENTS.md for preset %s/%s exceeds %d byte limit", pref.App, pref.Name, SkillMaxAgentsMDBytes), nil)
+		}
+		if agentsMD != "" {
+			presetDocs = append(presetDocs, PresetRuleDoc{Preset: pref.App + "/" + pref.Name, Provider: pref.App, Name: pref.Name, AgentsMD: agentsMD})
+		}
+	}
+	return activeApps, rulesApps, rules, presetDocs, nil
+}
+
+// SyncGlobalRules projects verified global apps and presets to harnesses declaring global_rules_sync.
+func SyncGlobalRules(ctx context.Context, opts SyncRulesOptions) (SyncGlobalResult, error) {
+	env := ResolveRuntimeEnv(nil)
+	if opts.Env != nil {
+		env = *opts.Env
+	}
+	lockData, err := ReadAppsLock(env.HomeDir)
+	if err != nil {
+		return SyncGlobalResult{}, err
+	}
+	homeCfg, cfg, err := ResolveGlobalConfig(env.HomeDir, lockData)
+	if err != nil {
+		return SyncGlobalResult{}, err
+	}
+	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, lockData, cfg)
+	if err != nil {
+		return SyncGlobalResult{}, err
+	}
+	harnesses, err := installedHarnesses(env.HomeDir, lockData, homeCfg.Harnesses)
+	if err != nil {
+		return SyncGlobalResult{}, err
+	}
+	harnessSync := opts.HarnessSync
+	if harnessSync == nil {
+		harnessSync = DefaultHarnessSync(env)
+	}
+	dgBin := firstNonEmptyRT(strings.TrimSpace(opts.DeliveryGateBin), "delivery-gate")
+	osName := firstNonEmptyRT(strings.TrimSpace(opts.OSName), goruntime.GOOS)
+	synced, skipped, warnings := []string{}, []string{}, []string{}
+	written, pruned, harnessResults := []string{}, []string{}, map[string]map[string]any{}
+	for _, hName := range harnesses {
+		mf, err := LoadVerifiedAppManifest(env.HomeDir, hName, lockData)
+		if err != nil {
+			return SyncGlobalResult{}, err
+		}
+		if !slices.Contains(asStrSliceRT(mf["capabilities"]), "global_rules_sync") {
+			skipped = append(skipped, hName)
+			warnings = append(warnings, fmt.Sprintf("skipped harness %q: missing global_rules_sync capability", hName))
+			continue
+		}
+		hRes, err := harnessSync(ctx, hName, HarnessSyncRequest{
+			Scope: "global", Rules: rules, Presets: presetDocs, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: osName,
+		})
+		if err != nil {
+			return SyncGlobalResult{}, err
+		}
+		synced, harnessResults[hName] = append(synced, hName), hRes
+		written = append(written, asStrSliceRT(hRes["written"])...)
+		if hPruned := asStrSliceRT(hRes["pruned"]); len(hPruned) > 0 {
+			pruned = append(pruned, hPruned...)
+		} else {
+			pruned = append(pruned, asStrSliceRT(hRes["removed"])...)
+		}
+	}
+	return SyncGlobalResult{
+		OK: true, Scope: "global", ActiveApps: activeApps, RulesApps: rulesApps, Harnesses: synced,
+		Skipped: skipped, Warnings: warnings, HarnessResults: harnessResults, Written: written, Pruned: pruned,
+	}, nil
+}
+
 // SyncProjectRules projects active verified app AGENTS.md and SKILL.md rules for a repository.
 func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOptions) (SyncProjectResult, error) {
 	env := ResolveRuntimeEnv(nil)
@@ -571,61 +915,9 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 		return SyncProjectResult{}, err
 	}
 
-	var activeApps, rulesApps []string
-	for _, b := range cfg.Apps {
-		if !b.Enabled {
-			continue
-		}
-		if !slices.Contains(activeApps, b.App) {
-			activeApps = append(activeApps, b.App)
-		}
-		for _, hk := range b.Hooks {
-			if hk.Enabled && !slices.Contains(activeApps, hk.App) {
-				activeApps = append(activeApps, hk.App)
-			}
-		}
-	}
-	var rules []RuleDoc
-	for _, appName := range activeApps {
-		if _, err := VerifyInstalledApp(env.HomeDir, appName, lockData); err != nil {
-			return SyncProjectResult{}, err
-		}
-		appDir := filepath.Join(env.HomeDir, "apps", appName)
-		agentsMD, err := readOptionalDoc(filepath.Join(appDir, "AGENTS.md"))
-		if err != nil {
-			return SyncProjectResult{}, err
-		}
-		skillMD, err := readOptionalDoc(filepath.Join(appDir, "SKILL.md"))
-		if err != nil {
-			return SyncProjectResult{}, err
-		}
-		if agentsMD != "" || skillMD != "" {
-			rules = append(rules, RuleDoc{App: appName, AgentsMD: agentsMD, SkillMD: skillMD})
-			rulesApps = append(rulesApps, appName)
-		}
-	}
-
-	var presetDocs []PresetRuleDoc
-	for _, pref := range cfg.GuidancePresets {
-		pPath, err := VerifyInstalledPreset(env.HomeDir, pref.App, pref.Name, lockData, nil)
-		if err != nil {
-			return SyncProjectResult{}, err
-		}
-		if filepath.Base(pPath) != "preset.json" {
-			continue
-		}
-		agentsMD, err := readOptionalDoc(filepath.Join(filepath.Dir(pPath), "AGENTS.md"))
-		if err != nil {
-			return SyncProjectResult{}, err
-		}
-		if agentsMD != "" {
-			presetDocs = append(presetDocs, PresetRuleDoc{
-				Preset:   pref.App + "/" + pref.Name,
-				Provider: pref.App,
-				Name:     pref.Name,
-				AgentsMD: agentsMD,
-			})
-		}
+	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, lockData, cfg)
+	if err != nil {
+		return SyncProjectResult{}, err
 	}
 
 	harnesses, err := installedHarnesses(env.HomeDir, lockData, homeCfg.Harnesses)
