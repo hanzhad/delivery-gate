@@ -60,10 +60,10 @@ drawHeader();drawRight();mountSplit();
 const drawHeader=()=>{
 const inst=isInstalled(cat,curKind,curName);
 const actions=inst?[
-U.btn("Uninstall",()=>U.uninstallAppModal(ctx,curName,refreshCat,"/api/v1/store/remove"),"trash","ghost"),
+curKind!=="preset"?U.btn("Uninstall",()=>U.uninstallAppModal(ctx,curName,refreshCat,"/api/v1/store/remove"),"trash","ghost"):null,
 Button({label:"Add to project",variant:"primary",icon:"plus",onClick:()=>U.addToProjectModal(ctx,{name:curName,kind:curKind})}),
 ]:[
-Button({label:"Install",variant:"primary",icon:"plus",onClick:()=>ctx.ownerPost(`Install ${curName}`,`From ${curSrc}.`,"/api/v1/store/install",{name:curName,source:curSrc},"Installed.",refreshCat)}),
+curKind!=="preset"?Button({label:"Install",variant:"primary",icon:"plus",onClick:()=>ctx.ownerPost(`Install ${curName}`,`From ${curSrc}.`,"/api/v1/store/install",{name:curName,source:curSrc},"Installed.",refreshCat)}):null,
 ];
 U.set(header,U.crumb([["Store","#/store"],[curSrc],[curName]],"#/store"),U.row(...actions));
 };
