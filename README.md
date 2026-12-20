@@ -14,7 +14,25 @@ curl -fsSL https://github.com/hanzhad/delivery-gate/releases/latest/download/ins
 delivery-gate doctor --json
 ```
 
-`delivery-gate` is a pure merge-gate and policy engine for isolated workspaces.
+`delivery-gate` is a merge-gate, guard, and skill-policy engine for isolated workspaces and host-global agent environments.
+
+## Mental Model
+
+Four orthogonal concepts define every installed package and policy:
+
+| Concept | Values | Purpose |
+|---|---|---|
+| `source` | `official`, `<source>`, `local` | Defines where an app or preset installs from. |
+| `scope` | `project`, `global` | Defines where an app activates (`.delivery-gate/config.json` or `$DELIVERY_GATE_HOME/config.json`). |
+| `provides` | `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, `guard`, `harness`, `skill` | Defines the roles an app provides (`skill` is strictly zero-code). |
+| `preset` | `<provider>/<name>` | Composes apps, role defaults, and optional `AGENTS.md` guidance across repositories or globally. |
+
+## Global vs Project Activation
+
+- **Project config (`.delivery-gate/config.json`):** Activates project-scoped apps and presets for one repository.
+- **Global config (`$DELIVERY_GATE_HOME/config.json`):** Activates global-scoped `guard` and `skill` apps and global presets across the host.
+- **Non-weakening guards:** Global guards run in Layer A (outside repos) and Layer B (inside repos); repository configs cannot disable or weaken them.
+- **Declarative `exec_only` rules:** `guard.ask_rules` entries with `"exec_only": true` match only unwrapped command segments of `exec_tools`, never file content.
 
 ## Architecture
 
@@ -94,9 +112,11 @@ All commands support non-interactive `--json` output and emit structured errors 
 - `delivery-gate doctor [--project-root <dir>] --json`
 - `delivery-gate upgrade [--check] --json`
 - `delivery-gate init --workspace <name> --forge <name> --repo <owner/repo> --json`
-- `delivery-gate app search|info|install|register|update|remove|list --json`
+- `delivery-gate app search|info|install|register|update|remove|list [--global|-g] --json`
 - `delivery-gate app source add|list|remove --json`
-- `delivery-gate preset list|import|export|update --json`
+- `delivery-gate config get|set [--global|-g] [--project-root <dir>] --json`
+- `delivery-gate rules sync [--global|-g] [--project-root <dir>] --json`
+- `delivery-gate preset list|import|export|update|remove --json`
 - `delivery-gate mcp --mode ro|rw` (exposes `pr_gate_status`, `gate_config_get`, `gate_merge`, `gate_config_set`, `gate_override_set`)
 
 ## Verification

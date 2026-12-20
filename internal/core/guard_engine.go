@@ -34,9 +34,20 @@ type GuardContext struct {
 	ResolveHeadBranch                                                                                             func(dir string) string
 }
 
+// AskRule defines a declarative regex guard rule evaluated against tool calls.
+type AskRule struct {
+	Name     string
+	Regex    *regexp.Regexp
+	Action   GuardAction
+	Reason   string
+	ExecOnly bool
+	Tools    []string
+}
+
 // PreToolOptions configures EvaluatePreTool rules, config loading, and Layer B enforcement.
 type PreToolOptions struct {
 	AdapterRules       []CommandGuardRule
+	AskRules           []AskRule
 	ConfigLoader       func(root string) (*ProjectConfig, error)
 	EnforceLayerB      *bool
 	DeliveryGateAction GuardAction
@@ -244,7 +255,7 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 		sub = "app " + pos[1]
 	} else if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
 		sub = "app source " + pos[2]
-	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") {
+	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") {
 		sub = pos[0] + " " + pos[1]
 	}
 	if sub != "" {
@@ -436,6 +447,85 @@ func shouldRunMCPMatcher(toolName, ts string, ctx GuardContext, hasSeg bool) boo
 		(!hasSeg && !toSet(ctx.ExecTools, false)[ts] && !toSet(ctx.MutatingTools, false)[ts] && !toSet(ctx.ReadOnlyTools, false)[ts] && !guardDefaultROTools[ts])
 }
 
+func collectStringLeaves(v any, out *[]string) {
+	switch val := v.(type) {
+	case string:
+		if val != "" {
+			*out = append(*out, val)
+		}
+	case map[string]any:
+		ks := make([]string, 0, len(val))
+		for k := range val {
+			ks = append(ks, k)
+		}
+		sort.Strings(ks)
+		for _, k := range ks {
+			collectStringLeaves(val[k], out)
+		}
+	case []any:
+		for _, item := range val {
+			collectStringLeaves(item, out)
+		}
+	case []string:
+		for _, item := range val {
+			if item != "" {
+				*out = append(*out, item)
+			}
+		}
+	}
+}
+
+func evalAskRules(ts string, uArgs map[string]any, views []string, ctx GuardContext, rules []AskRule) *GuardDecision {
+	if len(rules) == 0 {
+		return nil
+	}
+	isExecTool := toSet(ctx.ExecTools, false)[ts]
+	var leaves []string
+	leavesLoaded := false
+	var best *GuardDecision
+	for _, rule := range rules {
+		if rule.Regex == nil {
+			continue
+		}
+		act := rule.Action
+		if act == "" {
+			act = GuardActionAsk
+		}
+		if act != GuardActionAsk && act != GuardActionDeny {
+			continue
+		}
+		if len(rule.Tools) > 0 && !slices.Contains(rule.Tools, ts) {
+			continue
+		}
+		var targets []string
+		if rule.ExecOnly {
+			if !isExecTool || len(views) == 0 {
+				continue
+			}
+			targets = views
+		} else if len(views) > 0 {
+			targets = views
+		} else {
+			if !leavesLoaded {
+				collectStringLeaves(uArgs, &leaves)
+				leavesLoaded = true
+			}
+			targets = leaves
+		}
+		for _, s := range targets {
+			if rule.Regex.MatchString(s) {
+				reason := firstNonEmpty(rule.Reason, rule.Name, "blocked by guard rule")
+				cand := &GuardDecision{Action: act, Reason: reason}
+				if best == nil || guardActionRank[cand.Action] > guardActionRank[best.Action] {
+					best = cand
+				}
+				break
+			}
+		}
+	}
+	return best
+}
+
 // EvaluatePreTool evaluates security barriers, policy rules, and adapter guard matchers for a tool call.
 func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOptions) GuardDecision {
 	uw := UnwrapMCPCall(toolName, args, ctx.MCPToolSuffixes)
@@ -529,6 +619,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx, ts == "list_dir"))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
+	dec = pickDecision(dec, evalAskRules(ts, uArgs, views, ctx, opts.AskRules))
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
 		if rule.Matcher != nil {

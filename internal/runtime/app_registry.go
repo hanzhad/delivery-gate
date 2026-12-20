@@ -3,10 +3,12 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -407,6 +409,56 @@ func (r *AppRegistry) buildGuardCallback(payload GuardEvalPayload) CallbackHandl
 		}
 		return buildHookCallback(ev, nil)(cbCtx, method, params)
 	}
+}
+
+// CollectDeclarativeAskRules collects compiled declarative guard.ask_rules from active guard apps.
+func (r *AppRegistry) CollectDeclarativeAskRules() ([]core.AskRule, error) {
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	am := r.aliasMap(lockData)
+	var out []core.AskRule
+	for _, b := range r.apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "guard") {
+			continue
+		}
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, err := r.loadManifest(canon, lockData)
+		if err != nil {
+			return nil, err
+		}
+		gd, _ := mf["guard"].(map[string]any)
+		rawRules, _ := gd["ask_rules"].([]any)
+		for idx, raw := range rawRules {
+			rm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			pat := firstNonEmptyRT(strVal(rm["pattern"]), strVal(rm["regex"]), strVal(rm["command_regex"]))
+			if pat == "" {
+				continue
+			}
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%s:bad ask_rules[%d]:%v", canon, idx, err), err)
+			}
+			act := core.GuardAction(firstNonEmptyRT(strings.TrimSpace(strVal(rm["action"])), string(core.GuardActionAsk)))
+			if act != core.GuardActionAsk && act != core.GuardActionDeny {
+				return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%s:bad ask_rules[%d] action:%s", canon, idx, act), nil)
+			}
+			execOnly, _ := rm["exec_only"].(bool)
+			out = append(out, core.AskRule{
+				Name:     fmt.Sprintf("%s:ask_rule[%d]", canon, idx),
+				Regex:    re,
+				Action:   act,
+				Reason:   strings.TrimSpace(strVal(rm["reason"])),
+				ExecOnly: execOnly,
+				Tools:    toStringSlice(rm["tools"]),
+			})
+		}
+	}
+	return out, nil
 }
 
 // CollectGuardRules evaluates matching guard apps concurrently under a shared budget in deterministic order.

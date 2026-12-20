@@ -14,6 +14,15 @@ curl -fsSL https://github.com/hanzhad/delivery-gate/releases/latest/download/ins
 delivery-gate doctor --json
 ```
 
+## Mental Model
+
+| Concept | Values | Role |
+|---|---|---|
+| `source` | `official`, `<source>`, `local` | Trust origin of an app or preset. |
+| `scope` | `project`, `global` | Activation target (`.delivery-gate/config.json` or `$DELIVERY_GATE_HOME/config.json`). |
+| `provides` | `workspace`, `forge`, `tracker`, `reviewer`, `hooks`, `guard`, `harness`, `skill` | Roles declared in `app.json` (`skill` is zero-code). |
+| `preset` | `<provider>/<name>` | Composes apps, defaults, and optional `AGENTS.md` guidance. |
+
 ## Non-Interactive Onboarding
 
 1. Install official apps and harness: `delivery-gate setup --json`
@@ -67,7 +76,11 @@ Guard policy returns `ask` on trust-mutating `app` and `preset` commands, even w
 
 - Search catalog apps: `delivery-gate app search <query> --json`
 - Inspect app options schema: `delivery-gate app info <name> --json`
-- List installed presets: `delivery-gate preset list --json`
+- Install global app: `delivery-gate app install <name> -g --json`
+- Inspect or update global config: `delivery-gate config get -g --json` or `delivery-gate config set -g --stdin-json`
+- Sync global or project rules: `delivery-gate rules sync [-g] --json`
+- List or remove installed presets: `delivery-gate preset list --json` or `delivery-gate preset remove <ref> --json`
+- Global guards enforce in Layer A and Layer B and cannot be weakened by repository configs.
 - Check pull request gate: `delivery-gate <PR> --repo <owner/repo> --json`
 - Merge after `OK` (or owner confirmation on `NEEDS_OWNER`): use `gate_merge` MCP tool or `delivery-gate <PR> --merge --json`
 - Run MCP server: `delivery-gate mcp --mode ro` or `delivery-gate mcp --mode rw`
