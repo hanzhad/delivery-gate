@@ -760,3 +760,130 @@ func TestGitHubURLFromSourceURL(t *testing.T) {
 		t.Errorf("/api/v1/apps/demo-guard/files github_url = %q, want %q", got, wantGitHub)
 	}
 }
+
+func TestAppUsageAndCatalogInstalledFields(t *testing.T) {
+	env, proj, slug, _ := setupTestEnv(t)
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+
+	uRec := doJSONReq(t, h, http.MethodGet, "/api/v1/apps/demo-guard/usage", "", nil, nil)
+	if uRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/demo-guard/usage failed: %d %s", uRec.Code, uRec.Body.String())
+	}
+	var usage struct {
+		Installed bool             `json:"installed"`
+		Global    bool             `json:"global"`
+		Projects  []map[string]any `json:"projects"`
+	}
+	if err := json.Unmarshal(uRec.Body.Bytes(), &usage); err != nil {
+		t.Fatalf("unmarshal usage: %v", err)
+	}
+	if !usage.Installed {
+		t.Errorf("usage.installed = false, want true")
+	}
+	if !usage.Global {
+		t.Errorf("usage.global = false, want true")
+	}
+	foundProj := false
+	for _, p := range usage.Projects {
+		if s, _ := p["project_slug"].(string); s == slug {
+			foundProj = true
+			if root, _ := p["project_root"].(string); root != proj {
+				t.Errorf("usage project_root = %q, want %q", root, proj)
+			}
+		}
+	}
+	if !foundProj {
+		t.Errorf("usage.projects missing slug %q: %#v", slug, usage.Projects)
+	}
+
+	cRec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/catalog", "", nil, nil)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/store/catalog failed: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var cat struct {
+		InstalledApps []string `json:"installed_apps"`
+	}
+	if err := json.Unmarshal(cRec.Body.Bytes(), &cat); err != nil {
+		t.Fatalf("unmarshal catalog: %v", err)
+	}
+	if !slices.Contains(cat.InstalledApps, "demo-guard") {
+		t.Errorf("catalog.installed_apps missing %q: %v", "demo-guard", cat.InstalledApps)
+	}
+
+	gRec := doJSONReq(t, h, http.MethodGet, "/api/v1/global", "", nil, nil)
+	if gRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/global failed: %d %s", gRec.Code, gRec.Body.String())
+	}
+	var gl struct {
+		InstalledApps []map[string]any `json:"installed_apps"`
+	}
+	if err := json.Unmarshal(gRec.Body.Bytes(), &gl); err != nil {
+		t.Fatalf("unmarshal global: %v", err)
+	}
+	foundInstalled := false
+	for _, a := range gl.InstalledApps {
+		if n, _ := a["name"].(string); n == "demo-guard" {
+			foundInstalled = true
+			break
+		}
+	}
+	if !foundInstalled {
+		t.Errorf("global.installed_apps missing %q: %#v", "demo-guard", gl.InstalledApps)
+	}
+}
+
+func TestProjectAppsAddEndpoint(t *testing.T) {
+	env, proj, slug, _ := setupTestEnv(t)
+
+	registerTestApp(t, env.HomeDir, map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "extra-guard",
+		"version":     "1.0.0",
+		"description": "Extra guard for add-to-project test",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"project", "global"},
+		"guard": map[string]any{
+			"ask_rules": []map[string]any{
+				{"regex": "danger-extra", "action": "ask", "reason": "confirm", "exec_only": true},
+			},
+		},
+	}, nil)
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+
+	noOwner := doJSONReq(t, h, http.MethodPost, "/api/v1/projects/"+slug+"/apps/add", srv.Token(), map[string]any{
+		"name": "extra-guard",
+	}, nil)
+	if noOwner.Code != http.StatusForbidden || !strings.Contains(noOwner.Body.String(), "NEEDS_OWNER") {
+		t.Fatalf("expected 403 NEEDS_OWNER without confirm_owner, got %d %s", noOwner.Code, noOwner.Body.String())
+	}
+
+	okRec := doJSONReq(t, h, http.MethodPost, "/api/v1/projects/"+slug+"/apps/add", srv.Token(), map[string]any{
+		"name":          "extra-guard",
+		"confirm_owner": true,
+	}, nil)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/projects/%s/apps/add failed: %d %s", slug, okRec.Code, okRec.Body.String())
+	}
+
+	rawCfg, err := os.ReadFile(filepath.Join(proj, ".delivery-gate", "config.json"))
+	if err != nil {
+		t.Fatalf("read project config.json: %v", err)
+	}
+	var cfgDoc map[string]any
+	if err := json.Unmarshal(rawCfg, &cfgDoc); err != nil {
+		t.Fatalf("unmarshal project config.json: %v", err)
+	}
+	appsMap, _ := cfgDoc["apps"].(map[string]any)
+	extraEntry, ok := appsMap["extra-guard"].(map[string]any)
+	if !ok {
+		t.Fatalf("project config.json missing apps.extra-guard: %#v", appsMap)
+	}
+	if enabled, ok := extraEntry["enabled"].(bool); !ok || !enabled {
+		t.Errorf("project config.json apps.extra-guard.enabled = %#v, want true", extraEntry["enabled"])
+	}
+}
+
