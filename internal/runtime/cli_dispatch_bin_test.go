@@ -29,9 +29,12 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// compiledDeliveryGateBinary builds ./cmd/delivery-gate once per test process.
+// compiledDeliveryGateBinary builds ./cmd/delivery-gate once per test process (or reuses SMOKE_BIN).
 func compiledDeliveryGateBinary(t testing.TB) string {
 	t.Helper()
+	if envBin := strings.TrimSpace(os.Getenv("SMOKE_BIN")); envBin != "" {
+		return envBin
+	}
 	compiledBinOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "delivery-gate-bin-*")
 		if err != nil {
@@ -139,5 +142,65 @@ func TestCompiledBinaryEndToEnd(t *testing.T) {
 	code, _, stderr = runBin("", "upgrade", "--help")
 	if code != 0 || !strings.Contains(stderr, "check") {
 		t.Fatalf("binary upgrade --help = (code=%d, err=%q)", code, stderr)
+	}
+}
+
+func TestCompiledBinaryLayerAGlobalGuardDeny(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "dg-home")
+	outsideDir := filepath.Join(tmp, "outside")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+
+	installTestGuardManifest(t, home, "harness-exec", []string{"harness"}, map[string]any{
+		"exec_tools":     []any{"run_command"},
+		"mutating_tools": []any{"write_file"},
+	})
+	installDeclarativeGuardApp(t, home, "no-host-node", []string{"global", "project"}, []any{
+		map[string]any{
+			"pattern":   `(?i)\b(?:node|npm)\b`,
+			"action":    "deny",
+			"reason":    "use devcontainer",
+			"exec_only": true,
+		},
+	})
+	if _, _, err := SaveHomeConfig(home, map[string]any{
+		"version": 3,
+		"apps":    map[string]any{"no-host-node": map[string]any{}},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	binPath := compiledDeliveryGateBinary(t)
+	runGuard := func(stdin string) map[string]any {
+		t.Helper()
+		cmd := exec.Command(binPath, "guard", "check", "--stdin-json", "--json")
+		cmd.Dir = outsideDir
+		cmd.Env = append(os.Environ(), "DELIVERY_GATE_HOME="+home, "PR_GATE_STATE_DIR="+filepath.Join(tmp, "state"))
+		cmd.Stdin = strings.NewReader(stdin)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("guard check failed: %v (stdout=%q stderr=%q)", err, stdout.String(), stderr.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("decode guard check json: %v (%q)", err, stdout.String())
+		}
+		return out
+	}
+
+	// Layer A (no .delivery-gate/ in outsideDir): exec_only deny blocks unwrapped npm command.
+	denyRes := runGuard(`{"tool_name":"run_command","args":{"CommandLine":"env npm test"},"cwd":"` + filepath.ToSlash(outsideDir) + `"}`)
+	if denyRes["action"] != "deny" || !strings.Contains(strVal(denyRes["reason"]), "use devcontainer") {
+		t.Fatalf("Layer A binary guard deny = %v, want deny(use devcontainer)", denyRes)
+	}
+
+	// Layer A: exec_only=true does NOT block write_file with npm text.
+	allowRes := runGuard(`{"tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(outsideDir, "notes.md")) + `","Content":"npm install"},"cwd":"` + filepath.ToSlash(outsideDir) + `"}`)
+	if allowRes["action"] != "allow" {
+		t.Fatalf("Layer A binary write_file = %v, want allow", allowRes)
 	}
 }
