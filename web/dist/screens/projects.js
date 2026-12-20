@@ -16,7 +16,7 @@ let l=true,s=false,rows=[],err="";
 const open=()=>ctx.openModal({title:"Connect project",subtitle:"Run in repo root.",body:CodeWell({code:"delivery-gate init",language:"bash"}),footer:[U.btn("Close",()=>ctx.closeModal(),null,"ghost"),U.btn("Refresh",()=>{ctx.closeModal();load();},"refresh")]});
 const draw=()=>{
 U.set(header,U.h1("Projects"),Button({label:"Connect project",variant:"primary",icon:"plus",onClick:open}));
-U.set(main,err?U.Err(err):null,U.div("dg-scroll-list",U.listState(l,s,rows,{icon:"layers",title:"No projects"},(p)=>U.itemRow("layers",U.projName(p.project_slug,p.project_root),p.project_root,[["Connected","primary","Active delivery-gate project"]],()=>ctx.navigate(`#/projects/${U.enc(p.project_slug)}`),p.project_slug||p.project_root))));
+U.set(main,err?U.Err(err):null,U.div("dg-scroll-list dg-scroll-list--full",U.listState(l,s,rows,{icon:"layers",title:"No projects"},(p)=>U.itemRow("layers",U.projName(p.project_slug,p.project_root),p.project_root,[["Connected","primary","Active delivery-gate project"]],()=>ctx.navigate(`#/projects/${U.enc(p.project_slug)}`),p.project_slug||p.project_root))));
 };
 const load=async()=>{l=true;err="";draw();try{rows=(await ctx.api("/api/v1/projects")).projects||[];}catch(x){err=x.message;}l=false;draw();};
 load();

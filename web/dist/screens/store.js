@@ -14,7 +14,7 @@ ctx.openModal({title:"Register local",subtitle:"Snapshot folder.",body:U.stk(U.f
 
 function catalog(ctx,header,main){
 let l=true,s=false,tab="official",q="",tf="all",cat=null,err="";
-const th=U.div(""),results=U.div("dg-scroll-list");
+const th=U.div(""),results=U.div("dg-scroll-list dg-scroll-list--full");
 const drawRes=()=>{
 const all=[...(cat?.apps||[]).map((a)=>[a.name,a.source,"app",a.kind||a.meta?.provides?.[0]||"layers",a.meta?.description||a.version||""]),...(cat?.presets||[]).map((p)=>[p.ref,p.source,"preset","preset",p.meta?.description||p.version||""])];
 const inTab=(x)=>(tab==="official"?x==="official":tab==="local"?x==="local":x!=="official"&&x!=="local");
