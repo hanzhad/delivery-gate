@@ -6,16 +6,16 @@ code,pre,.dg-mono{font-family:var(--font-mono)}
 :focus-visible{outline:2px solid var(--primary);outline-offset:2px;border-radius:var(--radius-xs)}
 .dg-icon{display:inline-block;flex-shrink:0;vertical-align:middle}
 
-.dg-shell{display:grid;grid-template-columns:var(--rail-width) minmax(0,1fr);min-height:100vh}
+.dg-shell{display:grid;grid-template-columns:var(--rail-width) minmax(0,1fr);height:100vh;overflow:hidden}
 .dg-rail{position:sticky;top:0;height:100vh;width:var(--rail-width);background:var(--surface-container-low);padding:var(--space-4) var(--space-2);display:flex;flex-direction:column;align-items:center;gap:var(--space-2);z-index:20}
 .dg-rail-brand{width:44px;height:44px;border-radius:var(--radius-md);background:var(--primary-tint);color:var(--on-primary-tint);display:grid;place-items:center;margin-bottom:var(--space-3)}
 .dg-rail-nav{display:flex;flex-direction:column;gap:var(--space-2);align-items:center;flex:1;width:100%}
 .dg-rail-item{width:48px;height:44px;border:0;border-radius:var(--radius-md);cursor:pointer;background:transparent;color:var(--on-surface-variant);display:grid;place-items:center;transition:background var(--motion-state),color var(--motion-state)}
 .dg-rail-item:hover{background:var(--surface-container-high);color:var(--on-surface)}
 .dg-rail-item[aria-current="page"]{background:var(--primary-tint);color:var(--on-primary-tint)}
-.dg-workspace{min-width:0;display:flex;flex-direction:column}
-.dg-header{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:var(--space-4);padding:var(--space-4) var(--space-8);background:var(--surface);box-shadow:var(--shadow-card)}
-.dg-main{flex:1;padding:var(--space-4) var(--space-8) var(--space-8);max-width:100%;width:100%}
+.dg-workspace{min-width:0;height:100vh;overflow:hidden;display:flex;flex-direction:column}
+.dg-header{position:sticky;top:0;z-index:10;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:var(--space-4);padding:var(--space-4) var(--space-8);background:var(--surface);box-shadow:var(--shadow-card)}
+.dg-main{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;padding:var(--space-4) var(--space-8) var(--space-8);max-width:100%;width:100%}
 
 .dg-btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--space-2);min-height:36px;padding:0 var(--space-4);border:0;border-radius:var(--radius-sm);font-family:var(--font-body);font-size:13px;font-weight:500;cursor:pointer;transition:background var(--motion-state),color var(--motion-state),opacity var(--motion-state)}
 .dg-btn:disabled{opacity:.45;cursor:not-allowed}
@@ -104,6 +104,10 @@ code,pre,.dg-mono{font-family:var(--font-mono)}
 
 @keyframes dg-fade{from{opacity:0}to{opacity:1}}
 @keyframes dg-slide-in{from{transform:translateX(24px);opacity:0}to{transform:translateX(0);opacity:1}}
+@media(max-width:900px){
+  .dg-shell,.dg-workspace{height:auto;min-height:100vh;overflow:visible}
+  .dg-main{overflow-y:visible}
+}
 @media(max-width:720px){
   .dg-shell{grid-template-columns:1fr;padding-bottom:64px}
   .dg-rail{position:fixed;inset:auto 0 0 0;width:100%;height:60px;flex-direction:row;justify-content:space-around;padding:var(--space-2) var(--space-3);box-shadow:var(--shadow-drawer)}

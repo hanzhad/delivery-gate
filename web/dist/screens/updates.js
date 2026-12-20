@@ -32,11 +32,7 @@ export function renderUpdates({ctx,header,main}){
     let body=null;
     if(sel){
       const sName=itemName(sel),sKind=itemKind(sel),sSrc=sel.source||"official",isPre=tab==="presets";
-      const leftCol=U.div("dg-side-col",U.el("aside",{className:"dg-side-list","aria-label":tabTitle},
-        U.div("dg-side-head",`${tabTitle} (${items.length})`),
-        items.map((it)=>{const nm=itemName(it);return U.el("button",{type:"button",className:"dg-side-item","aria-current":nm===sName?"true":null,title:`${nm} (${it.version||"0.0.0"})`,onClick:()=>pick(it)},
-          Icon(U.ti(itemKind(it)),{size:16}),
-          U.el("span",{className:"dg-side-name",title:nm},nm));})));
+      const leftCol=U.div("dg-side-col",U.crd(tabTitle,U.div("dg-side-list",U.listState(false,false,items,{icon:U.ti(tab==="presets"?"preset":"layers"),title:tab==="presets"?"No presets":tab==="local"?"No local apps":"No apps"},(it)=>{const nm=itemName(it),src=it.source||"official";return U.itemRow(U.ti(itemKind(it)),nm,it.version||"0.0.0",[[src,src==="local"?"secondary":"primary"]],()=>pick(it),nm,nm===sName);})),{subtitle:`${items.length} ${tab==="local"?"local":"installed"}`,actions:tabAct}));
       const acts=U.row(
         tab==="local"
           ?U.btn("Re-register",()=>ctx.ownerPost(`Re-register ${sName}`,"Refresh.","/api/v1/store/register",{name:sName,path:sel.source_path||"",force:true},"Done.",load),"refresh","tonal")
