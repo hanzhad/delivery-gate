@@ -482,4 +482,55 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 	}
 }
 
+func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	ctx := GuardContext{
+		SessionID:     "sess-214",
+		ProjectRoot:   repo,
+		Cwd:           repo,
+		MutatingTools: []string{"write_file", "edit_file"},
+		ExecTools:     []string{"run_command"},
+		ReadOnlyTools: []string{"read_file", "list_dir"},
+	}
+	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, false)}
+
+	for _, rel := range []string{
+		filepath.Join(".delivery-gate", ".env"),
+		filepath.Join(".delivery-gate", "secret.key"),
+		filepath.Join(".delivery-gate", "cert.pem"),
+	} {
+		full := filepath.Join(repo, rel)
+		if dec := EvaluatePreTool("read_file", map[string]any{"Path": full}, ctx, opts); dec.Action != GuardActionDeny {
+			t.Errorf("read_file %s = %#v, want deny", rel, dec)
+		}
+		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "cat " + filepath.ToSlash(rel)}, ctx, opts); dec.Action != GuardActionDeny {
+			t.Errorf("run_command cat %s = %#v, want deny", rel, dec)
+		}
+	}
+
+	for _, name := range []string{
+		".env",
+		".env.local",
+		"agent.env",
+		"app.sock",
+		"auth.json",
+		"signing.key",
+		"lease.json",
+		"signing_key",
+		"auth_token",
+		"signing.json",
+	} {
+		full := filepath.Join(repo, name)
+		if dec := EvaluatePreTool("read_file", map[string]any{"Path": full}, ctx, opts); dec.Action != GuardActionAllow {
+			t.Errorf("read_file %s = %#v, want allow", name, dec)
+		}
+		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "cat " + name}, ctx, opts); dec.Action != GuardActionAllow {
+			t.Errorf("run_command cat %s = %#v, want allow", name, dec)
+		}
+	}
+}
+
 func strPtr(s string) *string { return &s }
