@@ -240,7 +240,18 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	case "GET updates":
 		apps, _ := runtime.ListApps(s.Env.HomeDir)
 		presets, _ := runtime.ListPresets(s.Env.HomeDir)
-		resp := M{"ok": true, "apps": apps, "presets": presets, "local_apps": slices.DeleteFunc(slices.Clone(apps), func(a runtime.InstalledAppInfo) bool { return a.Source != "local" })}
+		appsOut, locOut, preOut := make([]M, 0, len(apps)), []M{}, make([]M, 0, len(presets))
+		for _, a := range apps {
+			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt}
+			appsOut = append(appsOut, ent)
+			if a.Source == "local" {
+				locOut = append(locOut, ent)
+			}
+		}
+		for _, p := range presets {
+			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "path": p.Path, "installed_at": p.InstalledAt})
+		}
+		resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut}
 		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
 			resp["upgrade_error"] = err.Error()
 		} else {
@@ -327,10 +338,13 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		}
 		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
 	case "GET inspector":
+		rawCfg, _ := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		rawApps := mapOrNil(rawCfg["apps"])
 		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
 		if err != nil {
 			return nil, err
 		}
+		lockApps := mapOrNil(lock["apps"])
 		appsOut, rulesOut, skillsOut, envSt, seen := []M{}, []string{}, []string{}, []M{}, map[string]bool{}
 		for _, b := range cfg.Apps {
 			if !b.Enabled || seen[b.App] {
@@ -358,7 +372,16 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			if len(sk) > 0 || slices.Contains(provs, "skill") {
 				skillsOut = append(skillsOut, b.App)
 			}
-			ent := M{"name": b.App, "provides": provs, "readme": string(rm), "has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0}
+			origin := "project"
+			if _, direct := rawApps[b.App]; !direct && len(cfg.Presets) > 0 {
+				origin = "preset"
+			}
+			ent := M{
+				"name": b.App, "provides": provs, "version": strF(mf, "version"),
+				"description": strF(mf, "description"), "source": strF(mapOrNil(lockApps[b.App]), "source"),
+				"origin": origin, "readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+				"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+			}
 			if mErr != nil {
 				ent["error"] = mErr.Error()
 			}
@@ -375,10 +398,20 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 func (s *Server) handleGlobalGet() (any, error) {
 	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
-	skills, guards, harnesses := []string{}, []M{}, []M{}
+	skills, guards, harnesses, appsOut := []string{}, []M{}, []M{}, []M{}
 	for _, b := range cfg.Apps {
 		if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock); lock != nil && b.Enabled && err == nil {
-			if provs := strSl(mf["provides"]); slices.Contains(provs, "skill") {
+			provs := strSl(mf["provides"])
+			appDir := filepath.Join(s.Env.HomeDir, "apps", b.App)
+			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
+			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
+			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+			appsOut = append(appsOut, M{
+				"name": b.App, "provides": provs, "version": strF(mf, "version"), "description": strF(mf, "description"),
+				"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+				"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+			})
+			if slices.Contains(provs, "skill") {
 				skills = append(skills, b.App)
 			} else if slices.Contains(provs, "guard") {
 				gd := mapOrNil(mf["guard"])
@@ -391,7 +424,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 			harnesses = append(harnesses, M{"app": name, "global_rules_sync": slices.Contains(strSl(mf["capabilities"]), "global_rules_sync")})
 		}
 	}
-	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
+	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
 	if cfgErr != nil {
 		resp["config_error"] = cfgErr.Error()
 	}
