@@ -17,9 +17,28 @@ import (
 	"github.com/hanzhad/delivery-gate/internal/runtime"
 )
 
+func ensureWritableCleanup(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				_ = os.Chmod(p, 0o700)
+				return nil
+			}
+			if d.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			} else {
+				_ = os.Chmod(p, 0o600)
+			}
+			return nil
+		})
+	})
+}
+
 func setupTestEnv(t *testing.T) (runtime.RuntimeEnv, string, string, string) {
 	t.Helper()
 	base := t.TempDir()
+	ensureWritableCleanup(t, base)
 	home := filepath.Join(base, "home")
 	state := filepath.Join(base, "state")
 	proj := filepath.Join(base, "repo")
