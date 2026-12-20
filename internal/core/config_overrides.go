@@ -238,8 +238,11 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 	if _, hasGates := m["gates"]; hasGates {
 		return GateOverride{}, nil, NewConfigError("", "gates")
 	}
-	if len(sc) == 0 || hasUnknownKeys(sc, ScopeKeys) {
-		return GateOverride{}, nil, NewConfigError("", oid)
+	if len(sc) == 0 {
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q scope must not be empty", oid))
+	}
+	if unk := unknownKeys(sc, ScopeKeys); len(unk) > 0 {
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q scope contains unknown key(s): %s", oid, strings.Join(unk, ", ")))
 	}
 	ar, rr := map[string]any{}, map[string]any{}
 	if v, ok := m["apps"]; ok {
@@ -256,12 +259,12 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 	if v, ok := m["pr_gate_required"]; ok && v != nil {
 		b, ok := v.(bool)
 		if !ok {
-			return GateOverride{}, nil, NewConfigError("", oid)
+			return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q field 'pr_gate_required' must be a boolean", oid))
 		}
 		prReq = &b
 	}
 	if len(ar) == 0 && len(rr) == 0 && prReq == nil {
-		return GateOverride{}, nil, NewConfigError("", oid)
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q must specify at least one of apps, roles, or pr_gate_required", oid))
 	}
 	an, rn := map[string]map[string]any{}, map[string]map[string]any{}
 	if err := eachIdentObject(ar, "a", "", func(aid string, obj map[string]any) error {
@@ -336,19 +339,22 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 	wk, wd := IsWeakeningOverride(ovr, baseCfg), ns["repo"] == "*"
 	hasNarrow := ns["pr"] != nil || ns["task"] != nil || ns["session_sha256"] != nil
 	if (wk && wd) || (wk && !hasNarrow) {
-		return GateOverride{}, nil, NewConfigError("", oid)
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q weakens policy and requires a narrow non-wildcard scope (pr, task, or session)", oid))
 	}
 	er := m["expires_at"]
 	if er == nil && (wk || wd) {
-		return GateOverride{}, nil, NewConfigError("", "exp")
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q requires expires_at for weakening or wildcard scope", oid))
 	}
 	if er != nil {
 		dt, err := ParseUTCTimestamp(er)
 		if err != nil {
 			return GateOverride{}, nil, err
 		}
-		if dt.After(now.Add(MaxOverrideTTL)) || (requireUnexpired && !dt.After(now)) {
-			return GateOverride{}, nil, NewConfigError("", "exp")
+		if dt.After(now.Add(MaxOverrideTTL)) {
+			return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q expires_at exceeds maximum TTL (%s)", oid, MaxOverrideTTL))
+		}
+		if requireUnexpired && !dt.After(now) {
+			return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q expires_at is already expired", oid))
 		}
 		es := dt.UTC().Format(time.RFC3339)
 		ovr.ExpiresAt = &es
@@ -474,8 +480,22 @@ func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions)
 	if cv == nil {
 		cv = parent["version"]
 	}
-	if !isSupportedVersion(cv) || hasUnknownKeys(parent, TopKeysV3) || hasUnknownKeys(ent, TopKeysV3) || hasUnknownKeys(m, TopKeysV3) {
-		return ProjectConfig{}, NewConfigError("", "hdr")
+	if !isSupportedVersion(cv) {
+		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("unsupported config version %v (supported: %v)", cv, SupportedVersions))
+	}
+	for _, pair := range []struct {
+		label string
+		data  map[string]any
+	}{{
+		"parent config", parent,
+	}, {
+		"workspace repo entry", ent,
+	}, {
+		"config", m,
+	}} {
+		if unk := unknownKeys(pair.data, TopKeysV3); len(unk) > 0 {
+			return ProjectConfig{}, NewConfigError("", fmt.Sprintf("%s contains unknown key(s): %s", pair.label, strings.Join(unk, ", ")))
+		}
 	}
 	var layers []configLayer
 	var refs []PresetRef

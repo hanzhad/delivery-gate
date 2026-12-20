@@ -65,7 +65,9 @@ Choose one of three sources based on scope, then reference installed apps identi
 ## Delivery & Safety Rules
 
 - **Warning:** Never run `gh pr merge` (with or without `--admin`).
-- Merge pull requests only via `gate_merge` (`delivery-gate-rw`, with `confirm_owner: true` after owner confirmation on `NEEDS_OWNER`) or `delivery-gate <PR> --merge`.
+- Call `pr_gate_status`, then call `gate_merge` (or `delivery-gate <PR> --merge`) autonomously when the verdict is `OK`.
+- Do not ask the owner before merging an `OK` pull request.
+- Pause and ask the owner only on `NEEDS_OWNER` (`confirm_owner: true` after confirmation), `CIRCUIT_BREAKER`, `PR_TOO_LARGE`, or `BLOCKED_INFRA`.
 - **Warning:** Never log, print, or pass `lease_token` values.
 - Edit files, run tests, commit, and push only inside a leased workspace slot or worktree.
 - Park or release active slots before stopping.

@@ -362,22 +362,58 @@ func copyTree(src, dst string) error {
 	})
 }
 
+func cleanupStaleInstalledBackups(dst string) {
+	parent := filepath.Dir(dst)
+	prefix := filepath.Base(dst) + ".old."
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), prefix) {
+			p := filepath.Join(parent, ent.Name())
+			_ = ClearReadonlyTree(p)
+			_ = os.RemoveAll(p)
+		}
+	}
+}
+
 func swapInstalledDir(stg, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
+	cleanupStaleInstalledBackups(dst)
+	if _, err := os.Stat(stg); err != nil {
+		return err
+	}
+	var backup string
 	if _, err := os.Stat(dst); err == nil {
 		_ = ClearReadonlyTree(dst)
-		if err := os.RemoveAll(dst); err != nil {
+		backup = fmt.Sprintf("%s.old.%d", dst, time.Now().UTC().UnixNano())
+		if err := os.Rename(dst, backup); err != nil {
+			applyReadonlyTree(dst)
 			return err
 		}
 	}
-	if os.Rename(stg, dst) != nil {
-		if err := copyTree(stg, dst); err != nil {
-			return err
+	swapErr := os.Rename(stg, dst)
+	if swapErr != nil {
+		_ = os.RemoveAll(dst)
+		swapErr = copyTree(stg, dst)
+	}
+	if swapErr != nil {
+		_ = ClearReadonlyTree(dst)
+		_ = os.RemoveAll(dst)
+		if backup != "" {
+			_ = os.Rename(backup, dst)
+			applyReadonlyTree(dst)
 		}
+		return swapErr
 	}
 	applyReadonlyTree(dst)
+	if backup != "" {
+		_ = ClearReadonlyTree(backup)
+		_ = os.RemoveAll(backup)
+	}
 	return nil
 }
 

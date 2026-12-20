@@ -59,6 +59,7 @@ var (
 	guardGitValFlags        = wordSet("-c --git-dir --work-tree --namespace --super-prefix --exec-path")
 	guardCmdExts            = []string{".exe", ".cmd", ".bat", ".ps1", ".sh", ".py"}
 	guardPyCmdRe            = regexp.MustCompile(`^python(?:3(?:\.\d+)?)?$`)
+	guardPyMutatingRe       = regexp.MustCompile(`(?:\bopen\s*\([^)]*['"][^'"]*[wax+][^'"]*['"]|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|mkdir|rename|replace|touch|chmod|symlink_to|hardlink_to|truncate)\s*\(|\bos\.(?:remove|unlink|rmdir|removedirs|mkdir|makedirs|rename|renames|replace|chmod|chown|symlink|link|truncate|utime|system|popen|exec\w*|spawn\w*)\s*\(|\bshutil\.(?:rmtree|move|copy\w*|chown|make_archive|unpack_archive)\s*\(|\bsubprocess\.|\btempfile\.|\b(?:exec|eval|__import__)\s*\()`)
 	guardFDDupRe            = regexp.MustCompile(`^[12]?&?>&\d+$|^[12]?>&\d+$`)
 	guardAttachedRD         = regexp.MustCompile(`^(?:[12]?>>?|&>)\S`)
 	guardRedirPfxRe         = regexp.MustCompile(`^(?:[12]?>>?|&>)`)
@@ -571,10 +572,25 @@ func IsMutatingCommand(tokens []ShellToken, isWindows bool) bool {
 		return true
 	}
 	if guardPyCmdRe.MatchString(c) {
-		return slices.Contains(rest, "-c")
+		return isPythonInlineMutating(rest)
 	}
 	if c == "node" || c == "ruby" || c == "perl" {
 		return slices.Contains(rest, "-e") || slices.Contains(rest, "-p")
+	}
+	return false
+}
+
+func isPythonInlineMutating(rest []string) bool {
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == "-c" {
+			if i+1 >= len(rest) {
+				return true
+			}
+			return guardPyMutatingRe.MatchString(rest[i+1])
+		}
+		if strings.HasPrefix(rest[i], "-c") && len(rest[i]) > 2 {
+			return guardPyMutatingRe.MatchString(rest[i][2:])
+		}
 	}
 	return false
 }
