@@ -420,16 +420,18 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 		}
 	}
+	unwrapped := core.UnwrapMCPCall(tn, ta, gm.mcpToolSuffixes)
 	roots := plan.TargetRoots
 	if len(roots) == 0 {
-		if found := core.FindTargetRoot(prArg, cwd, tOpts.WritableRoots, tOpts.FallbackRoot); prArg != "" && found != "" {
-			roots = []string{found}
-		} else {
+		if (!plan.HasExplicitPaths || slices.Contains(gm.mcpToolSuffixes, unwrapped.ToolName)) && prArg != "" {
+			if found := core.FindTargetRoot(prArg, cwd, tOpts.WritableRoots, tOpts.FallbackRoot); found != "" {
+				roots = []string{found}
+			}
+		}
+		if len(roots) == 0 {
 			roots = []string{""}
 		}
 	}
-
-	unwrapped := core.UnwrapMCPCall(tn, ta, gm.mcpToolSuffixes)
 	evalArgs := unwrapped.Args
 	if evalArgs == nil {
 		evalArgs = ta
