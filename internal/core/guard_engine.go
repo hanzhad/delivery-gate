@@ -62,6 +62,9 @@ var (
 	guardAppAskVerbs      = wordSet("register remove install update")
 	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body")
 	guardDGSubRe          = regexp.MustCompile(`(?:^|[/\\'"(\s=:])\.delivery-gate(?:[/\\]+([^'"\s),;]+)|[/\\'"\s),;]|$)`)
+	guardPwshWriteCmds    = wordSet("set-content out-file add-content new-item remove-item move-item copy-item")
+	guardPwshPathFlags    = wordSet("-path -literalpath -filepath -destination")
+	guardPwshNonPathFlags = wordSet("-value -encoding -itemtype -width -delimiter -stream -credential -filter -include -exclude -name")
 )
 
 func effectiveRootSession(c GuardContext) string {
@@ -293,17 +296,28 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 	}
 	return nil
 }
-func checkDGSubpath(chk string, dgAction GuardAction, isRead, allowDir bool) *GuardDecision {
+func isSecretDGFile(sub string) bool {
+	bn := path.Base(sub)
+	return (strings.HasPrefix(bn, ".env") && !guardEnvTemplates[bn]) ||
+		strings.HasSuffix(bn, ".key") || strings.HasSuffix(bn, ".pem")
+}
+func checkDGSubpath(chk string, dgAction GuardAction, isRead, _ bool) *GuardDecision {
 	var best *GuardDecision
 	for _, m := range guardDGSubRe.FindAllStringSubmatch(chk, -1) {
 		sub := path.Clean(strings.Trim(strings.ToLower(strings.ReplaceAll(m[1], `\`, "/")), "/"))
-		if (m[1] == "" || sub == "" || sub == ".") && !(isRead && allowDir) || sub == "*" || sub == "**" {
+		if sub == "*" || sub == "**" {
 			return denyDecision("protected: .delivery-gate")
 		}
-		if m[1] == "" || sub == "" || sub == "." || sub == ".." || strings.HasPrefix(sub, "../") {
+		if m[1] == "" || sub == "" || sub == "." {
+			if !isRead {
+				return denyDecision("protected: .delivery-gate")
+			}
 			continue
 		}
-		if sub == ".gitignore" || (!isRead && (sub == "rules" || strings.HasPrefix(sub, "rules/"))) || (strings.HasPrefix(sub, ".env") && !guardEnvTemplates[sub]) {
+		if sub == ".." || strings.HasPrefix(sub, "../") {
+			continue
+		}
+		if isSecretDGFile(sub) || (!isRead && (sub == ".gitignore" || sub == "rules" || strings.HasPrefix(sub, "rules/"))) {
 			return denyDecision("protected: .delivery-gate/" + sub)
 		}
 		if sub == "config.json" && dgAction != GuardActionAllow && (best == nil || guardActionRank[dgAction] > guardActionRank[best.Action]) {
@@ -398,6 +412,39 @@ func segWriteTargets(cmdToks []string) []string {
 	}
 	if (guardPyCmdRe.MatchString(c) && slices.Contains(args, "-c")) || ((c == "node" || c == "ruby" || c == "perl") && (slices.Contains(args, "-e") || slices.Contains(args, "-p"))) {
 		return nil
+	}
+	if guardPwshWriteCmds[c] {
+		var named, pos []string
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if strings.HasPrefix(a, "-") {
+				lo := strings.ToLower(a)
+				flag, val, hasSep := lo, "", false
+				if idx := strings.IndexAny(a, ":="); idx > 0 {
+					flag, val, hasSep = strings.ToLower(a[:idx]), a[idx+1:], true
+				}
+				if guardPwshPathFlags[flag] {
+					if hasSep {
+						if val != "" {
+							named = append(named, val)
+						}
+					} else if i+1 < len(args) {
+						named = append(named, args[i+1])
+						i++
+					}
+				} else if guardPwshNonPathFlags[flag] && !hasSep && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if a != "" {
+				pos = append(pos, a)
+			}
+		}
+		if len(named) > 0 {
+			return named
+		}
+		return pos
 	}
 	var out []string
 	for _, a := range args {

@@ -97,13 +97,19 @@ func copyMap(m map[string]any) map[string]any {
 	return out
 }
 
-func hasUnknownKeys(m map[string]any, allowed map[string]bool) bool {
+func unknownKeys(m map[string]any, allowed map[string]bool) []string {
+	var out []string
 	for k := range m {
 		if !allowed[k] {
-			return true
+			out = append(out, k)
 		}
 	}
-	return false
+	sort.Strings(out)
+	return out
+}
+
+func hasUnknownKeys(m map[string]any, allowed map[string]bool) bool {
+	return len(unknownKeys(m, allowed)) > 0
 }
 
 func sortedMapKeys(m map[string]any) []string {
@@ -302,9 +308,9 @@ func applyRolesLayer(rawRoles any, rst map[string]roleState, bds map[string]*bin
 }
 
 func applyAppsLayer(rawApps any, inPreset bool, opts ParseOptions, mc map[string]validatedManifest, rst map[string]roleState, bds map[string]*bindingRec) error {
-	am, err := requireMap(rawApps, "a", "")
-	if err != nil {
-		return err
+	am, ok := rawApps.(map[string]any)
+	if !ok || am == nil {
+		return NewConfigError("", "config field 'apps' must be a JSON object")
 	}
 	for _, ar := range sortedMapKeys(am) {
 		aid, err := ValidateIdent(ar, "a", "")
@@ -416,11 +422,11 @@ func ParseGlobalConfig(raw map[string]any, opts ParseOptions) (ProjectConfig, er
 	if err != nil {
 		return ProjectConfig{}, err
 	}
-	if hasUnknownKeys(m, GlobalConfigKeys) {
-		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", "hdr")
+	if unk := unknownKeys(m, GlobalConfigKeys); len(unk) > 0 {
+		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", fmt.Sprintf("global config contains unknown key(s): %s", strings.Join(unk, ", ")))
 	}
 	if ver, exists := m["version"]; exists && !isSupportedVersion(ver) {
-		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", "hdr")
+		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", fmt.Sprintf("unsupported global config version %v (supported: %v)", ver, SupportedVersions))
 	}
 	opts.ActivationScope = "global"
 	if len(m) == 0 {
@@ -454,12 +460,18 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	if k, exists := m["kind"]; exists {
 		ks, ok := k.(string)
 		if !ok {
-			return ProjectConfig{}, NewConfigError("", "hdr")
+			return ProjectConfig{}, NewConfigError("", fmt.Sprintf("config field 'kind' must be a string, got %T", k))
 		}
 		kindStr = ks
 	}
-	if !isSupportedVersion(m["version"]) || (kindStr != "repo" && kindStr != "workspace") || hasUnknownKeys(m, TopKeysV3) {
-		return ProjectConfig{}, NewConfigError("", "hdr")
+	if !isSupportedVersion(m["version"]) {
+		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("unsupported config version %v (supported: %v)", m["version"], SupportedVersions))
+	}
+	if kindStr != "repo" && kindStr != "workspace" {
+		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("invalid config kind %q (expected \"repo\" or \"workspace\")", kindStr))
+	}
+	if unk := unknownKeys(m, TopKeysV3); len(unk) > 0 {
+		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("config contains unknown key(s): %s", strings.Join(unk, ", ")))
 	}
 	if inh, exists := m["inherit"]; exists {
 		depth, err := parseInheritDepth(inh)

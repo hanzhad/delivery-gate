@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -178,5 +179,85 @@ func TestServeStdioJSONRPCNewlineAndContentLength(t *testing.T) {
 	}
 	if !strings.HasPrefix(framedOut.String(), "Content-Length: ") || !strings.Contains(framedOut.String(), `"id":9`) {
 		t.Errorf("unexpected Content-Length response: %q", framedOut.String())
+	}
+}
+
+type mcpVerdictForge struct {
+	stubForge
+	snap PRSnapshot
+	err  error
+}
+
+func (f *mcpVerdictForge) FetchPRSnapshot(_ context.Context, _ string, _ int) (PRSnapshot, error) {
+	if f.err != nil {
+		return PRSnapshot{}, f.err
+	}
+	return f.snap, nil
+}
+
+func TestServeStdioPRGateStatusIsErrorSemantics(t *testing.T) {
+	root := t.TempDir()
+	cfg := baseGateConfig(root)
+
+	callStdio := func(t *testing.T, fg ForgePort, reqLine string) map[string]any {
+		t.Helper()
+		srv, err := NewMCPServer(MCPServerOptions{Mode: ToolModeRO, Config: &cfg, Forge: fg})
+		if err != nil {
+			t.Fatalf("NewMCPServer: %v", err)
+		}
+		var out bytes.Buffer
+		if err := ServeStdio(context.Background(), srv, strings.NewReader(reqLine+"\n"), &out); err != nil {
+			t.Fatalf("ServeStdio: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (raw=%q)", err, out.String())
+		}
+		res, ok := resp["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing result in response: %v", resp)
+		}
+		return res
+	}
+
+	reqWithPR := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pr_gate_status","arguments":{"project_root":%q,"pr":12}}}`, filepath.ToSlash(root))
+
+	// Valid structured non-zero verdict (draft PR) must set isError:false.
+	draftRes := callStdio(t, &mcpVerdictForge{
+		snap: PRSnapshot{Repo: cfg.Repo, Number: 12, State: "OPEN", IsDraft: true, HeadSHA: "abc123", BaseRef: "main", HeadRef: "feat/x"},
+	}, reqWithPR)
+	if isErr, _ := draftRes["isError"].(bool); isErr {
+		t.Errorf("pr_gate_status valid non-zero verdict: isError = true, want false (res=%v)", draftRes)
+	}
+	if sc, _ := draftRes["structuredContent"].(map[string]any); sc["status"] == "" || sc["exit_code"] == float64(0) {
+		t.Errorf("pr_gate_status valid non-zero verdict: unexpected structuredContent=%v", sc)
+	}
+
+	// Valid structured READY verdict (exit_code 0) must set isError:false.
+	readyRes := callStdio(t, &mcpVerdictForge{
+		snap: PRSnapshot{
+			Repo: cfg.Repo, Number: 12, State: "OPEN", Mergeable: "MERGEABLE",
+			HeadSHA: "abc123", BaseRef: "main", HeadRef: "feat/x",
+			FilesStatus: FilesStatusOK, ChangedFiles: []ChangedFile{{Path: "a.go", Additions: 1}},
+		},
+	}, reqWithPR)
+	if isErr, _ := readyRes["isError"].(bool); isErr {
+		t.Errorf("pr_gate_status READY verdict: isError = true, want false (res=%v)", readyRes)
+	}
+
+	// Actual forge fetch error must set isError:true.
+	fetchErrRes := callStdio(t, &mcpVerdictForge{err: errors.New("forge unreachable")}, reqWithPR)
+	if isErr, _ := fetchErrRes["isError"].(bool); !isErr {
+		t.Errorf("pr_gate_status fetch error: isError = false, want true (res=%v)", fetchErrRes)
+	}
+	if sc, _ := fetchErrRes["structuredContent"].(map[string]any); sc["error"] == "" {
+		t.Errorf("pr_gate_status fetch error: missing error field in structuredContent=%v", sc)
+	}
+
+	// Missing required pr argument must set isError:true.
+	reqMissingPR := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pr_gate_status","arguments":{"project_root":%q}}}`, filepath.ToSlash(root))
+	argErrRes := callStdio(t, &mcpVerdictForge{}, reqMissingPR)
+	if isErr, _ := argErrRes["isError"].(bool); !isErr {
+		t.Errorf("pr_gate_status missing pr arg: isError = false, want true (res=%v)", argErrRes)
 	}
 }

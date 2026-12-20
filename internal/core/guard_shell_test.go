@@ -157,7 +157,7 @@ func TestUnwrapCommandAndMutatingClassification(t *testing.T) {
 		`git commit -n -m "msg"`,
 		`git commit -m "msg"`,
 		`git push origin main`,
-		`python3 -c "print(1)"`,
+		`python3 -c "open('x','w').write('y')"`,
 		`node -e "console.log(1)"`,
 		`ruby -e "puts 1"`,
 		`perl -e "print 1"`,
@@ -183,6 +183,60 @@ func TestUnwrapCommandAndMutatingClassification(t *testing.T) {
 	for _, cmd := range readOnlyCmds {
 		if IsMutatingCommand(TokenizeShell(cmd, true), false) {
 			t.Errorf("IsMutatingCommand(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestIsMutatingCommandReadOnlyPythonInlineAndGitTag(t *testing.T) {
+	readOnlyCmds := []string{
+		`python3 -c "print(1)"`,
+		`python -c "import json, sys; print(json.dumps({'ok': True}))"`,
+		`python3 -c "import os; print(os.listdir('.'))"`,
+		`git tag`,
+		`git tag -l`,
+		`git tag --list "v*"`,
+		`git tag --sort=-v:refname`,
+	}
+	for _, cmd := range readOnlyCmds {
+		if IsMutatingCommand(TokenizeShell(cmd, true), false) {
+			t.Errorf("IsMutatingCommand(%q) = true, want false", cmd)
+		}
+	}
+
+	mutatingCmds := []string{
+		`python3 -c "open('out.txt', 'w').write('x')"`,
+		`python3 -c "import os; os.remove('tmp.txt')"`,
+		`python3 -c "import pathlib; pathlib.Path('a').write_text('b')"`,
+		`python3 -c "import shutil; shutil.rmtree('build')"`,
+	}
+	for _, cmd := range mutatingCmds {
+		if !IsMutatingCommand(TokenizeShell(cmd, true), false) {
+			t.Errorf("IsMutatingCommand(%q) = false, want true", cmd)
+		}
+	}
+}
+
+func TestIsMutatingCommandPythonInlineEdgeCases(t *testing.T) {
+	readOnlyCmds := []string{
+		`python3 -uc "print(1)"`,
+		`python3 -c "print(open('data.txt').read())"`,
+		`python3 -c "print(open('data.txt', 'r').read())"`,
+		`python3 -c "print(open('workflow.yml', 'r').read())"`,
+	}
+	for _, cmd := range readOnlyCmds {
+		if IsMutatingCommand(TokenizeShell(cmd, true), false) {
+			t.Errorf("IsMutatingCommand(%q) = true, want false", cmd)
+		}
+	}
+	mutatingCmds := []string{
+		`python3 -uc "import os; os.remove('tmp.txt')"`,
+		`python3 -Bc "open('out.txt','w').write('x')"`,
+		`python3 -c "open('data.txt', mode='a')"`,
+		`python3 -c "open('data.txt', encoding='utf-8', mode='w+')"`,
+	}
+	for _, cmd := range mutatingCmds {
+		if !IsMutatingCommand(TokenizeShell(cmd, true), false) {
+			t.Errorf("IsMutatingCommand(%q) = false, want true", cmd)
 		}
 	}
 }

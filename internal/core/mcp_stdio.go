@@ -225,8 +225,16 @@ func ServeStdio(ctx context.Context, server *MCPServer, stdin io.Reader, stdout 
 			}
 			textBytes, _ := json.Marshal(r)
 			okVal, hasOK := r["ok"].(bool)
+			isErr := hasOK && !okVal
+			if isErr && tName == "pr_gate_status" {
+				errVal, _ := r["error"].(string)
+				statusVal, _ := r["status"].(string)
+				if errVal == "" && statusVal != "" {
+					isErr = false
+				}
+			}
 			res = map[string]any{
-				"content": []map[string]any{{"type": "text", "text": string(textBytes)}}, "structuredContent": r, "isError": hasOK && !okVal,
+				"content": []map[string]any{{"type": "text", "text": string(textBytes)}}, "structuredContent": r, "isError": isErr,
 			}
 		default:
 			if wErr := writeJSONRPCMessage(stdout, rid, framed, nil, map[string]any{"code": -32601, "message": "Method not found: " + method}); wErr != nil {
