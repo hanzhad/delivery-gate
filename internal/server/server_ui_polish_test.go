@@ -455,3 +455,308 @@ func TestGlobalReturnsMetadataForGuardsAndHarnesses(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectorRealAppConfigAndDisabledOverridden(t *testing.T) {
+	env, proj, slug, _ := setupTestEnv(t)
+
+	registerTestApp(t, env.HomeDir, map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "extra-reviewer",
+		"version":     "1.2.0",
+		"description": "Extra reviewer",
+		"provides":    []string{"reviewer"},
+		"scopes":      []string{"project"},
+		"command":     []string{"true"},
+	}, nil)
+
+	registerTestApp(t, env.HomeDir, map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "disabled-hook",
+		"version":     "1.0.0",
+		"description": "Disabled hook",
+		"provides":    []string{"hooks"},
+		"scopes":      []string{"project"},
+		"command":     []string{"true"},
+	}, nil)
+
+	presetSrc := filepath.Join(t.TempDir(), "team-strict.json")
+	presetJSON := `{
+  "version": 3,
+  "apps": {
+    "demo-guard": { "enabled": true, "options": { "mode": "preset-default" } },
+    "extra-reviewer": { "enabled": true, "options": { "threshold": 2 } },
+    "disabled-hook": { "enabled": true }
+  }
+}`
+	if err := os.WriteFile(presetSrc, []byte(presetJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.ImportLocalPreset(env.HomeDir, presetSrc, "team-strict"); err != nil {
+		t.Fatalf("ImportLocalPreset: %v", err)
+	}
+
+	projCfg := `{
+  "version": 3,
+  "kind": "repo",
+  "repo": "acme/demo",
+  "default_branch": "main",
+  "pr_gate_required": false,
+  "presets": [{"app": "local", "name": "team-strict"}],
+  "apps": {
+    "demo-guard": { "enabled": true, "options": { "mode": "project-override" } },
+    "disabled-hook": { "enabled": false }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), []byte(projCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	rec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/projects/"+slug+"/inspector", "", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET inspector failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Presets []map[string]any `json:"presets"`
+		Apps    []map[string]any `json:"apps"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal inspector: %v", err)
+	}
+
+	foundPreset := false
+	for _, p := range resp.Presets {
+		if ref, _ := p["ref"].(string); ref == "local/team-strict" {
+			foundPreset = true
+		}
+	}
+	if !foundPreset {
+		t.Fatalf("expected presets array to contain local/team-strict, got %#v", resp.Presets)
+	}
+
+	byName := map[string]map[string]any{}
+	for _, a := range resp.Apps {
+		if n, _ := a["name"].(string); n != "" {
+			byName[n] = a
+		}
+	}
+
+	demo, ok := byName["demo-guard"]
+	if !ok {
+		t.Fatalf("expected demo-guard in inspector apps, got %v", byName)
+	}
+	if enabled, ok := demo["enabled"].(bool); !ok || !enabled {
+		t.Errorf("demo-guard enabled = %#v, want true", demo["enabled"])
+	}
+	if overridden, ok := demo["overridden"].(bool); !ok || !overridden {
+		t.Errorf("demo-guard overridden = %#v, want true", demo["overridden"])
+	}
+	demoCfg, _ := demo["config"].(map[string]any)
+	demoOpts, _ := demoCfg["options"].(map[string]any)
+	if mode, _ := demoOpts["mode"].(string); mode != "project-override" {
+		t.Errorf("demo-guard config.options.mode = %#v, want %q (full config: %#v)", demoOpts["mode"], "project-override", demo["config"])
+	}
+	if rawCfg, _ := demo["raw_config"].(map[string]any); len(rawCfg) == 0 {
+		t.Errorf("demo-guard raw_config empty or missing: %#v", demo["raw_config"])
+	}
+
+	extra, ok := byName["extra-reviewer"]
+	if !ok {
+		t.Fatalf("expected extra-reviewer in inspector apps, got %v", byName)
+	}
+	if enabled, ok := extra["enabled"].(bool); !ok || !enabled {
+		t.Errorf("extra-reviewer enabled = %#v, want true", extra["enabled"])
+	}
+	if overridden, ok := extra["overridden"].(bool); !ok || overridden {
+		t.Errorf("extra-reviewer overridden = %#v, want false", extra["overridden"])
+	}
+	extraCfg, _ := extra["config"].(map[string]any)
+	extraOpts, _ := extraCfg["options"].(map[string]any)
+	if th, _ := extraOpts["threshold"].(float64); th != 2 {
+		t.Errorf("extra-reviewer config.options.threshold = %#v, want 2 (full config: %#v)", extraOpts["threshold"], extra["config"])
+	}
+
+	disabled, ok := byName["disabled-hook"]
+	if !ok {
+		t.Fatalf("expected disabled-hook to be included in inspector apps, got %v", byName)
+	}
+	if enabled, ok := disabled["enabled"].(bool); !ok || enabled {
+		t.Errorf("disabled-hook enabled = %#v, want false", disabled["enabled"])
+	}
+	if overridden, ok := disabled["overridden"].(bool); !ok || !overridden {
+		t.Errorf("disabled-hook overridden = %#v, want true", disabled["overridden"])
+	}
+	disabledCfg, _ := disabled["config"].(map[string]any)
+	if cfgEnabled, ok := disabledCfg["enabled"].(bool); !ok || cfgEnabled {
+		t.Errorf("disabled-hook config.enabled = %#v, want false", disabled["config"])
+	}
+}
+
+func TestAppFilesEndpointAndSecurity(t *testing.T) {
+	env, _, _, srcApp := setupTestEnv(t)
+
+	binPayload := []byte{0x00, 0x01, 0x02, 0x7f, 'b', 'i', 'n', 0x00}
+	if err := os.WriteFile(filepath.Join(srcApp, "payload.bin"), binPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterLocalApp(env.HomeDir, srcApp, runtime.RegisterLocalAppOptions{
+		Name:         "demo-guard",
+		ConfirmOwner: true,
+		Force:        true,
+	}); err != nil {
+		t.Fatalf("re-register demo-guard: %v", err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+
+	rec := doJSONReq(t, h, http.MethodGet, "/api/v1/apps/demo-guard/files", "", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/demo-guard/files failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Files []map[string]any `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal app files list: %v", err)
+	}
+	if len(listResp.Files) < 3 {
+		t.Fatalf("expected at least 3 files in demo-guard, got %#v", listResp.Files)
+	}
+
+	var paths []string
+	byPath := map[string]map[string]any{}
+	for _, f := range listResp.Files {
+		p, _ := f["path"].(string)
+		paths = append(paths, p)
+		byPath[p] = f
+	}
+	assertStrictlySorted(t, "app files", paths)
+
+	for _, textFile := range []string{"AGENTS.md", "app.json"} {
+		entry, ok := byPath[textFile]
+		if !ok {
+			t.Errorf("missing %q in app files list: %v", textFile, paths)
+			continue
+		}
+		if bin, ok := entry["binary"].(bool); !ok || bin {
+			t.Errorf("%s binary = %#v, want false", textFile, entry["binary"])
+		}
+		if sum, _ := entry["sha256"].(string); strings.TrimSpace(sum) == "" {
+			t.Errorf("%s missing sha256 metadata: %#v", textFile, entry)
+		}
+	}
+	binEntry, ok := byPath["payload.bin"]
+	if !ok {
+		t.Fatalf("missing payload.bin in app files list: %v", paths)
+	}
+	if bin, ok := binEntry["binary"].(bool); !ok || !bin {
+		t.Errorf("payload.bin binary = %#v, want true", binEntry["binary"])
+	}
+
+	readRec := doJSONReq(t, h, http.MethodGet, "/api/v1/apps/demo-guard/files?path=app.json", "", nil, nil)
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("GET app.json failed: %d %s", readRec.Code, readRec.Body.String())
+	}
+	var fileResp struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(readRec.Body.Bytes(), &fileResp); err != nil {
+		t.Fatalf("unmarshal app.json response: %v", err)
+	}
+	if fileResp.Path != "app.json" {
+		t.Errorf("file response path = %q, want %q", fileResp.Path, "app.json")
+	}
+	if !strings.Contains(fileResp.Content, `"demo-guard"`) {
+		t.Errorf("file response content missing demo-guard manifest: %q", fileResp.Content)
+	}
+
+	for _, bad := range []string{"../apps.lock.json", "/etc/passwd", "payload.bin"} {
+		badRec := doJSONReq(t, h, http.MethodGet, "/api/v1/apps/demo-guard/files?path="+bad, "", nil, nil)
+		if badRec.Code != http.StatusBadRequest {
+			t.Errorf("GET ?path=%s status = %d, want 400 (body: %s)", bad, badRec.Code, badRec.Body.String())
+		}
+	}
+}
+
+func TestGitHubURLFromSourceURL(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	lockPath := filepath.Join(env.HomeDir, "apps.lock.json")
+	rawLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read apps.lock.json: %v", err)
+	}
+	var lockDoc map[string]any
+	if err := json.Unmarshal(rawLock, &lockDoc); err != nil {
+		t.Fatalf("unmarshal apps.lock.json: %v", err)
+	}
+	appsMap, _ := lockDoc["apps"].(map[string]any)
+	demoEntry, _ := appsMap["demo-guard"].(map[string]any)
+	const srcURL = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/index.json"
+	const wantGitHub = "https://github.com/hanzhad/delivery-gate-apps/tree/main/apps/demo-guard"
+	demoEntry["source"] = "official"
+	demoEntry["source_url"] = srcURL
+	updatedLock, err := json.MarshalIndent(lockDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, updatedLock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+
+	gRec := doJSONReq(t, h, http.MethodGet, "/api/v1/global", "", nil, nil)
+	if gRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/global failed: %d %s", gRec.Code, gRec.Body.String())
+	}
+	var gl struct {
+		Apps []map[string]any `json:"apps"`
+	}
+	if err := json.Unmarshal(gRec.Body.Bytes(), &gl); err != nil {
+		t.Fatalf("unmarshal /api/v1/global: %v", err)
+	}
+	var gotDemo map[string]any
+	for _, a := range gl.Apps {
+		if n, _ := a["name"].(string); n == "demo-guard" {
+			gotDemo = a
+			break
+		}
+	}
+	if gotDemo == nil {
+		t.Fatalf("demo-guard missing from /api/v1/global apps")
+	}
+	if got, _ := gotDemo["source"].(string); got != "official" {
+		t.Errorf("/api/v1/global demo-guard source = %q, want %q", got, "official")
+	}
+	if got, _ := gotDemo["source_url"].(string); got != srcURL {
+		t.Errorf("/api/v1/global demo-guard source_url = %q, want %q", got, srcURL)
+	}
+	if got, _ := gotDemo["github_url"].(string); got != wantGitHub {
+		t.Errorf("/api/v1/global demo-guard github_url = %q, want %q", got, wantGitHub)
+	}
+
+	fRec := doJSONReq(t, h, http.MethodGet, "/api/v1/apps/demo-guard/files", "", nil, nil)
+	if fRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/apps/demo-guard/files failed: %d %s", fRec.Code, fRec.Body.String())
+	}
+	var filesDoc map[string]any
+	if err := json.Unmarshal(fRec.Body.Bytes(), &filesDoc); err != nil {
+		t.Fatalf("unmarshal /api/v1/apps/demo-guard/files: %v", err)
+	}
+	if got, _ := filesDoc["github_url"].(string); got != wantGitHub {
+		t.Errorf("/api/v1/apps/demo-guard/files github_url = %q, want %q", got, wantGitHub)
+	}
+}

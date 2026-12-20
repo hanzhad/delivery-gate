@@ -43,6 +43,7 @@ const div=(c,...ch)=>el("div",{className:c},...ch),row=(...c)=>div("dg-r",...c),
 const h1=(t)=>el("h1",{className:"dg-t"},t),sub=(t)=>el("p",{className:"dg-card-sub"},t);
 const fld=(id,l,i)=>div("dg-f",el("label",{className:"dg-lb",for:id},l),i);
 const btn=(l,f,i,v="secondary")=>Button({label:l,variant:v,icon:i,onClick:f});
+const extLink=(l,h)=>typeof h==="string"&&h.startsWith("https://")?el("a",{className:"dg-btn dg-btn--ghost dg-ext",href:h,target:"_blank",rel:"noopener noreferrer"},Icon("external-link",{size:16}),l):null;
 const bdg=(l,t="neutral",i,title)=>el("span",{className:`dg-badge dg-badge--${t}`,title},i?Icon(i,{size:13}):null,l);
 const crd=(t,b,o={})=>Card({title:t,body:b,...o});
 const Err=(m)=>el("div",{className:"dg-eb",role:"alert"},Icon("alert-triangle",{size:18}),el("span",{},String(m||"Error")));
@@ -67,28 +68,75 @@ const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",classNa
   div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
   div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
 
-function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,onSaved}){
-  set(hdr,crumb(crumbs,back));set(main,Skeleton({lines:5}));
-  ctx.api(getUrl).then((d)=>{
-    let mode="form",draft=JSON.stringify(d[rawKey]||{},null,2),res=d.resolved,msg="",err="",saving=false;
-    const host=div("dg-stack"),parse=()=>{try{return{ok:1,obj:JSON.parse(draft)};}catch(e){return{ok:0,err:e.message};}};
+function configEditor(ctx,{title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,onSaved,initialData}){
+  const host=div("dg-stack");
+  const mountData=(d)=>{
+    let base=JSON.stringify(d[rawKey]||{},null,2),mode="form",draft=base,res=d.resolved,msg="",err="",saving=false;
+    const parse=()=>{try{return{ok:1,obj:JSON.parse(draft)};}catch(e){return{ok:0,err:e.message};}};
+    const fmtP=(x)=>typeof x==="string"?x:x?.app&&x?.name?`${x.app}/${x.name}`:"";
     const draw=()=>{
-      const p=parse(),diff=draft===JSON.stringify(d[rawKey]||{},null,2)?"No changes.":`--- current\n+++ draft\n${draft}`;
+      const p=parse(),diff=draft===base?"No changes.":`--- current\n+++ draft\n${draft}`;
       const body=div("dg-stack",tabs("Mode",mode,[["form","Form"],["json","Raw JSON"],["resolved","Resolved"]],(id)=>{mode=id;draw();}),err?Err(err):null,msg?div("dg-hb",Icon("check-circle",{size:16}),msg):null);
-      if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});body.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
+      if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});body.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).map(fmtP).filter(Boolean).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
       else if(mode==="json")body.appendChild(crd("Raw JSON",fld("dg-cr","JSON",el("textarea",{id:"dg-cr",className:"dg-ta",value:draft,onInput:(e)=>{draft=e.target.value;}}))));
       else body.appendChild(crd("Resolved",renderResolved?renderResolved(res||{}):CodeWell({code:JSON.stringify(res||{},null,2),language:"json"})));
       body.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
-        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});if(onSaved)onSaved();ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
+        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{const sv=await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});base=draft;res=sv.resolved||res;saving=false;msg="Saved.";ctx.toast("Saved.");draw();if(onSaved)onSaved(sv);}catch(e){err=e.message;saving=false;draw();}}});}}));
       set(host,div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
     };
-    draw();set(main,host);
-  }).catch((e)=>set(main,Err(e.message)));
+    draw();
+  };
+  if(initialData){mountData(initialData);return host;}
+  set(host,Skeleton({lines:5}));
+  ctx.api(getUrl).then(mountData).catch((e)=>set(host,Err(e.message)));
+  return host;
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configPage};
+function configPage(ctx,hdr,main,opts){
+  set(hdr,crumb(opts.crumbs,opts.back));
+  set(main,configEditor(ctx,{...opts,onSaved:(sv)=>{if(opts.onSaved)opts.onSaved(sv);if(opts.back)navTo(opts.back);}}));
+}
+
+function appFilesView(ctx,appName){
+  const host=div("dg-stack"),viewer=div("dg-stack");
+  const fmtSz=(n)=>n>=1024?`${(n/1024).toFixed(1)} KB`:`${n||0} B`;
+  const langOf=(p)=>{const m=String(p||"").toLowerCase().match(/\.([a-z0-9]+)$/);return({json:"json",md:"markdown",js:"javascript",ts:"typescript",py:"python",sh:"bash",go:"go",yaml:"yaml",yml:"yaml",css:"css",html:"html"})[m?.[1]]||"text";};
+  let files=[],cur="",reqId=0;
+  const rowEls=new Map();
+  const openFile=(f)=>{
+    const prev=rowEls.get(cur);if(prev)prev.removeAttribute("aria-current");
+    cur=f.path;
+    const next=rowEls.get(cur);if(next)next.setAttribute("aria-current","true");
+    if(f.binary){set(viewer,EmptyState({icon:"file-text",title:f.path,description:"Binary file cannot be previewed."}));return;}
+    const myReq=++reqId;
+    set(viewer,Skeleton({lines:4}));
+    ctx.api(`/api/v1/apps/${enc(appName)}/files?path=${enc(f.path)}`).then((res)=>{
+      if(myReq!==reqId)return;
+      set(viewer,div("dg-rb",el("span",{className:"dg-in"},res.path),row(bdg(fmtSz(res.size),"neutral"),res.sha256?bdg(res.sha256.slice(0,8),"secondary"):null)),CodeWell({code:res.content||"",language:langOf(res.path)}));
+    }).catch((e)=>{if(myReq===reqId)set(viewer,Err(e.message));});
+  };
+  set(host,Skeleton({lines:4}));
+  ctx.api(`/api/v1/apps/${enc(appName)}/files`).then((d)=>{
+    files=d.files||[];
+    if(!files.length){set(host,EmptyState({icon:"file-text",title:"No files"}));return;}
+    rowEls.clear();
+    const list=div("dg-file-list",files.map((f)=>{
+      const r=el("button",{type:"button",className:"dg-file-row",onClick:()=>openFile(f)},
+        el("span",{className:"dg-in"},f.path),
+        div("dg-file-meta",f.binary?bdg("Binary","secondary"):null,el("span",{className:"dg-im"},fmtSz(f.size))));
+      rowEls.set(f.path,r);
+      return r;
+    }));
+    set(host,list,viewer);
+    const first=files.find((f)=>f.path==="app.json"&&!f.binary)||files.find((f)=>!f.binary)||files[0];
+    if(first)openFile(first);
+  }).catch((e)=>set(host,Err(e.message)));
+  return host;
+}
+
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};

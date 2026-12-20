@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 	"github.com/hanzhad/delivery-gate/internal/runtime"
@@ -298,6 +301,9 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			return M{"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion, "platform": res.Platform, "upgraded_apps": res.UpgradedApps}, err
 		}
 	}
+	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet && parts[1] == "files" {
+		return s.handleAppFiles(r, parts[0])
+	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "projects/"), "/", 2); strings.HasPrefix(p, "projects/") && len(parts) == 2 {
 		if _, err := runtime.SafeIdentifier(parts[0]); err != nil {
 			return nil, err
@@ -344,43 +350,81 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		if err != nil {
 			return nil, err
 		}
-		lockApps := mapOrNil(lock["apps"])
+		lockApps, lockPresets := mapOrNil(lock["apps"]), mapOrNil(lock["presets"])
+		presetsOut, presetApps := []M{}, map[string]bool{}
+		for _, pr := range cfg.Presets {
+			ref := pr.App + "/" + pr.Name
+			lEnt := mapOrNil(lockPresets[ref])
+			src, srcURL := strF(lEnt, "source"), strF(lEnt, "source_url")
+			pEnt := M{"ref": ref, "app": pr.App, "name": pr.Name, "version": strF(lEnt, "version"), "source": src, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", pr.Name)}
+			if pPath, pErr := runtime.VerifyInstalledPreset(s.Env.HomeDir, pr.App, pr.Name, lock, nil); pErr == nil {
+				if pDoc, dErr := core.ReadConfigJSON(pPath, "CONFIG_ERROR"); dErr == nil {
+					pEnt["config"] = pDoc
+					for appID := range mapOrNil(pDoc["apps"]) {
+						presetApps[appID] = true
+					}
+				}
+				if filepath.Base(pPath) == "preset.json" {
+					if ag, _ := os.ReadFile(filepath.Join(filepath.Dir(pPath), "AGENTS.md")); len(ag) > 0 {
+						pEnt["agents_md"] = string(ag)
+					}
+				}
+			}
+			presetsOut = append(presetsOut, pEnt)
+		}
+		slices.SortFunc(presetsOut, func(a, b M) int { return strings.Compare(strF(a, "ref"), strF(b, "ref")) })
 		appsOut, rulesOut, skillsOut, envSt, seen := []M{}, []string{}, []string{}, []M{}, map[string]bool{}
 		for _, b := range cfg.Apps {
-			if !b.Enabled || seen[b.App] {
+			if seen[b.App] {
 				continue
 			}
 			seen[b.App] = true
 			mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
 			appDir, provs, allow, pfxs := filepath.Join(s.Env.HomeDir, "apps", b.App), strSl(mf["provides"]), strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
-			loaded, _ := runtime.LoadRepoEnv(kp.ProjectRoot, allow, pfxs)
-			for k := range loaded {
-				if !slices.Contains(allow, k) {
-					allow = append(allow, k)
-				}
-			}
-			for _, k := range allow {
-				_, ok := loaded[k]
-				envSt = append(envSt, M{"app": b.App, "key": k, "present": ok})
-			}
 			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
 			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
 			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
-			if len(ag) > 0 {
-				rulesOut = append(rulesOut, b.App)
+			if b.Enabled {
+				loaded, _ := runtime.LoadRepoEnv(kp.ProjectRoot, allow, pfxs)
+				for k := range loaded {
+					if !slices.Contains(allow, k) {
+						allow = append(allow, k)
+					}
+				}
+				for _, k := range allow {
+					_, ok := loaded[k]
+					envSt = append(envSt, M{"app": b.App, "key": k, "present": ok})
+				}
+				if len(ag) > 0 {
+					rulesOut = append(rulesOut, b.App)
+				}
+				if len(sk) > 0 || slices.Contains(provs, "skill") {
+					skillsOut = append(skillsOut, b.App)
+				}
 			}
-			if len(sk) > 0 || slices.Contains(provs, "skill") {
-				skillsOut = append(skillsOut, b.App)
+			rawEntry, direct := rawApps[b.App]
+			if !direct && b.ID != "" {
+				rawEntry, direct = rawApps[b.ID]
 			}
+			inPreset := presetApps[b.App] || (b.ID != "" && presetApps[b.ID])
 			origin := "project"
-			if _, direct := rawApps[b.App]; !direct && len(cfg.Presets) > 0 {
+			if !direct && (inPreset || len(cfg.Presets) > 0) {
 				origin = "preset"
 			}
+			overridden := direct && inPreset
+			lockEnt := mapOrNil(lockApps[b.App])
+			src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
 			ent := M{
 				"name": b.App, "provides": provs, "version": strF(mf, "version"),
-				"description": strF(mf, "description"), "source": strF(mapOrNil(lockApps[b.App]), "source"),
-				"origin": origin, "readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+				"description": strF(mf, "description"), "source": src, "source_url": srcURL,
+				"github_url": githubURLFromSource(srcURL, "apps", b.App),
+				"enabled": b.Enabled, "overridden": overridden, "origin": origin,
+				"config": core.AppBindingToDict(b),
+				"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
 				"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+			}
+			if rawMap := mapOrNil(rawEntry); len(rawMap) > 0 {
+				ent["raw_config"] = rawMap
 			}
 			if mErr != nil {
 				ent["error"] = mErr.Error()
@@ -396,7 +440,7 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			}
 			return strings.Compare(strF(a, "key"), strF(b, "key"))
 		})
-		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
+		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "presets": presetsOut, "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
 	case "GET diff-check":
@@ -418,9 +462,12 @@ func (s *Server) handleGlobalGet() (any, error) {
 		ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
 		sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
 		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+		lockEnt := mapOrNil(lockApps[name])
+		src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
 		appByName[name] = M{
 			"name": name, "provides": provs, "version": strF(mf, "version"),
-			"description": strF(mf, "description"), "source": strF(mapOrNil(lockApps[name]), "source"),
+			"description": strF(mf, "description"), "source": src, "source_url": srcURL,
+			"github_url": githubURLFromSource(srcURL, "apps", name),
 			"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
 			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
 		}
@@ -536,4 +583,134 @@ func (s *Server) handleStoreCatalog() (any, error) {
 		return strings.Compare(strF(a, "ref"), strF(b, "ref"))
 	})
 	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut}, nil
+}
+
+func githubURLFromSource(sourceURL, kind, name string) string {
+	u, err := url.Parse(strings.TrimSpace(sourceURL))
+	if err != nil || u.Scheme != "https" || strings.TrimSpace(name) == "" {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "raw.githubusercontent.com":
+		if len(parts) >= 3 {
+			return fmt.Sprintf("https://github.com/%s/%s/tree/%s/%s/%s", parts[0], parts[1], parts[2], kind, name)
+		}
+	case "github.com":
+		if len(parts) >= 2 {
+			repo, branch := strings.TrimSuffix(parts[1], ".git"), "main"
+			if len(parts) >= 4 && (parts[2] == "tree" || parts[2] == "blob") {
+				branch = parts[3]
+			}
+			return fmt.Sprintf("https://github.com/%s/%s/tree/%s/%s/%s", parts[0], repo, branch, kind, name)
+		}
+	}
+	return ""
+}
+
+func isBinaryBytes(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	sample := data
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	return bytes.IndexByte(sample, 0) >= 0 || !utf8.Valid(data)
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) handleAppFiles(r *http.Request, name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	lockEnt := mapOrNil(mapOrNil(lock["apps"])[name])
+	appDir := filepath.Join(s.Env.HomeDir, "apps", name)
+	fi, err := os.Stat(appDir)
+	if err != nil || !fi.IsDir() || len(lockEnt) == 0 {
+		return nil, core.NewConfigError("NOT_FOUND", "unknown app:"+name)
+	}
+	realRoot, err := filepath.EvalSymlinks(appDir)
+	if err != nil {
+		return nil, core.NewConfigError("NOT_FOUND", "unknown app:"+name)
+	}
+	src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
+	ghURL := githubURLFromSource(srcURL, "apps", name)
+	if rel := strings.TrimSpace(r.URL.Query().Get("path")); rel != "" {
+		if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") || filepath.IsAbs(rel) {
+			return nil, core.NewConfigError("INVALID_ARGS", "invalid relative file path")
+		}
+		clean := path.Clean(strings.ReplaceAll(rel, "\\", "/"))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+			return nil, core.NewConfigError("INVALID_ARGS", "path traversal is forbidden")
+		}
+		target := filepath.Join(appDir, filepath.FromSlash(clean))
+		lstat, lErr := os.Lstat(target)
+		if lErr != nil {
+			if os.IsNotExist(lErr) {
+				return nil, core.NewConfigError("NOT_FOUND", "file not found")
+			}
+			return nil, core.NewConfigError("INVALID_ARGS", "invalid file path")
+		}
+		if lstat.Mode()&os.ModeSymlink != 0 || lstat.IsDir() {
+			return nil, core.NewConfigError("INVALID_ARGS", "symlinks and directories cannot be read")
+		}
+		realTarget, rErr := filepath.EvalSymlinks(target)
+		if rErr != nil {
+			return nil, core.NewConfigError("INVALID_ARGS", "invalid file path")
+		}
+		relCheck, relErr := filepath.Rel(realRoot, realTarget)
+		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+			return nil, core.NewConfigError("INVALID_ARGS", "path escapes app root")
+		}
+		if lstat.Size() > 2<<20 {
+			return nil, core.NewConfigError("INVALID_ARGS", "file exceeds 2 MiB preview limit")
+		}
+		data, readErr := os.ReadFile(realTarget)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if isBinaryBytes(data) {
+			return nil, core.NewConfigError("INVALID_ARGS", "binary file cannot be previewed")
+		}
+		return M{
+			"ok": true, "app": name, "path": clean, "size": lstat.Size(), "binary": false,
+			"sha256": sha256Hex(data), "content": string(data),
+			"source": src, "source_url": srcURL, "github_url": ghURL,
+		}, nil
+	}
+	files := []M{}
+	err = filepath.WalkDir(appDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		relPath, rErr := filepath.Rel(appDir, p)
+		if rErr != nil {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return nil
+		}
+		data, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return nil
+		}
+		files = append(files, M{
+			"path": filepath.ToSlash(relPath), "size": info.Size(),
+			"binary": isBinaryBytes(data), "sha256": sha256Hex(data),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(files, func(a, b M) int { return strings.Compare(strF(a, "path"), strF(b, "path")) })
+	return M{"ok": true, "app": name, "source": src, "source_url": srcURL, "github_url": ghURL, "files": files}, nil
 }

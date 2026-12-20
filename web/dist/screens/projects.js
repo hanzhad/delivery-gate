@@ -3,14 +3,13 @@ import{Button,CodeWell,EmptyState,MarkdownView,Skeleton}from"../kit.js";
 import{JsonView}from"../rich.js";
 import{U}from"../app.js";
 
-const cache={ins:new Map(),cfg:new Map(),gl:null};
+const cache={ins:new Map(),cfg:new Map()};
+const ADAPTER_KINDS=new Set(["workspace","forge","tracker","harness"]);
 
 export function renderProjects({ctx,route,header,main}){
 const [,slug,s,item]=route.parts;
 if(!slug)return list(ctx,header,main);
-const e=U.enc(slug),title=U.projName(slug);
-if(s==="config")return U.configPage(ctx,header,main,{crumbs:[["Projects","#/projects"],[title,`#/projects/${e}`,slug],["Config"]],back:`#/projects/${e}`,title:`${title} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`/api/v1/projects/${e}/config`,rawKey:"raw",saveUrl:`/api/v1/projects/${e}/config`,valUrl:`/api/v1/projects/${e}/config/validate`,renderResolved:(obj)=>JsonView({data:obj,projectSlug:slug,onNavigate:ctx.navigate}),onSaved:()=>{cache.ins.delete(slug);cache.cfg.delete(slug);cache.gl=null;}});
-return s==="item"&&item?detail(ctx,slug,item,header,main):overview(ctx,slug,header,main);
+return detail(ctx,slug,s==="item"&&item?item:"",header,main);
 }
 
 function list(ctx,header,main){
@@ -24,21 +23,34 @@ const load=async()=>{l=true;err="";draw();try{rows=((await ctx.api("/api/v1/proj
 load();
 }
 
-function scopeBadge(a){
-if(a.origin==="preset")return["Preset","primary","Inherited from this project's preset"];
-return["Project","primary","Configured directly in this project"];
+function appBadges(a){
+const on=a.enabled!==false;
+const st=on?["Enabled","primary","Enabled in this project"]:["Disabled","neutral","Disabled in this project"];
+if(a.overridden)return[st,["Overridden","secondary","Overridden in project config"]];
+return[st,a.origin==="preset"?["Preset","neutral","Inherited from preset"]:["Project","neutral","Configured in project"]];
 }
 
-function collectItems(ins,gl){
+function groupProjectItems(ins){
 const cmp=(a,b)=>String(a.name).localeCompare(String(b.name));
-const glByName=new Map((gl?.apps||[]).map((a)=>[a.name,a]));
-const pIt=(ins?.apps||[]).map((a)=>({name:a.name,kind:a.provides?.[0]||"layers",badge:scopeBadge(a),scope:"project",desc:a.description||""})).sort(cmp);
-const seen=new Set(pIt.map((x)=>x.name));
-const gIt=[
-...(gl?.skills||[]).filter((x)=>!seen.has(x)).map((x)=>({name:x,kind:"skill",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:glByName.get(x)?.description||""})),
-...(gl?.guards||[]).filter((g)=>g.enabled!==false&&!seen.has(g.app)).map((g)=>({name:g.app,kind:"guard",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:glByName.get(g.app)?.description||""})),
-].sort(cmp);
-return{pIt,gIt,all:[...pIt,...gIt].sort(cmp)};
+const presets=(ins?.presets||[]).map((p)=>({
+name:p.ref,kind:"preset",desc:p.source||"preset",isPreset:true,
+badges:[["Preset","primary","Active project preset"]],
+})).sort(cmp);
+const adapters=[],apps=[],skills=[];
+for(const a of ins?.apps||[]){
+const provs=Array.isArray(a.provides)?a.provides:[];
+const row={name:a.name,kind:provs[0]||"layers",desc:a.description||"",badges:appBadges(a)};
+if(provs.some((k)=>ADAPTER_KINDS.has(k)))adapters.push(row);
+else if(provs.includes("skill"))skills.push(row);
+else apps.push(row);
+}
+adapters.sort(cmp);apps.sort(cmp);skills.sort(cmp);
+return[
+{label:"Presets",items:presets},
+{label:"Adapters",items:adapters},
+{label:"Apps",items:apps},
+{label:"Skills",items:skills},
+];
 }
 
 function dedupEnv(list){
@@ -55,78 +67,89 @@ const env=dedupEnv(list);
 return U.crd(".env keys",env.length?U.div("dg-p",env.map((k)=>U.bdg(`${k.key}: ${k.present?"set":"missing"}`,k.present?"primary":"secondary",k.present?"check":"alert-triangle"))):U.sub("None."),{subtitle:"Presence only.",tone:"low"});
 }
 
-function overview(ctx,slug,header,main){
-let l=true,s=false,sc="all",ins=null,gl=null,diff=null,err="";
+function detail(ctx,slug,initialItem,header,main){
+let curName=initialItem||"",tab="",ins=cache.ins.get(slug)||null,cfgData=cache.cfg.get(slug)||null,diff=null,err="";
 const e=U.enc(slug),p=`/api/v1/projects/${e}`,title=U.projName(slug);
-const draw=()=>{
-U.set(header,U.crumb([["Projects","#/projects"],[title,null,slug]],"#/projects"),U.row(
-U.btn("Diff check",async()=>{try{diff=await ctx.api(`${p}/diff-check`);draw();}catch(x){ctx.toast(x.message);}},"activity","ghost"),
-U.btn("Sync rules",async()=>{try{await ctx.api(`${p}/rules-sync`,{method:"POST"});ctx.toast("Synced.");}catch(x){ctx.toast(x.message);}},"refresh"),
-Button({label:"Edit config",variant:"primary",icon:"edit",onClick:()=>ctx.navigate(`#/projects/${e}/config`)})));
-if(l||s){U.set(main,Skeleton({lines:5}));return;}
-if(err){U.set(main,U.Err(err));return;}
-const {pIt,gIt,all}=collectItems(ins,gl);
-const items=sc==="project"?pIt:sc==="global"?gIt:all;
-U.set(main,
-U.tabs("Scope",sc,[["all","All active"],["project","This project"],["global","Global"]],(id)=>{sc=id;draw();}),
-diff?U.crd("Diff check",U.row(U.bdg(diff.verdict||"OK",diff.verdict==="OK"?"primary":"secondary"),U.sub(diff.summary||"")),{tone:"low"}):null,
-U.crd("Installed",U.div("dg-scroll-list",U.listState(l,s,items,{icon:"layers",title:"No items"},(it)=>U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`)))),{subtitle:`${items.length} active`}),
-envCard(ins?.env_status));
-};
-cache.cfg.delete(slug);
-Promise.all([ctx.api(`${p}/inspector`),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,g])=>{ins=i;gl=g;cache.ins.set(slug,i);if(g)cache.gl=g;}).catch(x=>{err=x.message;}).finally(()=>{l=false;draw();});
-draw();
-}
-
-function detail(ctx,slug,name,header,main){
-let curName=name,sc="all",tab="",ins=cache.ins.get(slug)||null,gl=cache.gl||null,presets=cache.cfg.get(slug)?.provenance?.presets||[],err="";
-const e=U.enc(slug),p=`/api/v1/projects/${e}`,title=U.projName(slug);
-const rowEls=new Map(),scopeHost=U.div(""),leftCol=U.div("dg-side-col"),rightDetail=U.div("dg-split-main");
+const rowEls=new Map(),leftCol=U.div("dg-side-col"),rightDetail=U.div("dg-split-main");
 const pickTab=(it)=>{
+if(it?.isPreset)return it.agents_md?"rules":"settings";
 if(it?.readme)return"readme";
 if(it?.agents_md)return"rules";
 if(it?.skill_md)return"skill";
 return"settings";
 };
 const resolveItem=(nm)=>{
-const f=(a)=>a.name===nm;
-return(ins?.apps||[]).find(f)||(gl?.apps||[]).find(f)||((gl?.skills||[]).includes(nm)?{name:nm,provides:["skill"],has_skill_md:true}:(gl?.guards||[]).some((x)=>x.app===nm)?{name:nm,provides:["guard"]}:null);
+if(!nm)return null;
+const pr=(ins?.presets||[]).find((x)=>x.ref===nm);
+if(pr)return{...pr,name:pr.ref,provides:["preset"],isPreset:true};
+return(ins?.apps||[]).find((a)=>a.name===nm)||null;
 };
 const drawHeader=()=>{
-U.set(header,U.crumb([["Projects","#/projects"],[title,`#/projects/${e}`,slug],[curName]],`#/projects/${e}`),U.row(
+const crumbs=curName?[["Projects","#/projects"],[title,`#/projects/${e}`,slug],[curName]]:[["Projects","#/projects"],[title,null,slug]];
+U.set(header,U.crumb(crumbs,"#/projects"),U.row(
+U.btn("Diff check",async()=>{try{diff=await ctx.api(`${p}/diff-check`);showConfig();}catch(x){ctx.toast(x.message);}},"activity","ghost"),
 U.btn("Sync rules",async()=>{try{await ctx.api(`${p}/rules-sync`,{method:"POST"});ctx.toast("Synced.");}catch(x){ctx.toast(x.message);}},"refresh","ghost"),
-U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit")));
-};
-const drawScope=()=>{
-U.set(scopeHost,U.tabs("Scope",sc,[["all","All active"],["project","This project"],["global","Global"]],(id)=>{sc=id;drawScope();drawLeft();}));
+curName?U.btn("Project config",()=>showConfig(),"edit"):null));
 };
 const drawLeft=()=>{
-const {pIt,gIt,all}=collectItems(ins,gl);
-const sideItems=sc==="project"?pIt:sc==="global"?gIt:all;
+const groups=groupProjectItems(ins);
+const total=groups.reduce((n,g)=>n+g.items.length,0);
 rowEls.clear();
-U.set(leftCol,
-U.crd("Installed",U.div("dg-side-list",U.listState(false,false,sideItems,{icon:"layers",title:"No items"},(it)=>{
-const row=U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>selectItem(it.name),it.name,it.name===curName);
+const listBody=total?groups.filter((g)=>g.items.length).map((g)=>U.div("dg-s",U.el("div",{className:"dg-grp-h"},g.label),U.div("dg-l",g.items.map((it)=>{
+const row=U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,it.badges,()=>selectItem(it.name),it.name,it.name===curName);
 rowEls.set(it.name,row);
 return row;
-})),{subtitle:`${sideItems.length} active`}),
+})))):EmptyState({icon:"layers",title:"No items"});
+U.set(leftCol,
+U.crd("Installed",U.div("dg-side-list",listBody),{subtitle:`${total} configured`}),
 envCard(ins?.env_status));
 };
 const drawRight=()=>{
+if(!curName){
+U.set(rightDetail,
+diff?U.crd("Diff check",U.row(U.bdg(diff.verdict||"OK",diff.verdict==="OK"?"primary":"secondary"),U.sub(diff.summary||"")),{tone:"low"}):null,
+U.configEditor(ctx,{title:`${title} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`${p}/config`,rawKey:"raw",saveUrl:`${p}/config`,valUrl:`${p}/config/validate`,initialData:cfgData,renderResolved:(obj)=>JsonView({data:obj,projectSlug:slug,onNavigate:ctx.navigate}),onSaved:()=>{cache.ins.delete(slug);cache.cfg.delete(slug);reload();}}));
+return;
+}
 const item=resolveItem(curName);
 if(!item){U.set(rightDetail,EmptyState({icon:"info",title:"Not found"}));return;}
-const k=item.provides?.[0]||"layers",cur=tab||pickTab(item);
+const k=item.provides?.[0]||"layers",cur=tab||pickTab(item),presets=ins?.presets||[];
+const ghBtn=item.github_url?U.extLink("Open on GitHub",item.github_url):null;
+const cfgBtn=U.btn("Project config",()=>showConfig(),"edit","ghost");
+if(item.isPreset){
+const pTabs=[["rules","Rules"],["settings","Settings"]];
+const pCur=cur==="rules"||cur==="settings"?cur:pickTab(item);
+const pPanels={
+rules:()=>U.crd("Rules",item.agents_md?MarkdownView({source:item.agents_md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No rules"})),
+settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","tonal")),U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."),JsonView({data:item.config||{ref:item.ref,source:item.source},projectSlug:slug,onNavigate:ctx.navigate}))),
+};
+U.set(rightDetail,
+U.div("dg-rb",U.row(U.el("span",{className:"dg-ii"},Icon(U.ti("preset"),{size:20})),U.h1(curName),U.bdg("preset","primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null,item.source?U.bdg(item.source,"secondary"):null),U.row(ghBtn,cfgBtn)),
+U.tabs("Detail",pCur,pTabs,(id)=>{tab=id;drawRight();}),
+pPanels[pCur]());
+return;
+}
 const panels={
 readme:()=>U.crd("README",item.readme?MarkdownView({source:item.readme,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No README",description:item.description||"Check Rules or Settings for details."})),
 rules:()=>U.crd("Rules",item.agents_md?MarkdownView({source:item.agents_md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No rules"})),
 skill:()=>U.crd("Skill",item.skill_md?MarkdownView({source:item.skill_md,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No skill"})),
-settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,JsonView({data:{presets,apps:{[curName]:item.config||{enabled:true}}},projectSlug:slug,onNavigate:ctx.navigate}))),
+settings:()=>U.crd("Settings",U.stk(
+U.row(U.btn("Override in this project",()=>showConfig(),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),
+presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,
+JsonView({data:{enabled:item.enabled!==false,origin:item.origin||"project",overridden:Boolean(item.overridden),config:item.config||{},raw_config:item.raw_config||null},projectSlug:slug,onNavigate:ctx.navigate}))),
+files:()=>U.crd("Files",U.appFilesView(ctx,item.name)),
 };
 U.set(rightDetail,
-U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(curName),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null),
+U.div("dg-rb",U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(curName),U.bdg(k,"primary"),U.bdg(item.enabled!==false?"Enabled":"Disabled",item.enabled!==false?"primary":"neutral"),item.overridden?U.bdg("Overridden","secondary"):null,item.version?U.bdg(`v${item.version}`,"neutral"):null,item.source?U.bdg(item.source,"secondary"):null),U.row(ghBtn,cfgBtn)),
 item.description?U.sub(item.description):null,
-U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"]],(id)=>{tab=id;drawRight();}),
+U.tabs("Detail",cur,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"],["files","Files"]],(id)=>{tab=id;drawRight();}),
 panels[cur]());
+};
+const showConfig=()=>{
+const prev=rowEls.get(curName);if(prev)prev.removeAttribute("aria-current");
+curName="";tab="";
+history.replaceState(null,"",`#/projects/${e}`);
+drawHeader();rightDetail.scrollTop=0;drawRight();
 };
 const selectItem=(nm)=>{
 if(nm===curName)return;
@@ -137,20 +160,18 @@ history.replaceState(null,"",`#/projects/${e}/item/${U.enc(nm)}`);
 drawHeader();rightDetail.scrollTop=0;drawRight();
 };
 const mountSplit=()=>{
-tab=pickTab(resolveItem(curName));
-drawHeader();drawScope();drawLeft();drawRight();
-U.set(main,scopeHost,U.div("dg-split",leftCol,rightDetail));
+if(curName)tab=pickTab(resolveItem(curName));
+drawHeader();drawLeft();drawRight();
+U.set(main,U.div("dg-split",leftCol,rightDetail));
 };
-drawHeader();
-if(ins&&gl){
-mountSplit();
-ctx.api(`${p}/config`).then((cfg)=>{if(cfg){cache.cfg.set(slug,cfg);presets=cfg?.provenance?.presets||[];if(tab==="settings")drawRight();}}).catch(()=>null);
-return;
-}
-U.set(main,Skeleton({lines:5}));
-Promise.all([ctx.api(`${p}/inspector`),ctx.api(`${p}/config`).catch(()=>null),ctx.api("/api/v1/global").catch(()=>null)]).then(([i,cfg,g])=>{
-ins=i;gl=g;cache.ins.set(slug,i);if(cfg)cache.cfg.set(slug,cfg);if(g)cache.gl=g;
-presets=cfg?.provenance?.presets||[];
+const reload=()=>{
+Promise.all([ctx.api(`${p}/inspector`),ctx.api(`${p}/config`).catch(()=>null)]).then(([i,cfg])=>{
+ins=i;cfgData=cfg;cache.ins.set(slug,i);if(cfg)cache.cfg.set(slug,cfg);
 mountSplit();
 }).catch((x)=>{err=x.message;U.set(main,U.Err(err));});
+};
+drawHeader();
+if(ins&&cfgData){mountSplit();return;}
+U.set(main,Skeleton({lines:5}));
+reload();
 }
