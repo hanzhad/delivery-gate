@@ -37,7 +37,7 @@ func TestGlobalGuardHelperProcess(t *testing.T) {
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"guard"}}})
 		case "guard.eval":
 			opts, _ := params["options"].(map[string]any)
-			if cntFile := strVal(opts["count_file"]); cntFile != "" {
+			if cntFile := firstNonEmptyRT(strVal(opts["count_file"]), os.Getenv("DG_GLOBAL_GUARD_COUNT_FILE")); cntFile != "" {
 				n := 0
 				if b, rErr := os.ReadFile(cntFile); rErr == nil {
 					n, _ = strconv.Atoi(strings.TrimSpace(string(b)))
@@ -126,7 +126,7 @@ func installSubprocessGuardApp(t *testing.T, homeDir, name string, scopes []stri
 		"provides":      []string{"guard"},
 		"scopes":        scopes,
 		"command":       []string{exe, "-test.run=^TestGlobalGuardHelperProcess$"},
-		"env_allowlist": []string{"DG_GLOBAL_GUARD_HELPER"},
+		"env_allowlist": []string{"DG_GLOBAL_GUARD_HELPER", "DG_GLOBAL_GUARD_COUNT_FILE"},
 	}
 	b, _ := json.Marshal(mf)
 	writeHash("app.json", string(b))
@@ -355,7 +355,8 @@ func TestRunGuardCheckLayerBNonWeakeningAndDedupe(t *testing.T) {
 
 	// Deduplication: identical options in global and repo invoke subprocess only once.
 	countFile := filepath.Join(t.TempDir(), "count.txt")
-	sharedOpts := map[string]any{"action": "allow", "count_file": countFile}
+	t.Setenv("DG_GLOBAL_GUARD_COUNT_FILE", countFile)
+	sharedOpts := map[string]any{"action": "allow", "count": true}
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
 		"version": 3,
 		"apps":    map[string]any{"sub-guard": map[string]any{"options": sharedOpts}},
