@@ -32,7 +32,7 @@ const pIt=(ins?.apps||[]).map((a)=>({name:a.name,kind:a.provides?.[0]||"layers",
 const seen=new Set(pIt.map((x)=>x.name));
 const gIt=[
 ...(gl?.skills||[]).filter((x)=>!seen.has(x)).map((x)=>({name:x,kind:"skill",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:""})),
-...(gl?.guards||[]).filter((g)=>!seen.has(g.app)).map((g)=>({name:g.app,kind:"guard",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:""})),
+...(gl?.guards||[]).filter((g)=>g.enabled!==false&&!seen.has(g.app)).map((g)=>({name:g.app,kind:"guard",badge:["Global","neutral","Active globally across all projects"],scope:"global",desc:""})),
 ];
 return{pIt,gIt,all:[...pIt,...gIt]};
 }

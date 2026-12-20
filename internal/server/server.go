@@ -399,30 +399,59 @@ func (s *Server) handleGlobalGet() (any, error) {
 	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
 	skills, guards, harnesses, appsOut := []string{}, []M{}, []M{}, []M{}
+	guardByApp := map[string]M{}
 	for _, b := range cfg.Apps {
-		if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock); lock != nil && b.Enabled && err == nil {
-			provs := strSl(mf["provides"])
-			appDir := filepath.Join(s.Env.HomeDir, "apps", b.App)
-			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
-			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
-			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
-			appsOut = append(appsOut, M{
-				"name": b.App, "provides": provs, "version": strF(mf, "version"), "description": strF(mf, "description"),
-				"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
-				"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
-			})
-			if slices.Contains(provs, "skill") {
-				skills = append(skills, b.App)
-			} else if slices.Contains(provs, "guard") {
-				gd := mapOrNil(mf["guard"])
-				guards = append(guards, M{"app": b.App, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]})
-			}
+		if lock == nil {
+			continue
+		}
+		mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
+		if err != nil {
+			continue
+		}
+		provs := strSl(mf["provides"])
+		if slices.Contains(provs, "guard") {
+			gd := mapOrNil(mf["guard"])
+			guardByApp[b.App] = M{"app": b.App, "enabled": b.Enabled, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
+		}
+		if !b.Enabled {
+			continue
+		}
+		appDir := filepath.Join(s.Env.HomeDir, "apps", b.App)
+		ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
+		sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
+		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+		appsOut = append(appsOut, M{
+			"name": b.App, "provides": provs, "version": strF(mf, "version"), "description": strF(mf, "description"),
+			"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+		})
+		if slices.Contains(provs, "skill") {
+			skills = append(skills, b.App)
 		}
 	}
 	for name := range mapOrNil(lock["apps"]) {
-		if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock); err == nil && slices.Contains(strSl(mf["provides"]), "harness") {
+		mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock)
+		if err != nil {
+			continue
+		}
+		provs := strSl(mf["provides"])
+		if slices.Contains(provs, "harness") {
 			harnesses = append(harnesses, M{"app": name, "global_rules_sync": slices.Contains(strSl(mf["capabilities"]), "global_rules_sync")})
 		}
+		if slices.Contains(provs, "guard") && slices.Contains(strSl(mf["scopes"]), "global") {
+			if _, exists := guardByApp[name]; !exists {
+				gd := mapOrNil(mf["guard"])
+				guardByApp[name] = M{"app": name, "enabled": false, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
+			}
+		}
+	}
+	guardNames := make([]string, 0, len(guardByApp))
+	for name := range guardByApp {
+		guardNames = append(guardNames, name)
+	}
+	slices.Sort(guardNames)
+	for _, name := range guardNames {
+		guards = append(guards, guardByApp[name])
 	}
 	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
 	if cfgErr != nil {
