@@ -1,12 +1,13 @@
 import{Icon}from"../icons.js";
 import{Button,CodeWell,EmptyState,MarkdownView,Skeleton}from"../kit.js";
+import{JsonView}from"../rich.js";
 import{U}from"../app.js";
 
 export function renderProjects({ctx,route,header,main}){
 const [,slug,s,item]=route.parts;
 if(!slug)return list(ctx,header,main);
 const e=U.enc(slug);
-if(s==="config")return U.configPage(ctx,header,main,{crumbs:[["Projects","#/projects"],[slug,`#/projects/${e}`],["Config"]],back:`#/projects/${e}`,title:`${slug} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`/api/v1/projects/${e}/config`,rawKey:"raw",saveUrl:`/api/v1/projects/${e}/config`,valUrl:`/api/v1/projects/${e}/config/validate`});
+if(s==="config")return U.configPage(ctx,header,main,{crumbs:[["Projects","#/projects"],[slug,`#/projects/${e}`],["Config"]],back:`#/projects/${e}`,title:`${slug} config`,subtitle:"Form, Raw JSON, Resolved.",getUrl:`/api/v1/projects/${e}/config`,rawKey:"raw",saveUrl:`/api/v1/projects/${e}/config`,valUrl:`/api/v1/projects/${e}/config/validate`,renderResolved:(obj)=>JsonView({data:obj,projectSlug:slug,onNavigate:ctx.navigate})});
 return s==="item"&&item?detail(ctx,slug,item,header,main):overview(ctx,slug,header,main);
 }
 
@@ -51,10 +52,10 @@ if(err){main.replaceChildren(U.Err(err));return;}
 if(!item){main.replaceChildren(EmptyState({icon:"info",title:"Not found"}));return;}
 const k=item.provides?.[0]||"layers";
 const panels={
-readme:()=>U.crd("README",item.readme?MarkdownView({source:item.readme}):EmptyState({icon:"file-text",title:"No README"})),
+readme:()=>U.crd("README",item.readme?MarkdownView({source:item.readme,onNavigate:ctx.navigate}):EmptyState({icon:"file-text",title:"No README"})),
 rules:()=>U.crd("Rules",U.sub(item.has_agents_md?`dg-${name}.md active.`:"No rules.")),
 skill:()=>U.crd("Skill",U.sub(item.has_skill_md?"SKILL.md active.":"No skill.")),
-settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null)),
+settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,JsonView({data:{presets,apps:{[name]:item.config||{enabled:true}}},projectSlug:slug,onNavigate:ctx.navigate}))),
 };
 main.replaceChildren(U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(name),U.bdg(k,"primary")),U.tabs("Detail",tab,[["readme","README"],["rules","Rules"],["skill","Skill"],["settings","Settings"]],(id)=>{tab=id;draw();}),panels[tab]());
 };

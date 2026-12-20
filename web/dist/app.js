@@ -48,7 +48,7 @@ const itemRow=(i,t,s,bs,fn)=>el("button",{type:"button",className:"dg-ib",onClic
   div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),el("div",{},div("dg-in",t),s?div("dg-im",s):null)),
   row(bs.map(([l,tn])=>bdg(l,tn)),Icon("chevron-right",{size:16})));
 
-function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl}){
+function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved}){
   hdr.replaceChildren(crumb(crumbs,back));main.replaceChildren(Skeleton({lines:5}));
   ctx.api(getUrl).then((d)=>{
     let mode="form",draft=JSON.stringify(d[rawKey]||{},null,2),res=d.resolved,msg="",err="",saving=false;
@@ -58,7 +58,7 @@ function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveU
       const body=div("dg-stack",tabs("Mode",mode,[["form","Form"],["json","Raw JSON"],["resolved","Resolved"]],(id)=>{mode=id;draw();}),err?Err(err):null,msg?div("dg-hb",Icon("check-circle",{size:16}),msg):null);
       if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});body.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
       else if(mode==="json")body.appendChild(crd("Raw JSON",fld("dg-cr","JSON",el("textarea",{id:"dg-cr",className:"dg-ta",value:draft,onInput:(e)=>{draft=e.target.value;}}))));
-      else body.appendChild(crd("Resolved",CodeWell({code:JSON.stringify(res||{},null,2),language:"json"})));
+      else body.appendChild(crd("Resolved",renderResolved?renderResolved(res||{}):CodeWell({code:JSON.stringify(res||{},null,2),language:"json"})));
       body.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
