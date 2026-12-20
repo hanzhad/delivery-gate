@@ -356,4 +356,55 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 	}
 }
 
+func TestEvaluatePreToolCoordinatorBarrierScopesToRepoAndWritableRoots(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	wt := filepath.Join(tmp, "worktree")
+	outside := filepath.Join(tmp, "brain")
+	for _, dir := range []string{repo, wt, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	enforceLayerB := true
+	ctx := GuardContext{
+		SessionID:               "coord-1",
+		IsCoordinator:           true,
+		ProjectRoot:             repo,
+		Cwd:                     repo,
+		WritableRoots:           []string{wt},
+		MutatingTools:           []string{"write_file", "create_file", "edit_file"},
+		CoordinatorBlockedTools: []string{"slot_write", "write", "edit", "put"},
+		MCPToolSuffixes:         []string{"slot_write", "write", "edit", "put"},
+	}
+	opts := PreToolOptions{
+		ConfigLoader:  guardTestConfigLoader(repo, true),
+		EnforceLayerB: &enforceLayerB,
+	}
+
+	decOutside := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(outside, "plan.md")}, ctx, opts)
+	if decOutside.Action != GuardActionAllow {
+		t.Errorf("coordinator write_file outside repo and writable roots = %#v, want allow", decOutside)
+	}
+
+	decRepo := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, opts)
+	if decRepo.Action != GuardActionDeny || !strings.Contains(decRepo.Reason, "coordinator barrier") {
+		t.Errorf("coordinator write_file inside ProjectRoot = %#v, want coordinator barrier deny", decRepo)
+	}
+
+	decWT := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, ctx, opts)
+	if decWT.Action != GuardActionDeny || !strings.Contains(decWT.Reason, "coordinator barrier") {
+		t.Errorf("coordinator write_file inside WritableRoots = %#v, want coordinator barrier deny", decWT)
+	}
+
+	decBlockedTool := EvaluatePreTool("call_mcp_tool", map[string]any{
+		"ToolName":  "write",
+		"Arguments": map[string]any{"path": filepath.Join(outside, "plan.md")},
+	}, ctx, opts)
+	if decBlockedTool.Action != GuardActionDeny || !strings.Contains(decBlockedTool.Reason, "coordinator barrier") {
+		t.Errorf("coordinator blocked tool write = %#v, want coordinator barrier deny", decBlockedTool)
+	}
+}
+
 func strPtr(s string) *string { return &s }

@@ -225,6 +225,36 @@ func inHostCheckout(targets []string, ctx GuardContext) bool {
 	}
 	return (len(filt) > 0 && slices.ContainsFunc(filt, hit)) || (len(filt) == 0 && base != "" && hit(base))
 }
+func inRepoOrWritableRoots(targets []string, ctx GuardContext) bool {
+	var filt []string
+	for _, raw := range targets {
+		if raw != "" && !strings.HasPrefix(raw, "-") {
+			filt = append(filt, raw)
+		}
+	}
+	if len(filt) == 0 {
+		return true
+	}
+	base := guardBaseDir(ctx)
+	var roots []string
+	if ctx.ProjectRoot != "" {
+		roots = append(roots, realPathKeys(ctx.ProjectRoot, base)...)
+	}
+	wrBase := firstNonEmpty(ctx.ProjectRoot, base)
+	for _, w := range ctx.WritableRoots {
+		if strings.TrimSpace(w) != "" {
+			roots = append(roots, realPathKeys(w, wrBase)...)
+		}
+	}
+	if len(roots) == 0 {
+		return false
+	}
+	return slices.ContainsFunc(filt, func(raw string) bool {
+		return slices.ContainsFunc(realPathKeys(raw, base), func(rp string) bool {
+			return slices.ContainsFunc(roots, func(r string) bool { return isPathInside(rp, r) })
+		})
+	})
+}
 func hostDenyReason(ctx GuardContext) string {
 	if h := strings.TrimSpace(ctx.WorkspaceRuleHint); h != "" {
 		return "host-checkout write blocked: read " + h + " and use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
@@ -631,7 +661,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			dec = mergeDecision(dec, rule.MCPMatcher(ts, uArgs), rwa)
 		}
 	}
-	if enforceLayerB && ctx.IsCoordinator && (cbt[ts] || mt[ts]) && configBlocksSession(ctx, getCfg()) {
+	if enforceLayerB && ctx.IsCoordinator && (cbt[ts] || (mt[ts] && inRepoOrWritableRoots(ps, ctx))) && configBlocksSession(ctx, getCfg()) {
 		dec = pickDecision(dec, denyDecision("coordinator barrier"))
 	}
 	if enforceLayerB && !isMCP && mt[ts] {
