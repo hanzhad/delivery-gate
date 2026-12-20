@@ -45,6 +45,7 @@ type GuardEvalPayload struct {
 type AppRegistry struct {
 	homeDir       string
 	projectRoot   string
+	repo          string
 	defaultBranch string
 	guardOnly     bool
 	guardBudget   time.Duration
@@ -81,6 +82,7 @@ func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
 	return &AppRegistry{
 		homeDir:       opts.HomeDir,
 		projectRoot:   opts.ProjectRoot,
+		repo:          opts.Repo,
 		defaultBranch: opts.DefaultBranch,
 		guardOnly:     opts.GuardOnly,
 		guardBudget:   budget,
@@ -381,6 +383,7 @@ type guardTarget struct {
 
 func (r *AppRegistry) buildGuardCallback(payload GuardEvalPayload) CallbackHandler {
 	projectRoot := firstNonEmptyRT(strings.TrimSpace(strVal(payload.Context["project_root"])), r.projectRoot)
+	repo := firstNonEmptyRT(strings.TrimSpace(strVal(payload.Context["repo"])), r.repo)
 	wsID := strings.TrimSpace(strVal(payload.Context["workspace_id"]))
 	baseBranch := firstNonEmptyRT(strings.TrimSpace(strVal(payload.Context["base_branch"])), r.defaultBranch)
 	var wsOnce sync.Once
@@ -392,6 +395,7 @@ func (r *AppRegistry) buildGuardCallback(payload GuardEvalPayload) CallbackHandl
 			})
 		}
 		ev := core.StageHookEvent{
+			Repo:        repo,
 			ProjectRoot: projectRoot,
 			WorkspaceID: wsID,
 			BaseBranch:  baseBranch,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -104,6 +105,101 @@ func extractWSID(pay, toolArgs map[string]any, keys []string) string {
 		}
 	}
 	return ""
+}
+
+func isRepoSlugSeg(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n\\") {
+		return ""
+	}
+	fromURL := false
+	for _, pfx := range []string{"https://", "http://", "ssh://"} {
+		if len(s) > len(pfx) && strings.EqualFold(s[:len(pfx)], pfx) {
+			rest := s[len(pfx):]
+			slash := strings.IndexByte(rest, '/')
+			if slash <= 0 {
+				return ""
+			}
+			s, fromURL = strings.TrimPrefix(rest[slash+1:], "/"), true
+			break
+		}
+	}
+	if !fromURL && strings.HasPrefix(s, "git@") {
+		if colon := strings.IndexByte(s, ':'); colon > 4 {
+			s, fromURL = s[colon+1:], true
+		} else {
+			return ""
+		}
+	}
+	if fromURL {
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "/"), ".git")
+	}
+	if strings.HasPrefix(s, "/") || strings.Contains(s, ":") {
+		return ""
+	}
+	owner, repo, ok := strings.Cut(s, "/")
+	if !ok || strings.Contains(repo, "/") || !isRepoSlugSeg(owner) || !isRepoSlugSeg(repo) {
+		return ""
+	}
+	return owner + "/" + repo
+}
+
+func extractArgRepo(pay, toolArgs, evalArgs map[string]any) string {
+	checkMap := func(m map[string]any) string {
+		if m == nil {
+			return ""
+		}
+		for _, k := range []string{"repo", "project"} {
+			if slug := normalizeRepoSlug(strVal(m[k])); slug != "" {
+				return slug
+			}
+		}
+		return ""
+	}
+	if slug := checkMap(evalArgs); slug != "" {
+		return slug
+	}
+	if slug := checkMap(toolArgs); slug != "" {
+		return slug
+	}
+	if inner, ok := toolArgs["Arguments"].(map[string]any); ok {
+		if slug := checkMap(inner); slug != "" {
+			return slug
+		}
+	}
+	return normalizeRepoSlug(strVal(pay["repo"]))
+}
+
+func crossRepoGuardApps(apps []core.AppBinding, targetRepo string) []core.AppBinding {
+	out := make([]core.AppBinding, len(apps))
+	for i, b := range apps {
+		out[i] = b
+		if !b.Enabled {
+			continue
+		}
+		_, hasRepos := b.Options["repos"]
+		if !hasRepos && !slices.Contains(b.Provides, "tracker") {
+			continue
+		}
+		opts := map[string]any{}
+		maps.Copy(opts, b.Options)
+		opts["repos"] = []string{targetRepo}
+		out[i].Options = opts
+	}
+	return out
 }
 
 func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
@@ -295,11 +391,11 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		var stgBranches []string
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
-			stgBranches = loadStagingBranches(cli.Env.StateDir, cfg.Repo, cfg.DefaultBranch)
 			reg := NewAppRegistry(AppRegistryOptions{
 				HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
 				DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
 			})
+			leaseRepo := ""
 			if wsID != "" || isMutCall {
 				if ws, err := reg.Workspace(); err == nil && ws != nil {
 					if leases, err := ws.Status(ctx, cfg.ProjectRoot, strPtrOrNilRT(wsID)); err == nil {
@@ -309,6 +405,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 									wsID = ls.WorkspaceID
 								}
 								branch = ls.Branch
+								leaseRepo = normalizeRepoSlug(ls.Repo)
 								break
 							}
 						}
@@ -320,12 +417,27 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 					}
 				}
 			}
+			hostRepo := strings.TrimSpace(cfg.Repo)
+			targetRepo := firstNonEmptyRT(leaseRepo, extractArgRepo(pay, ta, evalArgs), hostRepo)
+			crossRepo := targetRepo != "" && !strings.EqualFold(targetRepo, hostRepo)
+			stgBranches = loadStagingBranches(cli.Env.StateDir, targetRepo, cfg.DefaultBranch)
+
+			guardReg := reg
+			var trackerOpts map[string]any
+			if crossRepo {
+				guardReg = NewAppRegistry(AppRegistryOptions{
+					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: targetRepo,
+					DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true,
+					Apps: crossRepoGuardApps(cfg.Apps, targetRepo),
+				})
+				trackerOpts = map[string]any{"repos": []string{targetRepo}}
+			}
 			var tickets []map[string]any
-			if isMutCall && branch != "" && reg.NeedsTickets(unwrapped.ToolName, cmdSegs) {
-				if trs, err := reg.Trackers(); err == nil {
+			if isMutCall && branch != "" && guardReg.NeedsTickets(unwrapped.ToolName, cmdSegs) {
+				if trs, err := guardReg.Trackers(); err == nil {
 					for _, tr := range trs {
-						if refs, err := tr.ExtractRefs(ctx, branch, nil); err == nil && len(refs) > 0 {
-							if tv, err := tr.GetTickets(ctx, refs, nil); err == nil {
+						if refs, err := tr.ExtractRefs(ctx, branch, trackerOpts); err == nil && len(refs) > 0 {
+							if tv, err := tr.GetTickets(ctx, refs, trackerOpts); err == nil {
 								tickets = append(tickets, tv.Tickets...)
 							}
 						}
@@ -334,12 +446,15 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 			guardCtxMap := map[string]any{
 				"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
-				"project_root": cfg.ProjectRoot, "cwd": cwd, "workspace_id": wsID,
-				"branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
+				"project_root": cfg.ProjectRoot, "cwd": cwd, "repo": targetRepo,
+				"workspace_id": wsID, "branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
-			rules, gErr := reg.CollectGuardRules(ctx, GuardEvalPayload{
+			rules, gErr := guardReg.CollectGuardRules(ctx, GuardEvalPayload{
 				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap,
 			})
+			if guardReg != reg {
+				guardReg.Close()
+			}
 			reg.Close()
 			if gErr != nil {
 				return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "guard eval failed: " + gErr.Error()}, "deny"
