@@ -72,7 +72,10 @@ func TestScrollListsFillViewportAndHeaderAligns(t *testing.T) {
 	if strings.Contains(appCSS, "540px") {
 		t.Errorf("web/dist/app.css must not cap .dg-scroll-list at fixed 540px")
 	}
-	for _, want := range []string{".dg-scroll-list--full", "calc(100vh", ".dg-header>.dg-rb"} {
+	if strings.Contains(appCSS, "calc(100vh") {
+		t.Errorf("web/dist/app.css must not use magic calc(100vh pixel offsets")
+	}
+	for _, want := range []string{".dg-scroll-list--full", "flex:1", "min-height:0", ".dg-header>.dg-rb"} {
 		if !strings.Contains(appCSS, want) {
 			t.Errorf("web/dist/app.css missing viewport-height/header-alignment rule %q", want)
 		}
@@ -84,5 +87,169 @@ func TestScrollListsFillViewportAndHeaderAligns(t *testing.T) {
 	store := readDistFile(t, "screens/store.js")
 	if !strings.Contains(store, "dg-scroll-list--full") {
 		t.Errorf("web/dist/screens/store.js must use dg-scroll-list--full for Store catalog")
+	}
+}
+
+func cssRule(css, selector string) (string, bool) {
+	re := regexp.MustCompile(regexp.QuoteMeta(selector) + `(?:\s*,\s*[^\{]+)?\s*\{([^}]*)\}`)
+	m := re.FindStringSubmatch(css)
+	if len(m) < 2 {
+		return "", false
+	}
+	return m[1], true
+}
+
+func desktopCSS(css string) string {
+	if idx := strings.Index(css, "@media"); idx >= 0 {
+		return css[:idx]
+	}
+	return css
+}
+
+var (
+	reItemRowAriaCurrent = regexp.MustCompile(`"aria-current"\s*:\s*active\s*\?\s*"true"\s*:\s*null`)
+	reSplitMinMax        = regexp.MustCompile(`minmax\(280px,\s*340px\)`)
+	reExactHeight100vh   = regexp.MustCompile(`(?:^|[;\s])height:100vh`)
+)
+
+func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
+	app := readDistFile(t, "app.js")
+	idx := strings.Index(app, "const itemRow")
+	if idx < 0 {
+		t.Fatalf("web/dist/app.js missing itemRow helper")
+	}
+	end := strings.Index(app[idx:], "\nfunction ")
+	itemRowBlock := app[idx:]
+	if end > 0 {
+		itemRowBlock = itemRowBlock[:end]
+	}
+	if !reItemRowAriaCurrent.MatchString(itemRowBlock) {
+		t.Errorf(`web/dist/app.js itemRow must set "aria-current":active?"true":null`)
+	}
+
+	appCSS := readDistFile(t, "app.css")
+	for _, want := range []string{`.dg-ib[aria-current="true"]`, `.dg-side-col .dg-ib`} {
+		if !strings.Contains(appCSS, want) {
+			t.Errorf("web/dist/app.css missing %q rule", want)
+		}
+	}
+	splitRule, ok := cssRule(appCSS, ".dg-split")
+	if !ok {
+		t.Errorf("web/dist/app.css missing .dg-split rule")
+	} else if !reSplitMinMax.MatchString(splitRule) {
+		t.Errorf("web/dist/app.css .dg-split must use minmax(280px,340px), got %q", splitRule)
+	}
+
+	screens := []struct {
+		rel        string
+		marker     string
+		endMarker  string
+		cardPrefix string
+	}{
+		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd("Installed"`},
+		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
+		{rel: "screens/store.js", marker: "function detail(", cardPrefix: `U.crd(src`},
+	}
+	for _, sc := range screens {
+		src := readDistFile(t, sc.rel)
+		if strings.Contains(src, "dg-side-item") {
+			t.Errorf("web/dist/%s must not use flat dg-side-item rows", sc.rel)
+		}
+		start := strings.Index(src, sc.marker)
+		if start < 0 {
+			t.Errorf("web/dist/%s missing %q block", sc.rel, sc.marker)
+			continue
+		}
+		block := src[start:]
+		if sc.endMarker != "" {
+			if stop := strings.Index(block, sc.endMarker); stop > 0 {
+				block = block[:stop]
+			}
+		}
+		for _, want := range []string{sc.cardPrefix, "U.itemRow(", "dg-side-list"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("web/dist/%s %s missing %q", sc.rel, sc.marker, want)
+			}
+		}
+	}
+}
+
+func TestSingleScrollbarOnFullLists(t *testing.T) {
+	desktopKit := desktopCSS(readDistFile(t, "kit.css"))
+	for _, sel := range []string{".dg-shell", ".dg-workspace"} {
+		rule, ok := cssRule(desktopKit, sel)
+		if !ok {
+			t.Errorf("web/dist/kit.css missing desktop %s rule", sel)
+			continue
+		}
+		if !reExactHeight100vh.MatchString(rule) {
+			t.Errorf("web/dist/kit.css desktop %s must set height:100vh (not min-height), got %q", sel, rule)
+		}
+		if !strings.Contains(rule, "overflow:hidden") {
+			t.Errorf("web/dist/kit.css desktop %s must set %q, got %q", sel, "overflow:hidden", rule)
+		}
+	}
+
+	mainRule, ok := cssRule(desktopKit, ".dg-main")
+	if !ok {
+		t.Errorf("web/dist/kit.css missing desktop .dg-main rule")
+	} else {
+		for _, want := range []string{"min-height:0", "overflow-y:auto"} {
+			if !strings.Contains(mainRule, want) {
+				t.Errorf("web/dist/kit.css desktop .dg-main must set %q, got %q", want, mainRule)
+			}
+		}
+	}
+
+	desktopApp := desktopCSS(readDistFile(t, "app.css"))
+	for _, sel := range []string{".dg-main:has(.dg-scroll-list)", ".dg-main:has(.dg-split)"} {
+		rule, ok := cssRule(desktopApp, sel)
+		if !ok {
+			t.Errorf("web/dist/app.css missing %s rule", sel)
+		} else if !strings.Contains(rule, "overflow:hidden") {
+			t.Errorf("web/dist/app.css %s must set overflow:hidden, got %q", sel, rule)
+		}
+	}
+
+	cardScrollRule, ok := cssRule(desktopApp, ".dg-card:has(.dg-scroll-list)")
+	if !ok {
+		t.Errorf("web/dist/app.css missing .dg-card:has(.dg-scroll-list) rule")
+	} else {
+		for _, want := range []string{"flex:1", "min-height:0"} {
+			if !strings.Contains(cardScrollRule, want) {
+				t.Errorf("web/dist/app.css .dg-card:has(.dg-scroll-list) must set %q, got %q", want, cardScrollRule)
+			}
+		}
+	}
+
+	splitRule, ok := cssRule(desktopApp, ".dg-split")
+	if !ok {
+		t.Errorf("web/dist/app.css missing .dg-split rule")
+	} else {
+		for _, want := range []string{"flex:1", "min-height:0", "align-items:stretch"} {
+			if !strings.Contains(splitRule, want) {
+				t.Errorf("web/dist/app.css .dg-split must set %q, got %q", want, splitRule)
+			}
+		}
+	}
+
+	splitMainRule, ok := cssRule(desktopApp, ".dg-split-main")
+	if !ok {
+		t.Errorf("web/dist/app.css missing .dg-split-main rule")
+	} else if !strings.Contains(splitMainRule, "overflow-y:auto") {
+		t.Errorf("web/dist/app.css .dg-split-main must set overflow-y:auto, got %q", splitMainRule)
+	}
+
+	scrollRule, hasScroll := cssRule(desktopApp, ".dg-scroll-list")
+	fullRule, hasFull := cssRule(desktopApp, ".dg-scroll-list--full")
+	combinedScroll := scrollRule + ";" + fullRule
+	if !hasScroll && !hasFull {
+		t.Errorf("web/dist/app.css missing .dg-scroll-list / .dg-scroll-list--full rule")
+	} else {
+		for _, want := range []string{"flex:1", "min-height:0"} {
+			if !strings.Contains(combinedScroll, want) {
+				t.Errorf("web/dist/app.css .dg-scroll-list / .dg-scroll-list--full must set %q", want)
+			}
+		}
 	}
 }
