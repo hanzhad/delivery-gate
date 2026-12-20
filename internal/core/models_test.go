@@ -202,3 +202,64 @@ func TestModelsJSONRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitInfoVerificationFieldsJSONRoundTrip(t *testing.T) {
+	input := `{
+		"repo": "org/repo",
+		"number": 99,
+		"state": "OPEN",
+		"head_sha": "333333",
+		"files_status": "ok",
+		"commits": [
+			{"sha": "111111", "message": "feat: signed", "parents": ["000000"], "verified": true, "verification_reason": "valid"},
+			{"sha": "222222", "message": "fix: unsigned", "parents": ["111111"], "verified": false, "verification_reason": "unsigned"},
+			{"sha": "333333", "message": "chore: legacy", "parents": ["222222"]}
+		]
+	}`
+
+	var snap PRSnapshot
+	if err := json.Unmarshal([]byte(input), &snap); err != nil {
+		t.Fatalf("unmarshal PRSnapshot: %v", err)
+	}
+	if len(snap.Commits) != 3 {
+		t.Fatalf("len(Commits) = %d, want 3", len(snap.Commits))
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal PRSnapshot: %v", err)
+	}
+	var payload struct {
+		Commits []map[string]any `json:"commits"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal round-trip payload: %v", err)
+	}
+	if len(payload.Commits) != 3 {
+		t.Fatalf("len(payload.Commits) = %d, want 3", len(payload.Commits))
+	}
+
+	c0 := payload.Commits[0]
+	if got, ok := c0["verified"].(bool); !ok || !got {
+		t.Errorf("commit[0].verified = (%v, ok=%v), want (true, ok=true)", c0["verified"], ok)
+	}
+	if got, ok := c0["verification_reason"].(string); !ok || got != "valid" {
+		t.Errorf("commit[0].verification_reason = (%v, ok=%v), want (\"valid\", ok=true)", c0["verification_reason"], ok)
+	}
+
+	c1 := payload.Commits[1]
+	if got, ok := c1["verified"].(bool); !ok || got {
+		t.Errorf("commit[1].verified = (%v, ok=%v), want (false, ok=true)", c1["verified"], ok)
+	}
+	if got, ok := c1["verification_reason"].(string); !ok || got != "unsigned" {
+		t.Errorf("commit[1].verification_reason = (%v, ok=%v), want (\"unsigned\", ok=true)", c1["verification_reason"], ok)
+	}
+
+	c2 := payload.Commits[2]
+	if val, exists := c2["verified"]; exists {
+		t.Errorf("commit[2].verified present with %v, want omitted", val)
+	}
+	if val, exists := c2["verification_reason"]; exists {
+		t.Errorf("commit[2].verification_reason present with %v, want omitted", val)
+	}
+}
