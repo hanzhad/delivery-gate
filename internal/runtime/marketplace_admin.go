@@ -343,6 +343,17 @@ func Doctor(homeDir string) DoctorResult {
 			add("lockfile", true, fmt.Sprintf("%d apps, %d presets verified", len(appsMap), len(presetsMap)), "error", "")
 		}
 	}
+	var hcErr error
+	if lock != nil {
+		_, _, hcErr = ResolveGlobalConfig(homeDir, lock)
+	} else {
+		_, hcErr = LoadHomeConfig(homeDir)
+	}
+	if hcErr != nil {
+		add("home_config", false, hcErr.Error(), "error", "Fix $DELIVERY_GATE_HOME/config.json or run 'delivery-gate config set -g --stdin-json'")
+	} else {
+		add("home_config", true, "home config valid", "error", "")
+	}
 	ok := !slices.ContainsFunc(actions, func(a DoctorAction) bool { return a.Severity != "warn" })
 	return DoctorResult{OK: ok, Checks: checks, Actions: actions}
 }

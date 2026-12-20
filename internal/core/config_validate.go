@@ -29,6 +29,7 @@ var (
 	SupportedVersions   = [1]int{ConfigVersion}
 	LegacyTopKeys       = keySet("workspace forge trackers hooks gates")
 	TopKeysV3           = keySet("version kind inherit repo default_branch pr_gate_required presets roles apps path_rules overrides repos")
+	GlobalConfigKeys    = keySet("version presets roles apps")
 	ManifestOnlyKeys    = keySet("provides priority run_last evaluates_on_findings singleton option_weakening default_hooks")
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")

@@ -410,6 +410,40 @@ func checkCardinality(kind ProjectKind, bindings []AppBinding) error {
 	return nil
 }
 
+// ParseGlobalConfig validates and parses the v3 global subset (version, presets, roles, apps).
+func ParseGlobalConfig(raw map[string]any, opts ParseOptions) (ProjectConfig, error) {
+	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	if hasUnknownKeys(m, GlobalConfigKeys) {
+		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", "hdr")
+	}
+	if ver, exists := m["version"]; exists && !isSupportedVersion(ver) {
+		return ProjectConfig{}, NewConfigError("CONFIG_ERROR", "hdr")
+	}
+	opts.ActivationScope = "global"
+	if len(m) == 0 {
+		return ProjectConfig{
+			Version:       ConfigVersion,
+			Kind:          ProjectKindGlobal,
+			DefaultBranch: "main",
+			Gates:         GatePolicy{PRGateRequired: true},
+			Roles:         map[string]RoleOverride{},
+		}, nil
+	}
+	var pls []configLayer
+	var refs []PresetRef
+	var guidance []PresetRef
+	if rawP, exists := m["presets"]; exists {
+		if pls, refs, guidance, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+			return ProjectConfig{}, err
+		}
+	}
+	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "version")})
+	return parseV3Layers(layers, "", ProjectKindGlobal, refs, guidance, opts, pls, nil)
+}
+
 // ParseConfig validates and parses a raw v3 project configuration map.
 func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")

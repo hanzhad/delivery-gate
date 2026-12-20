@@ -52,6 +52,7 @@ type ProjectKind string
 const (
 	ProjectKindRepo      ProjectKind = "repo"
 	ProjectKindWorkspace ProjectKind = "workspace"
+	ProjectKindGlobal    ProjectKind = "global"
 )
 
 // TrackerStatus distinguishes valid, invalid, and infrastructure-blocked tracker checks.
