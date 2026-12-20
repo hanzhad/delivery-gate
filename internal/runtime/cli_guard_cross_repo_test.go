@@ -85,13 +85,15 @@ func TestCrossRepoGuardHelperProcess(t *testing.T) {
 			cfg, _ := params["config"].(map[string]any)
 			initRepo = strVal(cfg["repo"])
 			initOpts, _ = cfg["options"].(map[string]any)
-			tracePath = strVal(initOpts["trace_path"])
-			trace.InitRepo = initRepo
-			writeTrace()
+			if strVal(initOpts["role"]) != "workspace" {
+				tracePath = firstNonEmptyRT(strVal(initOpts["trace_path"]), os.Getenv("DG_CROSS_REPO_TRACE_PATH"))
+				trace.InitRepo = initRepo
+				writeTrace()
+			}
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"workspace", "tracker", "guard"}}})
 		case "workspace.status":
 			var leases []any
-			if lp := strVal(initOpts["leases_path"]); lp != "" {
+			if lp := firstNonEmptyRT(strVal(initOpts["leases_path"]), os.Getenv("DG_CROSS_REPO_LEASES_PATH")); lp != "" {
 				if raw, err := os.ReadFile(lp); err == nil {
 					_ = json.Unmarshal(raw, &leases)
 				}
@@ -218,7 +220,7 @@ func installCrossRepoHelperApp(t *testing.T, homeDir, name string, provides []st
 		"provides":      provides,
 		"entrypoint":    "run.sh",
 		"command":       []string{os.Args[0], "-test.run=^TestCrossRepoGuardHelperProcess$"},
-		"env_allowlist": []string{"DG_CROSS_REPO_GUARD_HELPER"},
+		"env_allowlist": []string{"DG_CROSS_REPO_GUARD_HELPER", "DG_CROSS_REPO_TRACE_PATH", "DG_CROSS_REPO_LEASES_PATH"},
 		"guard":         guardSpec,
 	}
 	b, err := json.Marshal(mf)
@@ -440,6 +442,8 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 			if err := os.WriteFile(leasesFile, leasesBytes, 0o600); err != nil {
 				t.Fatalf("write leases: %v", err)
 			}
+			t.Setenv("DG_CROSS_REPO_TRACE_PATH", traceFile)
+			t.Setenv("DG_CROSS_REPO_LEASES_PATH", leasesFile)
 
 			writeTestProjectConfig(t, projRoot, "acme/host-repo", map[string]any{
 				"fg": map[string]any{
@@ -450,16 +454,14 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 					"app":     "ws-app",
 					"enabled": true,
 					"options": map[string]any{
-						"role":        "workspace",
-						"leases_path": leasesFile,
+						"role": "workspace",
 					},
 				},
 				"tracker-guard": map[string]any{
 					"app":     "tracker-guard",
 					"enabled": true,
 					"options": map[string]any{
-						"repos":      tc.hostReposOpt,
-						"trace_path": traceFile,
+						"repos": tc.hostReposOpt,
 					},
 				},
 			})
