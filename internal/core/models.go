@@ -210,9 +210,11 @@ type ChangedFile struct {
 
 // CommitInfo describes a commit in a pull request or branch history.
 type CommitInfo struct {
-	SHA     string   `json:"sha"`
-	Message string   `json:"message"`
-	Parents []string `json:"parents,omitempty"`
+	SHA                string   `json:"sha"`
+	Message            string   `json:"message"`
+	Parents            []string `json:"parents,omitempty"`
+	Verified           *bool    `json:"verified,omitempty"`
+	VerificationReason string   `json:"verification_reason,omitempty"`
 }
 
 // CheckResult represents a CI check run or commit status on a pull request head.
