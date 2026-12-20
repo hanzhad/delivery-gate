@@ -19,7 +19,10 @@ export function renderUpdates({ctx,header,main}){
     U.set(header,U.h1("Updates"),Button({label:up.update_available?`Upgrade ${up.latest_version}`:"Upgrade",variant:"primary",icon:"refresh",onClick:()=>ctx.ownerPost("Upgrade","Install release.","/api/v1/updates/upgrade",{},"Upgraded.",load)}));
     if(l||s){U.set(main,Skeleton({lines:5}));return;}
     if(err){U.set(main,U.Err(err));return;}
-    const apps=d?.apps||[],pre=d?.presets||[],loc=d?.local_apps||[];
+    const cmp=(a,b)=>String(a||"").localeCompare(String(b||""));
+    const apps=[...(d?.apps||[])].sort((a,b)=>cmp(a.name,b.name));
+    const pre=[...(d?.presets||[])].sort((a,b)=>cmp(a.ref,b.ref));
+    const loc=[...(d?.local_apps||[])].sort((a,b)=>cmp(a.name,b.name));
     const items=tab==="apps"?apps:tab==="presets"?pre:loc;
     const itemName=(x)=>tab==="presets"?(x.ref||"Unknown preset"):(x.name||"Unknown app");
     const itemKind=(x)=>tab==="presets"?"preset":(x.kind||"layers");

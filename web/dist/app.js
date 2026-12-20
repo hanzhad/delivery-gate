@@ -67,7 +67,7 @@ const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",classNa
   div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
   div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
 
-function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved}){
+function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,onSaved}){
   set(hdr,crumb(crumbs,back));set(main,Skeleton({lines:5}));
   ctx.api(getUrl).then((d)=>{
     let mode="form",draft=JSON.stringify(d[rawKey]||{},null,2),res=d.resolved,msg="",err="",saving=false;
@@ -81,7 +81,7 @@ function configPage(ctx,hdr,main,{crumbs,back,title,subtitle,getUrl,rawKey,saveU
       body.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
-        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
+        Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});if(onSaved)onSaved();ctx.toast("Saved.");navTo(back);}catch(e){err=e.message;saving=false;draw();}}});}}));
       set(host,div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
     };
     draw();set(main,host);
@@ -104,7 +104,7 @@ async function api(p,{method="GET",body}={}){
 }
 
 const navTo=(h)=>(location.hash===h?(resetScroll(),mount()):(location.hash=h));
-const NAV=[["projects","Projects","layers","#/projects"],["global","Global","shield","#/global"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
+const NAV=[["global","Global","shield","#/global"],["projects","Projects","layers","#/projects"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
 
 function ov(){
   const r=document.getElementById("dg-ov");if(!r)return;set(r);
@@ -122,10 +122,10 @@ const ctx={
 
 function mount(){
   applyTheme();resetScroll();
-  const parts=(location.hash||"#/projects").replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
-  const route={section:parts[0]||"projects",parts},header=div("dg-rb"),main=div("dg-stack");
+  const parts=(location.hash||"#/global").replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
+  const route={section:parts[0]||"global",parts},header=div("dg-rb"),main=div("dg-stack");
   const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates};
-  const active=views[route.section]?route.section:"projects";
+  const active=views[route.section]?route.section:"global";
   views[active]({ctx,route,header,main});
   const app=document.getElementById("app");
   if(app){set(app,AppShell({navItems:NAV,activeId:active,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}

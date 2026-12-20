@@ -253,3 +253,100 @@ func TestSingleScrollbarOnFullLists(t *testing.T) {
 		}
 	}
 }
+
+var (
+	reDefaultHashGlobal    = regexp.MustCompile(`location\.hash\s*\|\|\s*"#/global"`)
+	reDefaultSectionGlobal = regexp.MustCompile(`parts\[0\]\s*\|\|\s*"global"`)
+	reFallbackActiveGlobal = regexp.MustCompile(`views\[route\.section\]\s*\?\s*route\.section\s*:\s*"global"`)
+	reReqIdAdvance         = regexp.MustCompile(`(\+\+reqId|reqId\+\+|reqId\s*\+=\s*1)`)
+	reSystemHealthCard     = regexp.MustCompile(`U\.crd\(\s*"System Health"\s*,`)
+)
+
+func TestGlobalIsDefaultLandingScreen(t *testing.T) {
+	app := readDistFile(t, "app.js")
+
+	navStart := strings.Index(app, "const NAV")
+	if navStart < 0 {
+		t.Fatalf("web/dist/app.js missing NAV declaration")
+	}
+	navLineEnd := strings.IndexByte(app[navStart:], '\n')
+	navLine := app[navStart:]
+	if navLineEnd > 0 {
+		navLine = navLine[:navLineEnd]
+	}
+	globalIdx := strings.Index(navLine, `"global"`)
+	projectsIdx := strings.Index(navLine, `"projects"`)
+	if globalIdx < 0 || projectsIdx < 0 {
+		t.Fatalf("web/dist/app.js NAV must contain both global and projects: %s", navLine)
+	}
+	if globalIdx >= projectsIdx {
+		t.Errorf("web/dist/app.js NAV must place global before projects: %s", navLine)
+	}
+
+	mountStart := strings.Index(app, "function mount(")
+	if mountStart < 0 {
+		t.Fatalf("web/dist/app.js missing mount() function")
+	}
+	mountBlock := app[mountStart:]
+	if !reDefaultHashGlobal.MatchString(mountBlock) {
+		t.Errorf(`web/dist/app.js mount() must default empty location.hash to "#/global"`)
+	}
+	if !reDefaultSectionGlobal.MatchString(mountBlock) {
+		t.Errorf(`web/dist/app.js mount() must default route.section to "global"`)
+	}
+	if !reFallbackActiveGlobal.MatchString(mountBlock) {
+		t.Errorf(`web/dist/app.js mount() must fall back unknown sections to "global"`)
+	}
+}
+
+func TestSplitViewInstantItemSwitching(t *testing.T) {
+	proj := readDistFile(t, "screens/projects.js")
+	projStart := strings.Index(proj, "function detail(")
+	if projStart < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing detail()")
+	}
+	projDetail := proj[projStart:]
+	if !strings.Contains(projDetail, "history.replaceState") {
+		t.Errorf("web/dist/screens/projects.js detail() must use history.replaceState for in-place item switching")
+	}
+	if strings.Contains(projDetail, "ctx.navigate(`#/projects/${e}/item/") {
+		t.Errorf("web/dist/screens/projects.js detail() must switch items in-place without forcing full hashchange navigation")
+	}
+
+	store := readDistFile(t, "screens/store.js")
+	storeStart := strings.Index(store, "function detail(")
+	if storeStart < 0 {
+		t.Fatalf("web/dist/screens/store.js missing detail()")
+	}
+	storeDetail := store[storeStart:]
+	if !strings.Contains(storeDetail, "history.replaceState") {
+		t.Errorf("web/dist/screens/store.js detail() must use history.replaceState for in-place item switching")
+	}
+	if strings.Contains(storeDetail, "ctx.navigate(`#/store/${U.enc(x)}/") {
+		t.Errorf("web/dist/screens/store.js detail() must switch items in-place without forcing full hashchange navigation")
+	}
+	if !strings.Contains(storeDetail, "reqId") || !reReqIdAdvance.MatchString(storeDetail) {
+		t.Errorf("web/dist/screens/store.js detail() must guard async README fetches with a monotonic reqId counter")
+	}
+}
+
+func TestGlobalAppRowsAndToolbarHealth(t *testing.T) {
+	gl := readDistFile(t, "screens/global.js")
+	for _, want := range []string{
+		"Global Guards",
+		"Global Skills",
+		"Global Rules",
+		"U.itemRow(",
+		"dg-split",
+		"dg-side-list",
+		"openModal",
+		"System Health",
+	} {
+		if !strings.Contains(gl, want) {
+			t.Errorf("web/dist/screens/global.js missing %q", want)
+		}
+	}
+	if reSystemHealthCard.MatchString(gl) {
+		t.Errorf(`web/dist/screens/global.js must move System Health into a header modal instead of rendering U.crd("System Health", ...)`)
+	}
+}

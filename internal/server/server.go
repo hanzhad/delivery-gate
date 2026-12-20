@@ -387,6 +387,15 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			}
 			appsOut = append(appsOut, ent)
 		}
+		slices.SortFunc(appsOut, func(a, b M) int { return strings.Compare(strF(a, "name"), strF(b, "name")) })
+		slices.Sort(rulesOut)
+		slices.Sort(skillsOut)
+		slices.SortFunc(envSt, func(a, b M) int {
+			if c := strings.Compare(strF(a, "app"), strF(b, "app")); c != 0 {
+				return c
+			}
+			return strings.Compare(strF(a, "key"), strF(b, "key"))
+		})
 		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
@@ -399,7 +408,23 @@ func (s *Server) handleGlobalGet() (any, error) {
 	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
 	skills, guards, harnesses, appsOut := []string{}, []M{}, []M{}, []M{}
-	guardByApp := map[string]M{}
+	guardByApp, appByName := map[string]M{}, map[string]M{}
+	lockApps := mapOrNil(lock["apps"])
+	addAppMeta := func(name string, mf M, provs []string) {
+		if _, exists := appByName[name]; exists {
+			return
+		}
+		appDir := filepath.Join(s.Env.HomeDir, "apps", name)
+		ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
+		sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
+		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+		appByName[name] = M{
+			"name": name, "provides": provs, "version": strF(mf, "version"),
+			"description": strF(mf, "description"), "source": strF(mapOrNil(lockApps[name]), "source"),
+			"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+		}
+	}
 	for _, b := range cfg.Apps {
 		if lock == nil {
 			continue
@@ -412,24 +437,17 @@ func (s *Server) handleGlobalGet() (any, error) {
 		if slices.Contains(provs, "guard") {
 			gd := mapOrNil(mf["guard"])
 			guardByApp[b.App] = M{"app": b.App, "enabled": b.Enabled, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
+			addAppMeta(b.App, mf, provs)
 		}
 		if !b.Enabled {
 			continue
 		}
-		appDir := filepath.Join(s.Env.HomeDir, "apps", b.App)
-		ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
-		sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
-		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
-		appsOut = append(appsOut, M{
-			"name": b.App, "provides": provs, "version": strF(mf, "version"), "description": strF(mf, "description"),
-			"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
-			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
-		})
-		if slices.Contains(provs, "skill") {
+		addAppMeta(b.App, mf, provs)
+		if slices.Contains(provs, "skill") && !slices.Contains(skills, b.App) {
 			skills = append(skills, b.App)
 		}
 	}
-	for name := range mapOrNil(lock["apps"]) {
+	for name := range lockApps {
 		mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock)
 		if err != nil {
 			continue
@@ -437,14 +455,25 @@ func (s *Server) handleGlobalGet() (any, error) {
 		provs := strSl(mf["provides"])
 		if slices.Contains(provs, "harness") {
 			harnesses = append(harnesses, M{"app": name, "global_rules_sync": slices.Contains(strSl(mf["capabilities"]), "global_rules_sync")})
+			addAppMeta(name, mf, provs)
 		}
 		if slices.Contains(provs, "guard") && slices.Contains(strSl(mf["scopes"]), "global") {
 			if _, exists := guardByApp[name]; !exists {
 				gd := mapOrNil(mf["guard"])
 				guardByApp[name] = M{"app": name, "enabled": false, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
 			}
+			addAppMeta(name, mf, provs)
 		}
 	}
+	appNames := make([]string, 0, len(appByName))
+	for name := range appByName {
+		appNames = append(appNames, name)
+	}
+	slices.Sort(appNames)
+	for _, name := range appNames {
+		appsOut = append(appsOut, appByName[name])
+	}
+	slices.Sort(skills)
 	guardNames := make([]string, 0, len(guardByApp))
 	for name := range guardByApp {
 		guardNames = append(guardNames, name)
@@ -453,6 +482,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 	for _, name := range guardNames {
 		guards = append(guards, guardByApp[name])
 	}
+	slices.SortFunc(harnesses, func(a, b M) int { return strings.Compare(strF(a, "app"), strF(b, "app")) })
 	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
 	if cfgErr != nil {
 		resp["config_error"] = cfgErr.Error()
@@ -461,9 +491,14 @@ func (s *Server) handleGlobalGet() (any, error) {
 }
 func (s *Server) handleStoreCatalog() (any, error) {
 	srcSt, errs, appsOut, preOut, names := []M{}, []M{}, []M{}, []M{}, []string{"official"}
+	extraNames := []string{}
 	for _, src := range func() []M { v, _ := runtime.ListSources(s.Env.HomeDir); return v }() {
-		names = append(names, strF(src, "name"))
+		if n := strF(src, "name"); n != "" && n != "official" {
+			extraNames = append(extraNames, n)
+		}
 	}
+	slices.Sort(extraNames)
+	names = append(names, extraNames...)
 	for _, src := range names {
 		idx, err := runtime.LoadCatalogIndex(s.Env.HomeDir, src, s.Net)
 		if err != nil {
@@ -488,5 +523,17 @@ func (s *Server) handleStoreCatalog() (any, error) {
 			preOut = append(preOut, M{"ref": p.Ref, "source": "local", "version": p.Version})
 		}
 	}
+	slices.SortFunc(appsOut, func(a, b M) int {
+		if c := strings.Compare(strF(a, "source"), strF(b, "source")); c != 0 {
+			return c
+		}
+		return strings.Compare(strF(a, "name"), strF(b, "name"))
+	})
+	slices.SortFunc(preOut, func(a, b M) int {
+		if c := strings.Compare(strF(a, "source"), strF(b, "source")); c != 0 {
+			return c
+		}
+		return strings.Compare(strF(a, "ref"), strF(b, "ref"))
+	})
 	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut}, nil
 }
