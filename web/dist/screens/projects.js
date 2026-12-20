@@ -99,11 +99,7 @@ skill:()=>U.crd("Skill",item.skill_md?MarkdownView({source:item.skill_md,onNavig
 settings:()=>U.crd("Settings",U.stk(U.row(U.btn("Override in this project",()=>ctx.navigate(`#/projects/${e}/config`),"edit","tonal"),U.btn("Edit preset",()=>ctx.navigate("#/store"),"external-link","ghost")),presets.length?U.div("dg-hb",Icon("info",{size:16}),"Push to GitHub after editing personal presets."):null,JsonView({data:{presets,apps:{[name]:item.config||{enabled:true}}},projectSlug:slug,onNavigate:ctx.navigate}))),
 };
 const leftCol=U.div("dg-side-col",
-U.el("aside",{className:"dg-side-list","aria-label":"Installed"},
-U.div("dg-side-head",`Installed (${sideItems.length})`),
-sideItems.map((it)=>U.el("button",{type:"button",className:"dg-side-item","aria-current":it.name===name?"true":null,title:`${it.name} (${it.kind})`,onClick:()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`)},
-Icon(U.ti(it.kind),{size:16}),
-U.el("span",{className:"dg-side-name",title:it.name},it.name)))),
+U.crd("Installed",U.div("dg-side-list",U.listState(false,false,sideItems,{icon:"layers",title:"No items"},(it)=>U.itemRow(U.ti(it.kind),it.name,it.desc||it.kind,[it.badge],()=>ctx.navigate(`#/projects/${e}/item/${U.enc(it.name)}`),it.name,it.name===name))),{subtitle:`${sideItems.length} active`}),
 envCard(ins?.env_status));
 const rightDetail=U.div("dg-split-main",
 U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(k),{size:20})),U.h1(name),U.bdg(k,"primary"),item.version?U.bdg(`v${item.version}`,"neutral"):null),

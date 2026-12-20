@@ -46,11 +46,7 @@ Button({label:"Install",variant:"primary",icon:"plus",onClick:()=>ctx.ownerPost(
 if(l){U.set(main,Skeleton({lines:5}));return;}
 const sameSrc=(x)=>(src==="official"?x==="official":src==="local"?x==="local":x!=="official"&&x!=="local");
 const sideItems=allCatalogItems(cat).filter(([,x])=>sameSrc(x));
-const leftCol=U.div("dg-side-col",U.el("aside",{className:"dg-side-list","aria-label":"Store catalog"},
-U.div("dg-side-head",`${src} (${sideItems.length})`),
-sideItems.map(([n,x,t,k])=>U.el("button",{type:"button",className:"dg-side-item","aria-current":n===name&&x===src?"true":null,title:`${n} (${k})`,onClick:()=>ctx.navigate(`#/store/${U.enc(x)}/${U.enc(t)}/${U.enc(n)}`)},
-Icon(U.ti(k),{size:16}),
-U.el("span",{className:"dg-side-name",title:n},n)))));
+const leftCol=U.div("dg-side-col",U.crd(src,U.div("dg-side-list",U.listState(false,false,sideItems,{icon:"search",title:"No matches"},([n,x,t,k,d])=>U.itemRow(U.ti(k),n,d||k,[[k,"neutral"]],()=>ctx.navigate(`#/store/${U.enc(x)}/${U.enc(t)}/${U.enc(n)}`),n,n===name&&x===src))),{subtitle:`${sideItems.length} items`}));
 const rightDetail=U.div("dg-split-main",
 U.row(U.el("span",{className:"dg-ii"},Icon(U.ti(kind),{size:20})),U.h1(name),U.bdg(kind,"neutral"),U.bdg(src,"primary")),
 err?U.Err(err):null,

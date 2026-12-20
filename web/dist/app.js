@@ -63,7 +63,7 @@ function listState(loading,settling,items,empty,fn){
   return div("dg-l",items.map(fn));
 }
 
-const itemRow=(i,t,s,bs,fn,tip)=>el("button",{type:"button",className:"dg-ib",onClick:fn},
+const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",className:"dg-ib","aria-current":active?"true":null,onClick:fn},
   div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
   div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
 
