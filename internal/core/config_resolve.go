@@ -566,15 +566,18 @@ func ConfigToDict(cfg ProjectConfig) map[string]any {
 	for i, o := range cfg.Overrides {
 		ovrs[i] = OverrideToDict(o)
 	}
+	allowedBases := make([]string, len(cfg.AllowedBaseBranches))
+	copy(allowedBases, cfg.AllowedBaseBranches)
 	return map[string]any{
-		"version":          cfg.Version,
-		"kind":             cfg.Kind,
-		"repo":             cfg.Repo,
-		"default_branch":   cfg.DefaultBranch,
-		"presets":          presets,
-		"roles":            roles,
-		"apps":             apps,
-		"path_rules":       rules,
-		"overrides":        ovrs,
+		"version":               cfg.Version,
+		"kind":                  cfg.Kind,
+		"repo":                  cfg.Repo,
+		"default_branch":        cfg.DefaultBranch,
+		"allowed_base_branches": allowedBases,
+		"presets":               presets,
+		"roles":                 roles,
+		"apps":                  apps,
+		"path_rules":            rules,
+		"overrides":             ovrs,
 	}
 }

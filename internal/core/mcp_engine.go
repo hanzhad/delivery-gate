@@ -91,13 +91,13 @@ func builtInMCPTools(mode ToolMode) []map[string]any {
 	s, i, o := map[string]any{"type": "string"}, map[string]any{"type": "integer"}, map[string]any{"type": "object"}
 	if mode == ToolModeRO {
 		return []map[string]any{
-			mcpToolDef("pr_gate_status", map[string]any{"pr": i, "repo": s, "staging_base": s, "session": s, "workspace_id": s}, "pr"),
+			mcpToolDef("pr_gate_status", map[string]any{"pr": i, "repo": s, "session": s, "workspace_id": s}, "pr"),
 			mcpToolDef("gate_config_get", map[string]any{"repo": s, "pr": i, "task": s, "session": s, "files": map[string]any{"type": "array", "items": s}}),
 		}
 	}
 	return []map[string]any{
 		mcpToolDef("gate_merge", map[string]any{
-			"pr": i, "repo": s, "expected_head_sha": s, "staging_base": s, "session": s, "workspace_id": s,
+			"pr": i, "repo": s, "expected_head_sha": s, "session": s, "workspace_id": s,
 			"confirm_owner": map[string]any{"type": "boolean", "default": false},
 		}, "pr"),
 		mcpToolDef("gate_config_set", map[string]any{"config": o}, "config"),
@@ -526,10 +526,13 @@ func (s *MCPServer) handleConfigGet(ctx context.Context, cfg ProjectConfig, bund
 	for i, p := range eff.Presets {
 		presets[i] = map[string]any{"app": p.App, "name": p.Name}
 	}
+	allowedBases := make([]string, len(eff.AllowedBaseBranches))
+	copy(allowedBases, eff.AllowedBaseBranches)
 	out := map[string]any{
 		"ok": true, "project_root": cfg.ProjectRoot, "config": ConfigToDict(cfg),
 		"resolved": true, "version": eff.Version, "kind": string(eff.Kind),
 		"repo": eff.Repo, "default_branch": eff.DefaultBranch,
+		"allowed_base_branches": allowedBases,
 		"presets": presets, "effective_apps": effApps, "effective_roles": EffectiveRolesDict(eff),
 		"reviewer_health": h, "tracker_health": th,
 	}

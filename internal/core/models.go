@@ -157,7 +157,8 @@ type ProjectConfig struct {
 	Kind            ProjectKind             `json:"kind"`
 	ProjectRoot     string                  `json:"project_root"`
 	Repo            string                  `json:"repo"`
-	DefaultBranch   string                  `json:"default_branch"`
+	DefaultBranch       string                  `json:"default_branch"`
+	AllowedBaseBranches []string                `json:"allowed_base_branches,omitempty"`
 	Apps            []AppBinding            `json:"apps,omitempty"`
 	PathRules       []PathRule              `json:"path_rules,omitempty"`
 	Overrides       []GateOverride          `json:"overrides,omitempty"`

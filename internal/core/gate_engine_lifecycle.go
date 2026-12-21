@@ -322,7 +322,8 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 
 	var pr PRSnapshot
 	mv, done := func() (GateVerdict, bool) {
-		_, unlock, err := opts.State.MergeLock(ctx, repo, cfg.DefaultBranch)
+		lockBranch := firstNonEmpty(strings.TrimSpace(pr0.BaseRef), cfg.DefaultBranch)
+		_, unlock, err := opts.State.MergeLock(ctx, repo, lockBranch)
 		if err != nil {
 			return makeVerdict(1, "ERROR", err.Error(), nil), true
 		}
@@ -334,6 +335,9 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 		}
 		if pr.HeadSHA != pr0.HeadSHA {
 			return makeVerdict(6, "HEAD_DRIFTED", fmt.Sprintf("%s->%s", pr0.HeadSHA, pr.HeadSHA), nil), true
+		}
+		if pr.BaseRef != pr0.BaseRef {
+			return makeVerdict(6, "BASE_DRIFTED", fmt.Sprintf("%s->%s", pr0.BaseRef, pr.BaseRef), nil), true
 		}
 		if opts.ConfirmOwner {
 			if strings.TrimSpace(pr.HeadSHA) == "" {

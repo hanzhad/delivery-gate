@@ -234,6 +234,18 @@ func DecidePRGate(ctx context.Context, pr PRSnapshot, cfg ProjectConfig, opts Ga
 	return v
 }
 
+func isAllowedBaseBranch(baseRef, defaultBranch string, allowed []string) bool {
+	if baseRef == defaultBranch {
+		return true
+	}
+	for _, pat := range allowed {
+		if GlobMatch(baseRef, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta map[string]any, opts GateEvalOptions, ts time.Time) GateVerdict {
 	mg := strings.ToUpper(pr.Mergeable)
 	if !strings.EqualFold(pr.State, "OPEN") {
@@ -267,8 +279,12 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), map[string]any{"circuit_breaker": *cb})
 		}
 	}
-	if pr.BaseRef != cfg.DefaultBranch {
-		return makeVerdict(3, "FIX_CONTRACT", "base!=default", nil)
+	if !isAllowedBaseBranch(pr.BaseRef, cfg.DefaultBranch, cfg.AllowedBaseBranches) {
+		reason := "base!=default"
+		if len(cfg.AllowedBaseBranches) > 0 {
+			reason = "base_not_allowed"
+		}
+		return makeVerdict(3, "FIX_CONTRACT", reason, nil)
 	}
 	if pr.FilesStatus != FilesStatusOK {
 		return makeVerdict(1, "ERROR", "files="+string(pr.FilesStatus), nil)

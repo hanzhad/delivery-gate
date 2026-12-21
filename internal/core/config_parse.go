@@ -508,6 +508,8 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 		ts = opts.Now.UTC()
 	}
 	repo, dbr := "", "main"
+	var allowedBases []string
+	seenAllowedBase := map[string]bool{}
 	var rr, orw []any
 	var err error
 	mc, bds, rst := map[string]validatedManifest{}, map[string]*bindingRec{}, map[string]roleState{}
@@ -521,6 +523,18 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 		if v, ok := lm["default_branch"]; ok && v != nil {
 			if dbr, err = ValidateRelSlash(v, "dbr", ""); err != nil {
 				return ProjectConfig{}, err
+			}
+		}
+		if rawAB, ok := lm["allowed_base_branches"]; ok {
+			items, err := ValidateAllowedBaseBranches(rawAB, "")
+			if err != nil {
+				return ProjectConfig{}, err
+			}
+			for _, pat := range items {
+				if !seenAllowedBase[pat] {
+					seenAllowedBase[pat] = true
+					allowedBases = append(allowedBases, pat)
+				}
 			}
 		}
 		if rawRoles, ok := lm["roles"]; ok {
@@ -610,7 +624,7 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	}
 	cfg := ProjectConfig{
 		Version: ConfigVersion, Kind: kind, ProjectRoot: projectRoot,
-		Repo: repo, DefaultBranch: dbr,
+		Repo: repo, DefaultBranch: dbr, AllowedBaseBranches: allowedBases,
 		Apps: ordered, PathRules: rules, Presets: refs, GuidancePresets: guidance, Roles: rmap,
 	}
 	seenOvr := map[string]bool{}
