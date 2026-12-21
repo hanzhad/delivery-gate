@@ -109,13 +109,6 @@ function detail(ctx, slug, initialItem, header, main) {
     const isItem = curKey && curKey !== "__config__";
     const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
-      U.btn("Diff check", async () => {
-        try {
-          diff = await ctx.api(`${p}/diff-check`);
-          if (curKey === "__config__") drawRight();
-          else if (wb) wb.select("__config__");
-        } catch (x) { ctx.toast(x.message); }
-      }, "activity", "ghost"),
       U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
   };
 
@@ -146,7 +139,6 @@ function detail(ctx, slug, initialItem, header, main) {
         if (rawTab) rawTab.click();
       }
       wb.setRight(
-        diff ? U.crd("Diff check", U.row(U.bdg(diff.verdict || "OK", diff.verdict === "OK" ? "primary" : "secondary"), U.sub(diff.summary || "")), { tone: "low" }) : null,
         cfgErr ? U.Err(cfgErr) : null,
         editor);
       return;

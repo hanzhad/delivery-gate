@@ -134,11 +134,7 @@ func TestCompiledBinaryEndToEnd(t *testing.T) {
 		t.Fatalf("binary config get = (code=%d, out=%q, err=%q)", code, stdout, stderr)
 	}
 
-	// 6. diff-check --help and upgrade --help.
-	code, _, stderr = runBin("", "diff-check", "--help")
-	if code != 0 || !strings.Contains(stderr, "max-prod-lines") {
-		t.Fatalf("binary diff-check --help = (code=%d, err=%q)", code, stderr)
-	}
+	// 6. upgrade --help.
 	code, _, stderr = runBin("", "upgrade", "--help")
 	if code != 0 || !strings.Contains(stderr, "check") {
 		t.Fatalf("binary upgrade --help = (code=%d, err=%q)", code, stderr)

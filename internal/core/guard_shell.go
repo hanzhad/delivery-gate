@@ -505,9 +505,6 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				t := tk[i]
 				if t == "-W" || t == "-X" {
 					i += 2
-				} else if t == "-m" && i+1 < n && aliases[tk[i+1]] {
-					inline = append([]ShellToken{{Value: "pr-gate"}}, ps[i+2:]...)
-					break
 				} else if t == "-c" || t == "-m" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')) {
 					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx}
 				} else if strings.HasPrefix(t, "-") {

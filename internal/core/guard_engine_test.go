@@ -221,48 +221,6 @@ func TestEvaluatePreToolMCPBindingAndAdapterRewrite(t *testing.T) {
 	}
 }
 
-func TestEvaluateStopTracksOpenLeasesAndRetryLimit(t *testing.T) {
-	retries := map[StopRetryKey]int{}
-	events := []SessionLeaseEvent{
-		{WorkspaceID: "ws-1", Action: "acquire"},
-		{WorkspaceID: "ws-2", Action: "acquire"},
-		{WorkspaceID: "ws-2", Action: "park"},
-		{WorkspaceID: "ws-3", Action: "acquire", StopStatus: "MERGED"},
-	}
-
-	d1 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
-	if d1.Action != GuardActionDeny || !strings.Contains(d1.Reason, "open lease 'ws-1' (1/2)") {
-		t.Errorf("stop 1 = %#v, want deny (1/2)", d1)
-	}
-	d2 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
-	if d2.Action != GuardActionDeny || !strings.Contains(d2.Reason, "open lease 'ws-1' (2/2)") {
-		t.Errorf("stop 2 = %#v, want deny (2/2)", d2)
-	}
-	d3 := EvaluateStop("sess-1", events, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
-	if d3.Action != GuardActionAllow || d3.Reason != "retry limit reached" {
-		t.Errorf("stop 3 = %#v, want allow retry limit reached", d3)
-	}
-
-	closed := append(events, SessionLeaseEvent{WorkspaceID: "ws-1", Action: "release"})
-	d4 := EvaluateStop("sess-1", closed, StopOptions{RetryCounts: retries, HeadSHA: "abc", MaxRetries: 2})
-	if d4.Action != GuardActionAllow || d4.Reason != "no open leases" {
-		t.Errorf("stop closed = %#v, want allow no open leases", d4)
-	}
-
-	reacquired := []SessionLeaseEvent{
-		{WorkspaceID: "ws-1", Action: "acquire"},
-		{WorkspaceID: "ws-1", Action: "release"},
-		{WorkspaceID: "ws-1", Action: "acquire"},
-	}
-	reRetries := map[StopRetryKey]int{}
-	dRe := EvaluateStop("sess-1", reacquired, StopOptions{RetryCounts: reRetries, HeadSHA: "def", MaxRetries: 2})
-	if dRe.Action != GuardActionDeny || dRe.Reason != "open lease 'ws-1' (1/2)" {
-		t.Errorf("reacquired stop = %#v, want single deny (1/2)", dRe)
-	}
-	if reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}] != 1 {
-		t.Errorf("reacquired retry count = %d, want 1", reRetries[StopRetryKey{WorkspaceID: "ws-1", HeadSHA: "def"}])
-	}
-}
 
 func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) {
 	tmp := t.TempDir()
@@ -323,14 +281,6 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		t.Errorf("git -c -C repo from wt = %#v, want host-checkout deny", decGitHost)
 	}
 
-	detachedCtx := wtCtx
-	detachedCtx.StagingBranches = []string{"staging"}
-	detachedCtx.Branch = "HEAD"
-	detachedCtx.ResolveHeadBranch = nil
-	decDetached := EvaluatePreTool("run_command", map[string]any{"CommandLine": "git push origin"}, detachedCtx, opts)
-	if decDetached.Action != GuardActionAsk || decDetached.Reason != "unverified push" {
-		t.Errorf("detached HEAD push = %#v, want ask unverified push", decDetached)
-	}
 
 	for _, cmd := range []string{
 		"delivery-gate app register /evil --confirm-owner -- --help",

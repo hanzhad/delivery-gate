@@ -17,14 +17,12 @@ Commands:
   workspace     Acquire, inspect, park, or release a workspace
   config        Inspect or update project gate configuration
   override      Manage scoped gate overrides
-  app           Install, register, update, list, or remove apps
+  app           Install, register, update, list, run, or remove apps
   preset        Import, export, update, list, or remove presets
   rules         Sync or verify agent rules files
   setup         Initialize home directory, default apps, and presets
   doctor        Verify home trust, lockfile, apps, presets, and binary
   upgrade       Check for or install a verified core release
-  diff-check    Check local git diff against line and byte budgets
-  staging       Initialize or verify a staging branch
   guard         Evaluate pre-tool or stop-hook guard checks
   mcp           Run the delivery-gate MCP server over stdio
   ui            Run the local Control Plane web UI server
@@ -150,10 +148,6 @@ dispatch:
 		return RunDoctorCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "upgrade":
 		return RunUpgradeCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
-	case "diff-check":
-		return RunDiffCheckCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
-	case "staging":
-		return RunStagingCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "guard":
 		return RunGuardCLI(context.Background(), &nc, sysArgs)
 	case "mcp":

@@ -9,7 +9,7 @@ import (
 )
 
 type stubLifecycleForge struct {
-	stubStagingForge
+	stubEvalForge
 	snapshots    []PRSnapshot
 	fetchIdx     int
 	fetchErr     error
@@ -141,7 +141,7 @@ func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 	pr := baseOpenPR()
 	mergeOID := strings.Repeat("c", 40)
 	fg := &stubLifecycleForge{
-		stubStagingForge: stubStagingForge{stubForge: stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}},
+		stubEvalForge: stubEvalForge{stubForge: stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}},
 		snapshots:        []PRSnapshot{pr, pr},
 		mergeOut:         MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
 	}
@@ -184,32 +184,7 @@ func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 		t.Errorf("expected MERGED receipt, got (%v, %v)", rcpt, err)
 	}
 
-	// Staging merge updates StagingRecord verified_commits and latest_verified_tip.
-	st2 := NewStateStore(t.TempDir())
-	initOID := strings.Repeat("1", 40)
-	if _, err := st2.SaveStaging(StagingRecord{
-		Schema: 1, Repo: cfg.Repo, StagingBranch: "staging/s1", DefaultBranch: "main",
-		InitialBaseOID: initOID, LatestVerifiedTip: initOID, CreatedAt: "2026-12-16T00:00:00Z",
-	}); err != nil {
-		t.Fatalf("SaveStaging: %v", err)
-	}
-	sb := "staging/s1"
-	prSt := baseOpenPR()
-	prSt.BaseRef = sb
-	fgSt := &stubLifecycleForge{
-		snapshots: []PRSnapshot{prSt, prSt},
-		mergeOut:  MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
-	}
-	vSt := MergePR(context.Background(), cfg.Repo, prSt.Number, cfg, MergePROptions{
-		GateEvalOptions: GateEvalOptions{Forge: fgSt, State: st2, StagingBase: &sb, Now: &now},
-	})
-	if vSt.ExitCode != 0 || vSt.Status != "MERGED" {
-		t.Fatalf("staging MergePR = %+v, want 0/MERGED", vSt)
-	}
-	stRec, err := st2.ReadStaging(cfg.Repo, sb)
-	if err != nil || stRec == nil || stRec.LatestVerifiedTip != mergeOID || len(stRec.VerifiedCommits) != 1 {
-		t.Errorf("staging ledger not updated: (%+v, %v)", stRec, err)
-	}
+
 }
 
 func TestAcquireReleaseWorkspaceAndOpenPR(t *testing.T) {

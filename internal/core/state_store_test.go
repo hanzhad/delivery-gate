@@ -24,7 +24,6 @@ func TestStateStorePersistenceKeysAndPermissions(t *testing.T) {
 	}
 
 	shaA := strings.Repeat("a", 40)
-	shaBase := strings.Repeat("b", 40)
 	shaMerge := strings.Repeat("c", 40)
 	sessSHA := strings.Repeat("0", 64)
 
@@ -108,30 +107,6 @@ func TestStateStorePersistenceKeysAndPermissions(t *testing.T) {
 		t.Fatalf("second DeleteOwnerOverride = (%v, %v), want (false, nil)", deletedAgain, err)
 	}
 
-	staging := StagingRecord{
-		Schema:            1,
-		Repo:              "acme/example",
-		StagingBranch:     "feat/wave",
-		DefaultBranch:     "main",
-		InitialBaseOID:    shaBase,
-		LatestVerifiedTip: shaA,
-		VerifiedCommits:   []string{shaA},
-		CreatedAt:         "2026-12-13T00:00:00Z",
-	}
-	sPath, err := store.SaveStaging(staging)
-	if err != nil {
-		t.Fatalf("SaveStaging: %v", err)
-	}
-	if !strings.HasPrefix(filepath.Base(sPath), "staging-") {
-		t.Errorf("staging filename = %q, want prefix staging-", filepath.Base(sPath))
-	}
-	gotStaging, err := store.ReadStaging("acme/example", "feat/wave")
-	if err != nil {
-		t.Fatalf("ReadStaging: %v", err)
-	}
-	if gotStaging == nil || !reflect.DeepEqual(*gotStaging, staging) {
-		t.Errorf("ReadStaging = %#v, want %#v", gotStaging, staging)
-	}
 
 	cb := CircuitBreakerRecord{
 		Schema:        1,

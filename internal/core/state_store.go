@@ -229,9 +229,6 @@ func (s *StateStore) ReceiptPath(repo, headSHA string) string {
 func (s *StateStore) EvalReceiptPath(repo string, pr int, headSHA string) string {
 	return filepath.Join(s.EvalsDir, stateSHA256(fmt.Sprintf("%s#%d", repo, pr), strings.ToLower(headSHA))+".json")
 }
-func (s *StateStore) StagingPath(repo, branch string) string {
-	return filepath.Join(s.ReceiptsDir, "staging-"+stateSHA256(repo, branch)+".json")
-}
 func (s *StateStore) OwnerOverridePath(repo string, pr int, headSHA, sessionSHA256 string) string {
 	return filepath.Join(s.OwnerOverridesDir, stateSHA256(fmt.Sprintf("%s#%d#%s", repo, pr, sessionSHA256), strings.ToLower(headSHA))+".json")
 }
@@ -269,12 +266,6 @@ func (s *StateStore) SaveOwnerOverride(r OwnerOverrideRecord) (string, error) {
 }
 func (s *StateStore) ReadOwnerOverride(repo string, pr int, headSHA, sessionSHA256 string) (*OwnerOverrideRecord, error) {
 	return readRecord[OwnerOverrideRecord](s, s.OwnerOverridePath(repo, pr, headSHA, sessionSHA256))
-}
-func (s *StateStore) SaveStaging(r StagingRecord) (string, error) {
-	return s.writeJSON(s.StagingPath(r.Repo, r.StagingBranch), r)
-}
-func (s *StateStore) ReadStaging(repo, branch string) (*StagingRecord, error) {
-	return readRecord[StagingRecord](s, s.StagingPath(repo, branch))
 }
 func (s *StateStore) DeleteOwnerOverride(repo string, pr int, headSHA, sessionSHA256 string) (bool, error) {
 	p := s.OwnerOverridePath(repo, pr, headSHA, sessionSHA256)

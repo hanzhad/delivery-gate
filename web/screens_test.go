@@ -108,7 +108,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 		{
 			file: "screens/projects.js",
 			wants: []string{
-				"/api/v1/projects", "/config", "/config/validate", "/inspector", "/rules-sync", "/diff-check",
+				"/api/v1/projects", "/config", "/config/validate", "/inspector", "/rules-sync",
 				"Connect project", "Presets", "Adapters", "Apps", "Skills", "Overridden",
 				".env", "EntityInspector", "U.splitWorkbench", "Project configuration",
 				"Override in this project", "Edit preset", "Push to GitHub",

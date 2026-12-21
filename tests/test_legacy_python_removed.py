@@ -22,7 +22,8 @@ class LegacyPythonRemovalTests(unittest.TestCase):
                 )
 
     def test_bin_wrappers_do_not_invoke_python_runtime(self) -> None:
-        for wrapper in ("bin/delivery-gate", "bin/pr-gate"):
+        self.assertFalse((REPO_ROOT / "bin/pr-gate").exists(), "Legacy bin/pr-gate must be removed")
+        for wrapper in ("bin/delivery-gate",):
             with self.subTest(wrapper=wrapper):
                 content = (REPO_ROOT / wrapper).read_text(encoding="utf-8")
                 self.assertNotIn("runtime.cli", content)

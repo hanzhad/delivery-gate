@@ -289,7 +289,6 @@ type ReviewEvalContext struct {
 	Repo           string                    `json:"repo"`
 	PRNumber       int                       `json:"pr_number"`
 	HeadSHA        string                    `json:"head_sha"`
-	IsRollup       bool                      `json:"is_rollup"`
 	Config         ProjectConfig             `json:"config"`
 	BaseSHA        string                    `json:"base_sha"`
 	FindingCommits []string                  `json:"finding_commits,omitempty"`
@@ -364,17 +363,6 @@ type OwnerOverrideRecord struct {
 	RecordedAt    string `json:"recorded_at"`
 }
 
-// StagingRecord tracks verified commits on a staging branch.
-type StagingRecord struct {
-	Schema            int      `json:"schema"`
-	Repo              string   `json:"repo"`
-	StagingBranch     string   `json:"staging_branch"`
-	DefaultBranch     string   `json:"default_branch"`
-	InitialBaseOID    string   `json:"initial_base_oid"`
-	LatestVerifiedTip string   `json:"latest_verified_tip"`
-	VerifiedCommits   []string `json:"verified_commits,omitempty"`
-	CreatedAt         string   `json:"created_at"`
-}
 
 // CircuitBreakerRecord persists a tripped review rejection circuit breaker.
 type CircuitBreakerRecord struct {

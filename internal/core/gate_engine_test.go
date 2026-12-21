@@ -49,7 +49,6 @@ func (r *stubReviewer) Evaluate(_ context.Context, pr PRSnapshot, evalCtx Review
 func (r *stubReviewer) Health(_ context.Context, _ ProjectConfig) (map[string]any, error) {
 	return map[string]any{"ok": true}, nil
 }
-func (r *stubReviewer) FormatRollupBypassMarker(_ string, _ int) *string { return nil }
 
 type stubParkWorkspace struct {
 	WorkspacePort

@@ -43,7 +43,6 @@ type Options struct {
 	Version, Token, CoreReleaseURL string
 	StaticFS                       fs.FS
 	HarnessSync                    runtime.HarnessSyncFunc
-	GitDiff                        func(cwd, revRange string) (string, error)
 	ReplaceFn                      func(oldPath, newPath string) error
 }
 
@@ -539,8 +538,6 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
-	case "GET diff-check":
-		return runtime.RunDiffCheck(runtime.DiffCheckOptions{Cwd: kp.ProjectRoot, RevRange: r.URL.Query().Get("range"), GitDiff: s.GitDiff})
 	}
 	return nil, core.NewConfigError("NOT_FOUND", "unknown project endpoint")
 }
