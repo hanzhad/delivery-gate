@@ -136,7 +136,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			file: "screens/updates.js",
 			wants: []string{
 				"/api/v1/updates", "/api/v1/updates/apps", "/api/v1/updates/presets", "/api/v1/updates/upgrade",
-				"Source changed", "Re-register", "Upgrade", "Skeleton", "EmptyState",
+				"EntityInspector", "U.splitWorkbench", "Source changed", "Re-register", "Upgrade", "Skeleton", "EmptyState",
 			},
 		},
 	}
