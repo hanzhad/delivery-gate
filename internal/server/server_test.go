@@ -771,6 +771,32 @@ func TestGlobalAppToggleEndpoint(t *testing.T) {
 
 func TestProjectAppToggleEndpoint(t *testing.T) {
 	env, proj, slug, _ := setupTestEnv(t)
+	// Ensure project has a dedicated forge app so disabling demo-guard keeps repo config valid.
+	fBase := t.TempDir()
+	registerGlobalGuardApp(t, fBase, env.HomeDir, "demo-forge", map[string]any{
+		"schema": 1, "api_version": 1, "name": "demo-forge", "version": "1.0.0",
+		"provides": []string{"forge"}, "command": []string{"true"}, "scopes": []string{"project"},
+	})
+	guardSrc := filepath.Join(fBase, "src-demo-guard-only")
+	if err := os.MkdirAll(guardSrc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gm, _ := json.MarshalIndent(map[string]any{
+		"schema": 1, "api_version": 1, "name": "demo-guard", "version": "1.0.0",
+		"provides": []string{"guard"}, "command": []string{"true"}, "scopes": []string{"project", "global"},
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(guardSrc, "app.json"), gm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterLocalApp(env.HomeDir, guardSrc, runtime.RegisterLocalAppOptions{
+		Name: "demo-guard", ConfirmOwner: true, Force: true,
+	}); err != nil {
+		t.Fatalf("re-register demo-guard failed: %v", err)
+	}
+	projCfgWithForge := `{"version":3,"kind":"repo","repo":"acme/demo","default_branch":"main","pr_gate_required":false,"apps":{"demo-forge":{"enabled":true},"demo-guard":{"enabled":true}}}`
+	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), []byte(projCfgWithForge), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
 	h := srv.Handler()
 	validHeaders := map[string]string{

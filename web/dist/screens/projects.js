@@ -30,7 +30,7 @@ function appBadges(a) {
   return [st, a.origin === "preset" ? ["Preset", "neutral", "Inherited from preset"] : ["Project", "neutral", "Configured in project"]];
 }
 
-function groupProjectItems(ins) {
+function groupProjectItems(ins, onToggleApp) {
   const cmp = (a, b) => String(a.title).localeCompare(String(b.title));
   const seen = new Set();
   const presets = [];
@@ -51,7 +51,14 @@ function groupProjectItems(ins) {
     seen.add(key);
     const provs = Array.isArray(a.provides) ? a.provides : [];
     const k = provs[0] || "layers";
-    const row = { key, icon: U.ti(k), title: a.name, subtitle: a.description || k, badges: appBadges(a) };
+    const row = {
+      key, icon: U.ti(k), title: a.name, subtitle: a.description || k, badges: appBadges(a),
+      trailing: onToggleApp ? U.toggleSwitch({
+        checked: a.enabled !== false,
+        label: `Toggle ${a.name}`,
+        onToggle: (next) => onToggleApp(a.name, next),
+      }) : null,
+    };
     if (provs.some((x) => ADAPTER_KINDS.has(x))) adapters.push(row);
     else if (provs.includes("skill")) skills.push(row);
     else apps.push(row);
@@ -80,7 +87,7 @@ function envCard(list) {
 }
 
 function detail(ctx, slug, initialItem, header, main) {
-  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, diff = null, err = "", wb = null, configBannerDismissed = false;
+  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, err = "", wb = null, configBannerDismissed = false;
   const e = U.enc(slug), p = `/api/v1/projects/${e}`, title = U.projName(slug);
 
   const keyToName = (k) => String(k || "").replace(/^(?:preset|app):/, "");
@@ -109,13 +116,6 @@ function detail(ctx, slug, initialItem, header, main) {
     const isItem = curKey && curKey !== "__config__";
     const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
-      U.btn("Diff check", async () => {
-        try {
-          diff = await ctx.api(`${p}/diff-check`);
-          if (curKey === "__config__") drawRight();
-          else if (wb) wb.select("__config__");
-        } catch (x) { ctx.toast(x.message); }
-      }, "activity", "ghost"),
       U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
   };
 
@@ -146,7 +146,6 @@ function detail(ctx, slug, initialItem, header, main) {
         if (rawTab) rawTab.click();
       }
       wb.setRight(
-        diff ? U.crd("Diff check", U.row(U.bdg(diff.verdict || "OK", diff.verdict === "OK" ? "primary" : "secondary"), U.sub(diff.summary || "")), { tone: "low" }) : null,
         cfgErr ? U.Err(cfgErr) : null,
         editor);
       return;
@@ -202,12 +201,29 @@ function detail(ctx, slug, initialItem, header, main) {
       settingsBanner: presets.length ? U.div("dg-hb", Icon("info", { size: 16 }), "Push to GitHub after editing personal presets.") : null,
       filesAppName: item.name,
     };
-    wb.setRight(EntityInspector({ ctx, entity, actions: [cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
+    const appOn = item.enabled !== false;
+    const toggleBtn = U.btn(appOn ? "Disable" : "Enable", () => toggleProjectApp(item.name, !appOn), appOn ? "alert-triangle" : "check-circle", "tonal");
+    wb.setRight(EntityInspector({ ctx, entity, actions: [toggleBtn, cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
+  };
+
+  const toggleProjectApp = async (name, nextEnabled) => {
+    try {
+      await ctx.api(`${p}/apps/${U.enc(name)}/toggle`, {
+        method: "POST",
+        body: { enabled: Boolean(nextEnabled), confirm_owner: true },
+      });
+      ctx.toast(`${name} ${nextEnabled ? "enabled" : "disabled"}.`);
+      cache.ins.delete(slug);
+      cache.cfg.delete(slug);
+      reload();
+    } catch (x) {
+      ctx.toast(x.message);
+    }
   };
 
   const mountSplit = () => {
     curKey = normalizeKey(curKey);
-    const groups = groupProjectItems(ins);
+    const groups = groupProjectItems(ins, toggleProjectApp);
     const total = groups.reduce((n, g) => n + g.items.length, 0);
     wb = U.splitWorkbench({
       title: "Installed",

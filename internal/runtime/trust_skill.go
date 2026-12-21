@@ -55,7 +55,8 @@ func isDeclarativeOnlyGuard(m map[string]any) bool {
 	}
 	gd, _ := m["guard"].(map[string]any)
 	rules, _ := gd["ask_rules"].([]any)
-	return len(rules) > 0
+	barriers, _ := gd["barriers"].([]any)
+	return len(rules) > 0 || len(barriers) > 0
 }
 
 func validatePureSkillManifest(m map[string]any, l string) error {
