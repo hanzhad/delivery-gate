@@ -173,3 +173,73 @@ func TestProjectsScreenEnvKeysCollapsibleConfigStrip(t *testing.T) {
 		t.Errorf(`web/dist/screens/projects.js must use neutral "secondary" tone for missing .env keys`)
 	}
 }
+
+var (
+	reAddAppsTonalBtn     = regexp.MustCompile(`U\.btn\(\s*["']Add apps["'][\s\S]*?["']plus["']\s*,\s*["']tonal["']\s*\)|Button\(\{[^}]*(?:label\s*:\s*["']Add apps["'][^}]*variant\s*:\s*["']tonal["'][^}]*icon\s*:\s*["']plus["']|label\s*:\s*["']Add apps["'][^}]*icon\s*:\s*["']plus["'][^}]*variant\s*:\s*["']tonal["']|variant\s*:\s*["']tonal["'][^}]*label\s*:\s*["']Add apps["'][^}]*icon\s*:\s*["']plus["']|variant\s*:\s*["']tonal["'][^}]*icon\s*:\s*["']plus["'][^}]*label\s*:\s*["']Add apps["']|icon\s*:\s*["']plus["'][^}]*label\s*:\s*["']Add apps["'][^}]*variant\s*:\s*["']tonal["']|icon\s*:\s*["']plus["'][^}]*variant\s*:\s*["']tonal["'][^}]*label\s*:\s*["']Add apps["'])`)
+	reProjAddAppsCheckbox = regexp.MustCompile(`type\s*:\s*["']checkbox["']`)
+	reProjAddAppsURL      = regexp.MustCompile(`\$\{p\}/apps/add|/api/v1/projects/\$\{e\}/apps/add`)
+	reProjAddAppsOwner    = regexp.MustCompile(`confirm_owner\s*:\s*true`)
+	reProjAddAppsBatch    = regexp.MustCompile(`Promise\.allSettled|\bfor\s*\(`)
+	reProjAddAppsStyle    = regexp.MustCompile(`\bstyle\s*:|\.style\b`)
+)
+
+func TestProjectTopBarAddAppsModal(t *testing.T) {
+	src := readDistFile(t, "screens/projects.js")
+
+	hdrIdx := strings.Index(src, "const drawHeader = () => {")
+	if hdrIdx < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing const drawHeader = () => {")
+	}
+	hdrEnd := strings.Index(src[hdrIdx:], "\n  };")
+	if hdrEnd < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing closing }; for drawHeader")
+	}
+	hdrBlock := src[hdrIdx : hdrIdx+hdrEnd+4]
+
+	if !strings.Contains(hdrBlock, `"Add apps"`) && !strings.Contains(hdrBlock, `'Add apps'`) {
+		t.Errorf(`web/dist/screens/projects.js drawHeader() must render an "Add apps" button`)
+	}
+	if !reAddAppsTonalBtn.MatchString(hdrBlock) {
+		t.Errorf(`web/dist/screens/projects.js drawHeader() "Add apps" button must use icon "plus" and variant "tonal"`)
+	}
+	if primCount := len(rePrimaryCTA.FindAllString(src, -1)); primCount > 3 {
+		t.Errorf("web/dist/screens/projects.js defines %d primary CTAs, want <= 3", primCount)
+	}
+
+	if !strings.Contains(src, "dg-proj-pick") {
+		t.Errorf("web/dist/screens/projects.js must render a .dg-proj-pick multi-select checklist modal")
+	}
+	if !reProjAddAppsCheckbox.MatchString(src) {
+		t.Errorf(`web/dist/screens/projects.js Add apps modal must render checkbox inputs (type: "checkbox")`)
+	}
+	if !strings.Contains(src, "/api/v1/global") {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must load installed apps from /api/v1/global")
+	}
+	if !strings.Contains(src, "installed_apps") {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must read installed_apps from /api/v1/global")
+	}
+	if !strings.Contains(src, `"Added"`) && !strings.Contains(src, `'Added'`) {
+		t.Errorf(`web/dist/screens/projects.js Add apps modal must mark already-added project apps with "Added"`)
+	}
+	if !strings.Contains(src, "disabled") {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must disable already-added app checkboxes")
+	}
+	if !strings.Contains(src, ".disabled") && !strings.Contains(src, "disabled:") {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must disable submit when 0 apps are selected")
+	}
+	if !reProjAddAppsURL.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must POST checked apps to ${p}/apps/add")
+	}
+	if !reProjAddAppsOwner.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must pass confirm_owner: true when adding apps")
+	}
+	if !reProjAddAppsBatch.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must submit all checked apps via Promise.allSettled or a loop")
+	}
+	if !strings.Contains(src, "cache.ins.delete(slug)") || !strings.Contains(src, "cache.cfg.delete(slug)") || !strings.Contains(src, "reload()") {
+		t.Errorf("web/dist/screens/projects.js Add apps modal must clear cache.ins/cache.cfg and call reload() after adding apps")
+	}
+	if strings.Contains(src, "innerHTML") || reProjAddAppsStyle.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js must not use innerHTML or inline style properties")
+	}
+}
