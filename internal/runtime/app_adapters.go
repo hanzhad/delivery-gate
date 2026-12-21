@@ -55,21 +55,6 @@ func strPtr(s string) *string {
 	}
 	return &s
 }
-func callStr(ctx context.Context, proc *AppProcess, method string, params kv, keys ...string) (string, error) {
-	res, err := proc.Call(ctx, method, params, CallOptions{})
-	if err != nil {
-		return "", err
-	}
-	if m, ok := res.(kv); ok {
-		for _, k := range keys {
-			if s := strVal(m[k]); s != "" {
-				return s, nil
-			}
-		}
-		return "", nil
-	}
-	return strVal(res), nil
-}
 func startProcMeta(proc *AppProcess) kv {
 	if _, err := proc.ensureRunning(context.Background(), proc.timeout); err != nil {
 		return kv{}
@@ -143,9 +128,17 @@ func (a *SubprocessWorkspaceAdapter) Release(ctx context.Context, r core.Release
 		"repo": r.Repo, "branch": r.Branch, "state_dir": r.StateDir,
 	})
 }
-func (a *SubprocessWorkspaceAdapter) GuardRules() []core.CommandGuardRule { return nil }
 func (a *SubprocessWorkspaceAdapter) WritableRoots(root string) []string {
-	res, err := a.proc.Call(context.Background(), "workspace.writable_roots", kv{"project_root": root}, CallOptions{})
+	return a.WritableRootsContext(context.Background(), root)
+}
+func (a *SubprocessWorkspaceAdapter) WritableRootsContext(ctx context.Context, root string) []string {
+	var co CallOptions
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 {
+			co.Timeout = rem
+		}
+	}
+	res, err := a.proc.Call(ctx, "workspace.writable_roots", kv{"project_root": root}, co)
 	if err != nil {
 		return nil
 	}
@@ -182,13 +175,9 @@ func (a *SubprocessForgeAdapter) AssignPR(ctx context.Context, repo string, pr i
 func (a *SubprocessForgeAdapter) PostComment(ctx context.Context, repo string, pr int, body string) error {
 	return callErr(ctx, a.proc, "forge.post_comment", kv{"repo": repo, "pr_number": pr, "body": body})
 }
-func (a *SubprocessForgeAdapter) CurrentActor(ctx context.Context) (string, error) {
-	return callStr(ctx, a.proc, "forge.current_actor", kv{}, "actor")
-}
 func (a *SubprocessForgeAdapter) SquashMerge(ctx context.Context, repo string, pr int, expectedHeadSHA string) (core.MergeOutcome, error) {
 	return callDecode[core.MergeOutcome](ctx, a.proc, "forge.squash_merge", kv{"repo": repo, "pr_number": pr, "expected_head_sha": expectedHeadSHA})
 }
-func (a *SubprocessForgeAdapter) GuardRules() []core.CommandGuardRule { return nil }
 
 // SubprocessTrackerAdapter implements core.TrackerPort over an api_version: 1 subprocess.
 type SubprocessTrackerAdapter struct {

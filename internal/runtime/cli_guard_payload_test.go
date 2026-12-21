@@ -378,7 +378,7 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 		installGate0HelperApp(t, homeDir, "gate0-ws", []string{"workspace"})
 		installGate0HelperApp(t, homeDir, "gate0-guard", []string{"guard"})
 		installTestGuardManifest(t, homeDir, "harness-edit", []string{"harness"}, map[string]any{
-			"mutating_tools": []any{"edit_file"},
+			"mcp_tool_suffixes": []any{"edit_file"},
 		})
 		writeTestProjectConfig(t, repo, "acme/dyn-wr", map[string]any{
 			"fg": map[string]any{"app": "fg-app", "enabled": true},
@@ -386,7 +386,6 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 				"app":     "gate0-ws",
 				"enabled": true,
 				"options": map[string]any{
-					"provides":               []any{"workspace"},
 					"dynamic_writable_roots": []any{dynamicDir},
 				},
 			},
@@ -394,7 +393,6 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 				"app":     "gate0-guard",
 				"enabled": true,
 				"options": map[string]any{
-					"provides":    []any{"guard"},
 					"eval_action": "deny",
 					"eval_reason": "dynamic-root-enforced",
 				},
@@ -424,7 +422,6 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 				"app":     "gate0-ws-slow",
 				"enabled": true,
 				"options": map[string]any{
-					"provides": []any{"workspace"},
 					"sleep_ms": 5000,
 				},
 			},

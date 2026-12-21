@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -154,12 +156,33 @@ func guardFirstNonNil(vals ...any) any {
 	return nil
 }
 
+var (
+	guardWinAbsPathRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+	guardSlugSegRe    = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+func looksLikeLocalPathNotSlug(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.ContainsRune("/~.", rune(v[0])) || guardWinAbsPathRe.MatchString(v) || strings.Contains(v, `\`) {
+		return true
+	}
+	parts := strings.Split(v, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." ||
+		!guardSlugSegRe.MatchString(parts[0]) || !guardSlugSegRe.MatchString(parts[1]) {
+		return true
+	}
+	_, err := os.Stat(v)
+	return err == nil
+}
+
 func normalizeGuardArgs(d, pm map[string]any) map[string]any {
 	out := map[string]any{}
 	maps.Copy(out, d)
 	if ck := guardPayloadKeys(pm, "command"); len(ck) > 0 {
 		hasCmd := false
-		for _, k := range []string{"CommandLine", "commandLine", "command", "cmd"} {
+		for _, k := range []string{"command", "cmd", "argv"} {
 			if _, ok := out[k]; ok {
 				hasCmd = true
 				break
@@ -173,25 +196,30 @@ func normalizeGuardArgs(d, pm map[string]any) map[string]any {
 			}
 		}
 	}
-	if pk := guardPayloadKeys(pm, "path"); len(pk) > 0 {
-		var extra []any
-		for _, k := range pk {
-			if s, ok := out[k].(string); ok && strings.TrimSpace(s) != "" {
-				extra = append(extra, s)
+	var extra []any
+	for _, k := range guardPayloadKeys(pm, "path") {
+		if s, ok := out[k].(string); ok && strings.TrimSpace(s) != "" {
+			extra = append(extra, strings.TrimSpace(s))
+		}
+	}
+	for _, k := range guardPayloadKeys(pm, "local_path_or_slug") {
+		if s, ok := out[k].(string); ok {
+			if ps := strings.TrimSpace(s); ps != "" && looksLikeLocalPathNotSlug(ps) {
+				extra = append(extra, ps)
 			}
 		}
-		if len(extra) > 0 {
-			var paths []any
-			switch cur := out["paths"].(type) {
-			case []any:
-				paths = append(paths, cur...)
-			case []string:
-				for _, s := range cur {
-					paths = append(paths, s)
-				}
+	}
+	if len(extra) > 0 {
+		var paths []any
+		switch cur := out["paths"].(type) {
+		case []any:
+			paths = append(paths, cur...)
+		case []string:
+			for _, s := range cur {
+				paths = append(paths, s)
 			}
-			out["paths"] = append(paths, extra...)
 		}
+		out["paths"] = append(paths, extra...)
 	}
 	return out
 }
@@ -210,11 +238,11 @@ func legacyMCPWrappersFromPayloadMapping(pm map[string]any) []core.MCPWrapperSpe
 	}
 	nameKeys := guardPayloadKeys(mw, "name")
 	if len(nameKeys) == 0 {
-		nameKeys = guardPayloadKeys(pm, "mcp_name", "ToolName", "tool_name", "name")
+		nameKeys = guardPayloadKeys(pm, "mcp_name", "tool_name", "name")
 	}
 	argsKeys := guardPayloadKeys(mw, "args")
 	if len(argsKeys) == 0 {
-		argsKeys = guardPayloadKeys(pm, "mcp_args", "Arguments", "arguments")
+		argsKeys = guardPayloadKeys(pm, "mcp_args", "arguments", "args")
 	}
 	out := make([]core.MCPWrapperSpec, 0, len(tools))
 	for _, tool := range tools {

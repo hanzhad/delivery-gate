@@ -38,19 +38,19 @@ func TestEvaluatePreToolNoTransitionalBarrierFallback(t *testing.T) {
 	}
 
 	t.Run("host checkout writes allowed when HostCheckoutWrite barrier is false", func(t *testing.T) {
-		dec := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repoDir, "main.go"), "Content": "package main\n"}, baseCtx, noBarriers)
+		dec := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repoDir, "main.go"), "Content": "package main\n"}, baseCtx, noBarriers)
 		if dec.Action != GuardActionAllow {
 			t.Errorf("write_file with HostCheckoutWrite=false = %+v, want allow", dec)
 		}
 
-		decCmd := EvaluatePreTool("run_command", map[string]any{"CommandLine": "echo hi > main.go"}, baseCtx, noBarriers)
+		decCmd := EvaluatePreTool("run_command", map[string]any{"command": "echo hi > main.go"}, baseCtx, noBarriers)
 		if decCmd.Action != GuardActionAllow {
 			t.Errorf("shell redirect with HostCheckoutWrite=false = %+v, want allow", decCmd)
 		}
 
 		withHost := noBarriers
 		withHost.Barriers.HostCheckoutWrite = true
-		decBlocked := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repoDir, "main.go"), "Content": "package main\n"}, baseCtx, withHost)
+		decBlocked := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repoDir, "main.go"), "Content": "package main\n"}, baseCtx, withHost)
 		if decBlocked.Action != GuardActionDeny {
 			t.Errorf("write_file with HostCheckoutWrite=true = %+v, want deny", decBlocked)
 		}
@@ -60,31 +60,31 @@ func TestEvaluatePreToolNoTransitionalBarrierFallback(t *testing.T) {
 		coordCtx := baseCtx
 		coordCtx.IsCoordinator = true
 
-		dec := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repoDir, "main.go")}, coordCtx, noBarriers)
+		dec := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repoDir, "main.go")}, coordCtx, noBarriers)
 		if dec.Action != GuardActionAllow {
 			t.Errorf("coordinator write_file with CoordinatorMutating=false = %+v, want allow", dec)
 		}
 
 		withCoord := noBarriers
 		withCoord.Barriers.CoordinatorMutating = true
-		decBlocked := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repoDir, "main.go")}, coordCtx, withCoord)
+		decBlocked := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repoDir, "main.go")}, coordCtx, withCoord)
 		if decBlocked.Action != GuardActionDeny {
 			t.Errorf("coordinator write_file with CoordinatorMutating=true = %+v, want deny", decBlocked)
 		}
 	})
 
 	t.Run("engine perimeter allowed when EnginePerimeter barrier is false", func(t *testing.T) {
-		decHome := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(homeDir, "config.json")}, baseCtx, noBarriers)
+		decHome := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(homeDir, "config.json")}, baseCtx, noBarriers)
 		if decHome.Action != GuardActionAllow {
 			t.Errorf("home_dir write with EnginePerimeter=false = %+v, want allow", decHome)
 		}
 
-		decDG := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repoDir, ".delivery-gate", "config.json")}, baseCtx, noBarriers)
+		decDG := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repoDir, ".delivery-gate", "config.json")}, baseCtx, noBarriers)
 		if decDG.Action != GuardActionAllow {
 			t.Errorf(".delivery-gate/config.json write with EnginePerimeter=false = %+v, want allow", decDG)
 		}
 
-		decCLI := EvaluatePreTool("run_command", map[string]any{"CommandLine": "delivery-gate app install foo"}, baseCtx, noBarriers)
+		decCLI := EvaluatePreTool("run_command", map[string]any{"command": "delivery-gate app install foo"}, baseCtx, noBarriers)
 		if decCLI.Action != GuardActionAllow {
 			t.Errorf("delivery-gate CLI with EnginePerimeter=false = %+v, want allow", decCLI)
 		}
@@ -96,7 +96,7 @@ func TestEvaluatePreToolNoTransitionalBarrierFallback(t *testing.T) {
 
 		withPerimeter := noBarriers
 		withPerimeter.Barriers.EnginePerimeter = true
-		if dec := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(homeDir, "config.json")}, baseCtx, withPerimeter); dec.Action != GuardActionDeny {
+		if dec := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(homeDir, "config.json")}, baseCtx, withPerimeter); dec.Action != GuardActionDeny {
 			t.Errorf("home_dir write with EnginePerimeter=true = %+v, want deny", dec)
 		}
 		if dec := EvaluatePreTool("gate_config_set", map[string]any{"project_root": repoDir}, baseCtx, withPerimeter); dec.Action != GuardActionAsk {
