@@ -159,8 +159,8 @@ func TestWave2BJsonViewDrillDownWiring(t *testing.T) {
 	}
 
 	globalJS := readDistFile(t, "screens/global.js")
-	if !strings.Contains(globalJS, "JsonView") {
-		t.Errorf("web/dist/screens/global.js must wire JsonView")
+	if !strings.Contains(globalJS, "EntityInspector") {
+		t.Errorf("web/dist/screens/global.js must wire EntityInspector (via FileViewer/JsonView)")
 	}
 }
 

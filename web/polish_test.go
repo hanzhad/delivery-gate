@@ -354,9 +354,8 @@ func TestGlobalAppRowsAndToolbarHealth(t *testing.T) {
 		"Global Guards",
 		"Global Skills",
 		"Global Rules",
-		"U.itemRow(",
-		"dg-split",
-		"dg-side-list",
+		"U.splitWorkbench(",
+		"Global configuration",
 		"openModal",
 		"System Health",
 	} {
@@ -396,14 +395,8 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 	}
 
 	gl := readDistFile(t, "screens/global.js")
-	for _, want := range []string{
-		`"Files"`,
-		"U.appFilesView",
-		`"Open on GitHub"`,
-	} {
-		if !strings.Contains(gl, want) {
-			t.Errorf("web/dist/screens/global.js missing %q", want)
-		}
+	if !strings.Contains(gl, "EntityInspector") {
+		t.Errorf("web/dist/screens/global.js missing %q", "EntityInspector")
 	}
 
 	app := readDistFile(t, "app.js")

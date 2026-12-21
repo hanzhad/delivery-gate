@@ -120,7 +120,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			wants: []string{
 				"/api/v1/global", "/api/v1/global/config", "/api/v1/global/rules-sync",
 				"Global Skills", "Global Guards", "System Health", "Sync rules",
-				"exec_only", "Edit config", "Skeleton", "EmptyState",
+				"exec_only", "Global configuration", "EntityInspector", "U.splitWorkbench", "Skeleton", "EmptyState",
 			},
 		},
 		{
