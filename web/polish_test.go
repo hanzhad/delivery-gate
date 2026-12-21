@@ -148,7 +148,6 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 	}{
 		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd(`},
 		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
-		{rel: "screens/store.js", marker: "function detail(", cardPrefix: `U.crd(src`},
 	}
 	for _, sc := range screens {
 		src := readDistFile(t, sc.rel)
@@ -171,6 +170,15 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 				t.Errorf("web/dist/%s %s missing %q", sc.rel, sc.marker, want)
 			}
 		}
+	}
+	storeSrc := readDistFile(t, "screens/store.js")
+	if strings.Contains(storeSrc, "dg-side-item") {
+		t.Errorf("web/dist/screens/store.js must not use flat dg-side-item rows")
+	}
+	if stIdx := strings.Index(storeSrc, "function detail("); stIdx < 0 {
+		t.Errorf("web/dist/screens/store.js missing detail() block")
+	} else if !strings.Contains(storeSrc[stIdx:], "U.splitWorkbench(") {
+		t.Errorf("web/dist/screens/store.js detail() must use U.splitWorkbench(")
 	}
 }
 
@@ -337,14 +345,14 @@ func TestSplitViewInstantItemSwitching(t *testing.T) {
 		t.Fatalf("web/dist/screens/store.js missing detail()")
 	}
 	storeDetail := store[storeStart:]
-	if !strings.Contains(storeDetail, "history.replaceState") {
-		t.Errorf("web/dist/screens/store.js detail() must use history.replaceState for in-place item switching")
+	if !strings.Contains(storeDetail, "U.splitWorkbench(") || !strings.Contains(storeDetail, "urlFor") {
+		t.Errorf("web/dist/screens/store.js detail() must use U.splitWorkbench paired with urlFor for in-place item switching")
 	}
 	if strings.Contains(storeDetail, "ctx.navigate(`#/store/${U.enc(x)}/") {
 		t.Errorf("web/dist/screens/store.js detail() must switch items in-place without forcing full hashchange navigation")
 	}
-	if !strings.Contains(storeDetail, "reqId") || !reReqIdAdvance.MatchString(storeDetail) {
-		t.Errorf("web/dist/screens/store.js detail() must guard async README fetches with a monotonic reqId counter")
+	if !strings.Contains(storeDetail, "EntityInspector(") {
+		t.Errorf("web/dist/screens/store.js detail() must delegate item inspection and reqId-guarded doc loading to EntityInspector(")
 	}
 }
 
