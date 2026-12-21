@@ -1,0 +1,297 @@
+import { Icon } from "./icons.js";
+import { FileViewer, Skeleton, Tabs } from "./kit.js";
+import { U } from "./app.js";
+
+const DOC_TABS = {
+  readme: {
+    label: "README",
+    filename: "README.md",
+    candidates: ["README.md", "readme.md"],
+  },
+  rules: {
+    label: "Rules",
+    filename: "AGENTS.md",
+    candidates: ["rules/AGENTS.md", "AGENTS.md"],
+  },
+  skill: {
+    label: "Skill",
+    filename: "SKILL.md",
+    candidates: ["skills/SKILL.md", "SKILL.md"],
+  },
+};
+
+function findAppFile(files, candidates) {
+  if (!Array.isArray(files) || files.length === 0) return null;
+  const lowerMap = new Map();
+  for (const f of files) {
+    if (f && typeof f.path === "string" && !f.binary) {
+      lowerMap.set(f.path.toLowerCase(), f);
+    }
+  }
+  for (const cand of candidates) {
+    const exact = lowerMap.get(cand.toLowerCase());
+    if (exact) return exact;
+  }
+  for (const cand of candidates) {
+    const base = cand.split("/").pop().toLowerCase();
+    for (const f of files) {
+      if (f && typeof f.path === "string" && !f.binary && f.path.split("/").pop().toLowerCase() === base) {
+        return f;
+      }
+    }
+  }
+  return null;
+}
+
+export function EntityInspector({
+  ctx,
+  entity = {},
+  actions = [],
+  projectSlug = "",
+  onNavigate,
+} = {}) {
+  const ent = entity || {};
+  const entityType = ent.entityType === "preset" ? "preset" : "app";
+  const name = String(ent.name || ent.id || "");
+  const provides = Array.isArray(ent.provides) ? ent.provides : [];
+  const kind = ent.kind || provides[0] || (entityType === "preset" ? "preset" : "layers");
+  const version = ent.version ? String(ent.version) : "";
+  const source = ent.source ? String(ent.source) : "";
+  const description = ent.description ? String(ent.description) : "";
+  const installed = Boolean(ent.installed);
+  const filesAppName = String(ent.filesAppName || (entityType === "app" && installed ? name : ""));
+  const storeDocSource = String(ent.storeDocSource || source || "");
+  const nav = onNavigate || (ctx && ctx.navigate);
+
+  const rawDocs = ent.docs && typeof ent.docs === "object" ? ent.docs : {};
+  const docs = {
+    readme: typeof rawDocs.readme === "string" ? rawDocs.readme : "",
+    rules: typeof rawDocs.rules === "string" ? rawDocs.rules : "",
+    skill: typeof rawDocs.skill === "string" ? rawDocs.skill : "",
+  };
+  const attemptedDocs = new Set();
+  let githubUrl = typeof ent.githubUrl === "string" ? ent.githubUrl : "";
+  let settingsData = ent.settings !== undefined ? ent.settings : null;
+  let attemptedSettings = settingsData !== null;
+  let appIndexPromise = null;
+  let reqId = 0;
+
+  const root = U.div("dg-ei dg-cfg");
+  const ghSlot = U.el("span", { className: "dg-r" });
+  const tabsHost = U.div("dg-ei-tabs");
+  const body = U.div("dg-ei-body dg-cfg-body");
+
+  const drawGhLink = () => {
+    const link = githubUrl ? U.extLink("Open on GitHub", githubUrl) : null;
+    U.set(ghSlot, link);
+  };
+  drawGhLink();
+
+  const badgeNodes = (Array.isArray(ent.badges) ? ent.badges : []).map(([label, tone, tip]) =>
+    U.bdg(label, tone || "neutral", null, tip)
+  );
+  const metaNodes = [
+    U.el("span", { className: "dg-ii" }, Icon(U.ti(kind), { size: 18 })),
+    U.h1(name),
+    ...badgeNodes,
+    version ? U.bdg(`v${version.replace(/^v/i, "")}`, "neutral") : null,
+    source ? U.bdg(source, "secondary") : null,
+  ];
+  const actionNodes = Array.isArray(actions) ? actions.filter(Boolean) : [];
+  const header = U.div("dg-rb", U.row(...metaNodes), U.row(ghSlot, ...actionNodes));
+
+  const tabItems = [];
+  const hasPresetReadme = entityType === "preset" && (Boolean(docs.readme) || Boolean(storeDocSource));
+  if (entityType !== "preset" || hasPresetReadme) {
+    tabItems.push({ id: "readme", label: "README" });
+  }
+  tabItems.push({ id: "rules", label: "Rules" });
+  if (entityType !== "preset") {
+    tabItems.push({ id: "skill", label: "Skill" });
+  }
+  tabItems.push({ id: "settings", label: "Settings" });
+  if (entityType !== "preset" && installed && filesAppName) {
+    tabItems.push({ id: "files", label: "Files" });
+  }
+
+  let activeTab = tabItems[0] ? tabItems[0].id : "readme";
+
+  const ensureAppIndex = () => {
+    if (!filesAppName || !ctx || typeof ctx.api !== "function") return Promise.resolve([]);
+    if (!appIndexPromise) {
+      appIndexPromise = ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files`).then((res) => {
+        if (!githubUrl && res && typeof res.github_url === "string" && res.github_url) {
+          githubUrl = res.github_url;
+          drawGhLink();
+        }
+        return Array.isArray(res && res.files) ? res.files : [];
+      }).catch((err) => {
+        appIndexPromise = null;
+        throw err;
+      });
+    }
+    return appIndexPromise;
+  };
+
+  const fetchDocContent = async (tabKey) => {
+    const spec = DOC_TABS[tabKey];
+    if (!spec || !ctx || typeof ctx.api !== "function") return "";
+
+    if (filesAppName) {
+      const files = await ensureAppIndex();
+      const match = findAppFile(files, spec.candidates);
+      if (match) {
+        const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
+        return res && typeof res.content === "string" ? res.content : "";
+      }
+    }
+
+    if (storeDocSource && name) {
+      const shortName = entityType === "preset" && name.includes("/")
+        ? name.split("/").slice(1).join("/")
+        : name;
+      const prefix = entityType === "preset" ? `presets/${shortName}` : `apps/${name}`;
+      let lastErr = null;
+      for (const cand of spec.candidates) {
+        const rel = `${prefix}/${cand}`;
+        try {
+          const res = await ctx.api(`/api/v1/store/readme?source=${U.enc(storeDocSource)}&path=${U.enc(rel)}`);
+          if (res && typeof res.content === "string" && res.content) return res.content;
+        } catch (err) {
+          if (!/not found|404/i.test(String(err && err.message ? err.message : ""))) {
+            lastErr = err;
+          }
+        }
+      }
+      if (lastErr) throw lastErr;
+    }
+    return "";
+  };
+
+  const renderDoc = (tabKey, myReq) => {
+    const spec = DOC_TABS[tabKey] || DOC_TABS.readme;
+    const cached = docs[tabKey];
+    if (cached) {
+      U.set(body, FileViewer({ filename: spec.filename, kind: "markdown", content: cached, onNavigate: nav }));
+      return;
+    }
+    if (attemptedDocs.has(tabKey) || (!filesAppName && !storeDocSource)) {
+      U.set(body, FileViewer({
+        filename: spec.filename,
+        kind: "empty",
+        emptyTitle: `No ${spec.label} available`,
+        emptyDescription: `This ${entityType} does not provide ${spec.filename}.`,
+      }));
+      return;
+    }
+    U.set(body, Skeleton({ lines: 4 }));
+    fetchDocContent(tabKey).then((content) => {
+      if (myReq !== reqId) return;
+      attemptedDocs.add(tabKey);
+      docs[tabKey] = content || "";
+      if (docs[tabKey]) {
+        U.set(body, FileViewer({ filename: spec.filename, kind: "markdown", content: docs[tabKey], onNavigate: nav }));
+      } else {
+        U.set(body, FileViewer({
+          filename: spec.filename,
+          kind: "empty",
+          emptyTitle: `No ${spec.label} available`,
+          emptyDescription: `This ${entityType} does not provide ${spec.filename}.`,
+        }));
+      }
+    }).catch(() => {
+      if (myReq !== reqId) return;
+      U.set(body, FileViewer({
+        filename: spec.filename,
+        kind: "empty",
+        emptyTitle: `Failed to load ${spec.label}`,
+        emptyDescription: "Select this tab again to retry.",
+      }));
+    });
+  };
+
+  const renderSettingsContent = () => {
+    const settingsActions = Array.isArray(ent.settingsActions) ? ent.settingsActions.filter(Boolean) : [];
+    const actionsRow = settingsActions.length ? U.row(...settingsActions) : null;
+    let bannerNode = null;
+    if (ent.settingsBanner) {
+      bannerNode = typeof ent.settingsBanner === "string"
+        ? U.div("dg-hb", Icon("info", { size: 16 }), U.el("span", {}, ent.settingsBanner))
+        : ent.settingsBanner;
+    }
+    const viewer = FileViewer({
+      filename: "settings.json",
+      kind: "json",
+      data: settingsData !== null ? settingsData : {},
+      projectSlug,
+      onNavigate: nav,
+    });
+    U.set(body, actionsRow, bannerNode, viewer);
+  };
+
+  const renderSettings = (myReq) => {
+    if (settingsData !== null || attemptedSettings || !filesAppName || !ctx || typeof ctx.api !== "function") {
+      renderSettingsContent();
+      return;
+    }
+    U.set(body, Skeleton({ lines: 4 }));
+    ensureAppIndex().then(async (files) => {
+      const match = findAppFile(files, ["app.json"]);
+      let parsed = {};
+      if (match) {
+        const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
+        if (res && typeof res.content === "string") {
+          try {
+            parsed = JSON.parse(res.content);
+          } catch {
+            parsed = {};
+          }
+        }
+      }
+      if (myReq !== reqId) return;
+      attemptedSettings = true;
+      settingsData = parsed;
+      renderSettingsContent();
+    }).catch(() => {
+      if (myReq !== reqId) return;
+      U.set(body, FileViewer({
+        filename: "settings.json",
+        kind: "empty",
+        emptyTitle: "Failed to load settings",
+        emptyDescription: "Select Settings again to retry.",
+      }));
+    });
+  };
+
+  function drawBody() {
+    const myReq = ++reqId;
+    if (activeTab === "files") {
+      U.set(body, U.appFilesView(ctx, filesAppName || name, { onNavigate: nav }));
+      return;
+    }
+    if (activeTab === "settings") {
+      renderSettings(myReq);
+      return;
+    }
+    renderDoc(activeTab, myReq);
+  }
+
+  const drawTabs = () => {
+    U.set(tabsHost, Tabs({
+      ariaLabel: `${name || "Entity"} sections`,
+      activeId: activeTab,
+      items: tabItems,
+      onChange: (next) => {
+        if (next === activeTab) return;
+        activeTab = next;
+        drawTabs();
+        drawBody();
+      },
+    }));
+  };
+
+  drawTabs();
+  drawBody();
+  U.set(root, header, description ? U.sub(description) : null, tabsHost, body);
+  return root;
+}
