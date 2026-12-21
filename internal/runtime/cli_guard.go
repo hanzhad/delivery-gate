@@ -705,7 +705,7 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 	}
 
 	var stopApps []core.AppBinding
-	seenApp := map[string]bool{}
+	seenKey := map[string]bool{}
 	addStopApps := func(apps []core.AppBinding) {
 		for _, b := range apps {
 			if !b.Enabled {
@@ -714,10 +714,12 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 			if !slices.Contains(b.Provides, "workspace") && !slices.Contains(b.Provides, "guard") {
 				continue
 			}
-			if seenApp[b.App] {
+			optsRaw, _ := json.Marshal(b.Options)
+			k := b.App + "|" + string(optsRaw)
+			if seenKey[k] {
 				continue
 			}
-			seenApp[b.App] = true
+			seenKey[k] = true
 			stopApps = append(stopApps, b)
 		}
 	}
@@ -750,11 +752,13 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 	appsMap, _ := lockData["apps"].(map[string]any)
 	actionRank := map[core.GuardAction]int{core.GuardActionAllow: 0, core.GuardActionRewrite: 1, core.GuardActionAsk: 2, core.GuardActionDeny: 3}
 	finalDec := core.GuardDecision{Action: core.GuardActionAllow, Reason: "clean"}
+	var warnings []string
 
 	for _, b := range stopApps {
 		canon := firstNonEmptyRT(am[b.App], b.App)
 		mf, mErr := reg.loadManifest(canon, lockData)
 		if mErr != nil {
+			warnings = append(warnings, fmt.Sprintf("warning: %s manifest unavailable (%v)", canon, mErr))
 			continue
 		}
 		lockEnt, _ := appsMap[canon].(map[string]any)
@@ -780,6 +784,11 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		res, callErr := reg.Host().Call(tCtx, canon, b.Options, "guard.stop", reqParams, CallOptions{Timeout: guardStopStatusTimeout})
 		cancel()
 		if callErr != nil {
+			var he *AppHostError
+			if errors.As(callErr, &he) && (he.Code == "METHOD_NOT_FOUND" || (he.Code == "APP_ERROR" && strings.Contains(he.Message, "unknown:guard.stop"))) {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("warning: %s guard.stop unavailable (%v)", canon, callErr))
 			continue
 		}
 		if d := parseGuardDecision(res); d != nil {
@@ -789,6 +798,9 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		}
 	}
 
+	if finalDec.Action == core.GuardActionAllow && len(warnings) > 0 {
+		finalDec.Reason = strings.Join(warnings, "; ")
+	}
 	ds := mapGuardDecision(finalDec.Action, "stop", gm.responseMapping)
 	return map[string]any{"ok": true, "action": string(finalDec.Action), "decision": ds, "reason": finalDec.Reason}, ds
 }

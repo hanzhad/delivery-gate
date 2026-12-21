@@ -190,16 +190,15 @@ func TestRunMCPCLIModeSeparationAndJSONRPC(t *testing.T) {
 func TestRunGuardWorktreeWritableRootFromWorkspaceApp(t *testing.T) {
 	homeDir := t.TempDir()
 	projRoot := t.TempDir()
-	wtRoot := filepath.Join(homeDir, "state", "worktrees")
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
 	installTestApp(t, homeDir, "ws-app", []string{"workspace"}, "", "")
 	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
 	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
 		"fg": map[string]any{"app": "fg-app", "enabled": true},
-		"ws": map[string]any{"app": "ws-app", "enabled": true, "options": map[string]any{"writable_roots": []any{wtRoot}}},
+		"ws": map[string]any{"app": "ws-app", "enabled": true, "options": map[string]any{"writable_roots": []any{".worktrees"}}},
 	})
 
-	wtPath := filepath.Join(wtRoot, "ws-1", "main.go")
+	wtPath := filepath.Join(projRoot, ".worktrees", "ws-1", "main.go")
 	wtPay := `{"tool_name":"edit_file","args":{"Path":"` + filepath.ToSlash(wtPath) + `"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
 	cli, out, _ := newTestCLI(t, homeDir, projRoot, wtPay)
 	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
@@ -207,6 +206,57 @@ func TestRunGuardWorktreeWritableRootFromWorkspaceApp(t *testing.T) {
 	}
 	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
 		t.Errorf("worktree edit = %v, want allow inside writable root", m)
+	}
+}
+
+func TestRunGuardStopWarnsOnAppFailureAndEvaluatesDistinctBindings(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	// Case 1: Broken/crashing stop guard emits warning in allow reason instead of "clean".
+	badRepo := t.TempDir()
+	installTestApp(t, homeDir, "broken-stop-guard", []string{"guard"}, "", "")
+	writeTestProjectConfig(t, badRepo, "owner/bad-stop", map[string]any{
+		"broken": map[string]any{"app": "broken-stop-guard", "enabled": true},
+	})
+	cli, out, _ := newTestCLI(t, homeDir, badRepo, `{"session_id":"s-bad","cwd":"`+filepath.ToSlash(badRepo)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop broken app rc=%d out=%s", rc, out.String())
+	}
+	badRes := decodeCLIJSON(t, out)
+	if badRes["action"] != "allow" || !strings.Contains(strVal(badRes["reason"]), "warning:") {
+		t.Errorf("guard stop broken app = %v, want allow with warning reason", badRes)
+	}
+
+	// Case 2: Global binding with stop_action=allow and project binding of the same app with stop_action=deny must return deny.
+	sameAppRepo := t.TempDir()
+	installS10HelperApp(t, homeDir, "shared-stop-app", []string{"guard"})
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 3,
+		"apps": map[string]any{
+			"global-stop": map[string]any{
+				"app":     "shared-stop-app",
+				"enabled": true,
+				"options": map[string]any{"stop_action": "allow", "stop_reason": "global-ok"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+	writeTestProjectConfig(t, sameAppRepo, "owner/shared-stop", map[string]any{
+		"proj-stop": map[string]any{
+			"app":     "shared-stop-app",
+			"enabled": true,
+			"options": map[string]any{"stop_action": "deny", "stop_reason": "project-denied"},
+		},
+	})
+	cli, out, _ = newTestCLI(t, homeDir, sameAppRepo, `{"session_id":"s-both","cwd":"`+filepath.ToSlash(sameAppRepo)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop global+project rc=%d out=%s", rc, out.String())
+	}
+	bothRes := decodeCLIJSON(t, out)
+	if bothRes["action"] != "deny" || !strings.Contains(strVal(bothRes["reason"]), "project-denied") {
+		t.Errorf("guard stop global allow + project deny = %v, want deny with project-denied", bothRes)
 	}
 }
 
