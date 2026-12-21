@@ -1051,3 +1051,239 @@ func TestRunUIStaticDirFlag(t *testing.T) {
 	})
 }
 
+func TestProjectBrokenPresetReturns200ConfigError(t *testing.T) {
+	env, proj, slug, _ := setupTestEnv(t)
+
+	brokenCfg := `{
+  "version": 3,
+  "kind": "repo",
+  "repo": "acme/demo",
+  "default_branch": "main",
+  "pr_gate_required": false,
+  "presets": [{"app": "missing-provider", "name": "missing-preset"}],
+  "apps": {
+    "demo-guard": { "enabled": true }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), []byte(brokenCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+
+	cfgRec := doJSONReq(t, h, http.MethodGet, "/api/v1/projects/"+slug+"/config", "", nil, nil)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("GET /config with broken preset status = %d, want 200 (body: %s)", cfgRec.Code, cfgRec.Body.String())
+	}
+	var cfgResp map[string]any
+	if err := json.Unmarshal(cfgRec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("unmarshal /config response: %v", err)
+	}
+	if ok, _ := cfgResp["ok"].(bool); !ok {
+		t.Errorf("/config ok = %#v, want true", cfgResp["ok"])
+	}
+	rawMap, _ := cfgResp["raw"].(map[string]any)
+	if rawMap == nil {
+		t.Errorf("/config raw = %#v, want non-nil raw config map", cfgResp["raw"])
+	} else if repo, _ := rawMap["repo"].(string); repo != "acme/demo" {
+		t.Errorf("/config raw.repo = %q, want %q", repo, "acme/demo")
+	}
+	if cfgResp["resolved"] != nil {
+		t.Errorf("/config resolved = %#v, want nil", cfgResp["resolved"])
+	}
+	if cfgResp["provenance"] != nil {
+		t.Errorf("/config provenance = %#v, want nil", cfgResp["provenance"])
+	}
+	if cfgErr, _ := cfgResp["config_error"].(string); strings.TrimSpace(cfgErr) == "" {
+		t.Errorf("/config config_error = %#v, want non-empty string", cfgResp["config_error"])
+	}
+
+	insRec := doJSONReq(t, h, http.MethodGet, "/api/v1/projects/"+slug+"/inspector", "", nil, nil)
+	if insRec.Code != http.StatusOK {
+		t.Fatalf("GET /inspector with broken preset status = %d, want 200 (body: %s)", insRec.Code, insRec.Body.String())
+	}
+	var insResp struct {
+		OK          bool           `json:"ok"`
+		ConfigError string         `json:"config_error"`
+		Roles       map[string]any `json:"roles"`
+		Presets     []any          `json:"presets"`
+		Apps        []any          `json:"apps"`
+		Rules       []any          `json:"rules"`
+		Skills      []any          `json:"skills"`
+		EnvStatus   []any          `json:"env_status"`
+	}
+	if err := json.Unmarshal(insRec.Body.Bytes(), &insResp); err != nil {
+		t.Fatalf("unmarshal /inspector response: %v", err)
+	}
+	if !insResp.OK {
+		t.Errorf("/inspector ok = false, want true")
+	}
+	if strings.TrimSpace(insResp.ConfigError) == "" {
+		t.Errorf("/inspector config_error = %q, want non-empty string", insResp.ConfigError)
+	}
+	if insResp.Roles == nil || len(insResp.Roles) != 0 {
+		t.Errorf("/inspector roles = %#v, want empty map", insResp.Roles)
+	}
+	if insResp.Presets == nil || len(insResp.Presets) != 0 {
+		t.Errorf("/inspector presets = %#v, want empty slice", insResp.Presets)
+	}
+	if insResp.Apps == nil || len(insResp.Apps) != 0 {
+		t.Errorf("/inspector apps = %#v, want empty slice", insResp.Apps)
+	}
+	if insResp.Rules == nil || len(insResp.Rules) != 0 {
+		t.Errorf("/inspector rules = %#v, want empty slice", insResp.Rules)
+	}
+	if insResp.Skills == nil || len(insResp.Skills) != 0 {
+		t.Errorf("/inspector skills = %#v, want empty slice", insResp.Skills)
+	}
+	if insResp.EnvStatus == nil || len(insResp.EnvStatus) != 0 {
+		t.Errorf("/inspector env_status = %#v, want empty slice", insResp.EnvStatus)
+	}
+}
+
+func TestStoreCatalogAndUpdatesIncludeGitHubURL(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	presetSrc := filepath.Join(t.TempDir(), "starter.json")
+	if err := os.WriteFile(presetSrc, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.ImportLocalPreset(env.HomeDir, presetSrc, "starter"); err != nil {
+		t.Fatalf("ImportLocalPreset: %v", err)
+	}
+
+	const officialIndexURL = "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/index.json"
+	const wantDemoAppGitHub = "https://github.com/hanzhad/delivery-gate-apps/tree/main/apps/demo-guard"
+	const wantStarterPresetGitHub = "https://github.com/hanzhad/delivery-gate-apps/tree/main/presets/starter"
+	const wantCatalogAppGitHub = "https://github.com/hanzhad/delivery-gate-apps/tree/main/apps/catalog-app"
+	const wantCatalogPresetGitHub = "https://github.com/hanzhad/delivery-gate-apps/tree/main/presets/strict"
+
+	lockPath := filepath.Join(env.HomeDir, "apps.lock.json")
+	rawLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read apps.lock.json: %v", err)
+	}
+	var lockDoc map[string]any
+	if err := json.Unmarshal(rawLock, &lockDoc); err != nil {
+		t.Fatalf("unmarshal apps.lock.json: %v", err)
+	}
+	appsMap, _ := lockDoc["apps"].(map[string]any)
+	demoEntry, _ := appsMap["demo-guard"].(map[string]any)
+	demoEntry["source"] = "official"
+	demoEntry["source_url"] = officialIndexURL
+	presetsMap, _ := lockDoc["presets"].(map[string]any)
+	starterEntry, _ := presetsMap["local/starter"].(map[string]any)
+	starterEntry["source_url"] = officialIndexURL
+	updatedLock, err := json.MarshalIndent(lockDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, updatedLock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+
+	officialIdx, err := json.Marshal(map[string]any{
+		"schema": 1,
+		"apps": map[string]any{
+			"catalog-app": map[string]any{"name": "catalog-app", "version": "1.0.0"},
+		},
+		"presets": map[string]any{
+			"strict": map[string]any{"version": "1.0.0"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	netCfg := runtime.MarketplaceNet{
+		OfficialIndexURL: officialIndexURL,
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if rawURL == officialIndexURL {
+				return officialIdx, nil
+			}
+			return nil, errors.New("unexpected URL: " + rawURL)
+		},
+	}
+
+	srv := newTestServer(t, env, netCfg)
+	h := srv.Handler()
+
+	catRec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/catalog", "", nil, nil)
+	if catRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/store/catalog failed: %d %s", catRec.Code, catRec.Body.String())
+	}
+	var cat struct {
+		Apps    []map[string]any `json:"apps"`
+		Presets []map[string]any `json:"presets"`
+	}
+	if err := json.Unmarshal(catRec.Body.Bytes(), &cat); err != nil {
+		t.Fatalf("unmarshal /api/v1/store/catalog: %v", err)
+	}
+	var foundCatApp, foundCatPreset bool
+	for _, a := range cat.Apps {
+		if name, _ := a["name"].(string); name == "catalog-app" {
+			foundCatApp = true
+			if got, _ := a["github_url"].(string); got != wantCatalogAppGitHub {
+				t.Errorf("/api/v1/store/catalog app github_url = %q, want %q", got, wantCatalogAppGitHub)
+			}
+		}
+	}
+	if !foundCatApp {
+		t.Fatalf("catalog-app missing from /api/v1/store/catalog apps: %#v", cat.Apps)
+	}
+	for _, p := range cat.Presets {
+		if ref, _ := p["ref"].(string); ref == "official/strict" {
+			foundCatPreset = true
+			if got, _ := p["github_url"].(string); got != wantCatalogPresetGitHub {
+				t.Errorf("/api/v1/store/catalog preset github_url = %q, want %q", got, wantCatalogPresetGitHub)
+			}
+		}
+	}
+	if !foundCatPreset {
+		t.Fatalf("official/strict missing from /api/v1/store/catalog presets: %#v", cat.Presets)
+	}
+
+	upRec := doJSONReq(t, h, http.MethodGet, "/api/v1/updates", "", nil, nil)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/updates failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var up struct {
+		Apps    []map[string]any `json:"apps"`
+		Presets []map[string]any `json:"presets"`
+	}
+	if err := json.Unmarshal(upRec.Body.Bytes(), &up); err != nil {
+		t.Fatalf("unmarshal /api/v1/updates: %v", err)
+	}
+	var foundUpApp, foundUpPreset bool
+	for _, a := range up.Apps {
+		if name, _ := a["name"].(string); name == "demo-guard" {
+			foundUpApp = true
+			if got, _ := a["github_url"].(string); got != wantDemoAppGitHub {
+				t.Errorf("/api/v1/updates app github_url = %q, want %q", got, wantDemoAppGitHub)
+			}
+		}
+	}
+	if !foundUpApp {
+		t.Fatalf("demo-guard missing from /api/v1/updates apps: %#v", up.Apps)
+	}
+	for _, p := range up.Presets {
+		if ref, _ := p["ref"].(string); ref == "local/starter" {
+			foundUpPreset = true
+			if got, _ := p["source_url"].(string); got != officialIndexURL {
+				t.Errorf("/api/v1/updates preset source_url = %q, want %q", got, officialIndexURL)
+			}
+			if got, _ := p["github_url"].(string); got != wantStarterPresetGitHub {
+				t.Errorf("/api/v1/updates preset github_url = %q, want %q", got, wantStarterPresetGitHub)
+			}
+		}
+	}
+	if !foundUpPreset {
+		t.Fatalf("local/starter missing from /api/v1/updates presets: %#v", up.Presets)
+	}
+}
