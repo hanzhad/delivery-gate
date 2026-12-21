@@ -653,3 +653,26 @@ func TestFileViewerInnerScrollAndMiniIDEContract(t *testing.T) {
 	}
 }
 
+func TestEntityInspectorTabSwitchInvalidatesInFlightDocFetch(t *testing.T) {
+	ei := readDistFile(t, "entity-inspector.js")
+	start := strings.Index(ei, "const drawBody = () => {")
+	if start < 0 {
+		t.Fatalf("web/dist/entity-inspector.js missing drawBody helper")
+	}
+	block := ei[start:]
+	if end := strings.Index(block, "\n  drawHeader();"); end > 0 {
+		block = block[:end]
+	}
+	advLoc := reReqIdAdvance.FindStringIndex(block)
+	if advLoc == nil {
+		t.Fatalf("web/dist/entity-inspector.js drawBody must advance reqId on every tab change")
+	}
+	renderIdx := strings.Index(block, "renderDoc(")
+	if renderIdx < 0 {
+		t.Fatalf("web/dist/entity-inspector.js drawBody missing renderDoc dispatch")
+	}
+	if advLoc[0] > renderIdx {
+		t.Errorf("web/dist/entity-inspector.js drawBody must advance reqId before dispatching to renderDoc/tabs")
+	}
+}
+
