@@ -144,35 +144,12 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 		t.Errorf("web/dist/screens/projects.js must use U.splitWorkbench(")
 	}
 
-	screens := []struct {
-		rel        string
-		marker     string
-		endMarker  string
-		cardPrefix string
-	}{
-		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
+	updatesSrc := readDistFile(t, "screens/updates.js")
+	if strings.Contains(updatesSrc, "dg-side-item") {
+		t.Errorf("web/dist/screens/updates.js must not use flat dg-side-item rows")
 	}
-	for _, sc := range screens {
-		src := readDistFile(t, sc.rel)
-		if strings.Contains(src, "dg-side-item") {
-			t.Errorf("web/dist/%s must not use flat dg-side-item rows", sc.rel)
-		}
-		start := strings.Index(src, sc.marker)
-		if start < 0 {
-			t.Errorf("web/dist/%s missing %q block", sc.rel, sc.marker)
-			continue
-		}
-		block := src[start:]
-		if sc.endMarker != "" {
-			if stop := strings.Index(block, sc.endMarker); stop > 0 {
-				block = block[:stop]
-			}
-		}
-		for _, want := range []string{sc.cardPrefix, "U.itemRow(", "dg-side-list"} {
-			if !strings.Contains(block, want) {
-				t.Errorf("web/dist/%s %s missing %q", sc.rel, sc.marker, want)
-			}
-		}
+	if !strings.Contains(updatesSrc, "U.splitWorkbench(") {
+		t.Errorf("web/dist/screens/updates.js must use U.splitWorkbench(")
 	}
 	storeSrc := readDistFile(t, "screens/store.js")
 	if strings.Contains(storeSrc, "dg-side-item") {
