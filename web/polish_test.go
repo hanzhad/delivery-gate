@@ -11,6 +11,7 @@ var reNullInReplaceChildren = regexp.MustCompile(`\.replaceChildren\([^;]*:\s*nu
 func TestNoRawNullInReplaceChildren(t *testing.T) {
 	files := []string{
 		"app.js",
+		"entity-inspector.js",
 		"screens/projects.js",
 		"screens/global.js",
 		"screens/store.js",
@@ -40,11 +41,13 @@ func TestBackButtonUsesChevronLeft(t *testing.T) {
 
 func TestHumanProjectNamingAndDetailMarkdown(t *testing.T) {
 	app := readDistFile(t, "app.js")
-	if !strings.Contains(app, "projName") {
-		t.Errorf("web/dist/app.js must export projName helper for human-friendly project names")
+	for _, want := range []string{"projName", "dg-split", "dg-side-list"} {
+		if !strings.Contains(app, want) {
+			t.Errorf("web/dist/app.js missing %q", want)
+		}
 	}
 	proj := readDistFile(t, "screens/projects.js")
-	for _, want := range []string{"agents_md", "skill_md", "U.projName", "dg-split", "dg-side-list"} {
+	for _, want := range []string{"agents_md", "skill_md", "U.projName", "U.splitWorkbench"} {
 		if !strings.Contains(proj, want) {
 			t.Errorf("web/dist/screens/projects.js missing %q", want)
 		}
@@ -140,13 +143,36 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 		t.Errorf("web/dist/app.css .dg-split must use minmax(280px,340px), got %q", splitRule)
 	}
 
+	if wbIdx := strings.Index(app, "function splitWorkbench("); wbIdx < 0 {
+		t.Errorf("web/dist/app.js missing splitWorkbench helper")
+	} else {
+		wbBlock := app[wbIdx:]
+		if end := strings.Index(wbBlock, "\nexport const U"); end > 0 {
+			wbBlock = wbBlock[:end]
+		}
+		for _, want := range []string{"dg-side-list", "dg-side-pin", "itemRow("} {
+			if !strings.Contains(wbBlock, want) {
+				t.Errorf("web/dist/app.js splitWorkbench missing %q", want)
+			}
+		}
+	}
+
+	for _, rel := range []string{"screens/projects.js", "screens/global.js"} {
+		src := readDistFile(t, rel)
+		if strings.Contains(src, "dg-side-item") {
+			t.Errorf("web/dist/%s must not use flat dg-side-item rows", rel)
+		}
+		if !strings.Contains(src, "U.splitWorkbench(") {
+			t.Errorf("web/dist/%s must use U.splitWorkbench(", rel)
+		}
+	}
+
 	screens := []struct {
 		rel        string
 		marker     string
 		endMarker  string
 		cardPrefix string
 	}{
-		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd(`},
 		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
 		{rel: "screens/store.js", marker: "function detail(", cardPrefix: `U.crd(src`},
 	}
@@ -346,6 +372,16 @@ func TestSplitViewInstantItemSwitching(t *testing.T) {
 	if !strings.Contains(storeDetail, "reqId") || !reReqIdAdvance.MatchString(storeDetail) {
 		t.Errorf("web/dist/screens/store.js detail() must guard async README fetches with a monotonic reqId counter")
 	}
+
+	gl := readDistFile(t, "screens/global.js")
+	if !strings.Contains(gl, "history.replaceState") {
+		t.Errorf("web/dist/screens/global.js must use history.replaceState for in-place item switching")
+	}
+
+	ei := readDistFile(t, "entity-inspector.js")
+	if !strings.Contains(ei, "reqId") || !reReqIdAdvance.MatchString(ei) {
+		t.Errorf("web/dist/entity-inspector.js must guard async doc fetches with a monotonic reqId counter")
+	}
 }
 
 func TestGlobalAppRowsAndToolbarHealth(t *testing.T) {
@@ -354,9 +390,9 @@ func TestGlobalAppRowsAndToolbarHealth(t *testing.T) {
 		"Global Guards",
 		"Global Skills",
 		"Global Rules",
-		"U.itemRow(",
-		"dg-split",
-		"dg-side-list",
+		"Global configuration",
+		"U.splitWorkbench(",
+		"U.configEditor",
 		"openModal",
 		"System Health",
 	} {
@@ -387,8 +423,9 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 		`"Overridden"`,
 		"U.configEditor",
 		"item.config",
-		`"Files"`,
-		`"Open on GitHub"`,
+		"U.splitWorkbench",
+		"EntityInspector",
+		"Project configuration",
 	} {
 		if !strings.Contains(proj, want) {
 			t.Errorf("web/dist/screens/projects.js missing %q", want)
@@ -397,12 +434,25 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 
 	gl := readDistFile(t, "screens/global.js")
 	for _, want := range []string{
-		`"Files"`,
-		"U.appFilesView",
-		`"Open on GitHub"`,
+		"U.splitWorkbench",
+		"EntityInspector",
+		"Global configuration",
 	} {
 		if !strings.Contains(gl, want) {
 			t.Errorf("web/dist/screens/global.js missing %q", want)
+		}
+	}
+
+	ei := readDistFile(t, "entity-inspector.js")
+	for _, want := range []string{
+		`"Files"`,
+		"U.appFilesView",
+		`"Open on GitHub"`,
+		"FileViewer",
+		"dg-ei",
+	} {
+		if !strings.Contains(ei, want) {
+			t.Errorf("web/dist/entity-inspector.js missing %q", want)
 		}
 	}
 
@@ -410,6 +460,7 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 	for _, want := range []string{
 		"configEditor",
 		"appFilesView",
+		"splitWorkbench",
 		"/api/v1/apps/",
 		"/files",
 	} {
