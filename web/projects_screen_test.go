@@ -8,8 +8,8 @@ import (
 
 var (
 	reImportEntityInspector = regexp.MustCompile(`import\s*\{[^}]*\bEntityInspector\b[^}]*\}\s*from\s*["']\.\./entity-inspector\.js["']`)
-	rePresetNamespaceKey    = regexp.MustCompile(`preset:`)
-	reAppNamespaceKey       = regexp.MustCompile(`app:`)
+	rePresetNamespaceKey    = regexp.MustCompile("`preset:\\$\\{")
+	reAppNamespaceKey       = regexp.MustCompile("`app:\\$\\{")
 )
 
 func TestProjectsScreenSplitWorkbenchAndEntityInspector(t *testing.T) {
@@ -48,6 +48,9 @@ func TestProjectsScreenStrongInvariants(t *testing.T) {
 	proj := readDistFile(t, "screens/projects.js")
 	if !strings.Contains(proj, "urlFor:") {
 		t.Errorf("web/dist/screens/projects.js must pass urlFor to U.splitWorkbench for history.replaceState updates")
+	}
+	if !strings.Contains(proj, "U.enc(key)") || strings.Contains(proj, "U.enc(keyToName(key))") {
+		t.Errorf("web/dist/screens/projects.js urlFor must encode the full namespaced key directly")
 	}
 	if regexp.MustCompile(`ctx\.navigate\([^)]*/item/`).MatchString(proj) {
 		t.Errorf("web/dist/screens/projects.js must not remount via ctx.navigate for item switching")

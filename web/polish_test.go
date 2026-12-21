@@ -327,8 +327,8 @@ func TestSplitViewInstantItemSwitching(t *testing.T) {
 		t.Fatalf("web/dist/screens/projects.js missing detail()")
 	}
 	projDetail := proj[projStart:]
-	if !strings.Contains(projDetail, "history.replaceState") && !strings.Contains(projDetail, "U.splitWorkbench(") {
-		t.Errorf("web/dist/screens/projects.js detail() must use history.replaceState or U.splitWorkbench for in-place item switching")
+	if !strings.Contains(projDetail, "history.replaceState") && !(strings.Contains(projDetail, "U.splitWorkbench(") && strings.Contains(projDetail, "urlFor")) {
+		t.Errorf("web/dist/screens/projects.js detail() must use history.replaceState or U.splitWorkbench with urlFor for in-place item switching")
 	}
 	if strings.Contains(projDetail, "ctx.navigate(`#/projects/${e}/item/") {
 		t.Errorf("web/dist/screens/projects.js detail() must switch items in-place without forcing full hashchange navigation")

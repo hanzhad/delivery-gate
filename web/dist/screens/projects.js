@@ -203,7 +203,7 @@ function detail(ctx, slug, initialItem, header, main) {
       selectedKey: curKey,
       empty: { icon: "layers", title: "No items" },
       footer: envCard(ins?.env_status),
-      urlFor: (key) => (key === "__config__" ? `#/projects/${e}` : `#/projects/${e}/item/${U.enc(keyToName(key))}`),
+      urlFor: (key) => (key === "__config__" ? `#/projects/${e}` : `#/projects/${e}/item/${U.enc(key)}`),
       onSelect: (key) => {
         curKey = key;
         drawHeader();
