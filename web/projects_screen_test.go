@@ -43,3 +43,45 @@ func TestProjectsScreenSplitWorkbenchAndEntityInspector(t *testing.T) {
 		t.Errorf("web/dist/screens/projects.js defines %d primary CTAs, want <= 3", primCount)
 	}
 }
+
+func TestProjectsScreenStrongInvariants(t *testing.T) {
+	proj := readDistFile(t, "screens/projects.js")
+	if !strings.Contains(proj, "urlFor:") {
+		t.Errorf("web/dist/screens/projects.js must pass urlFor to U.splitWorkbench for history.replaceState updates")
+	}
+	if regexp.MustCompile(`ctx\.navigate\([^)]*/item/`).MatchString(proj) {
+		t.Errorf("web/dist/screens/projects.js must not remount via ctx.navigate for item switching")
+	}
+
+	grpIdx := strings.Index(proj, "function groupProjectItems(")
+	if grpIdx < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing groupProjectItems")
+	}
+	grpEnd := strings.Index(proj[grpIdx:], "\nfunction ")
+	grpBlock := proj[grpIdx:]
+	if grpEnd > 0 {
+		grpBlock = grpBlock[:grpEnd]
+	}
+	if !strings.Contains(grpBlock, "`preset:${") || !strings.Contains(grpBlock, "`app:${") {
+		t.Errorf("groupProjectItems must construct namespaced preset: and app: keys")
+	}
+
+	appJS := readDistFile(t, "app.js")
+	wb := extractSplitWorkbenchBlock(t, appJS)
+	for _, want := range []string{"history.replaceState", "dg-split", "dg-side-list", "crd("} {
+		if !strings.Contains(wb, want) {
+			t.Errorf("web/dist/app.js splitWorkbench missing %q", want)
+		}
+	}
+
+	ei := readDistFile(t, "entity-inspector.js")
+	for _, want := range []string{`"README"`, `"Rules"`, `"Skill"`, `"Settings"`, `"Files"`, `"Open on GitHub"`, "FileViewer"} {
+		if !strings.Contains(ei, want) {
+			t.Errorf("web/dist/entity-inspector.js missing %q", want)
+		}
+	}
+	kitJS := readDistFile(t, "kit.js")
+	if !strings.Contains(kitJS, "JsonView") {
+		t.Errorf("web/dist/kit.js FileViewer must retain JsonView wiring")
+	}
+}
