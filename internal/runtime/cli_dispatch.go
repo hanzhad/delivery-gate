@@ -20,6 +20,7 @@ Commands:
   app           Install, register, update, list, run, or remove apps
   preset        Import, export, update, list, or remove presets
   rules         Sync or verify agent rules files
+  harness       Inspect harness status or invoke session capabilities
   setup         Initialize home directory, default apps, and presets
   doctor        Verify home trust, lockfile, apps, presets, and binary
   upgrade       Check for or install a verified core release
@@ -150,6 +151,8 @@ dispatch:
 		return RunUpgradeCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "guard":
 		return RunGuardCLI(context.Background(), &nc, sysArgs)
+	case "harness":
+		return RunHarnessCLI(context.Background(), &nc, sysArgs)
 	case "mcp":
 		return RunMCPCLI(context.Background(), &nc, rest)
 	case "ui", "serve":

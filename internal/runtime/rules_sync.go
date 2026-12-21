@@ -127,6 +127,7 @@ type SyncProjectResult struct {
 	Pruned         []string                  `json:"pruned"`
 	Excluded       []string                  `json:"excluded"`
 	ExcludeFile    string                    `json:"exclude_file,omitempty"`
+	Warnings       []string                  `json:"warnings,omitempty"`
 }
 
 // SyncGlobalResult reports the outcome of projecting global rules and skills to capable harnesses.
@@ -928,17 +929,19 @@ func SyncGlobalRules(ctx context.Context, opts SyncRulesOptions) (SyncGlobalResu
 	synced, skipped, warnings := []string{}, []string{}, []string{}
 	written, pruned, harnessResults := []string{}, []string{}, map[string]map[string]any{}
 	for _, hName := range harnesses {
-		mf, err := LoadVerifiedAppManifest(env.HomeDir, hName, lockData)
+		effCaps, _, err := resolveHarnessCapabilities(ctx, env.HomeDir, lockData, hName)
 		if err != nil {
 			return SyncGlobalResult{}, err
 		}
-		if !slices.Contains(asStrSliceRT(mf["capabilities"]), "global_rules_sync") {
+		if !slices.Contains(effCaps, "global_rules_sync") {
 			skipped = append(skipped, hName)
 			warnings = append(warnings, fmt.Sprintf("skipped harness %q: missing global_rules_sync capability", hName))
 			continue
 		}
+		hRules, hActive, capWarns := filterRulesForHarness(env.HomeDir, lockData, hName, effCaps, rules, activeApps)
+		warnings = append(warnings, capWarns...)
 		hRes, err := harnessSync(ctx, hName, HarnessSyncRequest{
-			Scope: "global", Rules: rules, Presets: presetDocs, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: osName,
+			Scope: "global", Rules: hRules, Presets: presetDocs, ActiveApps: hActive, DeliveryGateBin: dgBin, OSName: osName,
 		})
 		if err != nil {
 			return SyncGlobalResult{}, err
@@ -1025,7 +1028,7 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	if err != nil {
 		return SyncProjectResult{}, err
 	}
-	written, pruned, excludes, harnessResults := []string{}, []string{}, []string{}, map[string]map[string]any{}
+	written, pruned, excludes, warnings, harnessResults := []string{}, []string{}, []string{}, []string{}, map[string]map[string]any{}
 	if len(harnesses) > 0 {
 		harnessSync := opts.HarnessSync
 		if harnessSync == nil {
@@ -1038,9 +1041,15 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 			if err != nil {
 				return SyncProjectResult{}, err
 			}
+			effCaps, _, err := resolveHarnessCapabilities(ctx, env.HomeDir, lockData, hName)
+			if err != nil {
+				return SyncProjectResult{}, err
+			}
+			hRules, hActive, capWarns := filterRulesForHarness(env.HomeDir, lockData, hName, effCaps, rules, activeApps)
+			warnings = append(warnings, capWarns...)
 			hRes, err := harnessSync(ctx, hName, HarnessSyncRequest{
 				ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch,
-				Rules: rules, Presets: presetDocs, ActiveApps: activeApps, DeliveryGateBin: dgBin, OSName: osName,
+				Rules: hRules, Presets: presetDocs, ActiveApps: hActive, DeliveryGateBin: dgBin, OSName: osName,
 			})
 			if err != nil {
 				return SyncProjectResult{}, err
@@ -1093,6 +1102,6 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	return SyncProjectResult{
 		OK: true, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, ActiveApps: activeApps, RulesApps: rulesApps,
 		Harnesses: harnesses, HarnessResults: harnessResults, Written: written, Pruned: pruned,
-		Excluded: excludes, ExcludeFile: exclFile,
+		Excluded: excludes, ExcludeFile: exclFile, Warnings: warnings,
 	}, nil
 }

@@ -278,6 +278,33 @@ func RunAdminSubcommand(ctx context.Context, c *CLIContext, subcommand string, a
 	return emitCLI(cli, format, pay, 0, txt)
 }
 
+func cfgAppsList(cfg core.ProjectConfig) []string {
+	out := make([]string, 0, len(cfg.Apps))
+	for _, b := range cfg.Apps {
+		if b.Enabled && !slices.Contains(out, b.App) {
+			out = append(out, b.App)
+		}
+	}
+	return out
+}
+
+func emitLayer1CapWarnings(ctx context.Context, cli CLIContext, appNames []string) ([]map[string]any, []string) {
+	lockData, err := ReadAppsLock(cli.Env.HomeDir)
+	if err != nil {
+		return []map[string]any{}, []string{}
+	}
+	hc, _ := LoadHomeConfig(cli.Env.HomeDir)
+	harnesses, err := installedHarnesses(cli.Env.HomeDir, lockData, hc.Harnesses)
+	if err != nil || len(harnesses) == 0 {
+		return []map[string]any{}, []string{}
+	}
+	compat, warns, _, _, _ := checkSkillCapabilitiesForHarnesses(ctx, cli.Env.HomeDir, lockData, appNames, harnesses)
+	for _, w := range warns {
+		_, _ = fmt.Fprintf(cli.Stderr, "warning: %s\n", w)
+	}
+	return compat, warns
+}
+
 func rejectGlobalRootConflict(pf parsedFlags) error {
 	if strings.TrimSpace(pf.s("project-root")) != "" {
 		return core.NewConfigError("INVALID_ARGS", "--global conflicts with --project-root")
@@ -315,7 +342,8 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 					return nil, "", sErr
 				}
 			}
-			return map[string]any{"ok": true, "scope": "global", "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir, "config": core.ConfigToDict(cfg)}, "wrote " + filepath.Join(cli.Env.HomeDir, "config.json"), nil
+			compat, capWarns := emitLayer1CapWarnings(ctx, cli, cfgAppsList(cfg))
+			return map[string]any{"ok": true, "scope": "global", "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir, "config": core.ConfigToDict(cfg), "warnings": capWarns, "capability_compatibility": compat}, "wrote " + filepath.Join(cli.Env.HomeDir, "config.json"), nil
 		}
 		if strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
 			return nil, "", errors.New("config set requires --project-root and --stdin-json")
@@ -334,7 +362,8 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 				return nil, "", sErr
 			}
 		}
-		return map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg)}, "wrote " + filepath.Join(cfg.ProjectRoot, ".delivery-gate", "config.json"), nil
+		compat, capWarns := emitLayer1CapWarnings(ctx, cli, cfgAppsList(cfg))
+		return map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "warnings": capWarns, "capability_compatibility": compat}, "wrote " + filepath.Join(cfg.ProjectRoot, ".delivery-gate", "config.json"), nil
 	}
 	if args[0] != "get" {
 		return nil, "", fmt.Errorf("unknown config action %q", args[0])
@@ -472,10 +501,11 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		if err != nil {
 			return nil, "", err
 		}
-		if !pf.b("global") {
-			return map[string]any{"ok": true, "app": app}, "ok", nil
-		}
 		appName := firstNonEmptyRT(strVal(app["name"]), pf.arg(0))
+		compat, capWarns := emitLayer1CapWarnings(ctx, cli, []string{appName})
+		if !pf.b("global") {
+			return map[string]any{"ok": true, "app": app, "warnings": capWarns, "capability_compatibility": compat}, "ok", nil
+		}
 		mf, err := LoadVerifiedAppManifest(cli.Env.HomeDir, appName, nil)
 		if err != nil {
 			return nil, "", err
@@ -511,7 +541,7 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		if err != nil {
 			return nil, "", err
 		}
-		return map[string]any{"ok": true, "app": app, "global": true, "sync": syncRes}, "ok", nil
+		return map[string]any{"ok": true, "app": app, "global": true, "sync": syncRes, "warnings": capWarns, "capability_compatibility": compat}, "ok", nil
 	case "register":
 		pf, err := parseSubFlags("app register", args[1:], "name", "confirm-owner force")
 		if err != nil || len(pf.pos) != 1 {
