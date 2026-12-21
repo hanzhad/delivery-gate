@@ -13,7 +13,7 @@ func makeGatedRepoFixture(t *testing.T, root string) {
 	if err := os.MkdirAll(dg, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", dg, err)
 	}
-	if err := os.WriteFile(filepath.Join(dg, "config.json"), []byte(`{"version":3,"kind":"repo","repo":"acme/demo"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dg, "config.json"), []byte(`{"version":4,"kind":"repo","repo":"acme/demo"}`), 0o644); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
 }

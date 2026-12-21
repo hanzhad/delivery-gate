@@ -352,7 +352,6 @@ type globalGuardEval struct {
 	barriers     core.GuardBarriers
 	globalApps   map[string]bool
 	aliasMap     map[string]string
-	espInstalled bool
 }
 
 func mergeGuardBarriers(a, b core.GuardBarriers) core.GuardBarriers {
@@ -397,8 +396,6 @@ func filterProjectGuardApps(apps []core.AppBinding, globalApps map[string]bool, 
 func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
 	out := globalGuardEval{globalApps: map[string]bool{}, aliasMap: map[string]string{}}
 	if lk, err := ReadAppsLock(cli.Env.HomeDir); err == nil {
-		appsMap, _ := lk["apps"].(map[string]any)
-		_, out.espInstalled = appsMap["engine-self-protection"]
 		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
 		out.aliasMap = metaReg.aliasMap(lk)
 		metaReg.Close()
@@ -518,6 +515,13 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		barriers := globalEval.barriers
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
+			if effCfg, _, rErr := core.ResolveEffectiveConfig(ctx, *cfg, core.ResolveOptions{
+				SessionID: strPtrOrNilRT(effSID),
+				TaskID:    strPtrOrNilRT(strVal(pay["task_id"])),
+				Now:       cli.Now,
+			}); rErr == nil {
+				cfg = &effCfg
+			}
 			reg := NewAppRegistry(AppRegistryOptions{
 				HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
 				DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
@@ -597,10 +601,6 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			askRules = append(askRules, pAskRules...)
 			adapterRules = append(adapterRules, rules...)
 		}
-		if !globalEval.espInstalled {
-			barriers.EnginePerimeter = true
-		}
-
 		enforceB, dgAction := cfg != nil, core.GuardActionAllow
 		if enforceB {
 			dgAction = core.GuardActionAsk
@@ -617,16 +617,6 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
 			AdapterRules: adapterRules, AskRules: askRules, Barriers: barriers, EnforceLayerB: &enforceB, DeliveryGateAction: dgAction,
-			ConfigLoader: func(r string) (*core.ProjectConfig, error) {
-				if cfg != nil && filepath.Clean(r) == filepath.Clean(cfg.ProjectRoot) {
-					return cfg, nil
-				}
-				loaded, err := core.LoadConfig(r, pOpts)
-				if err != nil {
-					return nil, err
-				}
-				return &loaded, nil
-			},
 		})
 		if actionRank[d.Action] > actionRank[finalDec.Action] {
 			finalDec = d

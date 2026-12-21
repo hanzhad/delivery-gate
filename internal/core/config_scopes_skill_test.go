@@ -82,7 +82,7 @@ func TestParseConfigScopeEnforcementAndSkillRole(t *testing.T) {
 	}
 	baseCfg := func(apps map[string]any, roles map[string]any) map[string]any {
 		cfg := map[string]any{
-			"version": 3,
+			"version": 4,
 			"repo":    "acme/demo",
 			"apps":    apps,
 		}

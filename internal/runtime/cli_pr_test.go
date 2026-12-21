@@ -247,7 +247,7 @@ func setupPRCLITest(t *testing.T, apps map[string]map[string]any, configApps map
 	}
 	writeTestLockfile(t, homeDir, lockApps)
 	cfgMap := map[string]any{
-		"version":        3,
+		"version":        4,
 		"repo":           "owner/repo",
 		"default_branch": "main",
 		"apps":           configApps,

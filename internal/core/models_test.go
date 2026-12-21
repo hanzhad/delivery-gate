@@ -7,8 +7,8 @@ import (
 )
 
 func TestConfigVersionAndHookStages(t *testing.T) {
-	if ConfigVersion != 3 {
-		t.Fatalf("ConfigVersion = %d, want 3", ConfigVersion)
+	if ConfigVersion != 4 {
+		t.Fatalf("ConfigVersion = %d, want 4", ConfigVersion)
 	}
 	wantStages := [5]string{"acquire", "open_pr", "release", "gate_evaluate", "merge"}
 	if HookStages != wantStages {
@@ -22,7 +22,6 @@ func TestProjectConfigHooksMergesAppAndHookOptions(t *testing.T) {
 		Kind:          ProjectKindRepo,
 		ProjectRoot:   "/repo",
 		DefaultBranch: "main",
-		Gates:         GatePolicy{PRGateRequired: true},
 		Apps: []AppBinding{
 			{
 				ID:      "enabled-app",
@@ -183,7 +182,7 @@ func TestModelsJSONRoundTrip(t *testing.T) {
 	tv := TrackerValidation{Valid: true, State: "open", Status: &trackerStatus}
 	lease := WorkspaceLease{WorkspaceID: "ws-1", ProjectRoot: "/repo", Holder: "sess", State: LeaseStateActive, WorkspacePath: &wsPath}
 	gd := GuardDecision{Action: GuardActionRewrite, Reason: "normalized", RewrittenCommand: &rewritten}
-	override := GateOverride{ID: "ovr-1", Scope: map[string]any{"pr": 42}, PRGateRequired: &enabled}
+	override := GateOverride{ID: "ovr-1", Scope: map[string]any{"pr": 42}, Apps: map[string]map[string]any{"ci": {"enabled": enabled}}}
 	evalRec := GateEvalRecord{Schema: 1, Repo: "org/repo", PR: 42, HeadSHA: "111111", Status: "OK"}
 
 	for name, val := range map[string]any{

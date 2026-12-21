@@ -46,7 +46,7 @@ func TestCLIConfigAndOverrideSubcommands(t *testing.T) {
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge", "")
 
 	// config set --project-root <dir> --stdin-json --json
-	cfgJSON := `{"version":3,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
+	cfgJSON := `{"version":4,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
 	cli, out, _ := newTestCLI(t, homeDir, projRoot, cfgJSON)
 	rc := RunAdminSubcommand(context.Background(), cli, "config", []string{"set", "--project-root", projRoot, "--stdin-json", "--json"}, "")
 	if rc != 0 {
@@ -76,7 +76,7 @@ func TestCLIConfigAndOverrideSubcommands(t *testing.T) {
 	}
 
 	// override add + list + clear
-	ovrJSON := `{"id":"ovr-cli","scope":{"pr":7},"reason":"testing","expires_at":"2026-12-16T14:00:00Z","pr_gate_required":false}`
+	ovrJSON := `{"id":"ovr-cli","scope":{"pr":7},"reason":"testing","expires_at":"2026-12-16T14:00:00Z","apps":{"fg":{"enabled":false}}}`
 	cli, out, _ = newTestCLI(t, homeDir, projRoot, ovrJSON)
 	rc = RunAdminSubcommand(context.Background(), cli, "override", []string{"add", "--project-root", projRoot, "--stdin-json", "--json"}, "")
 	if rc != 0 {
@@ -175,7 +175,7 @@ func TestCLIAppPresetAndRulesSubcommands(t *testing.T) {
 
 	// preset import / list / export / remove
 	presetFile := filepath.Join(t.TempDir(), "base.json")
-	if err := os.WriteFile(presetFile, []byte(`{"pr_gate_required":true}`), 0o600); err != nil {
+	if err := os.WriteFile(presetFile, []byte(`{"version":4,"roles":{}}`), 0o600); err != nil {
 		t.Fatalf("write preset file: %v", err)
 	}
 	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")

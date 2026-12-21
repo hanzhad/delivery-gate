@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 )
 
 // GuardContext provides session, workspace, tool, and policy context for guard evaluation.
@@ -49,12 +48,11 @@ type GuardBarriers struct {
 	EnginePerimeter     bool
 }
 
-// PreToolOptions configures EvaluatePreTool rules, config loading, declarative barriers, and Layer B enforcement.
+// PreToolOptions configures EvaluatePreTool rules, declarative barriers, and Layer B enforcement.
 type PreToolOptions struct {
 	AdapterRules       []CommandGuardRule
 	AskRules           []AskRule
 	Barriers           GuardBarriers
-	ConfigLoader       func(root string) (*ProjectConfig, error)
 	EnforceLayerB      *bool
 	DeliveryGateAction GuardAction
 }
@@ -168,30 +166,6 @@ func bindDeliveryGateMCP(ts string, args map[string]any, ctx GuardContext) *Guar
 		return &GuardDecision{Action: GuardActionRewrite, Reason: "bind session", RewrittenArgs: rwa}
 	}
 	return nil
-}
-func configBlocksSession(ctx GuardContext, cfg *ProjectConfig) bool {
-	eff := effectiveRootSession(ctx)
-	if cfg == nil || (cfg.Gates.PRGateRequired && eff == "") {
-		return true
-	}
-	if !cfg.Gates.PRGateRequired {
-		return false
-	}
-	ss, now := HashSessionID(eff), time.Now().UTC()
-	for _, o := range cfg.Overrides {
-		if o.SessionSHA256 == nil || *o.SessionSHA256 != ss || o.PRGateRequired == nil || *o.PRGateRequired {
-			continue
-		}
-		if o.ExpiresAt != nil && *o.ExpiresAt != "" {
-			if exp, err := ParseUTCTimestamp(*o.ExpiresAt); err != nil || !exp.After(now) {
-				continue
-			}
-		}
-		if repo, _ := o.Scope["repo"].(string); repo == "" || repo == cfg.Repo {
-			return false
-		}
-	}
-	return true
 }
 func realPathKeys(raw, base string) []string {
 	ap := normAbsPath(raw, base)
@@ -582,23 +556,10 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	enforceLayerB, dgAction := opts.EnforceLayerB == nil || *opts.EnforceLayerB, GuardAction(firstNonEmpty(string(opts.DeliveryGateAction), string(GuardActionAsk)))
 	enginePerimeter := opts.Barriers.EnginePerimeter
-	mt, cbt, isMCP, cfgLoaded := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts], false
-	var cfgVal *ProjectConfig
-	getCfg := func() *ProjectConfig {
-		if !cfgLoaded && opts.ConfigLoader != nil && ctx.ProjectRoot != "" {
-			cfgVal, _ = opts.ConfigLoader(ctx.ProjectRoot)
-		}
-		cfgLoaded = true
-		return cfgVal
-	}
+	mt, cbt, isMCP := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts]
 	hostBarrier := func(c GuardContext, targets []string) *GuardDecision {
-		if enforceLayerB && !isMCP && c.ProjectRoot != "" && inHostCheckout(targets, c) {
-			if opts.Barriers.HostCheckoutWrite {
-				return denyDecision(hostDenyReason(c))
-			}
-			if g := getCfg(); g != nil && configBlocksSession(c, g) {
-				return denyDecision(hostDenyReason(c))
-			}
+		if enforceLayerB && opts.Barriers.HostCheckoutWrite && !isMCP && c.ProjectRoot != "" && inHostCheckout(targets, c) {
+			return denyDecision(hostDenyReason(c))
 		}
 		return nil
 	}
@@ -687,12 +648,8 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			dec = mergeDecision(dec, rule.MCPMatcher(ts, uArgs), rwa)
 		}
 	}
-	if enforceLayerB && ctx.IsCoordinator && (cbt[ts] || (mt[ts] && inRepoOrWritableRoots(ps, ctx))) {
-		if opts.Barriers.CoordinatorMutating {
-			dec = pickDecision(dec, denyDecision("coordinator barrier"))
-		} else if g := getCfg(); g != nil && configBlocksSession(ctx, g) {
-			dec = pickDecision(dec, denyDecision("coordinator barrier"))
-		}
+	if enforceLayerB && opts.Barriers.CoordinatorMutating && ctx.IsCoordinator && (cbt[ts] || (mt[ts] && inRepoOrWritableRoots(ps, ctx))) {
+		dec = pickDecision(dec, denyDecision("coordinator barrier"))
 	}
 	if enforceLayerB && !isMCP && mt[ts] {
 		dec = pickDecision(dec, hostBarrier(ctx, ps))

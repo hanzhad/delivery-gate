@@ -68,8 +68,10 @@ func TestRunGuardCheckLayersRewriteAndCrossRepo(t *testing.T) {
 	repoB := t.TempDir()
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
 	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	installDeclarativeBarrierApp(t, homeDir, "host-barrier", []string{"global", "project"}, []string{"host_checkout_write"})
 	writeTestProjectConfig(t, repoB, "owner/repo-b", map[string]any{
-		"fg": map[string]any{"app": "fg-app", "enabled": true},
+		"fg":           map[string]any{"app": "fg-app", "enabled": true},
+		"host-barrier": map[string]any{"enabled": true},
 	})
 
 	// Missing tool_name returns deny.
@@ -232,7 +234,7 @@ func TestRunGuardStopWarnsOnAppFailureAndEvaluatesDistinctBindings(t *testing.T)
 	sameAppRepo := t.TempDir()
 	installS10HelperApp(t, homeDir, "shared-stop-app", []string{"guard"})
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"global-stop": map[string]any{
 				"app":     "shared-stop-app",
@@ -308,8 +310,10 @@ func TestRunGuardPayloadMappingNestedToolCallAndArgs(t *testing.T) {
 	repoA := t.TempDir()
 	repoB := t.TempDir()
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installDeclarativeBarrierApp(t, homeDir, "host-barrier", []string{"global", "project"}, []string{"host_checkout_write"})
 	writeTestProjectConfig(t, repoB, "owner/repo-b", map[string]any{
-		"fg": map[string]any{"app": "fg-app", "enabled": true},
+		"fg":           map[string]any{"app": "fg-app", "enabled": true},
+		"host-barrier": map[string]any{"enabled": true},
 	})
 	installTestGuardManifest(t, homeDir, "harness-nested", []string{"harness"}, map[string]any{
 		"mutating_tools": []string{"edit_file", "write_file"},
@@ -543,8 +547,17 @@ func TestRunGuardAntigravityGoldenNestedResponseMappingAndBOM(t *testing.T) {
 	homeDir := t.TempDir()
 	repo := t.TempDir()
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installDeclarativeBarrierApp(t, homeDir, "engine-self-protection", []string{"global"}, []string{"engine_perimeter"})
+	installDeclarativeBarrierApp(t, homeDir, "host-barrier", []string{"global", "project"}, []string{"host_checkout_write"})
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 4,
+		"apps":    map[string]any{"engine-self-protection": map[string]any{"enabled": true}},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig(esp): %v", err)
+	}
 	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
-		"fg": map[string]any{"app": "fg-app", "enabled": true},
+		"fg":           map[string]any{"app": "fg-app", "enabled": true},
+		"host-barrier": map[string]any{"enabled": true},
 	})
 	installTestGuardManifest(t, homeDir, "antigravity", []string{"harness", "guard"}, guardSpec)
 
@@ -640,8 +653,10 @@ func TestRunGuardCoordinatorExternalPathAllowedAndRepoPathDenied(t *testing.T) {
 	}
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
 	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
+	installDeclarativeBarrierApp(t, homeDir, "coordinator-barrier", []string{"global", "project"}, []string{"coordinator_mutating_tools"})
 	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
-		"fg": map[string]any{"app": "fg-app", "enabled": true},
+		"fg":                  map[string]any{"app": "fg-app", "enabled": true},
+		"coordinator-barrier": map[string]any{"enabled": true},
 	})
 
 	outsidePay := `{"session_id":"coord-1","is_coordinator":true,"tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(outside, "plan.md")) + `"},"cwd":"` + filepath.ToSlash(repo) + `","project_root":"` + filepath.ToSlash(repo) + `"}`
@@ -769,7 +784,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 		installSubprocessGuardApp(t, homeDir, "proj-extra-guard", []string{"project"})
 
 		if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"sub-guard": map[string]any{
 					"enabled": true,
@@ -810,7 +825,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 		// Separate project-only guard still runs when global guard allows.
 		_ = os.Remove(countFile)
 		if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"sub-guard": map[string]any{
 					"enabled": true,
@@ -836,7 +851,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 	})
 
 	t.Run("engine_perimeter_declarative_and_fallback", func(t *testing.T) {
-		// Without engine-self-protection installed, transitional fallback keeps EnginePerimeter active.
+		// Without engine-self-protection installed, EnginePerimeter is inactive in v4 (no transitional fallback).
 		homeNoESP := t.TempDir()
 		repoNoESP := t.TempDir()
 		installTestApp(t, homeNoESP, "fg-app", []string{"forge"}, "", "")
@@ -846,10 +861,10 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 		cliPay := `{"tool_name":"run_command","args":{"CommandLine":"delivery-gate config set x 1"},"cwd":"` + filepath.ToSlash(repoNoESP) + `"}`
 		cli, out, _ := newTestCLI(t, homeNoESP, repoNoESP, cliPay)
 		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
-			t.Fatalf("guard check fallback rc=%d out=%s", rc, out.String())
+			t.Fatalf("guard check no-esp rc=%d out=%s", rc, out.String())
 		}
-		if res := decodeCLIJSON(t, out); res["action"] != "ask" {
-			t.Fatalf("fallback without engine-self-protection = %v, want ask", res)
+		if res := decodeCLIJSON(t, out); res["action"] != "allow" {
+			t.Fatalf("without engine-self-protection = %v, want allow", res)
 		}
 
 		// With engine-self-protection installed and explicitly disabled globally, EnginePerimeter is bypassed.
@@ -861,7 +876,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 			"fg": map[string]any{"app": "fg-app", "enabled": true},
 		})
 		if _, _, err := SaveHomeConfig(homeWithESP, map[string]any{
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"engine-self-protection": map[string]any{"enabled": false},
 			},
@@ -889,7 +904,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 
 		// Re-enabling engine-self-protection restores EnginePerimeter enforcement.
 		if _, _, err := SaveHomeConfig(homeWithESP, map[string]any{
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"engine-self-protection": map[string]any{"enabled": true},
 			},

@@ -529,7 +529,7 @@ func (s *MCPServer) handleConfigGet(ctx context.Context, cfg ProjectConfig, bund
 	out := map[string]any{
 		"ok": true, "project_root": cfg.ProjectRoot, "config": ConfigToDict(cfg),
 		"resolved": true, "version": eff.Version, "kind": string(eff.Kind),
-		"repo": eff.Repo, "default_branch": eff.DefaultBranch, "pr_gate_required": eff.Gates.PRGateRequired,
+		"repo": eff.Repo, "default_branch": eff.DefaultBranch,
 		"presets": presets, "effective_apps": effApps, "effective_roles": EffectiveRolesDict(eff),
 		"reviewer_health": h, "tracker_health": th,
 	}

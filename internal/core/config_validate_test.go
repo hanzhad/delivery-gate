@@ -25,8 +25,8 @@ func assertConfigErr(t *testing.T, err error, wantCode string) {
 }
 
 func TestConfigConstantsAndKeySets(t *testing.T) {
-	if len(SupportedVersions) != 1 || SupportedVersions[0] != 3 {
-		t.Fatalf("SupportedVersions = %v, want [3]", SupportedVersions)
+	if len(SupportedVersions) != 1 || SupportedVersions[0] != 4 {
+		t.Fatalf("SupportedVersions = %v, want [4]", SupportedVersions)
 	}
 	if MaxPresetDepth != 3 {
 		t.Errorf("MaxPresetDepth = %d, want 3", MaxPresetDepth)
@@ -42,9 +42,9 @@ func TestConfigConstantsAndKeySets(t *testing.T) {
 			t.Errorf("LegacyTopKeys missing %q", k)
 		}
 	}
-	for _, k := range []string{"version", "kind", "inherit", "repo", "default_branch", "pr_gate_required", "presets", "roles", "apps", "path_rules", "overrides", "repos"} {
-		if !TopKeysV3[k] {
-			t.Errorf("TopKeysV3 missing %q", k)
+	for _, k := range []string{"version", "kind", "inherit", "repo", "default_branch", "presets", "roles", "apps", "path_rules", "overrides", "repos"} {
+		if !TopKeysV4[k] {
+			t.Errorf("TopKeysV4 missing %q", k)
 		}
 	}
 	for _, k := range []string{"provides", "priority", "run_last", "evaluates_on_findings", "singleton", "option_weakening", "default_hooks"} {
@@ -122,11 +122,10 @@ func TestValidateIdentRelSlashSlugRepoKeyAndTags(t *testing.T) {
 
 func TestWalkUntrustedAndValidateUntrustedRaw(t *testing.T) {
 	valid := map[string]any{
-		"version":          3,
+		"version":          4,
 		"kind":             "repo",
 		"repo":             "acme/example",
 		"default_branch":   "main",
-		"pr_gate_required": true,
 		"tags":             []any{"backend", "core"},
 		"roles": map[string]any{
 			"reviewer": map[string]any{"enabled": true, "options": map[string]any{"strict": true}},
@@ -167,7 +166,7 @@ func TestWalkUntrustedAndValidateUntrustedRaw(t *testing.T) {
 
 	// Workspace repos map allows repo keys matching ForbiddenConfigKeys (e.g. "url" or "sources").
 	validWorkspace := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "workspace",
 		"repos": map[string]any{
 			"platform/sources": map[string]any{
@@ -213,8 +212,8 @@ func TestWalkUntrustedAndValidateUntrustedRaw(t *testing.T) {
 		{"bad_app_id", map[string]any{"apps": map[string]any{"../bad": map[string]any{"app": "a"}}}},
 		{"bad_path_rule_glob", map[string]any{"path_rules": []any{map[string]any{"name": "r", "when_all_files_match": []any{"../x"}}}}},
 		{"path_rule_legacy_gates", map[string]any{"path_rules": []any{map[string]any{"name": "r", "when_all_files_match": []any{"docs/**"}, "gates": map[string]any{}}}}},
-		{"bad_workspace_repo_key", map[string]any{"version": 3, "kind": "workspace", "repos": map[string]any{"../bad": map[string]any{"repo": "acme/x"}}}},
-		{"bad_workspace_child_legacy", map[string]any{"version": 3, "kind": "workspace", "repos": map[string]any{"svc": map[string]any{"repo": "acme/x", "gates": map[string]any{}}}}},
+		{"bad_workspace_repo_key", map[string]any{"version": 4, "kind": "workspace", "repos": map[string]any{"../bad": map[string]any{"repo": "acme/x"}}}},
+		{"bad_workspace_child_legacy", map[string]any{"version": 4, "kind": "workspace", "repos": map[string]any{"svc": map[string]any{"repo": "acme/x", "gates": map[string]any{}}}}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

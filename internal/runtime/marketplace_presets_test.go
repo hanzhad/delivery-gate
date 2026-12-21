@@ -16,7 +16,7 @@ func TestImportExportListAndRemoveLocalPreset(t *testing.T) {
 	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 
 	srcFile := filepath.Join(tmp, "my-base.json")
-	if err := os.WriteFile(srcFile, []byte(`{"version":3,"pr_gate_required":true,"roles":{}}`), 0o600); err != nil {
+	if err := os.WriteFile(srcFile, []byte(`{"version":4,"roles":{}}`), 0o600); err != nil {
 		t.Fatalf("write preset: %v", err)
 	}
 
@@ -38,18 +38,18 @@ func TestImportExportListAndRemoveLocalPreset(t *testing.T) {
 		t.Fatalf("ExportPreset: %v", err)
 	}
 	b, err := os.ReadFile(outFile)
-	if err != nil || !strings.Contains(string(b), `"pr_gate_required"`) {
+	if err != nil || !strings.Contains(string(b), `"roles"`) {
 		t.Fatalf("exported content = (%q, %v)", string(b), err)
 	}
 
 	// Reject forbidden keys, unsupported version, unknown keys, https:// URLs, and invalid untrusted fields.
 	for _, badBody := range []string{
-		`{"version":3,"overrides":[]}`,
+		`{"version":4,"overrides":[]}`,
 		`{"version":99}`,
-		`{"version":3,"unknown_key":true}`,
-		`{"version":3,"apps":{"a":{"url":"https://evil.example/a"}}}`,
-		`{"version":3,"apps":{"a":{"provides":["harness"]}}}`,
-		`{"version":3,"pr_gate_required":"yes"}`,
+		`{"version":4,"unknown_key":true}`,
+		`{"version":4,"apps":{"a":{"url":"https://evil.example/a"}}}`,
+		`{"version":4,"apps":{"a":{"provides":["harness"]}}}`,
+		`{"version":4,"roles":"bad"}`,
 	} {
 		bf := filepath.Join(tmp, "bad.json")
 		if err := os.WriteFile(bf, []byte(badBody), 0o600); err != nil {
@@ -80,15 +80,15 @@ func TestUpdatePresetsOfficialAndRejections(t *testing.T) {
 
 	// Import a local preset so we verify UpdatePresets(ref="") skips local presets.
 	locFile := filepath.Join(tmp, "mine.json")
-	if err := os.WriteFile(locFile, []byte(`{"version":3}`), 0o600); err != nil {
+	if err := os.WriteFile(locFile, []byte(`{"version":4}`), 0o600); err != nil {
 		t.Fatalf("write local preset: %v", err)
 	}
 	if _, err := ImportLocalPreset(home, locFile, "mine"); err != nil {
 		t.Fatalf("ImportLocalPreset: %v", err)
 	}
 
-	presetV1 := []byte(`{"version":3,"pr_gate_required":true}`)
-	presetV2 := []byte(`{"version":3,"pr_gate_required":true,"tags":["v2"]}`)
+	presetV1 := []byte(`{"version":4,"roles":{}}`)
+	presetV2 := []byte(`{"version":4,"roles":{},"tags":["v2"]}`)
 	idxV1, _ := json.Marshal(map[string]any{
 		"schema": 1,
 		"apps":   map[string]any{},
@@ -161,7 +161,7 @@ func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		t.Fatalf("mkdir srcDir: %v", err)
 	}
-	presetBody := `{"version":3,"pr_gate_required":true,"replaces_guidance":true,"suppress_guidance":["official/base"]}`
+	presetBody := `{"version":4,"roles":{},"replaces_guidance":true,"suppress_guidance":["official/base"]}`
 	agentsBody := "# Team Strict Rules\nFollow strict checks.\n"
 	if err := os.WriteFile(filepath.Join(srcDir, "preset.json"), []byte(presetBody), 0o600); err != nil {
 		t.Fatalf("write preset.json: %v", err)
@@ -186,9 +186,9 @@ func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
 		code  string
 	}{
 		{"missing preset.json", map[string]string{"AGENTS.md": "# Only agents\n"}, "NOT_FOUND"},
-		{"unexpected extra file", map[string]string{"preset.json": `{"version":3}`, "extra.txt": "nope"}, "CONFIG_ERROR"},
-		{"CRLF AGENTS.md", map[string]string{"preset.json": `{"version":3}`, "AGENTS.md": "# Line 1\r\n"}, "CONFIG_ERROR"},
-		{"empty AGENTS.md", map[string]string{"preset.json": `{"version":3}`, "AGENTS.md": "   \n"}, "CONFIG_ERROR"},
+		{"unexpected extra file", map[string]string{"preset.json": `{"version":4}`, "extra.txt": "nope"}, "CONFIG_ERROR"},
+		{"CRLF AGENTS.md", map[string]string{"preset.json": `{"version":4}`, "AGENTS.md": "# Line 1\r\n"}, "CONFIG_ERROR"},
+		{"empty AGENTS.md", map[string]string{"preset.json": `{"version":4}`, "AGENTS.md": "   \n"}, "CONFIG_ERROR"},
 	}
 	for _, tc := range badDirCases {
 		badDir := filepath.Join(tmp, "bad-"+strings.ReplaceAll(tc.name, " ", "-"))
@@ -226,7 +226,7 @@ func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
 
 	// Atomic dir -> flat swap removes directory layout so VerifyInstalledPreset succeeds cleanly.
 	flatSrc := filepath.Join(tmp, "team-strict.json")
-	if err := os.WriteFile(flatSrc, []byte(`{"version":3,"pr_gate_required":false}`), 0o600); err != nil {
+	if err := os.WriteFile(flatSrc, []byte(`{"version":4,"roles":{}}`), 0o600); err != nil {
 		t.Fatalf("write flatSrc: %v", err)
 	}
 	flatEnt, err := ImportLocalPreset(home, flatSrc, "team-strict")
@@ -267,10 +267,10 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 	home := filepath.Join(tmp, "dg-home")
 	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 
-	flatV1 := []byte(`{"version":3,"pr_gate_required":true}`)
-	dirV2 := []byte(`{"version":3,"pr_gate_required":true,"tags":["v2"]}`)
+	flatV1 := []byte(`{"version":4,"roles":{}}`)
+	dirV2 := []byte(`{"version":4,"roles":{},"tags":["v2"]}`)
 	agentsV2 := []byte("# Strict Guidance v2\n")
-	flatV3 := []byte(`{"version":3,"pr_gate_required":true,"tags":["v3"]}`)
+	flatV3 := []byte(`{"version":4,"roles":{},"tags":["v3"]}`)
 
 	urls := map[string][]byte{
 		"https://cdn.example.test/presets/strict.json":        flatV1,

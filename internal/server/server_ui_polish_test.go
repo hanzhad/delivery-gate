@@ -23,7 +23,7 @@ func TestUpdatesLowercaseJSONFields(t *testing.T) {
 
 	// Import a local preset so both apps and presets arrays are populated.
 	presetSrc := filepath.Join(t.TempDir(), "starter.json")
-	if err := os.WriteFile(presetSrc, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
+	if err := os.WriteFile(presetSrc, []byte(`{"version":4,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runtime.ImportLocalPreset(env.HomeDir, presetSrc, "starter"); err != nil {
@@ -201,7 +201,7 @@ func TestStoreCatalogAndGlobalDeterministicSort(t *testing.T) {
 	}
 
 	globalCfg := map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"zeta-app":    map[string]any{"enabled": true},
 			"alpha-app":   map[string]any{"enabled": true},
@@ -218,7 +218,7 @@ func TestStoreCatalogAndGlobalDeterministicSort(t *testing.T) {
 	// Import multiple local presets in non-alphabetical order.
 	for _, pname := range []string{"zeta-preset", "alpha-preset", "mid-preset"} {
 		pfile := filepath.Join(t.TempDir(), pname+".json")
-		if err := os.WriteFile(pfile, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
+		if err := os.WriteFile(pfile, []byte(`{"version":4,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := runtime.ImportLocalPreset(env.HomeDir, pfile, pname); err != nil {
@@ -387,7 +387,7 @@ func TestGlobalReturnsMetadataForGuardsAndHarnesses(t *testing.T) {
 	})
 
 	globalCfg := map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"demo-guard":     map[string]any{"enabled": true},
 			"disabled-guard": map[string]any{"enabled": false},
@@ -487,7 +487,7 @@ func TestInspectorRealAppConfigAndDisabledOverridden(t *testing.T) {
 
 	presetSrc := filepath.Join(t.TempDir(), "team-strict.json")
 	presetJSON := `{
-  "version": 3,
+  "version": 4,
   "apps": {
     "demo-guard": { "enabled": true, "options": { "mode": "preset-default" } },
     "extra-reviewer": { "enabled": true, "options": { "threshold": 2 } },
@@ -502,11 +502,10 @@ func TestInspectorRealAppConfigAndDisabledOverridden(t *testing.T) {
 	}
 
 	projCfg := `{
-  "version": 3,
+  "version": 4,
   "kind": "repo",
   "repo": "acme/demo",
   "default_branch": "main",
-  "pr_gate_required": false,
   "presets": [{"app": "local", "name": "team-strict"}],
   "apps": {
     "demo-guard": { "enabled": true, "options": { "mode": "project-override" } },
@@ -1055,11 +1054,10 @@ func TestProjectBrokenPresetReturns200ConfigError(t *testing.T) {
 	env, proj, slug, _ := setupTestEnv(t)
 
 	brokenCfg := `{
-  "version": 3,
+  "version": 4,
   "kind": "repo",
   "repo": "acme/demo",
   "default_branch": "main",
-  "pr_gate_required": false,
   "presets": [{"app": "missing-provider", "name": "missing-preset"}],
   "apps": {
     "demo-guard": { "enabled": true }
@@ -1146,7 +1144,7 @@ func TestStoreCatalogAndUpdatesIncludeGitHubURL(t *testing.T) {
 	env, _, _, _ := setupTestEnv(t)
 
 	presetSrc := filepath.Join(t.TempDir(), "starter.json")
-	if err := os.WriteFile(presetSrc, []byte(`{"version":3,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
+	if err := os.WriteFile(presetSrc, []byte(`{"version":4,"apps":{"demo-guard":{"enabled":true}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runtime.ImportLocalPreset(env.HomeDir, presetSrc, "starter"); err != nil {

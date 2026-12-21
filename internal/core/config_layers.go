@@ -305,7 +305,13 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
 		}
 		pd, err := ldr(ap, nm)
-		if err != nil || pd == nil || hasUnknownKeys(pd, PresetKeys) {
+		if err != nil || pd == nil {
+			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+		}
+		if err := rejectRemovedV3GateKey(pd, "CONFIG_ERROR"); err != nil {
+			return nil, nil, nil, err
+		}
+		if hasUnknownKeys(pd, PresetKeys) {
 			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
 		}
 		for fk := range PresetForbiddenKeys {

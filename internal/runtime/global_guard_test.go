@@ -256,7 +256,7 @@ func TestRunGuardCheckLayerAGlobalGuards(t *testing.T) {
 	installSubprocessGuardApp(t, homeDir, "sub-global-guard", []string{"global"})
 
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"no-host-node": map[string]any{},
 			"sub-global-guard": map[string]any{
@@ -314,7 +314,7 @@ func TestRunGuardCheckLayerBNonWeakeningAndDedupe(t *testing.T) {
 	installSubprocessGuardApp(t, homeDir, "sub-guard", []string{"global", "project"})
 
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"no-host-node": map[string]any{},
 			"sub-guard": map[string]any{
@@ -358,7 +358,7 @@ func TestRunGuardCheckLayerBNonWeakeningAndDedupe(t *testing.T) {
 	t.Setenv("DG_GLOBAL_GUARD_COUNT_FILE", countFile)
 	sharedOpts := map[string]any{"action": "allow", "count": true}
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"sub-guard": map[string]any{"options": sharedOpts}},
 	}); err != nil {
 		t.Fatalf("SaveHomeConfig(dedupe): %v", err)
@@ -406,7 +406,7 @@ func TestRunGuardCheckGlobalConfigFailClosedDirtyWorld(t *testing.T) {
 
 	t.Run("unknown key in global config.json", func(t *testing.T) {
 		homeDir := t.TempDir()
-		_ = os.WriteFile(filepath.Join(homeDir, "config.json"), []byte(`{"version":3,"rogue":true}`), 0o600)
+		_ = os.WriteFile(filepath.Join(homeDir, "config.json"), []byte(`{"version":4,"rogue":true}`), 0o600)
 		assertFailClosedDeny(t, homeDir)
 	})
 
@@ -415,7 +415,7 @@ func TestRunGuardCheckGlobalConfigFailClosedDirtyWorld(t *testing.T) {
 		installDeclarativeGuardApp(t, homeDir, "proj-only", []string{"project"}, []any{
 			map[string]any{"pattern": "x", "action": "deny"},
 		})
-		_ = os.WriteFile(filepath.Join(homeDir, "config.json"), []byte(`{"version":3,"apps":{"proj-only":{}}}`), 0o600)
+		_ = os.WriteFile(filepath.Join(homeDir, "config.json"), []byte(`{"version":4,"apps":{"proj-only":{}}}`), 0o600)
 		assertFailClosedDeny(t, homeDir)
 	})
 
@@ -425,7 +425,7 @@ func TestRunGuardCheckGlobalConfigFailClosedDirtyWorld(t *testing.T) {
 			map[string]any{"pattern": "npm", "action": "deny"},
 		})
 		if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-			"version": 3,
+			"version": 4,
 			"apps":    map[string]any{"no-host-node": map[string]any{}},
 		}); err != nil {
 			t.Fatalf("SaveHomeConfig: %v", err)
@@ -438,7 +438,7 @@ func TestRunGuardCheckGlobalConfigFailClosedDirtyWorld(t *testing.T) {
 		t.Run("symlink global config.json", func(t *testing.T) {
 			homeDir := t.TempDir()
 			target := filepath.Join(t.TempDir(), "real.json")
-			_ = os.WriteFile(target, []byte(`{"version":3}`), 0o600)
+			_ = os.WriteFile(target, []byte(`{"version":4}`), 0o600)
 			if err := os.Symlink(target, filepath.Join(homeDir, "config.json")); err != nil {
 				t.Fatalf("symlink: %v", err)
 			}

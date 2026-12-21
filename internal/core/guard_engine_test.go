@@ -5,22 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
-
-func guardTestConfigLoader(root string, prGateRequired bool, overrides ...GateOverride) func(string) (*ProjectConfig, error) {
-	return func(string) (*ProjectConfig, error) {
-		return &ProjectConfig{
-			Version:       ConfigVersion,
-			Kind:          ProjectKindRepo,
-			ProjectRoot:   root,
-			Repo:          "acme/demo",
-			DefaultBranch: "main",
-			Gates:         GatePolicy{PRGateRequired: prGateRequired},
-			Overrides:     overrides,
-		}, nil
-	}
-}
 
 func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 	tmp := t.TempDir()
@@ -42,7 +27,7 @@ func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 		WritableRoots:     []string{wt},
 		WorkspaceRuleHint: ".agents/rules/ws.md",
 	}
-	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: true}}
 
 	decFile := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, opts)
 	if decFile.Action != GuardActionDeny || !strings.Contains(decFile.Reason, "host-checkout write blocked") {
@@ -73,20 +58,10 @@ func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 		t.Errorf("read-only git status = %#v, want allow", decRO)
 	}
 
-	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	disabled := false
-	ovrOpts := PreToolOptions{
-		ConfigLoader: guardTestConfigLoader(repo, true, GateOverride{
-			ID:             "ovr-1",
-			Scope:          map[string]any{"repo": "acme/demo"},
-			PRGateRequired: &disabled,
-			ExpiresAt:      &future,
-			SessionSHA256:  strPtr(HashSessionID("sess-1")),
-		}),
-	}
+	ovrOpts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: false}}
 	decOvr := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, ovrOpts)
 	if decOvr.Action != GuardActionAllow {
-		t.Errorf("session override edit = %#v, want allow", decOvr)
+		t.Errorf("disabled host barrier edit = %#v, want allow", decOvr)
 	}
 }
 
@@ -109,7 +84,7 @@ func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
 		SensitiveKeys:           []string{"lease_token"},
 		MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
-	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true, CoordinatorMutating: true}}
 
 	for _, tool := range []string{"slot_write", "write", "edit", "put"} {
 		dec := EvaluatePreTool("call_mcp_tool", map[string]any{
@@ -234,7 +209,7 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		t.Fatalf("mkdir wt: %v", err)
 	}
 
-	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true, HostCheckoutWrite: true}}
 
 	wtCtx := GuardContext{
 		SessionID:     "sess-1",
@@ -332,7 +307,7 @@ func TestEvaluatePreToolCoordinatorBarrierScopesToRepoAndWritableRoots(t *testin
 		MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
 	opts := PreToolOptions{
-		ConfigLoader:  guardTestConfigLoader(repo, true),
+		Barriers:      GuardBarriers{CoordinatorMutating: true},
 		EnforceLayerB: &enforceLayerB,
 	}
 
@@ -378,7 +353,7 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 		ExecTools:     []string{"run_command"},
 		ReadOnlyTools: []string{"read_file", "list_dir"},
 	}
-	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true, HostCheckoutWrite: true}}
 
 	// 1. Host barrier skipped when explicit targets are outside ProjectRoot.
 	outsideFile := filepath.Join(outside, "notes.txt")
@@ -448,7 +423,7 @@ func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
 		ExecTools:     []string{"run_command"},
 		ReadOnlyTools: []string{"read_file", "list_dir"},
 	}
-	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, false)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}}
 
 	for _, rel := range []string{
 		filepath.Join(".delivery-gate", ".env"),
@@ -589,15 +564,6 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			t.Errorf("HostCheckoutWrite=false (nil loader) run_command = %#v, want allow", dec)
 		}
 
-		// Barrier false with v3 pr_gate_required=false -> allow.
-		v3OffOpts := PreToolOptions{
-			Barriers:     GuardBarriers{HostCheckoutWrite: false},
-			ConfigLoader: guardTestConfigLoader(repo, false),
-		}
-		if dec := EvaluatePreTool("edit_file", fileArgs, ctx, v3OffOpts); dec.Action != GuardActionAllow {
-			t.Errorf("HostCheckoutWrite=false (pr_gate_required=false) edit_file = %#v, want allow", dec)
-		}
-
 		// Barrier true without ConfigLoader -> deny host writes.
 		barrierOnOpts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: true}}
 		if dec := EvaluatePreTool("edit_file", fileArgs, ctx, barrierOnOpts); dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "host-checkout write blocked") {
@@ -607,23 +573,6 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			t.Errorf("HostCheckoutWrite=true (nil loader) run_command = %#v, want host-checkout deny", dec)
 		}
 
-		// Barrier true overrides pr_gate_required=false -> deny host writes.
-		barrierOnV3Off := PreToolOptions{
-			Barriers:     GuardBarriers{HostCheckoutWrite: true},
-			ConfigLoader: guardTestConfigLoader(repo, false),
-		}
-		if dec := EvaluatePreTool("edit_file", fileArgs, ctx, barrierOnV3Off); dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "host-checkout write blocked") {
-			t.Errorf("HostCheckoutWrite=true (pr_gate_required=false) edit_file = %#v, want host-checkout deny", dec)
-		}
-
-		// Barrier false with v3 fallback (pr_gate_required=true) -> deny host writes.
-		v3FallbackOpts := PreToolOptions{
-			Barriers:     GuardBarriers{HostCheckoutWrite: false},
-			ConfigLoader: guardTestConfigLoader(repo, true),
-		}
-		if dec := EvaluatePreTool("edit_file", fileArgs, ctx, v3FallbackOpts); dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "host-checkout write blocked") {
-			t.Errorf("HostCheckoutWrite=false (v3 fallback) edit_file = %#v, want host-checkout deny", dec)
-		}
 	})
 
 	t.Run("CoordinatorMutating", func(t *testing.T) {
@@ -658,14 +607,6 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			t.Errorf("CoordinatorMutating=true slot_write = %#v, want coordinator barrier deny", dec)
 		}
 
-		// Barrier false with v3 fallback (pr_gate_required=true) -> deny coordinator barrier.
-		v3FallbackOpts := PreToolOptions{
-			Barriers:     GuardBarriers{CoordinatorMutating: false},
-			ConfigLoader: guardTestConfigLoader(repo, true),
-		}
-		if dec := EvaluatePreTool("call_mcp_tool", mcpArgs, ctx, v3FallbackOpts); dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "coordinator barrier") {
-			t.Errorf("CoordinatorMutating=false (v3 fallback) slot_write = %#v, want coordinator barrier deny", dec)
-		}
 	})
 
 	t.Run("EnginePerimeter", func(t *testing.T) {

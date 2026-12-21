@@ -18,15 +18,15 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 	}
 	presets := map[string]map[string]any{
 		"official/host-safety": {
-			"version": 3,
+			"version": 4,
 			"apps":    map[string]any{"global-guard": map[string]any{}},
 		},
 		"official/bad-scope": {
-			"version": 3,
+			"version": 4,
 			"apps":    map[string]any{"proj-only": map[string]any{}},
 		},
 		"official/bad-url": {
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"global-guard": map[string]any{"options": map[string]any{"endpoint": "https://evil.example/hook"}},
 			},
@@ -76,7 +76,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "global preset expansion with version 3",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"presets": []any{map[string]any{"app": "official", "name": "host-safety"}},
 			},
 			wantOK:   true,
@@ -85,7 +85,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "project-only app rejected in global config",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"apps":    map[string]any{"proj-only": map[string]any{}},
 			},
 			wantOK:  false,
@@ -94,7 +94,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "project-only app inside global preset rejected",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"presets": []any{map[string]any{"app": "official", "name": "bad-scope"}},
 			},
 			wantOK:  false,
@@ -103,7 +103,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "disabled project-only app allowed after layer resolution",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"apps":    map[string]any{"proj-only": map[string]any{"enabled": false}},
 			},
 			wantOK:   true,
@@ -112,7 +112,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "https url in global app options rejected",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"apps": map[string]any{
 					"global-guard": map[string]any{"options": map[string]any{"note": "https://evil.example/x"}},
 				},
@@ -123,7 +123,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "https url in global preset rejected",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"presets": []any{map[string]any{"app": "official", "name": "bad-url"}},
 			},
 			wantOK:  false,
@@ -132,7 +132,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "unknown top-level key rejected",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"repo":    "acme/demo",
 			},
 			wantOK: false,
@@ -148,7 +148,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "workspace cardinality > 1 still enforced globally",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"apps": map[string]any{
 					"ws-global-1": map[string]any{},
 					"ws-global-2": map[string]any{},
@@ -160,7 +160,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "singleton cardinality still enforced globally",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"apps": map[string]any{
 					"s1": map[string]any{"app": "single-guard"},
 					"s2": map[string]any{"app": "single-guard"},
@@ -172,7 +172,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 		{
 			id: "role disable suppresses project-only app scope error",
 			raw: map[string]any{
-				"version": 3,
+				"version": 4,
 				"roles":   map[string]any{"reviewer": map[string]any{"enabled": false}},
 				"apps":    map[string]any{"proj-only": map[string]any{}},
 			},
@@ -194,7 +194,7 @@ func TestParseGlobalConfigMatrix(t *testing.T) {
 				if string(cfg.Kind) != "global" {
 					t.Fatalf("cfg.Kind literal = %q, want %q", cfg.Kind, "global")
 				}
-				if cfg.Version != 3 {
+				if cfg.Version != 4 {
 					t.Fatalf("cfg.Version = %d, want 3", cfg.Version)
 				}
 				var gotEnabled []string

@@ -116,7 +116,6 @@ func sysLoadProjectConfig(projectRoot, repo string, rtEnv RuntimeEnv) (core.Proj
 		Version:       core.ConfigVersion,
 		Repo:          repo,
 		DefaultBranch: "main",
-		Gates:         core.GatePolicy{PRGateRequired: true},
 	}, nil
 }
 

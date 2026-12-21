@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func installV4BarrierGuardApp(t *testing.T, homeDir, name string, scopes, barriers []string) {
@@ -174,7 +175,7 @@ func TestRunGuardCheckV4ProjectOverrideDisablesProjectHostBarrier(t *testing.T) 
 			"scope":      map[string]any{"repo": "acme/demo", "session": "sess-allowed"},
 			"apps":       map[string]any{"host-barrier": map[string]any{"enabled": false}},
 			"reason":     "owner approved local hotfix",
-			"expires_at": "2099-01-01T00:00:00Z",
+			"expires_at": time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
 		},
 	})
 
@@ -230,7 +231,7 @@ func TestRunGuardCheckV4ProjectOverrideCannotDisableGlobalBarriers(t *testing.T)
 			"scope":      map[string]any{"repo": "acme/demo", "session": "sess-override"},
 			"apps":       map[string]any{"host-barrier": map[string]any{"enabled": false}},
 			"reason":     "attempt to weaken global guard",
-			"expires_at": "2099-01-01T00:00:00Z",
+			"expires_at": time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
 		},
 	})
 
