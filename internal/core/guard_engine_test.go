@@ -533,4 +533,76 @@ func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
 	}
 }
 
+func TestShouldRunMCPMatcherDeclarativeROToolsAndWrappers(t *testing.T) {
+	// Without ReadOnlyTools configured, previously hardcoded tools like list_dir and read_file are not skipped.
+	emptyCtx := GuardContext{}
+	for _, tool := range []string{"list_dir", "read_file", "grep_search", "view_file"} {
+		if !shouldRunMCPMatcher(tool, tool, emptyCtx, false) {
+			t.Errorf("shouldRunMCPMatcher(%q) with empty ReadOnlyTools = false, want true", tool)
+		}
+	}
+
+	// Configured ReadOnlyTools skips matching tools only.
+	roCtx := GuardContext{ReadOnlyTools: []string{"custom_ro", "list_dir"}}
+	if shouldRunMCPMatcher("custom_ro", "custom_ro", roCtx, false) {
+		t.Errorf("shouldRunMCPMatcher(custom_ro) = true, want false when in ReadOnlyTools")
+	}
+	if shouldRunMCPMatcher("list_dir", "list_dir", roCtx, false) {
+		t.Errorf("shouldRunMCPMatcher(list_dir) = true, want false when in ReadOnlyTools")
+	}
+	if !shouldRunMCPMatcher("read_file", "read_file", roCtx, false) {
+		t.Errorf("shouldRunMCPMatcher(read_file) = false, want true when absent from ReadOnlyTools")
+	}
+
+	// Unconfigured wrapper name call_mcp_tool is not treated as an MCP wrapper.
+	roOnlyCtx := GuardContext{ReadOnlyTools: []string{"read_file"}}
+	if shouldRunMCPMatcher("call_mcp_tool", "read_file", roOnlyCtx, false) {
+		t.Errorf("shouldRunMCPMatcher(call_mcp_tool) with empty MCPWrappers = true, want false")
+	}
+
+	// Configured MCPWrapperSpec causes shouldRunMCPMatcher to return true.
+	wrapCtx := GuardContext{
+		ReadOnlyTools: []string{"read_file"},
+		MCPWrappers: []MCPWrapperSpec{{
+			Tool:     "invoke_mcp",
+			NameKeys: []string{"tool"},
+			ArgsKeys: []string{"args"},
+		}},
+	}
+	if !shouldRunMCPMatcher("invoke_mcp", "read_file", wrapCtx, false) {
+		t.Errorf("shouldRunMCPMatcher(invoke_mcp) with configured MCPWrapperSpec = false, want true")
+	}
+}
+
+func TestEvaluatePreToolDeclarativeMCPWrappers(t *testing.T) {
+	wrapCtx := GuardContext{
+		SessionID:     "child-sess",
+		RootSessionID: "root-sess",
+		MCPWrappers: []MCPWrapperSpec{{
+			Tool:     "invoke_mcp",
+			NameKeys: []string{"mcp_name"},
+			ArgsKeys: []string{"mcp_args"},
+		}},
+	}
+	decBind := EvaluatePreTool("invoke_mcp", map[string]any{
+		"mcp_name": "gate_merge",
+		"mcp_args": map[string]any{"pr": 10, "session": "child-sess"},
+	}, wrapCtx, PreToolOptions{})
+	if decBind.Action != GuardActionRewrite || decBind.RewrittenArgs["session"] != "root-sess" {
+		t.Errorf("declarative wrapper gate_merge bind = %#v, want rewrite to root-sess", decBind)
+	}
+
+	noWrapCtx := GuardContext{
+		SessionID:     "child-sess",
+		RootSessionID: "root-sess",
+	}
+	decNoWrap := EvaluatePreTool("call_mcp_tool", map[string]any{
+		"ToolName":  "gate_merge",
+		"Arguments": map[string]any{"pr": 10, "session": "other-sess"},
+	}, noWrapCtx, PreToolOptions{})
+	if decNoWrap.Action != GuardActionAllow {
+		t.Errorf("call_mcp_tool without MCPWrappers = %#v, want allow (not unwrapped)", decNoWrap)
+	}
+}
+
 func strPtr(s string) *string { return &s }
