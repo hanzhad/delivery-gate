@@ -38,6 +38,8 @@
 .dg-tree-node[aria-current="true"]{background:var(--primary-tint);color:var(--on-primary-tint)}
 .dg-tree-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
 .dg-tree-children{display:flex;flex-direction:column;gap:2px;padding-left:14px}
+.dg-ei{flex:1;min-height:0;display:flex;flex-direction:column;gap:12px;overflow:hidden}
+.dg-ei-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;gap:12px}
 .dg-cfg{gap:12px}
 .dg-cfg-body{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;gap:12px}
 .dg-cfg-scroll{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding-right:4px}
@@ -53,5 +55,5 @@
 .dg-file-row:hover{background:var(--surface-container-high)}
 .dg-file-row[aria-current="true"]{background:var(--primary-tint);color:var(--on-primary-tint)}
 .dg-file-meta{display:flex;align-items:center;gap:8px;flex-shrink:0}
-@media(max-width:900px){.dg-main:has(.dg-scroll-list),.dg-main:has(.dg-split){overflow:visible}.dg-split{grid-template-columns:minmax(0,1fr);flex:none;align-items:start}.dg-side-col{height:auto;overflow:visible}.dg-split-main{height:auto;overflow:visible;order:-1;padding-right:0}.dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:none;overflow-y:visible}.dg-side-list{max-height:320px}.dg-ide{grid-template-columns:minmax(0,1fr);overflow:visible}.dg-ide-tree{max-height:220px;height:auto}.dg-ide-pane{height:auto;overflow:visible}.dg-cfg,.dg-cfg-body,.dg-cfg-scroll{overflow:visible;flex:none}}
+@media(max-width:900px){.dg-main:has(.dg-scroll-list),.dg-main:has(.dg-split){overflow:visible}.dg-split{grid-template-columns:minmax(0,1fr);flex:none;align-items:start}.dg-side-col{height:auto;overflow:visible}.dg-split-main{height:auto;overflow:visible;order:-1;padding-right:0}.dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:none;overflow-y:visible}.dg-side-list{max-height:320px}.dg-ide{grid-template-columns:minmax(0,1fr);overflow:visible}.dg-ide-tree{max-height:220px;height:auto}.dg-ide-pane{height:auto;overflow:visible}.dg-ei,.dg-ei-body,.dg-cfg,.dg-cfg-body,.dg-cfg-scroll{overflow:visible;flex:none}}
 @media(max-width:720px){.dg-tb{flex-wrap:wrap}.dg-ib{padding:12px 14px;gap:10px}.dg-scroll-list{max-height:none;overflow-y:visible}.dg-cc{max-width:160px}}

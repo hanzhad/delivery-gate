@@ -258,7 +258,41 @@ function uninstallAppModal(ctx,name,onDone,removeUrl="/api/v1/store/remove"){
   });
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal};
+function splitWorkbench({title,subtitle="",actions=null,pinnedRow=null,groups=null,items=null,selectedKey="",empty=null,footer=null,onSelect}={}){
+  const rowEls=new Map(),itemByKey=new Map();
+  let curKey=selectedKey||"";
+  const rightPane=div("dg-split-main");
+  const setRight=(...ch)=>set(rightPane,...ch);
+  const select=(key)=>{
+    const prev=rowEls.get(curKey);if(prev)prev.removeAttribute("aria-current");
+    curKey=key;
+    const next=rowEls.get(curKey);if(next)next.setAttribute("aria-current","true");
+    rightPane.scrollTop=0;
+    if(onSelect)onSelect(curKey,itemByKey.get(curKey)||null);
+  };
+  const makeRow=(it)=>{
+    const r=itemRow(it.icon,it.title,it.subtitle||"",it.badges||[],()=>select(it.key),it.tip||it.title,it.key===curKey);
+    rowEls.set(it.key,r);
+    itemByKey.set(it.key,it);
+    return r;
+  };
+  const pinEl=pinnedRow?div("dg-side-pin",makeRow(pinnedRow)):null;
+  let listBody;
+  if(Array.isArray(groups)){
+    const nonEmpty=groups.filter((g)=>g.items&&g.items.length);
+    listBody=nonEmpty.length
+      ?nonEmpty.map((g)=>div("dg-s",el("div",{className:"dg-grp-h"},g.label),div("dg-l",g.items.map(makeRow))))
+      :EmptyState(empty||{icon:"layers",title:"No items"});
+  }else{
+    const list=Array.isArray(items)?items:[];
+    listBody=list.length?div("dg-l",list.map(makeRow)):EmptyState(empty||{icon:"layers",title:"No items"});
+  }
+  const leftCol=div("dg-side-col",crd(title,nodes(pinEl,div("dg-side-list",listBody)),{subtitle,actions}),footer);
+  const root=div("dg-split",leftCol,rightPane);
+  return{root,rightPane,select,setRight};
+}
+
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};
