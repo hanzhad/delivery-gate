@@ -71,6 +71,10 @@ func TestAdapterHelperProcess(t *testing.T) {
 		case "workspace.compare_commits":
 			ok(id, map[string]any{"files": []any{map[string]any{"path": "a.go", "additions": 3}}})
 		case "workspace.release":
+			if _, has := params["receipt_verified"]; has {
+				fail(id, "APP_ERROR", "unexpected receipt_verified field")
+				continue
+			}
 			ok(id, map[string]any{"ok": true})
 		case "workspace.writable_roots":
 			fail(id, "METHOD_NOT_FOUND", "not implemented")

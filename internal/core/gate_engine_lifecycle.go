@@ -449,11 +449,37 @@ func AcquireWorkspace(ctx context.Context, cfg ProjectConfig, opts AcquireWorksp
 
 // ReleaseWorkspace runs release hooks and releases the workspace.
 func ReleaseWorkspace(ctx context.Context, cfg ProjectConfig, opts ReleaseWorkspaceOptions) GateVerdict {
-	eff, _, err := ResolveEffectiveConfig(ctx, cfg, ResolveOptions{TaskID: opts.TaskID, SessionID: opts.SessionID, HeadRef: opts.Branch, Workspace: opts.Workspace})
+	br, sha, repo := strings.TrimSpace(derefStr(opts.Branch)), strings.TrimSpace(derefStr(opts.HeadSHA)), cfg.Repo
+	if !opts.Discard && opts.Workspace != nil {
+		if br == "" {
+			wid := opts.WorkspaceID
+			leases, err := opts.Workspace.Status(ctx, cfg.ProjectRoot, &wid)
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			if len(leases) > 0 {
+				br = strings.TrimSpace(leases[0].Branch)
+			}
+		}
+		if sha == "" {
+			commits, err := opts.Workspace.CommitLog(ctx, cfg.ProjectRoot, opts.WorkspaceID, nil)
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			if len(commits) > 0 {
+				sha = strings.TrimSpace(commits[0].SHA)
+			}
+		}
+	}
+	var headRefPtr *string
+	if br != "" {
+		headRefPtr = &br
+	}
+	eff, _, err := ResolveEffectiveConfig(ctx, cfg, ResolveOptions{TaskID: opts.TaskID, SessionID: opts.SessionID, HeadRef: headRefPtr, Workspace: opts.Workspace})
 	if err != nil {
 		return makeVerdict(1, "ERROR", err.Error(), nil)
 	}
-	br, sha, repo, hooks := strings.TrimSpace(derefStr(opts.Branch)), strings.TrimSpace(derefStr(opts.HeadSHA)), cfg.Repo, eff.Hooks()
+	hooks := eff.Hooks()
 	if len(hooks) > 0 {
 		ev0 := StageHookEvent{
 			Stage: "release", When: "before", Repo: repo, ProjectRoot: cfg.ProjectRoot,

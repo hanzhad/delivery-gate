@@ -14,7 +14,6 @@ type ReleaseOptions struct {
 	WorkspaceID     string
 	Holder          string
 	Discard         bool
-	ReceiptVerified bool
 	Repo            string
 	Branch          string
 	StateDir        *string

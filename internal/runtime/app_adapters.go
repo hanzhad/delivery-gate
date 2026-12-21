@@ -140,7 +140,7 @@ func (a *SubprocessWorkspaceAdapter) Park(ctx context.Context, root, wid, holder
 func (a *SubprocessWorkspaceAdapter) Release(ctx context.Context, r core.ReleaseOptions) error {
 	return callErr(ctx, a.proc, "workspace.release", kv{
 		"project_root": r.ProjectRoot, "workspace_id": r.WorkspaceID, "holder": r.Holder, "discard": r.Discard,
-		"receipt_verified": r.ReceiptVerified, "repo": r.Repo, "branch": r.Branch, "state_dir": r.StateDir,
+		"repo": r.Repo, "branch": r.Branch, "state_dir": r.StateDir,
 	})
 }
 func (a *SubprocessWorkspaceAdapter) GuardRules() []core.CommandGuardRule { return nil }

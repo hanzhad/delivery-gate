@@ -228,12 +228,31 @@ func TestAcquireReleaseWorkspaceAndOpenPR(t *testing.T) {
 		t.Fatalf("AcquireWorkspace = (%+v, %v), want ws-1", lease, err)
 	}
 
-	// ReleaseWorkspace succeeds when no before-release hook blocks.
-	vRel := ReleaseWorkspace(context.Background(), cfg, ReleaseWorkspaceOptions{
-		Workspace: ws, WorkspaceID: "ws-1", Holder: "agent", State: st,
+	// ReleaseWorkspace resolves empty branch/head_sha before before-release hooks and passes branch to Release.
+	cfgHook := baseGateConfig(root)
+	cfgHook.Apps[0].Hooks = []HookSpec{
+		{ID: "release-check", Stage: "release", When: "before", Mode: "sync", App: "forge-app", Action: "check_release", TimeoutSec: 5, Enabled: true},
+	}
+	var hookEv StageHookEvent
+	resolver := func(_, _ string) (HookAction, error) {
+		return HookAction{
+			Fn: func(_ context.Context, ev StageHookEvent) (HookOutcome, error) {
+				hookEv = ev
+				return HookOutcome{Decision: HookDecisionContinue}, nil
+			},
+		}, nil
+	}
+	vRel := ReleaseWorkspace(context.Background(), cfgHook, ReleaseWorkspaceOptions{
+		Workspace: ws, WorkspaceID: "ws-1", Holder: "agent", State: st, ActionResolver: resolver,
 	})
 	if vRel.Status != "OK" || vRel.ExitCode != 0 || len(ws.releasedReqs) != 1 {
 		t.Errorf("ReleaseWorkspace = (%+v, reqs=%+v)", vRel, ws.releasedReqs)
+	}
+	if hookEv.Branch != "feat/x" || hookEv.HeadSHA != headSHA {
+		t.Errorf("before-release hook event = (branch=%q, head_sha=%q), want (%q, %q)", hookEv.Branch, hookEv.HeadSHA, "feat/x", headSHA)
+	}
+	if ws.releasedReqs[0].Branch != "feat/x" || vRel.Details["branch"] != "feat/x" || vRel.Details["head_sha"] != headSHA {
+		t.Errorf("release branch/head_sha not propagated: req=%+v details=%v", ws.releasedReqs[0], vRel.Details)
 	}
 
 	// OpenPR checks trackers and creates PR.
