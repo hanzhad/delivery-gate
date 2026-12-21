@@ -1,5 +1,5 @@
 import { Icon } from "../icons.js";
-import { DisclosureCard, EmptyState, Skeleton } from "../kit.js";
+import { Button, DisclosureCard, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
 import { U } from "../app.js";
 
@@ -38,6 +38,66 @@ async function toggleGlobalApp(ctx, name, nextEnabled, onDone) {
   }
 }
 
+function confirmDisableGuard(ctx, data, name, onDone) {
+  const meta = (data?.apps || []).find((a) => a.name === name);
+  const guard = (data?.guards || []).find((g) => g.app === name);
+  const layer = guard?.layer || "A+B";
+  const desc = meta?.description || (guard?.is_system
+    ? `${name} protects delivery-gate config and guard perimeter.`
+    : "Global security guard.");
+  const rules = Array.isArray(guard?.ask_rules) ? guard.ask_rules : [];
+  const execCount = rules.filter((r) => r?.exec_only).length;
+  const ruleNames = rules
+    .slice(0, 5)
+    .map((r) => (typeof r === "string" ? r : r?.name || r?.pattern || r?.id || ""))
+    .filter(Boolean);
+  const summary = `${rules.length} ask_rules (${execCount} exec_only).`;
+  const ruleItems = ruleNames.length
+    ? U.stk(
+        ruleNames.map((r) => U.el("div", { className: "dg-im" }, r)),
+        rules.length > 5 ? U.sub(`And ${rules.length - 5} more rules.`) : null,
+      )
+    : null;
+  const warnIcon = () => Icon("alert-triangle", { size: 16 });
+
+  let armed = false;
+  const disableBtn = Button({
+    label: "Disable",
+    variant: "ghost",
+    icon: "alert-triangle",
+    onClick: async () => {
+      if (!armed) {
+        armed = true;
+        U.set(disableBtn, warnIcon(), "I am sure, disable");
+        return;
+      }
+      disableBtn.disabled = true;
+      try {
+        await toggleGlobalApp(ctx, name, false, onDone);
+      } finally {
+        ctx.closeModal();
+      }
+    },
+  });
+  const cancelBtn = Button({
+    label: "Cancel",
+    variant: "primary",
+    onClick: () => ctx.closeModal(),
+  });
+
+  ctx.openModal({
+    title: `Disable ${name}?`,
+    subtitle: `Host-global Layer ${layer} security guard`,
+    body: U.stk(
+      U.Err(`Disabling ${name} removes host-global Layer ${layer} security enforcement across all repositories.`),
+      U.sub(desc),
+      U.sub(summary),
+      ruleItems,
+    ),
+    footer: [cancelBtn, disableBtn],
+  });
+}
+
 function systemProtectionBanner(ctx, data, onToggled) {
   const sysGuards = (data?.guards || []).filter((g) => Boolean(g.is_system));
   if (!sysGuards.length) return null;
@@ -55,9 +115,9 @@ function systemProtectionBanner(ctx, data, onToggled) {
       U.toggleSwitch({
         checked: on,
         label: `Toggle System Protection (${g.app})`,
-        onToggle: (next) => toggleGlobalApp(ctx, g.app, next, onToggled),
+        onToggle: (next) => (next ? toggleGlobalApp(ctx, g.app, true, onToggled) : confirmDisableGuard(ctx, data, g.app, onToggled)),
       }),
-      U.btn(on ? "Disable" : "Re-enable", () => toggleGlobalApp(ctx, g.app, !on, onToggled), on ? "alert-triangle" : "shield", "tonal"),
+      U.btn(on ? "Disable" : "Re-enable", () => (on ? confirmDisableGuard(ctx, data, g.app, onToggled) : toggleGlobalApp(ctx, g.app, true, onToggled)), on ? "alert-triangle" : "shield", "tonal"),
     ));
 }
 
@@ -225,7 +285,7 @@ export function renderGlobal({ ctx, route, header, main }) {
 
   const mountWorkbench = () => {
     drawHeader();
-    const { groups, total } = collectGlobalGroups(data, (name, next) => toggleGlobalApp(ctx, name, next, onToggled));
+    const { groups, total } = collectGlobalGroups(data, (name, next) => (next ? toggleGlobalApp(ctx, name, true, onToggled) : confirmDisableGuard(ctx, data, name, onToggled)));
     let wb = null;
 
     const renderRight = (key) => {
@@ -255,7 +315,7 @@ export function renderGlobal({ ctx, route, header, main }) {
       const openConfig = () => wb.select("__config__");
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
-        item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => toggleGlobalApp(ctx, key, !guardOn, onToggled), guardOn ? "alert-triangle" : "shield", "tonal") : null,
+        item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled)), guardOn ? "alert-triangle" : "shield", "tonal") : null,
         isInstalledApp ? U.btn("Add / Remove", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "plus", "tonal") : null,
         isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
           glCache = null;
