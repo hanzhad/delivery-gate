@@ -288,7 +288,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
 		}
 		return resp, nil
-	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
+	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
 		b, err := decodeBody(r, true)
 		if err != nil {
 			return nil, err
@@ -311,6 +311,12 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		case "POST store/remove":
 			_, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
 			return M{"ok": true, "removed": strF(b, "name")}, err
+		case "POST store/sources/add":
+			spec, err := runtime.AddSource(s.Env.HomeDir, strF(b, "url"), strF(b, "name"), strF(b, "ref"))
+			return M{"ok": true, "source": spec}, err
+		case "POST store/sources/remove":
+			removed, err := runtime.RemoveSource(s.Env.HomeDir, strF(b, "name"))
+			return M{"ok": true, "removed": removed}, err
 		case "POST updates/apps":
 			res, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{Name: strF(b, "name"), Net: s.Net})
 			if err == nil {

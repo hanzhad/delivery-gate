@@ -39,6 +39,8 @@ type ForgePort interface {
 	ProtectedPathGlobs() []string
 	FetchPRSnapshot(ctx context.Context, repo string, prNumber int) (PRSnapshot, error)
 	CompareCommits(ctx context.Context, repo, baseOID, headOID string) ([]ChangedFile, error)
+	GetCommitTree(ctx context.Context, repo, sha string) (string, error)
+	GetMergeBase(ctx context.Context, repo, baseOID, headOID string) (string, error)
 	CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error)
 	AssignPR(ctx context.Context, repo string, prNumber int, assignees []string) error
 	PostComment(ctx context.Context, repo string, prNumber int, body string) error

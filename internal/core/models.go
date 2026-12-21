@@ -217,6 +217,7 @@ type CheckResult struct {
 	Conclusion     *string          `json:"conclusion,omitempty"`
 	Steps          []map[string]any `json:"steps,omitempty"`
 	IsCommitStatus bool             `json:"is_commit_status"`
+	AppSlug        string           `json:"app_slug,omitempty"`
 }
 
 // ReviewRecord represents a submitted pull request review.

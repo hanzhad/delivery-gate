@@ -151,11 +151,131 @@ function tableAlign(cell) {
   return l && r ? "dg-align-center" : r ? "dg-align-right" : "";
 }
 
+function unquoteYaml(raw) {
+  const s = String(raw || "").trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\(["\\ntr])/g, (_, ch) => (ch === "n" ? "\n" : ch === "t" ? "\t" : ch === "r" ? "\r" : ch));
+  }
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  return s;
+}
+
+function parseFrontmatter(lines) {
+  if (lines.length < 3 || lines[0].trim() !== "---") return null;
+  let endIdx = -1;
+  for (let j = 1; j < lines.length; j++) {
+    if (lines[j].trim() === "---") { endIdx = j; break; }
+  }
+  if (endIdx === -1) return null;
+
+  const entries = [];
+  for (let i = 1; i < endIdx; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^\s/.test(raw)) return null;
+    const kv = raw.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (!kv) return null;
+    const key = kv[1];
+    const rawVal = kv[2].trim();
+
+    const blockMatch = rawVal.match(/^([>|])([+-])?$/);
+    if (blockMatch) {
+      const mode = blockMatch[1];
+      const chomp = blockMatch[2] || "";
+      const blockLines = [];
+      while (i + 1 < endIdx && (lines[i + 1].trim() === "" || /^[ \t]+/.test(lines[i + 1]))) {
+        i++;
+        blockLines.push(lines[i]);
+      }
+      let minIndent = Infinity;
+      for (const bl of blockLines) {
+        if (bl.trim() === "") continue;
+        const m = bl.match(/^([ \t]*)/);
+        if (m && m[1].length < minIndent) minIndent = m[1].length;
+      }
+      if (!Number.isFinite(minIndent)) minIndent = 0;
+      const stripped = blockLines.map((bl) => (bl.trim() === "" ? "" : bl.slice(minIndent)));
+      if (chomp !== "+") {
+        while (stripped.length > 0 && stripped[stripped.length - 1] === "") stripped.pop();
+      }
+      let value = "";
+      if (mode === "|") {
+        value = stripped.join("\n");
+      } else {
+        const paras = [];
+        let cur = [];
+        for (const sl of stripped) {
+          if (sl === "") {
+            if (cur.length > 0) { paras.push(cur.join(" ")); cur = []; }
+            else if (paras.length > 0) paras.push("");
+          } else {
+            cur.push(sl);
+          }
+        }
+        if (cur.length > 0) paras.push(cur.join(" "));
+        value = paras.join("\n\n");
+      }
+      entries.push({ key, value });
+      continue;
+    }
+
+    if (rawVal === "") {
+      const items = [];
+      let j = i + 1;
+      while (j < endIdx) {
+        const nextTrim = lines[j].trim();
+        if (!nextTrim || nextTrim.startsWith("#")) { j++; continue; }
+        const lm = lines[j].match(/^\s*-\s+(.*)$/);
+        if (!lm) break;
+        items.push(unquoteYaml(lm[1]));
+        i = j;
+        j++;
+      }
+      entries.push({ key, value: items.length > 0 ? items : "" });
+      continue;
+    }
+
+    if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
+      const inner = rawVal.slice(1, -1).trim();
+      const items = inner ? inner.split(",").map((x) => unquoteYaml(x)).filter(Boolean) : [];
+      entries.push({ key, value: items });
+      continue;
+    }
+
+    entries.push({ key, value: unquoteYaml(rawVal) });
+  }
+
+  if (entries.length === 0) return null;
+  return { entries, bodyStart: endIdx + 1 };
+}
+
+function renderFrontmatter(entries) {
+  const dl = el("dl", { className: "dg-md-fm" });
+  for (const { key, value } of entries) {
+    dl.appendChild(el("dt", { className: "dg-md-fm-key" }, key));
+    if (Array.isArray(value)) {
+      dl.appendChild(el("dd", { className: "dg-md-fm-val dg-md-fm-list" },
+        value.map((item) => el("span", { className: "dg-md-fm-item" }, item))));
+    } else {
+      dl.appendChild(el("dd", { className: "dg-md-fm-val" }, value));
+    }
+  }
+  return dl;
+}
+
 export function renderMarkdown({ source = "", onNavigate, onLink } = {}, codeWellFn) {
   const root = el("div", { className: "dg-md" });
   const ctx = { root, onNavigate, onLink };
   const seen = new Map();
-  const lines = String(source).replace(/\r\n/g, "\n").split("\n");
+  let lines = String(source).replace(/\r\n/g, "\n").split("\n");
+  const fm = parseFrontmatter(lines);
+  if (fm) {
+    root.appendChild(renderFrontmatter(fm.entries));
+    lines = lines.slice(fm.bodyStart);
+  }
   let listStack = [];
   const flushLists = () => { listStack = []; };
 
