@@ -233,6 +233,51 @@ func TestValidateAppManifestHarnessSchemaAndDefaultHooks(t *testing.T) {
 	}
 }
 
+func TestValidateAppManifestGuardBarriers(t *testing.T) {
+	validCases := []struct {
+		name     string
+		barriers []any
+	}{
+		{"host_checkout_write", []any{"host_checkout_write"}},
+		{"coordinator_mutating_tools", []any{"coordinator_mutating_tools"}},
+		{"engine_perimeter", []any{"engine_perimeter"}},
+		{"all_three", []any{"host_checkout_write", "coordinator_mutating_tools", "engine_perimeter"}},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			mf := map[string]any{
+				"provides": []any{"guard"},
+				"guard":    map[string]any{"barriers": tc.barriers},
+			}
+			if _, err := ValidateAppManifest(mf, tc.name); err != nil {
+				t.Fatalf("ValidateAppManifest rejected valid barriers %v: %v", tc.barriers, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name     string
+		barriers any
+	}{
+		{"unknown_barrier", []any{"unknown_barrier"}},
+		{"mixed_valid_and_unknown", []any{"host_checkout_write", "bogus_barrier"}},
+		{"empty_string_element", []any{""}},
+		{"non_string_element", []any{123}},
+		{"string_instead_of_list", "host_checkout_write"},
+		{"object_instead_of_list", map[string]any{"host_checkout_write": true}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			mf := map[string]any{
+				"provides": []any{"guard"},
+				"guard":    map[string]any{"barriers": tc.barriers},
+			}
+			_, err := ValidateAppManifest(mf, tc.name)
+			assertTrustErr(t, err, "TRUST_ERROR")
+		})
+	}
+}
+
 func TestSafeExtractZipTarGzAndArchiveRejections(t *testing.T) {
 	tmp := t.TempDir()
 	t.Cleanup(func() { _ = ClearReadonlyTree(tmp) })
