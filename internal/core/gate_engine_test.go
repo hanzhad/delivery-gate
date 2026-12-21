@@ -310,3 +310,49 @@ func TestDecidePRGateStateWriteErrorReturnsError(t *testing.T) {
 		t.Errorf("SaveCircuitBreaker failure = %+v, want 1/ERROR", vCB)
 	}
 }
+
+func TestDecidePRGateAllowedBaseBranches(t *testing.T) {
+	root := t.TempDir()
+	st := NewStateStore(t.TempDir())
+	fg := &stubForge{}
+	opts := GateEvalOptions{Forge: fg, State: st, ReadOnly: true}
+
+	// Empty allowed_base_branches rejects non-default base with FIX_CONTRACT (base!=default).
+	defaultCfg := baseGateConfig(root)
+	prEpic := baseOpenPR()
+	prEpic.BaseRef = "epic/payments"
+	if got := DecidePRGate(context.Background(), prEpic, defaultCfg, opts); got.ExitCode != 3 || got.Status != "FIX_CONTRACT" || got.Reason != "base!=default" {
+		t.Errorf("empty allowed_base_branches on epic/payments = %+v, want 3/FIX_CONTRACT/base!=default", got)
+	}
+
+	// Configured allowed_base_branches accepts default_branch, glob matches, and exact names, while rejecting non-matches.
+	raw := baseRepoRaw()
+	raw["allowed_base_branches"] = []any{"epic/**", "release/v1"}
+	cfg, err := ParseConfig(raw, root, baseParseOpts())
+	if err != nil {
+		t.Fatalf("ParseConfig(allowed_base_branches) failed: %v", err)
+	}
+
+	cases := []struct {
+		baseRef    string
+		wantCode   int
+		wantStatus string
+	}{
+		{"main", 0, "OK"},
+		{"epic/payments", 0, "OK"},
+		{"epic/team/sub", 0, "OK"},
+		{"release/v1", 0, "OK"},
+		{"develop", 3, "FIX_CONTRACT"},
+		{"epic", 3, "FIX_CONTRACT"},
+		{"release/v2", 3, "FIX_CONTRACT"},
+	}
+	for _, tc := range cases {
+		pr := baseOpenPR()
+		pr.BaseRef = tc.baseRef
+		got := DecidePRGate(context.Background(), pr, cfg, opts)
+		if got.ExitCode != tc.wantCode || got.Status != tc.wantStatus {
+			t.Errorf("DecidePRGate(base=%q) = %+v, want %d/%s", tc.baseRef, got, tc.wantCode, tc.wantStatus)
+		}
+	}
+}
+

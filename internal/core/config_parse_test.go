@@ -382,3 +382,127 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 	_, err = ParseConfig(badScopeKey, "/repo", opts)
 	assertDescriptiveConfigErr(t, err, "override unknown scope key", []string{"ovr-bad-scope", "bad scope"}, []string{"scope"})
 }
+
+func equalStrSlice(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestParseConfigAllowedBaseBranchesValidationPresetMergeAndDict(t *testing.T) {
+	root := t.TempDir()
+
+	// Valid allowed_base_branches parses and serializes via ConfigToDict.
+	raw := baseRepoRaw()
+	raw["allowed_base_branches"] = []any{"epic/**", "release/v1"}
+	cfg, err := ParseConfig(raw, root, baseParseOpts())
+	if err != nil {
+		t.Fatalf("ParseConfig(allowed_base_branches) failed: %v", err)
+	}
+	dict := ConfigToDict(cfg)
+	rawAllowed, exists := dict["allowed_base_branches"]
+	if !exists {
+		t.Fatalf("ConfigToDict missing allowed_base_branches key: %v", dict)
+	}
+	if got := toStrSlice(rawAllowed); !equalStrSlice(got, []string{"epic/**", "release/v1"}) {
+		t.Errorf("ConfigToDict allowed_base_branches = %v, want [epic/** release/v1]", got)
+	}
+
+	// Default config without allowed_base_branches still exposes empty slice in ConfigToDict.
+	defaultCfg, err := ParseConfig(baseRepoRaw(), root, baseParseOpts())
+	if err != nil {
+		t.Fatalf("ParseConfig(default) failed: %v", err)
+	}
+	defaultDict := ConfigToDict(defaultCfg)
+	rawDefaultAllowed, exists := defaultDict["allowed_base_branches"]
+	if !exists {
+		t.Fatalf("ConfigToDict missing allowed_base_branches key when omitted: %v", defaultDict)
+	}
+	if got := toStrSlice(rawDefaultAllowed); len(got) != 0 {
+		t.Errorf("ConfigToDict default allowed_base_branches = %v, want empty", got)
+	}
+
+	// Invalid entries fail closed with CONFIG_ERROR.
+	invalidValues := []struct {
+		name string
+		val  any
+	}{
+		{"non_list", "epic/**"},
+		{"non_string_entry", []any{123}},
+		{"empty_string", []any{""}},
+		{"whitespace_only", []any{"   "}},
+		{"embedded_space", []any{"epic/foo bar"}},
+		{"tab_char", []any{"epic/\tfoo"}},
+		{"nul_control_char", []any{"epic/\x00foo"}},
+		{"newline_control_char", []any{"epic/\nfoo"}},
+		{"malformed_glob_bracket", []any{"epic/[unclosed"}},
+		{"leading_slash", []any{"/epic/**"}},
+		{"backslash", []any{"epic\\**"}},
+		{"dotdot", []any{"../epic"}},
+	}
+	for _, tc := range invalidValues {
+		bad := baseRepoRaw()
+		bad["allowed_base_branches"] = tc.val
+		if _, err := ParseConfig(bad, root, baseParseOpts()); err == nil {
+			t.Errorf("ParseConfig(%s=%#v) unexpectedly succeeded", tc.name, tc.val)
+		} else {
+			assertConfigErr(t, err, "CONFIG_ERROR")
+		}
+	}
+
+	// Preset allowed_base_branches inherits when omitted and merges into project config.
+	presetLoader := func(app, name string) (map[string]any, error) {
+		if app == "official" && name == "epic-base" {
+			return map[string]any{
+				"version":               4,
+				"allowed_base_branches": []any{"epic/**", "shared/base"},
+				"apps": map[string]any{
+					"forge": map[string]any{"app": "forge-app"},
+				},
+			}, nil
+		}
+		return nil, NewConfigError("CONFIG_ERROR", "unknown preset")
+	}
+	presetOpts := ParseOptions{
+		AppManifestLoader: testManifestLoader,
+		PresetLoader:      presetLoader,
+	}
+
+	// Inherit from preset when project omits allowed_base_branches.
+	fromPreset := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"repo":    "acme/example",
+		"presets": []any{map[string]any{"app": "official", "name": "epic-base"}},
+	}
+	cfgInherited, err := ParseConfig(fromPreset, root, presetOpts)
+	if err != nil {
+		t.Fatalf("ParseConfig(preset inherit) failed: %v", err)
+	}
+	if got := toStrSlice(ConfigToDict(cfgInherited)["allowed_base_branches"]); !equalStrSlice(got, []string{"epic/**", "shared/base"}) {
+		t.Errorf("preset inherited allowed_base_branches = %v, want [epic/** shared/base]", got)
+	}
+
+	// Merge preset and project allowed_base_branches with deduplication.
+	mergedRaw := map[string]any{
+		"version":               4,
+		"kind":                  "repo",
+		"repo":                  "acme/example",
+		"presets":               []any{map[string]any{"app": "official", "name": "epic-base"}},
+		"allowed_base_branches": []any{"shared/base", "release/*"},
+	}
+	cfgMerged, err := ParseConfig(mergedRaw, root, presetOpts)
+	if err != nil {
+		t.Fatalf("ParseConfig(preset merge) failed: %v", err)
+	}
+	if got := toStrSlice(ConfigToDict(cfgMerged)["allowed_base_branches"]); !equalStrSlice(got, []string{"epic/**", "shared/base", "release/*"}) {
+		t.Errorf("merged allowed_base_branches = %v, want [epic/** shared/base release/*]", got)
+	}
+}
+

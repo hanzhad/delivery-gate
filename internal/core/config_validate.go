@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -30,13 +31,13 @@ const removedV3GateKeyMsg = "pr_gate_required was removed in config v4; enable/o
 var (
 	SupportedVersions   = [1]int{ConfigVersion}
 	LegacyTopKeys       = keySet("workspace forge trackers hooks gates")
-	TopKeysV4           = keySet("version kind inherit repo default_branch presets roles apps path_rules overrides repos")
+	TopKeysV4           = keySet("version kind inherit repo default_branch allowed_base_branches presets roles apps path_rules overrides repos")
 	GlobalConfigKeys    = keySet("version presets roles apps")
 	ManifestOnlyKeys    = keySet("provides priority run_last evaluates_on_findings singleton option_weakening default_hooks")
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version presets roles apps path_rules tags replaces_guidance suppress_guidance")
+	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
@@ -204,6 +205,40 @@ func ValidateRelSlash(v any, name, code string) (string, error) {
 		return "", NewConfigError(code, "bad "+name)
 	}
 	return s, nil
+}
+
+// ValidateBranchPattern validates a non-empty relative branch name or glob pattern.
+func ValidateBranchPattern(v any, name, code string) (string, error) {
+	s, ok := v.(string)
+	if !ok || s == "" || hasControlChar(s, false) || strings.HasPrefix(s, "/") || strings.Contains(s, "\\") || strings.Contains(s, "..") {
+		return "", NewConfigError(code, "bad "+name)
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return "", NewConfigError(code, "bad "+name)
+		}
+	}
+	if _, err := path.Match(s, ""); err != nil {
+		return "", NewConfigError(code, "bad "+name)
+	}
+	return s, nil
+}
+
+// ValidateAllowedBaseBranches validates a list of branch names or glob patterns.
+func ValidateAllowedBaseBranches(raw any, code string) ([]string, error) {
+	items, ok := asAnySlice(raw)
+	if !ok {
+		return nil, NewConfigError(code, "bad allowed_base_branches")
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, err := ValidateBranchPattern(item, "allowed_base_branches", code)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 // ValidateSlug validates an owner/repo slug with at least two clean path segments.
@@ -432,6 +467,7 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		checkKey(m, "tags", false, func(v any) error { return ValidateTags(v, code) }),
 		checkKey(m, "repo", true, func(v any) error { _, e := ValidateSlug(v, "repo", code); return e }),
 		checkKey(m, "default_branch", true, func(v any) error { _, e := ValidateRelSlash(v, "dbr", code); return e }),
+		checkKey(m, "allowed_base_branches", false, func(v any) error { _, e := ValidateAllowedBaseBranches(v, code); return e }),
 		checkKey(m, "replaces_guidance", false, checkBool("replaces_guidance", code)),
 		checkKey(m, "suppress_guidance", false, func(v any) error {
 			return eachSliceItem(v, "suppress_guidance", code, func(it any) error {

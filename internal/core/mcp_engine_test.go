@@ -186,3 +186,59 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 		t.Fatalf("gate_override_set = %v", resOvr)
 	}
 }
+
+func TestMCPServerSchemasOmitStagingBase(t *testing.T) {
+	root := t.TempDir()
+	cfg := baseGateConfig(root)
+
+	checkNoStagingBase := func(mode ToolMode, toolName string) {
+		t.Helper()
+		srv, err := NewMCPServer(MCPServerOptions{Mode: mode, Config: &cfg})
+		if err != nil {
+			t.Fatalf("NewMCPServer(%s): %v", mode, err)
+		}
+		for _, tl := range srv.ListTools() {
+			if tl["name"] != toolName {
+				continue
+			}
+			schema, _ := tl["inputSchema"].(map[string]any)
+			props, _ := schema["properties"].(map[string]any)
+			if _, has := props["staging_base"]; has {
+				t.Errorf("%s inputSchema.properties must not contain staging_base: %v", toolName, props)
+			}
+			return
+		}
+		t.Fatalf("tool %q not found in %s ListTools", toolName, mode)
+	}
+
+	checkNoStagingBase(ToolModeRO, "pr_gate_status")
+	checkNoStagingBase(ToolModeRW, "gate_merge")
+}
+
+func TestMCPServerConfigGetExposesAllowedBaseBranches(t *testing.T) {
+	root := t.TempDir()
+	raw := baseRepoRaw()
+	raw["allowed_base_branches"] = []any{"epic/**", "release/v1"}
+	cfg, err := ParseConfig(raw, root, baseParseOpts())
+	if err != nil {
+		t.Fatalf("ParseConfig(allowed_base_branches) failed: %v", err)
+	}
+
+	roSrv, err := NewMCPServer(MCPServerOptions{Mode: ToolModeRO, Config: &cfg})
+	if err != nil {
+		t.Fatalf("NewMCPServer(ro): %v", err)
+	}
+	res := roSrv.CallTool(context.Background(), "gate_config_get", map[string]any{"project_root": root})
+	if res["ok"] != true {
+		t.Fatalf("gate_config_get failed: %v", res)
+	}
+	want := []string{"epic/**", "release/v1"}
+	if got := toStrSlice(res["allowed_base_branches"]); !equalStrSlice(got, want) {
+		t.Errorf("gate_config_get top-level allowed_base_branches = %v, want %v", got, want)
+	}
+	cfgDict, _ := res["config"].(map[string]any)
+	if got := toStrSlice(cfgDict["allowed_base_branches"]); !equalStrSlice(got, want) {
+		t.Errorf("gate_config_get config.allowed_base_branches = %v, want %v", got, want)
+	}
+}
+

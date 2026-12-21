@@ -15,6 +15,7 @@ type stubLifecycleForge struct {
 	fetchErr     error
 	mergeOut     MergeOutcome
 	mergeErr     error
+	mergeCalls   int
 	createdPRNum int
 	createErr    error
 }
@@ -31,6 +32,7 @@ func (f *stubLifecycleForge) FetchPRSnapshot(_ context.Context, _ string, _ int)
 	return f.snapshots[idx], nil
 }
 func (f *stubLifecycleForge) SquashMerge(_ context.Context, _ string, _ int, _ string) (MergeOutcome, error) {
+	f.mergeCalls++
 	return f.mergeOut, f.mergeErr
 }
 func (f *stubLifecycleForge) CreatePR(_ context.Context, _, _, _, _, _ string) (int, error) {
@@ -252,3 +254,98 @@ func TestAcquireReleaseWorkspaceAndOpenPR(t *testing.T) {
 		t.Errorf("OpenPR valid = %+v, want 0/OK pr_number=99", vOpen)
 	}
 }
+
+func TestMergePRPerBaseLockReceiptAndBaseDrift(t *testing.T) {
+	root := t.TempDir()
+	raw := baseRepoRaw()
+	raw["allowed_base_branches"] = []any{"epic/**"}
+	cfg, err := ParseConfig(raw, root, baseParseOpts())
+	if err != nil {
+		t.Fatalf("ParseConfig(allowed_base_branches) failed: %v", err)
+	}
+	st := NewStateStore(t.TempDir())
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	mergeOID := strings.Repeat("d", 40)
+
+	// 1. Holding MergeLock on default_branch ("main") must NOT block merging a PR targeting "epic/payments".
+	_, unlockDefault, err := st.MergeLock(context.Background(), cfg.Repo, cfg.DefaultBranch)
+	if err != nil {
+		t.Fatalf("MergeLock(default_branch) failed: %v", err)
+	}
+	defer func() { _ = unlockDefault() }()
+
+	prEpic := baseOpenPR()
+	prEpic.BaseRef = "epic/payments"
+	fgEpic := &stubLifecycleForge{
+		snapshots: []PRSnapshot{prEpic, prEpic},
+		mergeOut:  MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
+	}
+	ctxMerge, cancelMerge := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelMerge()
+	vMerged := MergePR(ctxMerge, cfg.Repo, prEpic.Number, cfg, MergePROptions{
+		GateEvalOptions: GateEvalOptions{Forge: fgEpic, State: st, Now: &now},
+	})
+	if vMerged.ExitCode != 0 || vMerged.Status != "MERGED" {
+		t.Fatalf("MergePR(base=epic/payments) while default_branch locked = %+v, want 0/MERGED", vMerged)
+	}
+	rcpt, err := st.ReadReceipt(cfg.Repo, prEpic.HeadSHA)
+	if err != nil || rcpt == nil || rcpt.Status != ReceiptStatusMerged {
+		t.Fatalf("expected MERGED receipt, got (%+v, %v)", rcpt, err)
+	}
+	if rcpt.BaseRef != "epic/payments" {
+		t.Errorf("GateReceipt.BaseRef = %q, want %q", rcpt.BaseRef, "epic/payments")
+	}
+
+	// 2. Holding MergeLock on pr.BaseRef ("epic/payments") MUST block merging another PR on the same base.
+	_, unlockEpic, err := st.MergeLock(context.Background(), cfg.Repo, "epic/payments")
+	if err != nil {
+		t.Fatalf("MergeLock(epic/payments) failed: %v", err)
+	}
+	defer func() { _ = unlockEpic() }()
+
+	prEpic2 := baseOpenPR()
+	prEpic2.Number = 43
+	prEpic2.BaseRef = "epic/payments"
+	prEpic2.HeadSHA = strings.Repeat("e", 40)
+	fgBlocked := &stubLifecycleForge{
+		snapshots: []PRSnapshot{prEpic2, prEpic2},
+		mergeOut:  MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
+	}
+	ctxShort, cancelShort := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelShort()
+	vBlocked := MergePR(ctxShort, cfg.Repo, prEpic2.Number, cfg, MergePROptions{
+		GateEvalOptions: GateEvalOptions{Forge: fgBlocked, State: st, Now: &now},
+	})
+	if vBlocked.ExitCode == 0 || vBlocked.Status == "MERGED" {
+		t.Errorf("MergePR(base=epic/payments) while base locked unexpectedly succeeded: %+v", vBlocked)
+	}
+	if fgBlocked.mergeCalls != 0 {
+		t.Errorf("SquashMerge called %d times while base lock was held, want 0", fgBlocked.mergeCalls)
+	}
+
+	// 3. BaseRef drift between pre-lock pr0 ("epic/alpha") and post-lock pr ("epic/beta") must abort merge.
+	prDrift0 := baseOpenPR()
+	prDrift0.Number = 44
+	prDrift0.BaseRef = "epic/alpha"
+	prDrift0.HeadSHA = strings.Repeat("1", 40)
+	prDrift1 := prDrift0
+	prDrift1.BaseRef = "epic/beta"
+
+	fgDrift := &stubLifecycleForge{
+		snapshots: []PRSnapshot{prDrift0, prDrift1},
+		mergeOut:  MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
+	}
+	vDrift := MergePR(context.Background(), cfg.Repo, prDrift0.Number, cfg, MergePROptions{
+		GateEvalOptions: GateEvalOptions{Forge: fgDrift, State: st, Now: &now},
+	})
+	if vDrift.ExitCode == 0 || vDrift.Status == "MERGED" {
+		t.Errorf("MergePR with BaseRef drift (epic/alpha -> epic/beta) unexpectedly succeeded: %+v", vDrift)
+	}
+	if fgDrift.mergeCalls != 0 {
+		t.Errorf("SquashMerge called %d times on BaseRef drift, want 0", fgDrift.mergeCalls)
+	}
+	if driftRcpt, err := st.ReadReceipt(cfg.Repo, prDrift0.HeadSHA); err != nil || driftRcpt != nil {
+		t.Errorf("expected no receipt on BaseRef drift, got (%+v, %v)", driftRcpt, err)
+	}
+}
+
