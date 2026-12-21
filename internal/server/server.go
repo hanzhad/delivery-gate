@@ -127,19 +127,39 @@ func ListenLoopback(host string, port int) (net.Listener, error) {
 
 // RunUI implements the `delivery-gate ui` / `serve` CLI subcommand.
 func RunUI(ctx context.Context, c *runtime.CLIContext, args []string) int {
-	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
-	fs.SetOutput(c.Stderr)
-	host, port := fs.String("host", "127.0.0.1", "Loopback host"), fs.Int("port", 0, "TCP port")
-	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
+	flags.SetOutput(c.Stderr)
+	host := flags.String("host", "127.0.0.1", "Loopback host")
+	port := flags.Int("port", 0, "TCP port")
+	staticDir := flags.String("static-dir", "", "Serve static UI assets from directory instead of embedded dist")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
 	} else if err != nil {
 		return 2
+	}
+	var staticFS fs.FS
+	if rawDir := strings.TrimSpace(*staticDir); rawDir != "" {
+		abs, err := filepath.Abs(rawDir)
+		if err != nil {
+			_, _ = fmt.Fprintf(c.Stderr, "error: invalid --static-dir %q: %v\n", rawDir, err)
+			return 2
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			_, _ = fmt.Fprintf(c.Stderr, "error: --static-dir %q: %v\n", abs, err)
+			return 2
+		}
+		if !info.IsDir() {
+			_, _ = fmt.Fprintf(c.Stderr, "error: --static-dir %q is not a directory\n", abs)
+			return 2
+		}
+		staticFS = os.DirFS(abs)
 	}
 	ln, err := ListenLoopback(*host, *port)
 	if err == nil {
 		defer ln.Close()
 		var srv *Server
-		if srv, err = New(Options{Env: c.Env, Net: c.Net, HarnessSync: c.HarnessSync}); err == nil {
+		if srv, err = New(Options{Env: c.Env, Net: c.Net, StaticFS: staticFS, HarnessSync: c.HarnessSync}); err == nil {
 			hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 			_, _ = fmt.Fprintf(c.Stdout, "delivery-gate ui listening on http://%s/\n", ln.Addr().String())
 			sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
