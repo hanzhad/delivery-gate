@@ -207,33 +207,125 @@ function appFilesView(ctx,appName,{onNavigate}={}){
 }
 
 function addToProjectModal(ctx,{name,kind="app",onDone}={}){
-  ctx.openModal({title:`Add ${name} to project`,subtitle:"Loading projects...",body:Skeleton({lines:2}),footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost")]});
-  ctx.api("/api/v1/projects").then((res)=>{
-    const list=(res.projects||[]).slice().sort((a,b)=>String(a.project_slug||"").localeCompare(String(b.project_slug||"")));
-    if(!list.length){
-      ctx.openModal({title:`Add ${name} to project`,subtitle:"No connected projects.",body:EmptyState({icon:"layers",title:"No projects",description:"Connect a project first."}),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
-      return;
+  ctx.openModal({title:`Add ${name} to projects`,subtitle:"Loading projects...",body:Skeleton({lines:3}),footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost")]});
+  const normKey=(p)=>String(p.project_root||p.project_slug||"").replace(/[\\/]+$/,"").toLowerCase();
+  Promise.all([
+    ctx.api("/api/v1/projects"),
+    ctx.api(`/api/v1/apps/${enc(name)}/usage`).catch(()=>({global:false,projects:[]})),
+  ]).then(([res,usage])=>{
+    const byKey=new Map();
+    for(const p of (res.projects||[])){
+      const k=normKey(p);
+      if(!k)continue;
+      const prev=byKey.get(k);
+      if(!prev||String(p.synced_at||"")>String(prev.synced_at||""))byKey.set(k,p);
     }
-    let slug=list[0].project_slug;
-    const sel=el("select",{id:"dg-atp",className:"dg-i",value:slug,onChange:(e)=>{slug=e.target.value;}},list.map((p)=>el("option",{value:p.project_slug},projName(p.project_slug,p.project_root))));
+    const list=Array.from(byKey.values()).sort((a,b)=>projName(a.project_slug,a.project_root).localeCompare(projName(b.project_slug,b.project_root)));
+    const usedSlugs=new Set();
+    const usedRoots=new Set();
+    for(const u of ((usage&&usage.projects)||[])){
+      if(u.project_slug)usedSlugs.add(String(u.project_slug).toLowerCase());
+      if(u.project_root)usedRoots.add(String(u.project_root).replace(/[\\/]+$/,"").toLowerCase());
+    }
+    const isAdded=(p)=>{
+      const sl=String(p.project_slug||"").toLowerCase();
+      const rt=String(p.project_root||"").replace(/[\\/]+$/,"").toLowerCase();
+      return Boolean((sl&&usedSlugs.has(sl))||(rt&&usedRoots.has(rt)));
+    };
+    const targets=[
+      {id:"__global__",isGlobal:true,label:"Global",subtitle:"Global config",added:Boolean(usage&&usage.global)},
+      ...list.map((p)=>({
+        id:p.project_slug,
+        isGlobal:false,
+        slug:p.project_slug,
+        label:projName(p.project_slug,p.project_root),
+        subtitle:p.project_root||p.project_slug||"",
+        added:isAdded(p),
+      })),
+    ];
+    const selected=new Set();
+    const submitBtn=Button({
+      label:"Add",
+      variant:"primary",
+      icon:"plus",
+      disabled:true,
+      onClick:async()=>{
+        const chosen=targets.filter((t)=>selected.has(t.id));
+        if(!chosen.length)return;
+        ctx.closeModal();
+        const results=await Promise.allSettled(chosen.map(async(t)=>{
+          if(t.isGlobal){
+            const g=await ctx.api("/api/v1/global");
+            const base=(g&&(g.config||g.raw))||{};
+            let cfg;
+            if(kind==="preset"){
+              const cur=Array.isArray(base.presets)?base.presets.slice():[];
+              if(!cur.includes(name))cur.push(name);
+              cfg=Object.assign({},base,{presets:cur});
+            }else{
+              cfg=Object.assign({},base,{
+                apps:Object.assign({},base.apps||{},{
+                  [name]:Object.assign({},(base.apps&&base.apps[name])||{},{enabled:true}),
+                }),
+              });
+            }
+            await ctx.api("/api/v1/global/config",{method:"PUT",body:{config:cfg,confirm_owner:true}});
+            return t.label;
+          }
+          await ctx.api(`/api/v1/projects/${enc(t.slug)}/apps/add`,{method:"POST",body:{name,kind,confirm_owner:true}});
+          return t.label;
+        }));
+        const ok=[];
+        const failed=[];
+        results.forEach((r,i)=>{
+          if(r.status==="fulfilled")ok.push(chosen[i].label);
+          else failed.push(`${chosen[i].label}: ${r.reason?.message||String(r.reason||"failed")}`);
+        });
+        if(failed.length&&ok.length){
+          ctx.toast(`Added ${name} to ${ok.length} (${ok.join(", ")}); failed ${failed.length}: ${failed.join("; ")}`);
+        }else if(failed.length){
+          ctx.toast(`Failed to add ${name}: ${failed.join("; ")}`);
+        }else{
+          ctx.toast(`Added ${name} to ${ok.join(", ")}.`);
+        }
+        if(ok.length&&onDone)onDone(chosen.map((t)=>t.id));
+      },
+    });
+    const syncSubmit=()=>{
+      const n=selected.size;
+      const lbl=n===0?"Add":n===1?(selected.has("__global__")?"Add to Global":"Add to 1 project"):`Add to ${n} projects`;
+      submitBtn.disabled=n===0;
+      set(submitBtn,Icon("plus",{size:16}),lbl);
+    };
+    const checklist=div("dg-proj-pick",targets.map((t)=>{
+      const cb=el("input",{
+        type:"checkbox",
+        className:"dg-proj-pick-cb",
+        disabled:t.added,
+        checked:t.added,
+        onChange:(e)=>{
+          if(e.target.checked)selected.add(t.id);
+          else selected.delete(t.id);
+          syncSubmit();
+        },
+      });
+      return el("label",{className:`dg-proj-pick-row${t.added?" dg-proj-pick-row--added":""}`},
+        cb,
+        div("dg-proj-pick-meta",
+          el("span",{className:"dg-proj-pick-name"},t.label),
+          t.subtitle?el("span",{className:"dg-proj-pick-sub"},t.subtitle):null,
+        ),
+        t.added?bdg("Added","primary","check-circle"):null,
+      );
+    }));
     ctx.openModal({
-      title:`Add ${name} to project`,
-      subtitle:"Sends confirm_owner: true.",
-      body:fld("dg-atp","Project",sel),
-      footer:[
-        btn("Cancel",()=>ctx.closeModal(),null,"ghost"),
-        Button({label:"Add",variant:"primary",icon:"plus",onClick:async()=>{
-          ctx.closeModal();
-          try{
-            await ctx.api(`/api/v1/projects/${enc(slug)}/apps/add`,{method:"POST",body:{name,kind,confirm_owner:true}});
-            ctx.toast(`Added ${name}.`);
-            if(onDone)onDone(slug);
-          }catch(e){ctx.toast(e.message);}
-        }}),
-      ],
+      title:`Add ${name} to projects`,
+      subtitle:"Select one or more targets. Sends confirm_owner: true.",
+      body:checklist,
+      footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),submitBtn],
     });
   }).catch((e)=>{
-    ctx.openModal({title:`Add ${name} to project`,subtitle:"Failed to load projects.",body:Err(e.message),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
+    ctx.openModal({title:`Add ${name} to projects`,subtitle:"Failed to load projects.",body:Err(e.message),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
   });
 }
 
