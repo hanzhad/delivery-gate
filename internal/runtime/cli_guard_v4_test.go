@@ -281,6 +281,10 @@ func TestRunGuardCheckIgnoresDeliveryGateHomeParentAsProjectRoot(t *testing.T) {
 	installTestGuardManifest(t, homeDir, "harness-exec", []string{"harness"}, map[string]any{
 		"exec_tools":     []any{"run_command"},
 		"mutating_tools": []any{"write_file", "edit_file"},
+		"payload_mapping": map[string]any{
+			"command_keys": []any{"CommandLine"},
+			"path_keys":    []any{"Path"},
+		},
 	})
 
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{

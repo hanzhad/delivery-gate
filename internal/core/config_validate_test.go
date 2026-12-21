@@ -122,11 +122,11 @@ func TestValidateIdentRelSlashSlugRepoKeyAndTags(t *testing.T) {
 
 func TestWalkUntrustedAndValidateUntrustedRaw(t *testing.T) {
 	valid := map[string]any{
-		"version":          4,
-		"kind":             "repo",
-		"repo":             "acme/example",
-		"default_branch":   "main",
-		"tags":             []any{"backend", "core"},
+		"version":        4,
+		"kind":           "repo",
+		"repo":           "acme/example",
+		"default_branch": "main",
+		"tags":           []any{"backend", "core"},
 		"roles": map[string]any{
 			"reviewer": map[string]any{"enabled": true, "options": map[string]any{"strict": true}},
 		},
@@ -324,5 +324,96 @@ func TestDeepMerge(t *testing.T) {
 	}
 	if len(base["overrides"].([]any)) != 1 {
 		t.Errorf("DeepMerge mutated base overrides slice")
+	}
+}
+
+func TestValidateUntrustedRawGenericGlobOptionKeys(t *testing.T) {
+	valid := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"apps": map[string]any{
+			"custom": map[string]any{
+				"app": "custom-app",
+				"options": map[string]any{
+					"custom_globs":     []any{"src/**", "docs/*.md"},
+					"extra_path_globs": []any{"pkg/**/*.go"},
+				},
+			},
+		},
+	}
+	if _, err := ValidateUntrustedRaw(valid, "CONFIG_ERROR"); err != nil {
+		t.Fatalf("ValidateUntrustedRaw valid arbitrary *_globs failed: %v", err)
+	}
+
+	badCases := []struct {
+		name string
+		raw  map[string]any
+	}{
+		{
+			name: "options_abs_path",
+			raw: map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"custom": map[string]any{
+						"app":     "custom-app",
+						"options": map[string]any{"custom_globs": []any{"/abs/path/*.go"}},
+					},
+				},
+			},
+		},
+		{
+			name: "options_parent_traversal",
+			raw: map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"custom": map[string]any{
+						"app":     "custom-app",
+						"options": map[string]any{"extra_path_globs": []any{"../escape/*.go"}},
+					},
+				},
+			},
+		},
+		{
+			name: "options_backslash",
+			raw: map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"custom": map[string]any{
+						"app":     "custom-app",
+						"options": map[string]any{"arbitrary_globs": []any{`dir\file.go`}},
+					},
+				},
+			},
+		},
+		{
+			name: "options_non_list",
+			raw: map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"custom": map[string]any{
+						"app":     "custom-app",
+						"options": map[string]any{"arbitrary_globs": "src/**"},
+					},
+				},
+			},
+		},
+		{
+			name: "entry_level_abs_path",
+			raw: map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"custom": map[string]any{
+						"app":          "custom-app",
+						"custom_globs": []any{"/etc/passwd"},
+					},
+				},
+			},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateUntrustedRaw(tc.raw, "CONFIG_ERROR")
+			assertConfigErr(t, err, "CONFIG_ERROR")
+		})
 	}
 }

@@ -34,6 +34,10 @@ func installTestGuardApp(t *testing.T, homeDir, name string, sensKeys []string) 
 		"guard": map[string]any{
 			"sensitive_keys": sensKeys,
 			"mutating_tools": []string{"edit_file", "write_file"},
+			"payload_mapping": map[string]any{
+				"command_keys": []any{"CommandLine"},
+				"path_keys":    []any{"Path"},
+			},
 			"mcp_wrappers": []any{
 				map[string]any{
 					"tool":      "call_mcp_tool",
@@ -871,6 +875,7 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 		homeWithESP := t.TempDir()
 		repoWithESP := t.TempDir()
 		installTestApp(t, homeWithESP, "fg-app", []string{"forge"}, "", "")
+		installTestGuardApp(t, homeWithESP, "harness-esp", []string{"secret_tok"})
 		installDeclarativeBarrierApp(t, homeWithESP, "engine-self-protection", []string{"global"}, []string{"engine_perimeter"})
 		writeTestProjectConfig(t, repoWithESP, "acme/demo", map[string]any{
 			"fg": map[string]any{"app": "fg-app", "enabled": true},

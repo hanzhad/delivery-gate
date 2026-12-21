@@ -80,7 +80,7 @@ func validatePureSkillManifest(m map[string]any, l string) error {
 			return trustErr("TRUST_ERROR", l+"pure skill app forbids artifacts", nil)
 		}
 	}
-	for _, k := range []string{"default_hooks", "mcp_tools", "guard"} {
+	for _, k := range []string{"default_hooks", "mcp_tools", "guard", "capabilities"} {
 		if v, has := m[k]; has && v != nil {
 			return trustErr("TRUST_ERROR", l+"pure skill app forbids "+k, nil)
 		}

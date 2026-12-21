@@ -49,7 +49,7 @@ func TestExtractGuardTargetsFileArgsAndProjectSlugFiltering(t *testing.T) {
 	makeGatedRepoFixture(t, repoB)
 
 	targetB := filepath.Join(repoB, "src", "app.go")
-	plan := ExtractGuardTargets("edit_file", map[string]any{"Path": targetB}, GuardTargetOptions{
+	plan := ExtractGuardTargets("edit_file", map[string]any{"path": targetB}, GuardTargetOptions{
 		Cwd: repoA,
 	})
 	if !plan.HasExplicitPaths || !plan.EnforceLayerB || plan.HasUngatedPaths {
@@ -82,7 +82,7 @@ func TestExtractGuardTargetsTracksCdPushdPopdAndPipelineIsolation(t *testing.T) 
 	makeGatedRepoFixture(t, repoB)
 
 	cmd := "pushd " + filepath.ToSlash(repoB) + " && touch a.txt && popd && touch b.txt"
-	plan := ExtractGuardTargets("run_command", map[string]any{"CommandLine": cmd}, GuardTargetOptions{
+	plan := ExtractGuardTargets("run_command", map[string]any{"command": cmd}, GuardTargetOptions{
 		Cwd: repoA,
 	})
 	if len(plan.Segments) != 4 {
@@ -99,7 +99,7 @@ func TestExtractGuardTargetsTracksCdPushdPopdAndPipelineIsolation(t *testing.T) 
 	}
 
 	pipeCmd := "cd " + filepath.ToSlash(repoB) + " | echo hi; touch c.txt"
-	pipePlan := ExtractGuardTargets("run_command", map[string]any{"CommandLine": pipeCmd}, GuardTargetOptions{
+	pipePlan := ExtractGuardTargets("run_command", map[string]any{"command": pipeCmd}, GuardTargetOptions{
 		Cwd: repoA,
 	})
 	if len(pipePlan.Segments) != 3 {
@@ -110,7 +110,7 @@ func TestExtractGuardTargetsTracksCdPushdPopdAndPipelineIsolation(t *testing.T) 
 	}
 
 	gitCmd := "git -C " + filepath.ToSlash(repoB) + " add file.go"
-	gitPlan := ExtractGuardTargets("run_command", map[string]any{"CommandLine": gitCmd}, GuardTargetOptions{
+	gitPlan := ExtractGuardTargets("run_command", map[string]any{"command": gitCmd}, GuardTargetOptions{
 		Cwd: repoA,
 	})
 	if len(gitPlan.TargetRoots) != 1 || filepath.Clean(gitPlan.TargetRoots[0]) != filepath.Clean(repoB) {
@@ -171,7 +171,7 @@ func TestFindTargetRootAndExtractGuardTargetsIgnoreDeliveryGateHome(t *testing.T
 		t.Errorf("FindTargetRoot(home-child) = %q, want empty (must ignore parent of DELIVERY_GATE_HOME)", got)
 	}
 
-	homePlan := ExtractGuardTargets("write_file", map[string]any{"Path": brainPlan}, GuardTargetOptions{
+	homePlan := ExtractGuardTargets("write_file", map[string]any{"path": brainPlan}, GuardTargetOptions{
 		Cwd: proj,
 	})
 	if len(homePlan.TargetRoots) != 0 || homePlan.EnforceLayerB || !homePlan.HasUngatedPaths {
@@ -182,7 +182,7 @@ func TestFindTargetRootAndExtractGuardTargetsIgnoreDeliveryGateHome(t *testing.T
 		t.Errorf("CwdRoot = %q, want %q", homePlan.CwdRoot, proj)
 	}
 
-	homeCwdPlan := ExtractGuardTargets("write_file", map[string]any{"Path": brainPlan}, GuardTargetOptions{
+	homeCwdPlan := ExtractGuardTargets("write_file", map[string]any{"path": brainPlan}, GuardTargetOptions{
 		Cwd: fakeHome,
 	})
 	if homeCwdPlan.CwdRoot != "" || len(homeCwdPlan.TargetRoots) != 0 || homeCwdPlan.EnforceLayerB {
@@ -194,7 +194,7 @@ func TestFindTargetRootAndExtractGuardTargetsIgnoreDeliveryGateHome(t *testing.T
 	if got := FindTargetRoot(projFile, proj, nil, ""); filepath.Clean(got) != filepath.Clean(proj) {
 		t.Errorf("FindTargetRoot(subproject) = %q, want %q", got, proj)
 	}
-	projPlan := ExtractGuardTargets("write_file", map[string]any{"Path": projFile}, GuardTargetOptions{
+	projPlan := ExtractGuardTargets("write_file", map[string]any{"path": projFile}, GuardTargetOptions{
 		Cwd: proj,
 	})
 	if len(projPlan.TargetRoots) != 1 || filepath.Clean(projPlan.TargetRoots[0]) != filepath.Clean(proj) || !projPlan.EnforceLayerB {

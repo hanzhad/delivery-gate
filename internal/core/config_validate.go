@@ -44,10 +44,6 @@ var (
 	ScopeKeys           = keySet("repo pr task session session_sha256")
 	HookRequiredKeys    = keySet("stage when mode action")
 	HookKeys            = keySet("stage when mode action id app timeout_sec enabled options")
-	GlobOptionKeys      = []string{
-		"protected_path_globs", "protected_branch_globs",
-		"test_globs", "generated_globs", "fixture_globs", "non_prod_globs",
-	}
 )
 
 var (
@@ -349,9 +345,11 @@ func validateAppsMap(raw any, path, code string) error {
 					return NewConfigError(code, mk)
 				}
 			}
-			for _, g := range GlobOptionKeys {
-				if err := checkKey(d, g, true, func(x any) error { return validateRelSlashList(x, g, code) }); err != nil {
-					return err
+			for k, v := range d {
+				if strings.HasSuffix(k, "_globs") && v != nil {
+					if err := validateRelSlashList(v, k, code); err != nil {
+						return err
+					}
 				}
 			}
 		}

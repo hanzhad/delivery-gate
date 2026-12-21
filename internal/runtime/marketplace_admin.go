@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -462,6 +463,23 @@ func Doctor(homeDir string) DoctorResult {
 		add("home_config", false, hcErr.Error(), "error", "Fix $DELIVERY_GATE_HOME/config.json or run 'delivery-gate config set -g --stdin-json'")
 	} else {
 		add("home_config", true, "home config valid", "error", "")
+	}
+	if lock != nil {
+		hc, _ := LoadHomeConfig(homeDir)
+		harnesses, _ := installedHarnesses(homeDir, lock, hc.Harnesses)
+		appsMap, _ := lock["apps"].(map[string]any)
+		skillApps := slices.Sorted(maps.Keys(appsMap))
+		_, capWarns, _, hDrift, hErrs := checkSkillCapabilitiesForHarnesses(context.Background(), homeDir, lock, skillApps, harnesses)
+		for _, hName := range harnesses {
+			if hErr := hErrs[hName]; hErr != nil {
+				add("capabilities:"+hName, false, hErr.Error(), "error", "delivery-gate app update")
+			} else if dr := hDrift[hName]; len(dr) > 0 {
+				add("capability_drift:"+hName, false, fmt.Sprintf("harness %s undeclared capabilities: %s", hName, strings.Join(dr, ", ")), "warn", "")
+			}
+		}
+		for _, w := range capWarns {
+			add("capabilities", false, w, "warn", "")
+		}
 	}
 	ok := !slices.ContainsFunc(actions, func(a DoctorAction) bool { return a.Severity != "warn" })
 	return DoctorResult{OK: ok, Checks: checks, Actions: actions}

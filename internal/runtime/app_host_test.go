@@ -629,6 +629,46 @@ func TestAppProcessSatisfiesProtocolContract(t *testing.T) {
 	})
 }
 
+func TestRedactStderrCSRFSecrets(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{
+			name:   "antigravity_csrf_env",
+			input:  "rpc failed: ANTIGRAVITY_CSRF_TOKEN=secret123 while connecting",
+			secret: "secret123",
+		},
+		{
+			name:   "custom_csrf_env_quoted",
+			input:  "MY_APP_CSRF_TOKEN='quoted_csrf_42'; retrying",
+			secret: "quoted_csrf_42",
+		},
+		{
+			name:   "lowercase_csrf_header",
+			input:  "header x-antigravity-csrf-token: csrf_val_999 rejected",
+			secret: "csrf_val_999",
+		},
+		{
+			name:   "mixedcase_csrf_header",
+			input:  "X-Custom-CSRF-Token: topsecret_hdr, status=403",
+			secret: "topsecret_hdr",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactStderr(tc.input)
+			if strings.Contains(got, tc.secret) {
+				t.Errorf("RedactStderr(%q) leaked %q: %q", tc.input, tc.secret, got)
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("RedactStderr(%q) missing [REDACTED]: %q", tc.input, got)
+			}
+		})
+	}
+}
+
 func TestAppProcessCallbacksAllowlistForgeTreeAndMergeBase(t *testing.T) {
 	proc := newHelperAppProcess(t, nil)
 

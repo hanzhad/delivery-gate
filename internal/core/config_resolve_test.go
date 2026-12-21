@@ -18,21 +18,6 @@ func (s stubLeaseWorkspace) VerifySessionLease(_ context.Context, _, _, _ string
 	return s.allowLease, s.leaseErr
 }
 
-func TestExtractPRStrengthenDirectives(t *testing.T) {
-	got := ExtractPRStrengthenDirectives("Summary\n<!-- GATE: MERGE = MANUAL -->", nil, nil)
-	if got["merge_policy"] != "manual" {
-		t.Errorf("directive comment not detected: %v", got)
-	}
-	gotLabel := ExtractPRStrengthenDirectives("Clean body", []string{" Manual-Merge "}, []string{"manual-merge"})
-	if gotLabel["merge_policy"] != "manual" {
-		t.Errorf("manual_merge_labels not detected: %v", gotLabel)
-	}
-	gotClean := ExtractPRStrengthenDirectives("Clean body", []string{"bug"}, []string{"manual-merge"})
-	if len(gotClean) != 0 {
-		t.Errorf("expected empty directives, got %v", gotClean)
-	}
-}
-
 func TestResolveEffectiveConfigPathRulesOverridesAndSessionLease(t *testing.T) {
 	root := t.TempDir()
 	now := testOverrideNow

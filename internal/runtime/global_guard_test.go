@@ -244,6 +244,10 @@ func TestRunGuardCheckLayerAGlobalGuards(t *testing.T) {
 	installTestGuardManifest(t, homeDir, "harness-exec", []string{"harness"}, map[string]any{
 		"exec_tools":     []any{"run_command", "Bash"},
 		"mutating_tools": []any{"write_file", "edit_file"},
+		"payload_mapping": map[string]any{
+			"command_keys": []any{"CommandLine"},
+			"path_keys":    []any{"Path"},
+		},
 	})
 	installDeclarativeGuardApp(t, homeDir, "no-host-node", []string{"global", "project"}, []any{
 		map[string]any{
@@ -307,6 +311,10 @@ func TestRunGuardCheckLayerBNonWeakeningAndDedupe(t *testing.T) {
 	installTestGuardManifest(t, homeDir, "harness-exec", []string{"harness"}, map[string]any{
 		"exec_tools":     []any{"run_command"},
 		"mutating_tools": []any{"write_file"},
+		"payload_mapping": map[string]any{
+			"command_keys": []any{"CommandLine"},
+			"path_keys":    []any{"Path"},
+		},
 	})
 	installDeclarativeGuardApp(t, homeDir, "no-host-node", []string{"global", "project"}, []any{
 		map[string]any{"pattern": `\bnpm\b`, "action": "deny", "reason": "global no-npm", "exec_only": true},

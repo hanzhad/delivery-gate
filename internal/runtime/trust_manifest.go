@@ -12,6 +12,7 @@ import (
 
 var (
 	trustHex64Re       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	trustCapIDRe       = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	trustDrivePrefRe   = regexp.MustCompile(`^[A-Za-z]:`)
 	trustReservedMCP   = rtSet("pr_gate_status gate_config_get gate_merge gate_config_set gate_override_set")
 	trustMCPKeys       = rtSet("name mode description inputSchema action")
@@ -77,6 +78,22 @@ func isMapVal(v any) bool  { _, ok := v.(map[string]any); return ok }
 func isCleanStr(v any) bool {
 	s, ok := v.(string)
 	return ok && strings.TrimSpace(s) != "" && !strings.ContainsRune(s, 0)
+}
+
+func validateCapabilityList(raw any, msg string) error {
+	sq, ok := raw.([]any)
+	if !ok {
+		return trustErr("TRUST_ERROR", msg, nil)
+	}
+	seen := map[string]bool{}
+	for _, x := range sq {
+		s, ok := x.(string)
+		if !ok || !trustCapIDRe.MatchString(s) || seen[s] {
+			return trustErr("TRUST_ERROR", msg, nil)
+		}
+		seen[s] = true
+	}
+	return nil
 }
 
 func checkNonEmptyStrList(raw any, msg string) error {
@@ -180,7 +197,8 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 	}{
 		{"default_hooks", validateManifestHooks}, {"option_weakening", validateManifestWeakening},
 		{"guard", validateManifestGuard}, {"mcp_tools", validateManifestMCPTools},
-		{"capabilities", func(v any, p string) error { return checkNonEmptyStrList(v, p+"bad capabilities") }},
+		{"capabilities", func(v any, p string) error { return validateCapabilityList(v, p+"bad capabilities") }},
+		{"requires_capabilities", func(v any, p string) error { return validateCapabilityList(v, p+"bad requires_capabilities") }},
 		{"migration", validateManifestMigration},
 	} {
 		if raw, has := m[chk.k]; has {
@@ -198,6 +216,9 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 		if _, hasDH := m["default_hooks"]; hasDH {
 			return nil, trustErr("TRUST_ERROR", l+"harness app cannot declare default_hooks", nil)
 		}
+	}
+	if _, hasRC := m["requires_capabilities"]; hasRC && !isPureSkillManifest(m) {
+		return nil, trustErr("TRUST_ERROR", l+"requires_capabilities is allowed only on pure skill apps", nil)
 	}
 	if err := validatePureSkillManifest(m, l); err != nil {
 		return nil, err

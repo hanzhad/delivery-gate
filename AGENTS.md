@@ -79,6 +79,7 @@ Run these commands inside the leased workspace before opening a pull request:
 ```bash
 go vet ./...
 go test -race ./...
+(cd sdk && go vet ./... && go test -race ./...)
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q scripts tests
 shellcheck bin/delivery-gate install.sh

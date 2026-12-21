@@ -41,11 +41,7 @@ type GuardTargetOptions struct {
 }
 
 var (
-	guardTargetPathKeys = []string{
-		"TargetFile", "target_file", "AbsolutePath", "Path", "path", "file_path",
-		"DirectoryPath", "SearchPath", "SearchDirectory", "subdir", "target_path",
-		"destination", "dest", "source", "src", "notebook_path", "project_root",
-	}
+	guardTargetPathKeys = []string{"path", "project_root", "source", "destination"}
 	guardDirChangeCmds = wordSet("cd pushd popd set-location sl push-location pop-location")
 	guardCDFlags       = wordSet("-l -p -e -@ /d -path -literalpath -passthru")
 	guardPatternCmds   = wordSet("grep rg egrep fgrep sed awk perl")
@@ -60,7 +56,6 @@ var (
 	guardWinAbsRe     = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 	guardGitCDirRe    = regexp.MustCompile(`^(?:-C(.+)|--work-tree=(.*))$`)
 	guardCDPathFlagRe = regexp.MustCompile(`^-(?:literal)?path:`)
-	guardPathSlugRe   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	guardGitRefRe     = regexp.MustCompile(`^(?:(?:FETCH_|ORIG_|MERGE_)?HEAD$|\+?(?:refs/|HEAD:))`)
 	guardEnvPathRe    = regexp.MustCompile(`(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[/\\]`)
 	guardEnvOnlyRe    = regexp.MustCompile(`^(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)$`)
@@ -187,22 +182,6 @@ func FindTargetRootWithHome(path string, cwd string, writableRoots []string, fal
 	return ""
 }
 
-func looksLikeLocalProjectPath(v string) bool {
-	if v == "" {
-		return false
-	}
-	if strings.ContainsRune("/~.", rune(v[0])) || guardWinAbsRe.MatchString(v) || strings.Contains(v, `\`) {
-		return true
-	}
-	parts := strings.Split(v, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || parts[0] == "." || parts[0] == ".." || parts[1] == "." || parts[1] == ".." ||
-		!guardPathSlugRe.MatchString(parts[0]) || !guardPathSlugRe.MatchString(parts[1]) {
-		return true
-	}
-	_, err := os.Stat(v)
-	return err == nil
-}
-
 func extractMapPaths(u map[string]any) []string {
 	if u == nil {
 		return nil
@@ -227,11 +206,6 @@ func extractMapPaths(u map[string]any) []string {
 			}
 		}
 	}
-	if pv, ok := u["project"].(string); ok {
-		if ps := strings.TrimSpace(pv); ps != "" && looksLikeLocalProjectPath(ps) {
-			out = append(out, ps)
-		}
-	}
 	return out
 }
 
@@ -239,31 +213,63 @@ func extractRawCommandTokens(u map[string]any) []ShellToken {
 	if u == nil {
 		return nil
 	}
-	for _, k := range []string{"argv", "command", "cmd"} {
-		switch seq := u[k].(type) {
+	var out []ShellToken
+	seen := map[string]bool{}
+	appendToks := func(key string, toks []ShellToken) {
+		if len(toks) == 0 || seen[key] {
+			return
+		}
+		seen[key] = true
+		if len(out) > 0 {
+			out = append(out, ShellToken{Value: ";", Quoted: false})
+		}
+		out = append(out, toks...)
+	}
+	addVal := func(v any) {
+		switch seq := v.(type) {
+		case string:
+			if s := strings.TrimSpace(seq); s != "" {
+				appendToks("s:"+s, TokenizeShell(s, true))
+			}
 		case []string:
-			out := make([]ShellToken, len(seq))
+			if len(seq) == 0 {
+				return
+			}
+			toks := make([]ShellToken, len(seq))
 			for i, s := range seq {
 				_, ar := matchAttachedRedir(s)
-				out[i] = ShellToken{Value: s, Quoted: !ar}
+				toks[i] = ShellToken{Value: s, Quoted: !ar}
 			}
-			return out
+			appendToks("a:"+strings.Join(seq, "\x00"), toks)
 		case []any:
-			out := make([]ShellToken, len(seq))
+			if len(seq) == 0 {
+				return
+			}
+			parts := make([]string, len(seq))
+			toks := make([]ShellToken, len(seq))
 			for i, item := range seq {
 				s := fmt.Sprint(item)
+				parts[i] = s
 				_, ar := matchAttachedRedir(s)
-				out[i] = ShellToken{Value: s, Quoted: !ar}
+				toks[i] = ShellToken{Value: s, Quoted: !ar}
 			}
-			return out
+			appendToks("a:"+strings.Join(parts, "\x00"), toks)
 		}
 	}
-	for _, k := range []string{"CommandLine", "commandLine", "command", "cmd"} {
-		if rc, ok := u[k].(string); ok && strings.TrimSpace(rc) != "" {
-			return TokenizeShell(rc, true)
+	for _, k := range []string{"argv", "command", "cmd"} {
+		addVal(u[k])
+	}
+	switch cmds := u["commands"].(type) {
+	case []string:
+		for _, c := range cmds {
+			addVal(c)
+		}
+	case []any:
+		for _, c := range cmds {
+			addVal(c)
 		}
 	}
-	return nil
+	return out
 }
 
 func extractSegmentTargets(rp, kp []ShellToken, cd string, stack *[]string, baseDir string, dirChanged bool, joiner string, isWindows bool) (ExtractedCommandSegment, string) {

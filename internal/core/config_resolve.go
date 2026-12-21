@@ -4,14 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 )
-
-var prManualRe = regexp.MustCompile(`(?i)<!--\s*gate:\s*merge\s*=\s*manual\s*-->`)
 
 // ResolveOptions configures effective config evaluation for a PR, task, or session.
 type ResolveOptions struct {
@@ -22,25 +19,6 @@ type ResolveOptions struct {
 	HeadRef      *string
 	Workspace    WorkspacePort
 	Now          *time.Time
-}
-
-// ExtractPRStrengthenDirectives extracts merge-strengthening directives from PR text and labels.
-func ExtractPRStrengthenDirectives(body string, labels, manualMergeLabels []string) map[string]any {
-	mml := map[string]bool{}
-	for _, x := range manualMergeLabels {
-		if s := strings.ToLower(strings.TrimSpace(x)); s != "" {
-			mml[s] = true
-		}
-	}
-	if prManualRe.MatchString(body) {
-		return map[string]any{"merge_policy": "manual"}
-	}
-	for _, l := range labels {
-		if mml[strings.ToLower(strings.TrimSpace(l))] {
-			return map[string]any{"merge_policy": "manual"}
-		}
-	}
-	return map[string]any{}
 }
 
 func hookSpecToDict(h HookSpec) map[string]any {

@@ -313,9 +313,6 @@ func TestSubprocessWorkspaceAndForgeAdapters(t *testing.T) {
 	if num, err := fg.CreatePR(ctx, "acme/demo", "feat/x", "main", "t", "b"); err != nil || num != 42 {
 		t.Fatalf("CreatePR = (%d, %v)", num, err)
 	}
-	if actor, err := fg.CurrentActor(ctx); err != nil || actor != "agent-bot" {
-		t.Fatalf("CurrentActor = (%q, %v)", actor, err)
-	}
 	mergeOut, err := fg.SquashMerge(ctx, "acme/demo", 7, "deadbeef")
 	if err != nil || !mergeOut.Merged || mergeOut.MergeCommitOID != "feedface" {
 		t.Fatalf("SquashMerge = (%+v, %v)", mergeOut, err)

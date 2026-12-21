@@ -31,7 +31,6 @@ type WorkspacePort interface {
 	CompareCommits(ctx context.Context, projectRoot, workspaceID, baseOID, headOID string) ([]ChangedFile, error)
 	Park(ctx context.Context, projectRoot, workspaceID, holder string, reason *string) (WorkspaceLease, error)
 	Release(ctx context.Context, req ReleaseOptions) error
-	GuardRules() []CommandGuardRule
 	WritableRoots(projectRoot string) []string
 }
 
@@ -45,9 +44,7 @@ type ForgePort interface {
 	CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error)
 	AssignPR(ctx context.Context, repo string, prNumber int, assignees []string) error
 	PostComment(ctx context.Context, repo string, prNumber int, body string) error
-	CurrentActor(ctx context.Context) (string, error)
 	SquashMerge(ctx context.Context, repo string, prNumber int, expectedHeadSHA string) (MergeOutcome, error)
-	GuardRules() []CommandGuardRule
 }
 
 // TrackerPort defines issue tracker reference extraction, validation, and health checks.
