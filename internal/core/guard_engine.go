@@ -34,6 +34,15 @@ type GuardContext struct {
 	ResolveHeadBranch                                                                                             func(dir string) string
 }
 
+// AskRuleTarget scopes which tool inputs an AskRule matches against.
+type AskRuleTarget string
+
+const (
+	AskRuleTargetAllArgs      AskRuleTarget = "all_args"
+	AskRuleTargetPathsAndExec AskRuleTarget = "paths_and_exec"
+	AskRuleTargetExec         AskRuleTarget = "exec"
+)
+
 // AskRule defines a declarative regex guard rule evaluated against tool calls.
 type AskRule struct {
 	Name     string
@@ -41,6 +50,7 @@ type AskRule struct {
 	Action   GuardAction
 	Reason   string
 	ExecOnly bool
+	Target   AskRuleTarget
 	Tools    []string
 }
 
@@ -547,11 +557,14 @@ func collectStringLeaves(v any, out *[]string) {
 	}
 }
 
-func evalAskRules(ts string, uArgs map[string]any, views []string, ctx GuardContext, rules []AskRule) *GuardDecision {
+func evalAskRules(ts string, uArgs map[string]any, ps, views, redirs []string, ctx GuardContext, rules []AskRule) *GuardDecision {
 	if len(rules) == 0 {
 		return nil
 	}
 	isExecTool := toSet(ctx.ExecTools, false)[ts]
+	execTargets := make([]string, 0, len(views)+len(redirs))
+	execTargets = append(execTargets, views...)
+	execTargets = append(execTargets, redirs...)
 	var leaves []string
 	leavesLoaded := false
 	var best *GuardDecision
@@ -569,20 +582,39 @@ func evalAskRules(ts string, uArgs map[string]any, views []string, ctx GuardCont
 		if len(rule.Tools) > 0 && !slices.Contains(rule.Tools, ts) {
 			continue
 		}
+		tgt := rule.Target
+		if tgt == "" {
+			if rule.ExecOnly {
+				tgt = AskRuleTargetExec
+			} else {
+				tgt = AskRuleTargetAllArgs
+			}
+		}
 		var targets []string
-		if rule.ExecOnly {
-			if !isExecTool || len(views) == 0 {
+		switch tgt {
+		case AskRuleTargetExec:
+			if !isExecTool || len(execTargets) == 0 {
 				continue
 			}
-			targets = views
-		} else if len(views) > 0 {
-			targets = views
-		} else {
-			if !leavesLoaded {
-				collectStringLeaves(uArgs, &leaves)
-				leavesLoaded = true
+			targets = execTargets
+		case AskRuleTargetPathsAndExec:
+			if isExecTool || len(execTargets) > 0 {
+				targets = execTargets
+			} else {
+				targets = ps
 			}
-			targets = leaves
+		case AskRuleTargetAllArgs:
+			if len(execTargets) > 0 {
+				targets = execTargets
+			} else {
+				if !leavesLoaded {
+					collectStringLeaves(uArgs, &leaves)
+					leavesLoaded = true
+				}
+				targets = leaves
+			}
+		default:
+			continue
 		}
 		for _, s := range targets {
 			if rule.Regex.MatchString(s) {
@@ -634,8 +666,8 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = mergeDecision(dec, bindDeliveryGateMCP(ts, uArgs, ctx), rwa)
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
-	var views, stack []string
-	seenViews, cdir := map[string]bool{}, ctx.Cwd
+	var views, allRedirs, stack []string
+	seenViews, seenRedirs, cdir := map[string]bool{}, map[string]bool{}, ctx.Cwd
 	var evalSeg func(sp []ShellToken, c GuardContext, jn string) string
 	evalSeg = func(sp []ShellToken, c GuardContext, jn string) string {
 		un := UnwrapCommand(sp, c.CLIModuleAliases, guardBaseDir(c))
@@ -653,6 +685,11 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		cmdToks, redirs := SplitRedirections(un.Tokens, c.IsWindows)
 		if s := strings.Join(cmdToks, " "); len(cmdToks) > 0 && !seenViews[s] {
 			seenViews[s], views = true, append(views, s)
+		}
+		for _, r := range redirs {
+			if r != "" && !seenRedirs[r] {
+				seenRedirs[r], allRedirs = true, append(allRedirs, r)
+			}
 		}
 		dec = pickDecision(dec, checkDeliveryGateCLI(cmdToks))
 		cmdOnly := make([]ShellToken, len(cmdToks))
@@ -691,7 +728,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx, ts == "list_dir"))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
-	dec = pickDecision(dec, evalAskRules(ts, uArgs, views, ctx, opts.AskRules))
+	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, ctx, opts.AskRules))
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
 		if rule.Matcher != nil {
