@@ -80,7 +80,7 @@ function envCard(list) {
 }
 
 function detail(ctx, slug, initialItem, header, main) {
-  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, diff = null, err = "", wb = null;
+  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, diff = null, err = "", wb = null, configBannerDismissed = false;
   const e = U.enc(slug), p = `/api/v1/projects/${e}`, title = U.projName(slug);
 
   const keyToName = (k) => String(k || "").replace(/^(?:preset|app):/, "");
@@ -122,19 +122,33 @@ function detail(ctx, slug, initialItem, header, main) {
   const drawRight = () => {
     if (!wb) return;
     if (curKey === "__config__") {
+      const cfgErr = String(ins?.config_error || cfgData?.config_error || "");
+      if (cfgErr && !configBannerDismissed) {
+        wb.setRight(U.el("div", { className: "dg-eb", role: "alert" },
+          Icon("alert-triangle", { size: 18 }),
+          U.el("span", {}, cfgErr),
+          Button({ label: "Open config", variant: "tonal", icon: "edit", onClick: () => { configBannerDismissed = true; drawRight(); } })));
+        return;
+      }
+      const editor = U.configEditor(ctx, {
+        title: `${title} config`,
+        subtitle: "Form, Raw JSON, Resolved.",
+        getUrl: `${p}/config`,
+        rawKey: "raw",
+        saveUrl: `${p}/config`,
+        valUrl: `${p}/config/validate`,
+        projectSlug: slug,
+        initialData: cfgData,
+        onSaved: () => { configBannerDismissed = false; cache.ins.delete(slug); cache.cfg.delete(slug); reload(); },
+      });
+      if (cfgErr) {
+        const rawTab = Array.from(editor.querySelectorAll('[role="tab"]')).find((b) => b.textContent === "Raw JSON");
+        if (rawTab) rawTab.click();
+      }
       wb.setRight(
         diff ? U.crd("Diff check", U.row(U.bdg(diff.verdict || "OK", diff.verdict === "OK" ? "primary" : "secondary"), U.sub(diff.summary || "")), { tone: "low" }) : null,
-        U.configEditor(ctx, {
-          title: `${title} config`,
-          subtitle: "Form, Raw JSON, Resolved.",
-          getUrl: `${p}/config`,
-          rawKey: "raw",
-          saveUrl: `${p}/config`,
-          valUrl: `${p}/config/validate`,
-          projectSlug: slug,
-          initialData: cfgData,
-          onSaved: () => { cache.ins.delete(slug); cache.cfg.delete(slug); reload(); },
-        }));
+        cfgErr ? U.Err(cfgErr) : null,
+        editor);
       return;
     }
     const item = resolveItem(curKey);
