@@ -216,8 +216,16 @@ func decodeTrackerValidation(raw any) (core.TrackerValidation, error) {
 func (a *SubprocessTrackerAdapter) Health(ctx context.Context, cfg core.ProjectConfig) (kv, error) {
 	return callDecode[kv](ctx, a.proc, "tracker.health", healthPayload(cfg, a.options))
 }
+func (a *SubprocessTrackerAdapter) trackerParams(base, options kv) kv {
+	merged := a.mergeOpts(options)
+	base["options"] = merged
+	if tr := firstNonEmptyRT(strings.TrimSpace(strVal(options["target_repo"])), strings.TrimSpace(strVal(merged["target_repo"]))); tr != "" {
+		base["target_repo"] = tr
+	}
+	return base
+}
 func (a *SubprocessTrackerAdapter) ExtractRefs(ctx context.Context, text string, options kv) ([]core.TaskRef, error) {
-	refs, err := callDecode[[]core.TaskRef](ctx, a.proc, "tracker.extract_refs", kv{"text": text, "options": a.mergeOpts(options)}, "refs")
+	refs, err := callDecode[[]core.TaskRef](ctx, a.proc, "tracker.extract_refs", a.trackerParams(kv{"text": text}, options), "refs")
 	for i := range refs {
 		refs[i].TrackerKind = firstNonEmptyRT(refs[i].TrackerKind, a.appName)
 		refs[i].Raw = firstNonEmptyRT(refs[i].Raw, refs[i].Key)
@@ -232,10 +240,10 @@ func (a *SubprocessTrackerAdapter) callVal(ctx context.Context, method string, p
 	return decodeTrackerValidation(res)
 }
 func (a *SubprocessTrackerAdapter) ValidateOpen(ctx context.Context, ref core.TaskRef, options kv) (core.TrackerValidation, error) {
-	return a.callVal(ctx, "tracker.validate_open", kv{"ref": ref, "options": a.mergeOpts(options)})
+	return a.callVal(ctx, "tracker.validate_open", a.trackerParams(kv{"ref": ref}, options))
 }
 func (a *SubprocessTrackerAdapter) GetTickets(ctx context.Context, refs []core.TaskRef, options kv) (core.TrackerValidation, error) {
-	return a.callVal(ctx, "tracker.get_tickets", kv{"refs": refs, "options": a.mergeOpts(options)})
+	return a.callVal(ctx, "tracker.get_tickets", a.trackerParams(kv{"refs": refs}, options))
 }
 
 // SubprocessReviewerAdapter implements core.ReviewerPort over an api_version: 1 subprocess.

@@ -116,11 +116,12 @@ type (
 	}
 	// AppProcessConfig configures an api_version: 1 JSON-over-stdio subprocess.
 	AppProcessConfig struct {
-		AppName, Dir string
-		Command      []string
-		Env          map[string]string
-		InitParams   map[string]any
-		Timeout      time.Duration
+		AppName, Dir, AppKind string
+		Command               []string
+		ManifestCapabilities  []string
+		Env                   map[string]string
+		InitParams            map[string]any
+		Timeout               time.Duration
 	}
 	rpcResponse struct {
 		frame map[string]any
@@ -140,8 +141,8 @@ type (
 
 // AppProcess manages a persistent api_version: 1 JSON-over-stdio subprocess.
 type AppProcess struct {
-	appName, dir                                    string
-	cmdArgs                                         []string
+	appName, dir, appKind                           string
+	cmdArgs, manifestCaps, effectiveCaps, capDrift  []string
 	env                                             map[string]string
 	initParams                                      map[string]any
 	timeout                                         time.Duration
@@ -163,7 +164,8 @@ func NewAppProcess(cfg AppProcessConfig) *AppProcess {
 		cfg.Timeout = DefaultAppTimeout
 	}
 	return &AppProcess{
-		appName: cfg.AppName, dir: cfg.Dir, cmdArgs: append([]string(nil), cfg.Command...),
+		appName: cfg.AppName, dir: cfg.Dir, appKind: cfg.AppKind, cmdArgs: append([]string(nil), cfg.Command...),
+		manifestCaps: append([]string(nil), cfg.ManifestCapabilities...),
 		env: maps.Clone(cfg.Env), initParams: maps.Clone(cfg.InitParams), timeout: cfg.Timeout,
 		pending: map[int]*pendingCall{}, metadata: map[string]any{},
 	}
@@ -174,6 +176,20 @@ func (p *AppProcess) Metadata() map[string]any {
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
 	return maps.Clone(p.metadata)
+}
+
+// EffectiveCapabilities returns the runtime-verified capabilities of the subprocess.
+func (p *AppProcess) EffectiveCapabilities() []string {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	return append([]string(nil), p.effectiveCaps...)
+}
+
+// CapabilityDrift returns capabilities reported by initialize that are absent from the manifest.
+func (p *AppProcess) CapabilityDrift() []string {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	return append([]string(nil), p.capDrift...)
 }
 
 // StderrTail returns the redacted last MaxStderrTailBytes of subprocess stderr output.
@@ -397,9 +413,14 @@ func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (
 		p.kill(gen, true, err)
 		return 0, err
 	}
+	effCaps, drift, capErr := p.verifyCapabilities(meta)
+	if capErr != nil {
+		p.kill(gen, true, capErr)
+		return 0, capErr
+	}
 	p.stateMu.Lock()
 	if p.gen == gen {
-		p.metadata = meta
+		p.metadata, p.effectiveCaps, p.capDrift = meta, effCaps, drift
 	}
 	p.stateMu.Unlock()
 	return gen, nil
@@ -506,8 +527,8 @@ func (p *AppProcess) Close() {
 type (
 	// ResolvedApp describes a verified installed app ready to spawn by AppHost.
 	ResolvedApp struct {
-		AppName, Source, Kind, Entrypoint, AppDir string
-		Command, EnvAllowlist, EnvPrefixes        []string
+		AppName, Source, Kind, Entrypoint, AppDir        string
+		Command, EnvAllowlist, EnvPrefixes, Capabilities []string
 	}
 	// AppResolver verifies and resolves an installed app by name.
 	AppResolver func(homeDir, appName string) (ResolvedApp, error)
@@ -572,10 +593,53 @@ func (h *AppHost) Process(appName string, options map[string]any) (*AppProcess, 
 		return nil, wrapHostErr(err, appName, res.Source)
 	}
 	h.procs[key] = NewAppProcess(AppProcessConfig{
-		AppName: appName, Command: cmd, Env: env, Dir: firstNonEmptyRT(res.AppDir, filepath.Join(h.cfg.HomeDir, "apps", appName)), Timeout: h.cfg.Timeout,
+		AppName: appName, AppKind: res.Kind, Command: cmd, ManifestCapabilities: res.Capabilities, Env: env, Dir: firstNonEmptyRT(res.AppDir, filepath.Join(h.cfg.HomeDir, "apps", appName)), Timeout: h.cfg.Timeout,
 		InitParams: map[string]any{"app": appName, "config": map[string]any{"repo": h.cfg.Repo, "default_branch": h.cfg.DefaultBranch, "project_root": h.cfg.ProjectRoot, "options": optsCopy}, "env": map[string]any{"home_dir": h.cfg.HomeDir, "state_dir": h.cfg.StateDir}},
 	})
 	return h.procs[key], nil
+}
+
+func (p *AppProcess) verifyCapabilities(meta map[string]any) ([]string, []string, error) {
+	if p.appKind != "artifact" {
+		return append([]string(nil), p.manifestCaps...), nil, nil
+	}
+	rawCaps, hasCaps := meta["capabilities"]
+	if !hasCaps && len(p.manifestCaps) == 0 {
+		return []string{}, nil, nil
+	}
+	initCaps := toStringSlice(rawCaps)
+	for _, mc := range p.manifestCaps {
+		if !slices.Contains(initCaps, mc) {
+			return nil, nil, newAppHostError(fmt.Sprintf("capability mismatch:%s: manifest declares %q not in initialize", p.appName, mc), "CAPABILITY_MISMATCH", p.appName, "", nil)
+		}
+	}
+	eff := make([]string, 0, len(p.manifestCaps))
+	for _, mc := range p.manifestCaps {
+		if slices.Contains(initCaps, mc) && !slices.Contains(eff, mc) {
+			eff = append(eff, mc)
+		}
+	}
+	var drift []string
+	for _, ic := range initCaps {
+		if !slices.Contains(p.manifestCaps, ic) && !slices.Contains(drift, ic) {
+			drift = append(drift, ic)
+		}
+	}
+	slices.Sort(eff)
+	slices.Sort(drift)
+	return eff, drift, nil
+}
+
+// ProbeCapabilities starts appName if needed and returns its effective capabilities and drift.
+func (h *AppHost) ProbeCapabilities(ctx context.Context, appName string, options map[string]any) ([]string, []string, error) {
+	proc, err := h.Process(appName, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := proc.ensureRunning(ctx, h.cfg.Timeout); err != nil {
+		return nil, nil, err
+	}
+	return proc.EffectiveCapabilities(), proc.CapabilityDrift(), nil
 }
 
 // Call obtains a warm AppProcess for appName and invokes method with params.

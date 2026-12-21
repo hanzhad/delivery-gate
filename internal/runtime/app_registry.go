@@ -173,6 +173,7 @@ func resolveVerifiedApp(homeDir, appName string) (ResolvedApp, error) {
 		Command:      cmd,
 		EnvAllowlist: toStringSlice(mf["env_allowlist"]),
 		EnvPrefixes:  toStringSlice(mf["env_prefixes"]),
+		Capabilities: toStringSlice(mf["capabilities"]),
 	}, nil
 }
 
