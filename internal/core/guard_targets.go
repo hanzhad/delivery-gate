@@ -213,31 +213,63 @@ func extractRawCommandTokens(u map[string]any) []ShellToken {
 	if u == nil {
 		return nil
 	}
-	for _, k := range []string{"argv", "command", "cmd"} {
-		switch seq := u[k].(type) {
+	var out []ShellToken
+	seen := map[string]bool{}
+	appendToks := func(key string, toks []ShellToken) {
+		if len(toks) == 0 || seen[key] {
+			return
+		}
+		seen[key] = true
+		if len(out) > 0 {
+			out = append(out, ShellToken{Value: ";", Quoted: false})
+		}
+		out = append(out, toks...)
+	}
+	addVal := func(v any) {
+		switch seq := v.(type) {
+		case string:
+			if s := strings.TrimSpace(seq); s != "" {
+				appendToks("s:"+s, TokenizeShell(s, true))
+			}
 		case []string:
-			out := make([]ShellToken, len(seq))
+			if len(seq) == 0 {
+				return
+			}
+			toks := make([]ShellToken, len(seq))
 			for i, s := range seq {
 				_, ar := matchAttachedRedir(s)
-				out[i] = ShellToken{Value: s, Quoted: !ar}
+				toks[i] = ShellToken{Value: s, Quoted: !ar}
 			}
-			return out
+			appendToks("a:"+strings.Join(seq, "\x00"), toks)
 		case []any:
-			out := make([]ShellToken, len(seq))
+			if len(seq) == 0 {
+				return
+			}
+			parts := make([]string, len(seq))
+			toks := make([]ShellToken, len(seq))
 			for i, item := range seq {
 				s := fmt.Sprint(item)
+				parts[i] = s
 				_, ar := matchAttachedRedir(s)
-				out[i] = ShellToken{Value: s, Quoted: !ar}
+				toks[i] = ShellToken{Value: s, Quoted: !ar}
 			}
-			return out
+			appendToks("a:"+strings.Join(parts, "\x00"), toks)
 		}
 	}
-	for _, k := range []string{"command", "cmd"} {
-		if rc, ok := u[k].(string); ok && strings.TrimSpace(rc) != "" {
-			return TokenizeShell(rc, true)
+	for _, k := range []string{"argv", "command", "cmd"} {
+		addVal(u[k])
+	}
+	switch cmds := u["commands"].(type) {
+	case []string:
+		for _, c := range cmds {
+			addVal(c)
+		}
+	case []any:
+		for _, c := range cmds {
+			addVal(c)
 		}
 	}
-	return nil
+	return out
 }
 
 func extractSegmentTargets(rp, kp []ShellToken, cd string, stack *[]string, baseDir string, dirChanged bool, joiner string, isWindows bool) (ExtractedCommandSegment, string) {

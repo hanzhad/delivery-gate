@@ -181,18 +181,62 @@ func normalizeGuardArgs(d, pm map[string]any) map[string]any {
 	out := map[string]any{}
 	maps.Copy(out, d)
 	if ck := guardPayloadKeys(pm, "command"); len(ck) > 0 {
-		hasCmd := false
-		for _, k := range []string{"command", "cmd", "argv"} {
-			if _, ok := out[k]; ok {
-				hasCmd = true
-				break
+		var cmds []any
+		seen := map[string]bool{}
+		addCmd := func(v any) {
+			switch x := v.(type) {
+			case string:
+				if s := strings.TrimSpace(x); s != "" && !seen["s:"+s] {
+					seen["s:"+s] = true
+					cmds = append(cmds, s)
+				}
+			case []string:
+				if len(x) > 0 {
+					key := "a:" + strings.Join(x, "\x00")
+					if !seen[key] {
+						seen[key] = true
+						cmds = append(cmds, x)
+					}
+				}
+			case []any:
+				if len(x) > 0 {
+					parts := make([]string, len(x))
+					for i, item := range x {
+						parts[i] = fmt.Sprint(item)
+					}
+					key := "a:" + strings.Join(parts, "\x00")
+					if !seen[key] {
+						seen[key] = true
+						cmds = append(cmds, x)
+					}
+				}
 			}
 		}
-		if !hasCmd {
-			if cv := guardFirstVal(out, ck, nil); cv != nil {
-				if s, ok := cv.(string); !ok || strings.TrimSpace(s) != "" {
-					out["command"] = cv
-				}
+		for _, k := range []string{"argv", "command", "cmd"} {
+			addCmd(out[k])
+		}
+		switch existing := out["commands"].(type) {
+		case []string:
+			for _, item := range existing {
+				addCmd(item)
+			}
+		case []any:
+			for _, item := range existing {
+				addCmd(item)
+			}
+		}
+		for _, k := range ck {
+			addCmd(out[k])
+		}
+		if len(cmds) > 0 {
+			_, hasCmd := out["command"]
+			_, hasArgv := out["argv"]
+			_, hasLegacy := out["cmd"]
+			if !hasCmd && !hasArgv && !hasLegacy {
+				out["command"] = cmds[0]
+			}
+			if len(cmds) > 1 {
+				out["commands"] = cmds
 			}
 		}
 	}

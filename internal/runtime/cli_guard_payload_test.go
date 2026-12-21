@@ -462,3 +462,87 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 		}
 	})
 }
+func TestGuardPayloadCommandKeysNotShadowedByCanonicalCommand(t *testing.T) {
+	pm := map[string]any{
+		"command_keys": []any{"CommandLine", "custom_cmd"},
+	}
+
+	// Canonical "command" must NOT suppress manifest-declared "CommandLine".
+	_, _, _, tn, ta := extractGuardPayload(map[string]any{
+		"tool_name": "run_command",
+		"args": map[string]any{
+			"CommandLine": "rm -rf x",
+			"command":     "ls",
+		},
+	}, pm, nil)
+	if tn != "run_command" {
+		t.Fatalf("toolName = %q, want run_command", tn)
+	}
+	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{Cwd: t.TempDir()})
+	var views []string
+	for _, seg := range plan.Segments {
+		parts := make([]string, len(seg.UnwrappedTokens))
+		for i, tok := range seg.UnwrappedTokens {
+			parts[i] = tok.Value
+		}
+		views = append(views, strings.Join(parts, " "))
+	}
+	if !slices.Contains(views, "ls") || !slices.Contains(views, "rm -rf x") {
+		t.Errorf("evaluated command views = %v, want both %q and %q", views, "ls", "rm -rf x")
+	}
+
+	// Multiple manifest command_keys entries must ALL be preserved and evaluated.
+	_, _, _, _, taMulti := extractGuardPayload(map[string]any{
+		"tool_name": "run_command",
+		"args": map[string]any{
+			"CommandLine": "echo ok",
+			"custom_cmd":  "rm -rf y",
+		},
+	}, pm, nil)
+	planMulti := core.ExtractGuardTargets("run_command", taMulti, core.GuardTargetOptions{Cwd: t.TempDir()})
+	var multiViews []string
+	for _, seg := range planMulti.Segments {
+		parts := make([]string, len(seg.UnwrappedTokens))
+		for i, tok := range seg.UnwrappedTokens {
+			parts[i] = tok.Value
+		}
+		multiViews = append(multiViews, strings.Join(parts, " "))
+	}
+	if !slices.Contains(multiViews, "echo ok") || !slices.Contains(multiViews, "rm -rf y") {
+		t.Errorf("multi command_keys views = %v, want both %q and %q", multiViews, "echo ok", "rm -rf y")
+	}
+
+	// End-to-end guard check: canonical benign "command":"ls" cannot bypass a deny rule on "CommandLine":"rm -rf x".
+	homeDir := t.TempDir()
+	outsideDir := t.TempDir()
+	installTestGuardManifest(t, homeDir, "harness-cmd", []string{"harness"}, map[string]any{
+		"exec_tools": []any{"run_command"},
+		"payload_mapping": map[string]any{
+			"command_keys": []any{"CommandLine", "custom_cmd"},
+		},
+	})
+	installDeclarativeGuardApp(t, homeDir, "block-rm", []string{"global"}, []any{
+		map[string]any{
+			"pattern":   `\brm\s+-rf\b`,
+			"action":    "deny",
+			"reason":    "rm -rf blocked",
+			"exec_only": true,
+		},
+	})
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 4,
+		"apps":    map[string]any{"block-rm": map[string]any{}},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	pay := `{"tool_name":"run_command","args":{"CommandLine":"rm -rf x","command":"ls"},"cwd":"` + filepath.ToSlash(outsideDir) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, outsideDir, pay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check shadowed command rc=%d out=%s", rc, out.String())
+	}
+	res := decodeCLIJSON(t, out)
+	if res["action"] != "deny" || !strings.Contains(strVal(res["reason"]), "rm -rf blocked") {
+		t.Errorf("guard check shadowed CommandLine = %v, want deny(rm -rf blocked)", res)
+	}
+}
