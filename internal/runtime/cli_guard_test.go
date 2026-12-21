@@ -34,6 +34,13 @@ func installTestGuardApp(t *testing.T, homeDir, name string, sensKeys []string) 
 		"guard": map[string]any{
 			"sensitive_keys": sensKeys,
 			"mutating_tools": []string{"edit_file", "write_file"},
+			"mcp_wrappers": []any{
+				map[string]any{
+					"tool":      "call_mcp_tool",
+					"name_keys": []any{"ToolName", "tool_name", "name"},
+					"args_keys": []any{"Arguments", "arguments"},
+				},
+			},
 		},
 	}
 	b, _ := json.Marshal(mf)

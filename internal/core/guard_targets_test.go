@@ -65,7 +65,10 @@ func TestExtractGuardTargetsFileArgsAndProjectSlugFiltering(t *testing.T) {
 	slugPlan := ExtractGuardTargets("call_mcp_tool", map[string]any{
 		"ToolName":  "mcp_ws_acquire",
 		"Arguments": map[string]any{"project": "acme/remote-repo"},
-	}, GuardTargetOptions{Cwd: repoA})
+	}, GuardTargetOptions{
+		Cwd:         repoA,
+		MCPWrappers: []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
+	})
 	if slugPlan.HasExplicitPaths {
 		t.Errorf("owner/repo slug should not be treated as local path: resolved=%v", slugPlan.ResolvedPaths)
 	}

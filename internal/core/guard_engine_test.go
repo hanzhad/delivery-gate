@@ -107,6 +107,7 @@ func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
 		ExecTools:               []string{"run_command"},
 		MCPToolSuffixes:         []string{"slot_write", "write", "edit", "put"},
 		SensitiveKeys:           []string{"lease_token"},
+		MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
 	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
 
@@ -169,6 +170,7 @@ func TestEvaluatePreToolMCPBindingAndAdapterRewrite(t *testing.T) {
 		RootSessionID:   "root-sess",
 		ExecTools:       []string{"run_command"},
 		MCPToolSuffixes: []string{"acquire"},
+		MCPWrappers:     []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
 
 	decBind := EvaluatePreTool("call_mcp_tool", map[string]any{
@@ -377,6 +379,7 @@ func TestEvaluatePreToolCoordinatorBarrierScopesToRepoAndWritableRoots(t *testin
 		MutatingTools:           []string{"write_file", "create_file", "edit_file"},
 		CoordinatorBlockedTools: []string{"slot_write", "write", "edit", "put"},
 		MCPToolSuffixes:         []string{"slot_write", "write", "edit", "put"},
+		MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
 	opts := PreToolOptions{
 		ConfigLoader:  guardTestConfigLoader(repo, true),

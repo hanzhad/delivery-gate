@@ -196,7 +196,34 @@ func normalizeGuardArgs(d, pm map[string]any) map[string]any {
 	return out
 }
 
-func extractGuardPayload(pay, pm map[string]any) (sid, rsid string, isCoord bool, toolName string, toolArgs map[string]any) {
+func legacyMCPWrappersFromPayloadMapping(pm map[string]any) []core.MCPWrapperSpec {
+	if len(pm) == 0 {
+		return nil
+	}
+	mw, _ := pm["mcp_wrapper"].(map[string]any)
+	tools := guardPayloadKeys(mw, "tool")
+	if len(tools) == 0 {
+		tools = guardPayloadKeys(pm, "mcp_wrapper_tool")
+	}
+	if len(tools) == 0 {
+		return nil
+	}
+	nameKeys := guardPayloadKeys(mw, "name")
+	if len(nameKeys) == 0 {
+		nameKeys = guardPayloadKeys(pm, "mcp_name", "ToolName", "tool_name", "name")
+	}
+	argsKeys := guardPayloadKeys(mw, "args")
+	if len(argsKeys) == 0 {
+		argsKeys = guardPayloadKeys(pm, "mcp_args", "Arguments", "arguments")
+	}
+	out := make([]core.MCPWrapperSpec, 0, len(tools))
+	for _, tool := range tools {
+		out = append(out, core.MCPWrapperSpec{Tool: tool, NameKeys: nameKeys, ArgsKeys: argsKeys})
+	}
+	return out
+}
+
+func extractGuardPayload(pay, pm map[string]any, wrappers []core.MCPWrapperSpec) (sid, rsid string, isCoord bool, toolName string, toolArgs map[string]any) {
 	sk := append([]string{"session_id"}, guardPayloadKeys(pm, "session_id")...)
 	rk := append([]string{"root_session_id"}, guardPayloadKeys(pm, "root_session_id")...)
 	ts := guardFirstNonNil(pm["tool_call"], pm["tool_call_key"])
@@ -239,37 +266,33 @@ func extractGuardPayload(pay, pm map[string]any) (sid, rsid string, isCoord bool
 		rawTA = guardFirstVal(pay, tak, map[string]any{})
 	}
 
-	mw, _ := pm["mcp_wrapper"].(map[string]any)
-	mwt := guardPayloadKeys(mw, "tool")
-	if len(mwt) == 0 {
-		mwt = guardPayloadKeys(pm, "mcp_wrapper_tool")
+	var matchedWrapper *core.MCPWrapperSpec
+	for i := range wrappers {
+		if strings.TrimSpace(wrappers[i].Tool) == toolName && toolName != "" {
+			matchedWrapper = &wrappers[i]
+			break
+		}
 	}
-	if len(mwt) > 0 && slices.Contains(mwt, toolName) {
+	if matchedWrapper != nil {
 		if taMap, ok := rawTA.(map[string]any); ok {
-			iaKeys := guardPayloadKeys(mw, "args")
-			if len(iaKeys) == 0 {
-				iaKeys = guardPayloadKeys(pm, "mcp_args", "Arguments", "arguments")
-			}
-			ia := guardFirstVal(taMap, iaKeys, map[string]any{})
-			if s, ok := ia.(string); ok {
-				var parsed map[string]any
-				if json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil {
-					ia = parsed
+			out := map[string]any{}
+			maps.Copy(out, taMap)
+			for _, ak := range matchedWrapper.ArgsKeys {
+				ia, exists := out[ak]
+				if !exists {
+					continue
 				}
+				if s, ok := ia.(string); ok {
+					var parsed map[string]any
+					if json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil {
+						out[ak] = normalizeGuardArgs(parsed, pm)
+					}
+				} else if iaMap, ok := ia.(map[string]any); ok {
+					out[ak] = normalizeGuardArgs(iaMap, pm)
+				}
+				break
 			}
-			inKeys := guardPayloadKeys(mw, "name")
-			if len(inKeys) == 0 {
-				inKeys = guardPayloadKeys(pm, "mcp_name", "ToolName", "tool_name", "name")
-			}
-			var normIA any = ia
-			if iaMap, ok := ia.(map[string]any); ok {
-				normIA = normalizeGuardArgs(iaMap, pm)
-			}
-			toolName = "call_mcp_tool"
-			toolArgs = map[string]any{
-				"ToolName":  guardFirstStr(taMap, inKeys),
-				"Arguments": normIA,
-			}
+			toolArgs = out
 		} else {
 			toolArgs = map[string]any{}
 		}

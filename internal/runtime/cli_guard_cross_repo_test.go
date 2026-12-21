@@ -424,6 +424,13 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 			installCrossRepoHelperApp(t, homeDir, "ws-app", []string{"workspace", "guard"}, map[string]any{
 				"mcp_tool_suffixes": []string{"write", "edit", "acquire", "read"},
 				"mutating_tools":    []string{"write", "edit"},
+				"mcp_wrappers": []any{
+					map[string]any{
+						"tool":      "call_mcp_tool",
+						"name_keys": []any{"ToolName", "tool_name", "name"},
+						"args_keys": []any{"Arguments", "arguments"},
+					},
+				},
 				"payload_mapping": map[string]any{
 					"workspace_id_keys": []string{"slot_id"},
 				},
