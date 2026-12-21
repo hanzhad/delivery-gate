@@ -11,6 +11,14 @@ var (
 	reRowElsMultiCollection    = regexp.MustCompile(`\.(?:push|add)\(`)
 	reRowElsIterate            = regexp.MustCompile(`(?:for\s*\(|\.forEach\()`)
 	reSelectCurKeyGuard        = regexp.MustCompile(`(?:\bkey\s*===\s*curKey|\bcurKey\s*===\s*key)\b[^;\n]*return`)
+	reSearchInputType          = regexp.MustCompile(`type\s*:\s*"search"`)
+	reSearchPlaceholder        = regexp.MustCompile(`placeholder\s*:\s*"(?:Filter|Search)\.\.\."`)
+	reSearchOnInput            = regexp.MustCompile(`\bonInput\s*:`)
+	reSearchMatchFn            = regexp.MustCompile(`\.(?:includes|indexOf)\(`)
+	reSideSearchFlexShrinkZero = regexp.MustCompile(`flex-shrink\s*:\s*0\b`)
+	reSideSearchHexColor       = regexp.MustCompile(`#[0-9a-fA-F]{3,8}\b`)
+	reSideSearchOnePxSolid     = regexp.MustCompile(`1px\s+solid`)
+	reSideSearchInlineStyle    = regexp.MustCompile(`\bstyle\s*:|\.style\.`)
 )
 
 func extractSplitWorkbenchBlock(t *testing.T, appJS string) string {
@@ -94,5 +102,71 @@ func TestSplitWorkbenchDuplicateKeysAndInPlaceSelection(t *testing.T) {
 	}
 	if strings.Contains(beforeOnSelect, "dg-side-list") {
 		t.Errorf("web/dist/app.js splitWorkbench select(key) must preserve .dg-side-list scroll position instead of rebuilding it")
+	}
+}
+
+func TestSplitWorkbenchSidebarSearch(t *testing.T) {
+	appJS := readDistFile(t, "app.js")
+	wb := extractSplitWorkbenchBlock(t, appJS)
+
+	if !strings.Contains(wb, "dg-side-search") {
+		t.Errorf("web/dist/app.js splitWorkbench must render a pinned .dg-side-search search container")
+	}
+	if !strings.Contains(wb, `el("input"`) || !reSearchInputType.MatchString(wb) {
+		t.Errorf("web/dist/app.js splitWorkbench must render an <input type=\"search\"> inside .dg-side-search")
+	}
+	if !reSearchPlaceholder.MatchString(wb) {
+		t.Errorf("web/dist/app.js splitWorkbench search input must set placeholder to \"Filter...\" or \"Search...\"")
+	}
+	if !reSearchOnInput.MatchString(wb) {
+		t.Errorf("web/dist/app.js splitWorkbench search input must wire an onInput handler for live filtering")
+	}
+	if strings.Contains(wb, "innerHTML") || reSideSearchInlineStyle.MatchString(wb) {
+		t.Errorf("web/dist/app.js splitWorkbench must not use innerHTML or inline style")
+	}
+	if strings.Contains(wb, "set(leftCol") {
+		t.Errorf("web/dist/app.js splitWorkbench must filter rows in place without remounting the search input")
+	}
+
+	if listIdx := strings.Index(wb, `div("dg-side-list"`); listIdx >= 0 {
+		listCall := wb[listIdx:]
+		if nl := strings.Index(listCall, "\n"); nl >= 0 {
+			listCall = listCall[:nl]
+		}
+		if strings.Contains(listCall, "dg-side-search") {
+			t.Errorf("web/dist/app.js splitWorkbench must place .dg-side-search outside .dg-side-list so it never scrolls away")
+		}
+	}
+
+	if !strings.Contains(wb, "toLowerCase()") || !reSearchMatchFn.MatchString(wb) {
+		t.Errorf("web/dist/app.js splitWorkbench search must filter case-insensitively using toLowerCase() and includes/indexOf")
+	}
+	for _, field := range []string{"title", "subtitle", "badges"} {
+		if !strings.Contains(wb, field) {
+			t.Errorf("web/dist/app.js splitWorkbench search must match against item %s", field)
+		}
+	}
+	if !strings.Contains(wb, ".hidden") && strings.Count(wb, ".filter(") < 2 {
+		t.Errorf("web/dist/app.js splitWorkbench search must hide empty group headers during filtering")
+	}
+	if !strings.Contains(wb, "No matching items") {
+		t.Errorf("web/dist/app.js splitWorkbench search must show \"No matching items\" empty state when zero items match")
+	}
+
+	appCSS := readDistFile(t, "app.css")
+	rule, ok := cssRule(desktopCSS(appCSS), ".dg-side-search")
+	if !ok {
+		t.Errorf("web/dist/app.css missing desktop .dg-side-search rule")
+	} else if !reSideSearchFlexShrinkZero.MatchString(rule) {
+		t.Errorf("web/dist/app.css .dg-side-search rule must set flex-shrink: 0; got: %s", rule)
+	}
+	if reSideSearchHexColor.MatchString(appCSS) {
+		t.Errorf("web/dist/app.css must not contain raw #hex colors")
+	}
+	if reSideSearchOnePxSolid.MatchString(appCSS) {
+		t.Errorf("web/dist/app.css must not contain 1px solid borders")
+	}
+	if strings.Contains(appCSS, "calc(100vh") {
+		t.Errorf("web/dist/app.css must not contain calc(100vh...) offsets")
 	}
 }
