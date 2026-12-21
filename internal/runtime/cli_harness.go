@@ -107,8 +107,10 @@ func filterRulesForHarness(homeDir string, lockData map[string]any, hName string
 	var warnings []string
 	skippedApps := map[string]bool{}
 	for _, r := range rules {
-		mf, err := LoadVerifiedAppManifest(homeDir, r.App, lockData)
-		if err == nil {
+		if skippedApps[r.App] {
+			continue
+		}
+		if mf, err := LoadVerifiedAppManifest(homeDir, r.App, lockData); err == nil {
 			if reqCaps := toStringSlice(mf["requires_capabilities"]); len(reqCaps) > 0 {
 				if miss := missingCapabilities(reqCaps, effCaps); len(miss) > 0 {
 					skippedApps[r.App] = true
@@ -173,9 +175,13 @@ func selectHarnessForCapabilities(ctx context.Context, homeDir, explicit string,
 		return explicit, nil
 	}
 	var matches []string
+	var probeErr error
 	for _, hName := range harnesses {
 		eff, _, err := resolveHarnessCapabilities(ctx, homeDir, lockData, hName)
 		if err != nil {
+			if probeErr == nil {
+				probeErr = err
+			}
 			continue
 		}
 		if len(missingCapabilities(requiredCaps, eff)) == 0 {
@@ -186,6 +192,9 @@ func selectHarnessForCapabilities(ctx context.Context, homeDir, explicit string,
 		return matches[0], nil
 	}
 	if len(matches) == 0 {
+		if probeErr != nil {
+			return "", probeErr
+		}
 		return "", newAppHostError(fmt.Sprintf("no installed harness supports required capabilities %v", requiredCaps), "UNSUPPORTED_CAPABILITY", "", "", nil)
 	}
 	return "", newAppHostError(fmt.Sprintf("multiple harnesses support required capabilities %v: %s (specify --harness)", requiredCaps, strings.Join(matches, ", ")), "INVALID", "", "", nil)

@@ -68,3 +68,42 @@ func TestHarnessCLIRouterStatusTranscriptSpawnAndChaining(t *testing.T) {
 		t.Errorf("unsupported harness output = %q, want UNSUPPORTED_CAPABILITY", combined)
 	}
 }
+func TestFilterRulesForHarnessDeduplicatesWarningsPerApp(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+	installSkillWithRequiresCaps(t, homeDir, "skill-sess", []string{"session_transcript", "session_spawn"})
+	lockData, err := ReadAppsLock(homeDir)
+	if err != nil {
+		t.Fatalf("ReadAppsLock: %v", err)
+	}
+	docs := []RuleDoc{
+		{App: "skill-sess", AgentsMD: "# a"},
+		{App: "skill-sess", SkillMD: "# b"},
+	}
+	filtered, active, warnings := filterRulesForHarness(homeDir, lockData, "harness-basic", []string{"global_rules_sync"}, docs, []string{"skill-sess"})
+	if len(filtered) != 0 || len(active) != 0 {
+		t.Errorf("filtered=%v active=%v, want both empty", filtered, active)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "skipped skill-sess for harness-basic: missing capability") {
+		t.Errorf("warnings = %v, want exactly 1 deduplicated skip warning", warnings)
+	}
+}
+
+func TestHarnessCLIAutoSelectSurfacesProbeError(t *testing.T) {
+	t.Setenv("DG_CAP_HELPER", "1")
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	installArtifactCapApp(t, homeDir, "harness-overclaim", []string{"harness"}, []string{"session_spawn"}, "artifact")
+	t.Setenv("DG_CAP_INIT_CAPS_MAP", `{"harness-overclaim":[]}`)
+
+	cli, out, errBuf := newTestCLI(t, homeDir, projDir, "")
+	if rc := RunCLI(cli, []string{"harness", "spawn-session", "--title", "Fail", "--prompt", "go", "--json"}); rc == 0 {
+		t.Fatalf("harness spawn-session auto-select unexpectedly succeeded: %s", out.String())
+	}
+	combined := out.String() + " " + errBuf.String()
+	if !strings.Contains(combined, "CAPABILITY_MISMATCH") {
+		t.Errorf("auto-select probe error output = %q, want CAPABILITY_MISMATCH", combined)
+	}
+}
