@@ -168,6 +168,28 @@ func (a *SubprocessForgeAdapter) FetchPRSnapshot(ctx context.Context, repo strin
 func (a *SubprocessForgeAdapter) CompareCommits(ctx context.Context, repo, baseOID, headOID string) ([]core.ChangedFile, error) {
 	return callDecode[[]core.ChangedFile](ctx, a.proc, "forge.compare_commits", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "files")
 }
+func (a *SubprocessForgeAdapter) GetCommitTree(ctx context.Context, repo, sha string) (string, error) {
+	treeSHA, err := callStr(ctx, a.proc, "forge.get_commit_tree", kv{"repo": repo, "sha": sha}, "tree_sha", "sha")
+	if err != nil {
+		return "", err
+	}
+	treeSHA = strings.TrimSpace(treeSHA)
+	if treeSHA == "" {
+		return "", newAppHostError("forge.get_commit_tree returned empty tree_sha", "APP_ERROR", "", "", nil)
+	}
+	return treeSHA, nil
+}
+func (a *SubprocessForgeAdapter) GetMergeBase(ctx context.Context, repo, baseOID, headOID string) (string, error) {
+	mbSHA, err := callStr(ctx, a.proc, "forge.get_merge_base", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "merge_base_sha", "sha")
+	if err != nil {
+		return "", err
+	}
+	mbSHA = strings.TrimSpace(mbSHA)
+	if mbSHA == "" {
+		return "", newAppHostError("forge.get_merge_base returned empty merge_base_sha", "APP_ERROR", "", "", nil)
+	}
+	return mbSHA, nil
+}
 func (a *SubprocessForgeAdapter) CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error) {
 	res, err := a.proc.Call(ctx, "forge.create_pr", kv{"repo": repo, "head": head, "base": base, "title": title, "body": body}, CallOptions{})
 	if m, ok := res.(kv); ok {
@@ -293,17 +315,48 @@ func (a *SubprocessReviewerAdapter) CountsTowardBreaker() bool {
 	return a.metaBool("counts_toward_breaker")
 }
 
-func forgeCompareCallback(forge core.ForgePort, defaultRepo string) CallbackHandler {
+func forgeReviewerCallback(forge core.ForgePort, defaultRepo string) CallbackHandler {
 	return func(ctx context.Context, method string, params kv) (any, error) {
-		if method != "host.forge_compare" {
+		repo := firstNonEmptyRT(strVal(params["repo"]), defaultRepo)
+		switch method {
+		case "host.forge_compare":
+			bOID, hOID := strVal(params["base_oid"]), strVal(params["head_oid"])
+			if repo == "" || bOID == "" || hOID == "" {
+				return nil, newAppHostError("missing repo/base_oid/head_oid", "INVALID_PARAMS", "", "", nil)
+			}
+			files, err := forge.CompareCommits(ctx, repo, bOID, hOID)
+			return kv{"files": files}, err
+		case "host.forge_commit_tree":
+			sha := strVal(params["sha"])
+			if repo == "" || sha == "" {
+				return nil, newAppHostError("missing repo/sha", "INVALID_PARAMS", "", "", nil)
+			}
+			treeSHA, err := forge.GetCommitTree(ctx, repo, sha)
+			if err != nil {
+				return nil, err
+			}
+			treeSHA = strings.TrimSpace(treeSHA)
+			if treeSHA == "" {
+				return nil, newAppHostError("forge.get_commit_tree returned empty tree_sha", "APP_ERROR", "", "", nil)
+			}
+			return kv{"tree_sha": treeSHA}, nil
+		case "host.forge_merge_base":
+			bOID, hOID := strVal(params["base_oid"]), strVal(params["head_oid"])
+			if repo == "" || bOID == "" || hOID == "" {
+				return nil, newAppHostError("missing repo/base_oid/head_oid", "INVALID_PARAMS", "", "", nil)
+			}
+			mbSHA, err := forge.GetMergeBase(ctx, repo, bOID, hOID)
+			if err != nil {
+				return nil, err
+			}
+			mbSHA = strings.TrimSpace(mbSHA)
+			if mbSHA == "" {
+				return nil, newAppHostError("forge.get_merge_base returned empty merge_base_sha", "APP_ERROR", "", "", nil)
+			}
+			return kv{"merge_base_sha": mbSHA}, nil
+		default:
 			return nil, newAppHostError("forbidden:"+method, "FORBIDDEN_CALLBACK", "", "", nil)
 		}
-		repo, bOID, hOID := firstNonEmptyRT(strVal(params["repo"]), defaultRepo), strVal(params["base_oid"]), strVal(params["head_oid"])
-		if repo == "" || bOID == "" || hOID == "" {
-			return nil, newAppHostError("missing repo/base_oid/head_oid", "INVALID_PARAMS", "", "", nil)
-		}
-		files, err := forge.CompareCommits(ctx, repo, bOID, hOID)
-		return kv{"files": files}, err
 	}
 }
 func (a *SubprocessReviewerAdapter) Evaluate(ctx context.Context, pr core.PRSnapshot, evalCtx core.ReviewEvalContext) (core.ReviewerVerdict, error) {
@@ -316,7 +369,7 @@ func (a *SubprocessReviewerAdapter) Evaluate(ctx context.Context, pr core.PRSnap
 	}
 	var co CallOptions
 	if a.forge != nil {
-		co.CallbackHandler = forgeCompareCallback(a.forge, evalCtx.Repo)
+		co.CallbackHandler = forgeReviewerCallback(a.forge, evalCtx.Repo)
 	}
 	res, err := a.proc.Call(ctx, "reviewer.evaluate", kv{"pr": pr, "context": ctxP}, co)
 	if err != nil {
@@ -364,11 +417,11 @@ func buildHookCallback(ev core.StageHookEvent, defaultForge core.ForgePort) Call
 			fg = defaultForge
 		}
 		switch method {
-		case "host.forge_compare":
+		case "host.forge_compare", "host.forge_commit_tree", "host.forge_merge_base":
 			if fg == nil {
 				return nil, newAppHostError("forge unavailable", "FORBIDDEN_CALLBACK", "", "", nil)
 			}
-			return forgeCompareCallback(fg, ev.Repo)(ctx, method, params)
+			return forgeReviewerCallback(fg, ev.Repo)(ctx, method, params)
 		case "host.forge_assign":
 			if ev.ReadOnly || fg == nil {
 				return nil, newAppHostError("forge_assign forbidden", "FORBIDDEN_CALLBACK", "", "", nil)

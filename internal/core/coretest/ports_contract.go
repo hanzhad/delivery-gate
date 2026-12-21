@@ -32,6 +32,16 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 		t.Errorf("CompareCommits returned invalid files: %+v", files)
 	}
 
+	treeSHA, err := fg.GetCommitTree(ctx, "acme/demo", "222")
+	if err != nil || treeSHA == "" {
+		t.Fatalf("GetCommitTree = (%q, %v), want non-empty tree SHA", treeSHA, err)
+	}
+
+	mergeBase, err := fg.GetMergeBase(ctx, "acme/demo", "111", "222")
+	if err != nil || mergeBase == "" {
+		t.Fatalf("GetMergeBase = (%q, %v), want non-empty merge-base SHA", mergeBase, err)
+	}
+
 
 	prNum, err := fg.CreatePR(ctx, "acme/demo", "feat/x", "main", "feat: contract", "Refs #1")
 	if err != nil || prNum <= 0 {

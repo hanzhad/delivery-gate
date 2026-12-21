@@ -262,3 +262,51 @@ func TestCommitInfoVerificationFieldsJSONRoundTrip(t *testing.T) {
 		t.Errorf("commit[2].verification_reason present with %v, want omitted", val)
 	}
 }
+
+func TestCheckResultAppSlugJSONRoundTrip(t *testing.T) {
+	input := `{
+		"repo": "org/repo",
+		"number": 100,
+		"state": "OPEN",
+		"head_sha": "444444",
+		"files_status": "ok",
+		"checks": [
+			{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "is_commit_status": false, "app_slug": "ci-app"},
+			{"name": "legacy-status", "status": "COMPLETED", "conclusion": "SUCCESS", "is_commit_status": true}
+		]
+	}`
+
+	var snap PRSnapshot
+	if err := json.Unmarshal([]byte(input), &snap); err != nil {
+		t.Fatalf("unmarshal PRSnapshot: %v", err)
+	}
+	if len(snap.Checks) != 2 {
+		t.Fatalf("len(Checks) = %d, want 2", len(snap.Checks))
+	}
+	if snap.Checks[0].AppSlug != "ci-app" {
+		t.Errorf("Checks[0].AppSlug = %q, want %q", snap.Checks[0].AppSlug, "ci-app")
+	}
+	if snap.Checks[1].AppSlug != "" {
+		t.Errorf("Checks[1].AppSlug = %q, want empty", snap.Checks[1].AppSlug)
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal PRSnapshot: %v", err)
+	}
+	var payload struct {
+		Checks []map[string]any `json:"checks"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal round-trip payload: %v", err)
+	}
+	if len(payload.Checks) != 2 {
+		t.Fatalf("len(payload.Checks) = %d, want 2", len(payload.Checks))
+	}
+	if got, ok := payload.Checks[0]["app_slug"].(string); !ok || got != "ci-app" {
+		t.Errorf("checks[0].app_slug = (%v, ok=%v), want (\"ci-app\", ok=true)", payload.Checks[0]["app_slug"], ok)
+	}
+	if val, exists := payload.Checks[1]["app_slug"]; exists {
+		t.Errorf("checks[1].app_slug present with %v, want omitted", val)
+	}
+}
