@@ -8,6 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 
 def _extract_job_block(workflow: str, job_name: str) -> str:
@@ -76,6 +77,18 @@ class TestCiWorkflow(unittest.TestCase):
         self.assertNotIn("actions/setup-python@v5", self.windows_job)
         self.assertNotIn("scan.py --history", self.windows_job)
         self.assertNotIn("unittest", self.windows_job)
+
+
+class TestReleaseWorkflow(unittest.TestCase):
+    """Validate .github/workflows/release.yml verification shellcheck targets."""
+
+    def setUp(self) -> None:
+        self.workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.verify_job = _extract_job_block(self.workflow, "verify")
+
+    def test_release_verify_job_shellchecks_active_scripts_without_pr_gate(self) -> None:
+        self.assertIn("shellcheck bin/delivery-gate install.sh", self.verify_job)
+        self.assertNotIn("bin/pr-gate", self.workflow)
 
 
 if __name__ == "__main__":
