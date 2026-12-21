@@ -410,9 +410,77 @@ func ResolveRulesDir(homeDir string) (string, error) {
 	return hc.RulesDir, nil
 }
 
+func isWindowsDrivePath(p string) bool {
+	return len(p) >= 3 &&
+		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) &&
+		p[1] == ':' &&
+		(p[2] == '\\' || p[2] == '/')
+}
+
+func normalizeWindowsDriveLetter(p string) string {
+	if isWindowsDrivePath(p) && p[0] >= 'a' && p[0] <= 'z' {
+		return strings.ToUpper(p[:1]) + p[1:]
+	}
+	return p
+}
+
+func canonicalProjectRoot(projectRoot string) string {
+	expanded := expandHomePath(strings.TrimSpace(projectRoot))
+	if expanded == "" {
+		return ""
+	}
+	if isWindowsDrivePath(expanded) {
+		if goruntime.GOOS == "windows" {
+			return normalizeWindowsDriveLetter(resolveAbs(expanded))
+		}
+		return normalizeWindowsDriveLetter(expanded)
+	}
+	return normalizeWindowsDriveLetter(resolveAbs(expanded))
+}
+
+func knownProjectTimeCompare(a, b string) int {
+	aTrim, bTrim := strings.TrimSpace(a), strings.TrimSpace(b)
+	if aTrim == bTrim {
+		return 0
+	}
+	tA, errA := time.Parse(time.RFC3339Nano, aTrim)
+	tB, errB := time.Parse(time.RFC3339Nano, bTrim)
+	if errA == nil && errB == nil {
+		if tA.After(tB) {
+			return 1
+		}
+		if tA.Before(tB) {
+			return -1
+		}
+		return 0
+	}
+	if aTrim > bTrim {
+		return 1
+	}
+	return -1
+}
+
+func mergeKnownProjects(existing, candidate KnownProject, canonRoot string) KnownProject {
+	cmp := knownProjectTimeCompare(candidate.UpdatedAt, existing.UpdatedAt)
+	winner, other := existing, candidate
+	if cmp > 0 || (cmp == 0 && strings.TrimSpace(existing.Repo) == "" && strings.TrimSpace(candidate.Repo) != "") {
+		winner, other = candidate, existing
+	}
+	repo := strings.TrimSpace(winner.Repo)
+	if repo == "" {
+		repo = strings.TrimSpace(other.Repo)
+	}
+	return KnownProject{
+		ProjectRoot: canonRoot,
+		Repo:        repo,
+		ProjectSlug: ProjectSlug(canonRoot, repo),
+		UpdatedAt:   winner.UpdatedAt,
+	}
+}
+
 // ProjectSlug computes a collision-resistant slug for projectRoot under rules_dir.
 func ProjectSlug(projectRoot, repo string) string {
-	resolved := resolveAbs(expandHomePath(projectRoot))
+	resolved := canonicalProjectRoot(projectRoot)
 	sum := sha256.Sum256([]byte(resolved))
 	digest := hex.EncodeToString(sum[:])[:8]
 	seed := strings.TrimSpace(repo)
@@ -444,7 +512,32 @@ func readKnownProjectsMap(stateDir string) (map[string]KnownProject, error) {
 	if err := json.Unmarshal(b, &payload); err != nil || payload.Projects == nil {
 		return nil, &core.StateStoreError{Message: "bad known-projects.json", Err: err}
 	}
-	return payload.Projects, nil
+	keys := make([]string, 0, len(payload.Projects))
+	for k := range payload.Projects {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]KnownProject, len(payload.Projects))
+	for _, k := range keys {
+		entry := payload.Projects[k]
+		rawRoot := firstNonEmptyRT(strings.TrimSpace(entry.ProjectRoot), k)
+		canonRoot := canonicalProjectRoot(rawRoot)
+		normalized := KnownProject{
+			ProjectRoot: canonRoot,
+			Repo:        strings.TrimSpace(entry.Repo),
+			ProjectSlug: entry.ProjectSlug,
+			UpdatedAt:   entry.UpdatedAt,
+		}
+		if prev, exists := out[canonRoot]; exists {
+			out[canonRoot] = mergeKnownProjects(prev, normalized, canonRoot)
+			continue
+		}
+		if normalized.ProjectSlug == "" || canonRoot != rawRoot || k != canonRoot {
+			normalized.ProjectSlug = ProjectSlug(canonRoot, normalized.Repo)
+		}
+		out[canonRoot] = normalized
+	}
+	return out, nil
 }
 
 func writeKnownProjectsMap(stateDir string, projects map[string]KnownProject) (string, error) {
@@ -478,14 +571,20 @@ func LoadKnownProjects(stateDir string) ([]KnownProject, error) {
 
 // RecordKnownProject persists a synced project root in known-projects.json.
 func RecordKnownProject(stateDir, projectRoot, repo string) (string, error) {
-	resolved := resolveAbs(expandHomePath(projectRoot))
+	resolved := canonicalProjectRoot(projectRoot)
 	projects, err := readKnownProjectsMap(stateDir)
 	if err != nil {
 		return "", err
 	}
+	trimmedRepo := strings.TrimSpace(repo)
+	if trimmedRepo == "" {
+		if prev, ok := projects[resolved]; ok {
+			trimmedRepo = strings.TrimSpace(prev.Repo)
+		}
+	}
 	projects[resolved] = KnownProject{
-		ProjectRoot: resolved, Repo: strings.TrimSpace(repo),
-		ProjectSlug: ProjectSlug(resolved, repo), UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		ProjectRoot: resolved, Repo: trimmedRepo,
+		ProjectSlug: ProjectSlug(resolved, trimmedRepo), UpdatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	return writeKnownProjectsMap(stateDir, projects)
 }
