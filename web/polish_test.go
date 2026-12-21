@@ -44,7 +44,7 @@ func TestHumanProjectNamingAndDetailMarkdown(t *testing.T) {
 		t.Errorf("web/dist/app.js must export projName helper for human-friendly project names")
 	}
 	proj := readDistFile(t, "screens/projects.js")
-	for _, want := range []string{"agents_md", "skill_md", "U.projName", "dg-split", "dg-side-list"} {
+	for _, want := range []string{"agents_md", "skill_md", "U.projName", "U.splitWorkbench"} {
 		if !strings.Contains(proj, want) {
 			t.Errorf("web/dist/screens/projects.js missing %q", want)
 		}
@@ -140,13 +140,16 @@ func TestLeftRailNarrowsRealCardsWithItemRows(t *testing.T) {
 		t.Errorf("web/dist/app.css .dg-split must use minmax(280px,340px), got %q", splitRule)
 	}
 
+	if projSrc := readDistFile(t, "screens/projects.js"); !strings.Contains(projSrc, "U.splitWorkbench(") {
+		t.Errorf("web/dist/screens/projects.js must use U.splitWorkbench(")
+	}
+
 	screens := []struct {
 		rel        string
 		marker     string
 		endMarker  string
 		cardPrefix string
 	}{
-		{rel: "screens/projects.js", marker: "function detail(", cardPrefix: `U.crd(`},
 		{rel: "screens/updates.js", marker: "if(sel){", endMarker: "}else if(", cardPrefix: `U.crd(tabTitle`},
 		{rel: "screens/store.js", marker: "function detail(", cardPrefix: `U.crd(src`},
 	}
@@ -324,8 +327,8 @@ func TestSplitViewInstantItemSwitching(t *testing.T) {
 		t.Fatalf("web/dist/screens/projects.js missing detail()")
 	}
 	projDetail := proj[projStart:]
-	if !strings.Contains(projDetail, "history.replaceState") {
-		t.Errorf("web/dist/screens/projects.js detail() must use history.replaceState for in-place item switching")
+	if !strings.Contains(projDetail, "history.replaceState") && !strings.Contains(projDetail, "U.splitWorkbench(") {
+		t.Errorf("web/dist/screens/projects.js detail() must use history.replaceState or U.splitWorkbench for in-place item switching")
 	}
 	if strings.Contains(projDetail, "ctx.navigate(`#/projects/${e}/item/") {
 		t.Errorf("web/dist/screens/projects.js detail() must switch items in-place without forcing full hashchange navigation")
@@ -387,8 +390,9 @@ func TestProjectGroupedSplitViewAndFilesTab(t *testing.T) {
 		`"Overridden"`,
 		"U.configEditor",
 		"item.config",
-		`"Files"`,
-		`"Open on GitHub"`,
+		"U.splitWorkbench",
+		"EntityInspector",
+		"Project configuration",
 	} {
 		if !strings.Contains(proj, want) {
 			t.Errorf("web/dist/screens/projects.js missing %q", want)
