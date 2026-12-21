@@ -83,7 +83,8 @@ var (
 
 func scanSDKTokenViolations(rel, text string) []string {
 	var violations []string
-	lowered := strings.ToLower(text)
+	sanitizedSelf := strings.ReplaceAll(text, `"`+sdkModulePath+`"`, `""`)
+	lowered := strings.ToLower(sanitizedSelf)
 	for _, tok := range sdkForbiddenSubstrings {
 		if strings.Contains(lowered, tok) {
 			violations = append(violations, rel+": forbidden substring '"+tok+"'")

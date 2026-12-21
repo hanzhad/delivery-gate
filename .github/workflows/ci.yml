@@ -46,6 +46,7 @@ jobs:
         run: |
           go vet ./...
           go test -race ./...
+          (cd sdk && go vet ./... && go test -race ./...)
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/delivery-gate
 
   verify-windows:
@@ -67,3 +68,4 @@ jobs:
         run: |
           go vet ./...
           go test ./internal/runtime -run 'TestRunGuard|TestCompiledBinary|TestAppsLock|TestAppProcess|TestResolveRuntimeEnv'
+          (cd sdk && go vet ./... && go test -race ./...)
