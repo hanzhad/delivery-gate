@@ -81,9 +81,18 @@ function dedupEnv(list) {
   return Array.from(m.values());
 }
 
-function envCard(list) {
+function envStrip(list) {
   const env = dedupEnv(list);
-  return U.crd(".env keys", env.length ? U.div("dg-p", env.map((k) => U.bdg(`${k.key}: ${k.present ? "set" : "missing"}`, k.present ? "primary" : "secondary", k.present ? "check" : "alert-triangle"))) : U.sub("None."), { subtitle: "Presence only.", tone: "low" });
+  const setCount = env.filter((k) => k.present).length;
+  const meta = env.length ? `${setCount}/${env.length} set (presence only)` : "None";
+  const body = env.length
+    ? U.div("dg-p", env.map((k) => U.bdg(`${k.key}: ${k.present ? "set" : "missing"}`, k.present ? "primary" : "secondary", k.present ? "check" : "info")))
+    : U.sub("No .env keys configured.");
+  return U.el("details", { className: "dg-disclosure" },
+    U.el("summary", { className: "dg-disclosure-trigger" },
+      U.el("span", { className: "dg-disclosure-label" }, ".env keys"),
+      U.el("span", { className: "dg-disclosure-val" }, meta)),
+    U.div("dg-disclosure-body", body));
 }
 
 function detail(ctx, slug, initialItem, header, main) {
@@ -147,7 +156,8 @@ function detail(ctx, slug, initialItem, header, main) {
       }
       wb.setRight(
         cfgErr ? U.Err(cfgErr) : null,
-        editor);
+        editor,
+        envStrip(ins?.env_status));
       return;
     }
     const item = resolveItem(curKey);
@@ -232,7 +242,6 @@ function detail(ctx, slug, initialItem, header, main) {
       groups,
       selectedKey: curKey,
       empty: { icon: "layers", title: "No items" },
-      footer: envCard(ins?.env_status),
       urlFor: (key) => (key === "__config__" ? `#/projects/${e}` : `#/projects/${e}/item/${U.enc(key)}`),
       onSelect: (key) => {
         curKey = key;
