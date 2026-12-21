@@ -505,9 +505,16 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	for _, rt := range roots {
 		var cfg *core.ProjectConfig
 		if rt != "" {
-			if loaded, err := core.LoadConfig(rt, pOpts); err == nil {
-				cfg = &loaded
+			loaded, loadErr := core.LoadConfig(rt, pOpts)
+			if loadErr != nil {
+				return map[string]any{
+					"ok":       true,
+					"action":   "deny",
+					"decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping),
+					"reason":   "project config failed to load: " + loadErr.Error(),
+				}, "deny"
 			}
+			cfg = &loaded
 		}
 		wsID, branch := baseWSID, ""
 		adapterRules := append([]core.CommandGuardRule(nil), globalEval.adapterRules...)

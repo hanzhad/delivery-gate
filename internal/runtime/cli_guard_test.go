@@ -920,3 +920,43 @@ func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
 		}
 	})
 }
+
+func TestRunGuardCheckFailsClosedOnInvalidOrV3ProjectConfig(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	installTestApp(t, homeDir, "github", []string{"forge"}, "", "")
+	installDeclarativeBarrierApp(t, homeDir, "host-barrier", []string{"global", "project"}, []string{"host_checkout_write"})
+	installTestGuardManifest(t, homeDir, "harness-exec", []string{"harness"}, map[string]any{
+		"exec_tools":     []any{"run_command"},
+		"mutating_tools": []any{"write_file", "edit_file"},
+	})
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 4,
+		"apps":    map[string]any{"host-barrier": map[string]any{"enabled": true}},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig v4: %v", err)
+	}
+
+	dgDir := filepath.Join(repoDir, ".delivery-gate")
+	if err := os.MkdirAll(dgDir, 0o755); err != nil {
+		t.Fatalf("mkdir .delivery-gate: %v", err)
+	}
+	v3Cfg := `{"version":3,"kind":"repo","repo":"acme/demo","default_branch":"main","apps":{"github":{}}}`
+	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), []byte(v3Cfg), 0o600); err != nil {
+		t.Fatalf("write v3 config.json: %v", err)
+	}
+
+	writePay := `{"session_id":"s-v3","tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repoDir, "main.go")) + `","Content":"package main\n"},"cwd":"` + filepath.ToSlash(repoDir) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repoDir, writePay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check v3 project config rc=%d out=%s", rc, out.String())
+	}
+	res := decodeCLIJSON(t, out)
+	if res["action"] != "deny" {
+		t.Fatalf("v3 project config write_file = %v, want deny", res)
+	}
+	if !strings.Contains(strings.ToLower(strVal(res["reason"])), "unsupported config version 3") {
+		t.Fatalf("v3 project config reason = %q, want unsupported config version 3", strVal(res["reason"]))
+	}
+}
