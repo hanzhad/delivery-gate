@@ -131,3 +131,29 @@ func TestEntityInspectorDrawBodyAdvancesReqIdOnEveryTabSwitch(t *testing.T) {
 		t.Errorf("web/dist/entity-inspector.js drawBody() must advance reqId unconditionally before tab selection branches")
 	}
 }
+
+func TestEntityInspectorClearsMemoizedIndexOnFailure(t *testing.T) {
+	src := readDistFile(t, "entity-inspector.js")
+	body := extractJSFuncBody(t, src, "ensureAppIndex")
+
+	if !strings.Contains(body, "appIndexPromise = null") {
+		t.Errorf("ensureAppIndex() must clear appIndexPromise = null on fetch failure so subsequent tab selections retry")
+	}
+	if strings.Contains(body, ".catch(() => [])") {
+		t.Errorf("ensureAppIndex() must not memoize a failed fetch as an empty file list")
+	}
+
+	renderDocBody := extractJSFuncBody(t, src, "renderDoc")
+	if idx := strings.LastIndex(renderDocBody, ".catch("); idx >= 0 {
+		if strings.Contains(renderDocBody[idx:], "attemptedDocs.add(") {
+			t.Errorf("renderDoc() must not mark attemptedDocs on fetch failure")
+		}
+	}
+
+	renderSettingsBody := extractJSFuncBody(t, src, "renderSettings")
+	if idx := strings.LastIndex(renderSettingsBody, ".catch("); idx >= 0 {
+		if strings.Contains(renderSettingsBody[idx:], "attemptedSettings = true") {
+			t.Errorf("renderSettings() must not mark attemptedSettings = true on fetch failure")
+		}
+	}
+}

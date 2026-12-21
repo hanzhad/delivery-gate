@@ -1,4 +1,4 @@
-﻿import { Icon } from "./icons.js";
+import { Icon } from "./icons.js";
 import { FileViewer, Skeleton, Tabs } from "./kit.js";
 import { U } from "./app.js";
 
@@ -125,7 +125,10 @@ export function EntityInspector({
           drawGhLink();
         }
         return Array.isArray(res && res.files) ? res.files : [];
-      }).catch(() => []);
+      }).catch((err) => {
+        appIndexPromise = null;
+        throw err;
+      });
     }
     return appIndexPromise;
   };
@@ -138,12 +141,8 @@ export function EntityInspector({
       const files = await ensureAppIndex();
       const match = findAppFile(files, spec.candidates);
       if (match) {
-        try {
-          const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
-          if (res && typeof res.content === "string") return res.content;
-        } catch {
-          // Fall through to store fallback or empty state.
-        }
+        const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
+        return res && typeof res.content === "string" ? res.content : "";
       }
     }
 
@@ -152,15 +151,19 @@ export function EntityInspector({
         ? name.split("/").slice(1).join("/")
         : name;
       const prefix = entityType === "preset" ? `presets/${shortName}` : `apps/${name}`;
+      let lastErr = null;
       for (const cand of spec.candidates) {
         const rel = `${prefix}/${cand}`;
         try {
           const res = await ctx.api(`/api/v1/store/readme?source=${U.enc(storeDocSource)}&path=${U.enc(rel)}`);
           if (res && typeof res.content === "string" && res.content) return res.content;
-        } catch {
-          // Try next candidate path.
+        } catch (err) {
+          if (!/not found|404/i.test(String(err && err.message ? err.message : ""))) {
+            lastErr = err;
+          }
         }
       }
+      if (lastErr) throw lastErr;
     }
     return "";
   };
@@ -198,12 +201,11 @@ export function EntityInspector({
       }
     }).catch(() => {
       if (myReq !== reqId) return;
-      attemptedDocs.add(tabKey);
       U.set(body, FileViewer({
         filename: spec.filename,
         kind: "empty",
-        emptyTitle: `No ${spec.label} available`,
-        emptyDescription: `This ${entityType} does not provide ${spec.filename}.`,
+        emptyTitle: `Failed to load ${spec.label}`,
+        emptyDescription: "Select this tab again to retry.",
       }));
     });
   };
@@ -237,11 +239,13 @@ export function EntityInspector({
       const match = findAppFile(files, ["app.json"]);
       let parsed = {};
       if (match) {
-        try {
-          const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
-          if (res && typeof res.content === "string") parsed = JSON.parse(res.content);
-        } catch {
-          parsed = {};
+        const res = await ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files?path=${U.enc(match.path)}`);
+        if (res && typeof res.content === "string") {
+          try {
+            parsed = JSON.parse(res.content);
+          } catch {
+            parsed = {};
+          }
         }
       }
       if (myReq !== reqId) return;
@@ -250,9 +254,12 @@ export function EntityInspector({
       renderSettingsContent();
     }).catch(() => {
       if (myReq !== reqId) return;
-      attemptedSettings = true;
-      settingsData = {};
-      renderSettingsContent();
+      U.set(body, FileViewer({
+        filename: "settings.json",
+        kind: "empty",
+        emptyTitle: "Failed to load settings",
+        emptyDescription: "Select Settings again to retry.",
+      }));
     });
   };
 
