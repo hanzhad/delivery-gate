@@ -1,4 +1,4 @@
-﻿package web_test
+package web_test
 
 import (
 	"regexp"
@@ -194,6 +194,45 @@ func TestReadOnlyFileViewerDefaultsAndCallSites(t *testing.T) {
 		}
 		if reEditableTrue.MatchString(resolvedLine) {
 			t.Errorf("web/dist/app.js configEditor resolved.json FileViewer must remain read-only")
+		}
+	}
+}
+
+var (
+	reConfigModeJSON    = regexp.MustCompile(`\bmode\s*=\s*["']json["']`)
+	reConfigModeForm    = regexp.MustCompile(`\bmode\s*=\s*["']form["']`)
+	reConfigFormTab     = regexp.MustCompile(`\[\s*["']form["']\s*,\s*["']Form["']\s*\]`)
+	reConfigJSONTab     = regexp.MustCompile(`\[\s*["']json["']\s*,\s*["'][^"']+["']\s*\]`)
+	reConfigResolvedTab = regexp.MustCompile(`\[\s*["']resolved["']\s*,\s*["']Resolved["']\s*\]`)
+)
+
+func TestConfigEditorDefaultsToRawJSONWithoutFormStub(t *testing.T) {
+	appJS := readDistFile(t, "app.js")
+	cfgBlock := extractFunctionBlock(t, appJS, "function configEditor(", "\nfunction configPage(")
+
+	if !reConfigModeJSON.MatchString(cfgBlock) {
+		t.Errorf(`web/dist/app.js configEditor must default mode to "json"`)
+	}
+	if reConfigModeForm.MatchString(cfgBlock) {
+		t.Errorf(`web/dist/app.js configEditor must not default mode to "form"`)
+	}
+	if reConfigFormTab.MatchString(cfgBlock) {
+		t.Errorf(`web/dist/app.js configEditor must not render a ["form","Form"] tab`)
+	}
+	if !reConfigJSONTab.MatchString(cfgBlock) {
+		t.Errorf(`web/dist/app.js configEditor must render a ["json", ...] tab`)
+	}
+	if !reConfigResolvedTab.MatchString(cfgBlock) {
+		t.Errorf(`web/dist/app.js configEditor must render a ["resolved","Resolved"] tab`)
+	}
+
+	for _, rel := range []string{"screens/projects.js", "screens/global.js"} {
+		src := readDistFile(t, rel)
+		if strings.Contains(src, "Form, Raw JSON, Resolved") {
+			t.Errorf(`web/dist/%s must not display "Form, Raw JSON, Resolved"`, rel)
+		}
+		if !strings.Contains(src, "Raw JSON, Resolved") {
+			t.Errorf(`web/dist/%s must display "Raw JSON, Resolved"`, rel)
 		}
 	}
 }
