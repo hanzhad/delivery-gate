@@ -25,6 +25,166 @@ function openReg(ctx, done) {
   });
 }
 
+function openSources(ctx, done) {
+  const listHost = U.div("dg-s");
+  const errHost = U.div("dg-s");
+  let url = "", name = "", ref = "", busy = false, reqSeq = 0;
+
+  const urlInput = U.el("input", {
+    id: "dg-src-url",
+    className: "dg-i",
+    type: "text",
+    placeholder: "https://github.com/owner/repo",
+    onInput: (e) => { url = e.target.value; },
+  });
+  const nameInput = U.el("input", {
+    id: "dg-src-name",
+    className: "dg-i",
+    type: "text",
+    placeholder: "Optional",
+    onInput: (e) => { name = e.target.value; },
+  });
+  const refInput = U.el("input", {
+    id: "dg-src-ref",
+    className: "dg-i",
+    type: "text",
+    placeholder: "main",
+    onInput: (e) => { ref = e.target.value; },
+  });
+
+  const setErr = (msg) => {
+    U.set(errHost, msg ? U.Err(msg) : null);
+  };
+
+  const renderRow = (title, subtitle, badge, action) => U.div(
+    "dg-src-row",
+    U.div(
+      "dg-src-meta",
+      U.el("span", { className: "dg-src-name", title }, title),
+      subtitle ? U.el("span", { className: "dg-src-sub", title: subtitle }, subtitle) : null,
+    ),
+    U.row(badge, action),
+  );
+
+  const loadSources = async () => {
+    const mySeq = ++reqSeq;
+    U.set(listHost, Skeleton({ lines: 3 }));
+    try {
+      const res = await ctx.api("/api/v1/store/sources");
+      if (mySeq !== reqSeq || !listHost.isConnected) return;
+      const custom = Array.isArray(res?.sources) ? res.sources : [];
+      const rows = [
+        renderRow("official", "Built-in default catalog", U.bdg("Built-in", "primary"), null),
+        ...custom.map((src) => {
+          const srcName = String(src?.name || "");
+          const srcUrl = String(src?.url || "");
+          const srcRef = String(src?.ref || "");
+          const meta = srcRef ? ${srcUrl} () : srcUrl;
+          return renderRow(
+            srcName,
+            meta,
+            srcRef ? U.bdg(srcRef, "neutral") : null,
+            Button({
+              label: "Remove",
+              variant: "ghost",
+              icon: "trash",
+              onClick: () => {
+                ctx.confirmOwner({
+                  title: Remove source ,
+                  subtitle: srcUrl || "Remove configured registry source.",
+                  confirmLabel: "Remove",
+                  onConfirm: async () => {
+                    try {
+                      await ctx.api("/api/v1/store/sources/remove", {
+                        method: "POST",
+                        body: { name: srcName, confirm_owner: true },
+                      });
+                      catCache = null;
+                      done();
+                      ctx.toast(Removed source .);
+                      openSources(ctx, done);
+                    } catch (e) {
+                      ctx.toast(e.message);
+                      openSources(ctx, done);
+                    }
+                  },
+                });
+              },
+            }),
+          );
+        }),
+      ];
+      U.set(listHost, U.div("dg-src-list", rows));
+    } catch (e) {
+      if (mySeq !== reqSeq || !listHost.isConnected) return;
+      U.set(listHost, U.Err(e.message));
+    }
+  };
+
+  const addBtn = Button({
+    label: "Add source",
+    variant: "tonal",
+    icon: "plus",
+    onClick: async () => {
+      if (busy) return;
+      const cleanUrl = url.trim();
+      const cleanName = name.trim();
+      const cleanRef = ref.trim();
+      if (!cleanUrl) {
+        setErr("Repository URL is required.");
+        return;
+      }
+      busy = true;
+      addBtn.disabled = true;
+      setErr("");
+      try {
+        await ctx.api("/api/v1/store/sources/add", {
+          method: "POST",
+          body: { url: cleanUrl, name: cleanName, ref: cleanRef, confirm_owner: true },
+        });
+        if (!listHost.isConnected) return;
+        url = "";
+        name = "";
+        ref = "";
+        urlInput.value = "";
+        nameInput.value = "";
+        refInput.value = "";
+        catCache = null;
+        done();
+        ctx.toast("Source added.");
+        await loadSources();
+      } catch (e) {
+        if (!listHost.isConnected) return;
+        setErr(e.message);
+      } finally {
+        busy = false;
+        if (listHost.isConnected) addBtn.disabled = false;
+      }
+    },
+  });
+
+  ctx.openModal({
+    title: "Sources",
+    subtitle: "Manage connected app and preset registries.",
+    body: U.stk(
+      U.el("div", { className: "dg-grp-h" }, "Connected sources"),
+      listHost,
+      U.el("div", { className: "dg-grp-h" }, "Add source"),
+      errHost,
+      U.fld("dg-src-url", "Repository URL", urlInput),
+      U.row(
+        U.fld("dg-src-name", "Name (optional)", nameInput),
+        U.fld("dg-src-ref", "Ref / Branch (optional)", refInput),
+      ),
+      U.row(addBtn),
+    ),
+    footer: [
+      U.btn("Close", () => ctx.closeModal(), null, "ghost"),
+    ],
+  });
+  loadSources();
+}
+
 function isInstalled(cat, kind, name) {
   const list = kind === "preset" ? (cat?.installed_presets || []) : (cat?.installed_apps || []);
   return list.includes(name);
@@ -98,7 +258,7 @@ function catalog(ctx, header, main) {
     l = false;
     drawRes();
   };
-  U.set(header, U.h1("Store"), Button({ label: "Register local", variant: "primary", icon: "plus", onClick: () => openReg(ctx, () => load(true)) }));
+  U.set(header, U.h1("Store"), U.row(Button({ label: "Sources", variant: "tonal", icon: "sliders", onClick: () => openSources(ctx, () => load(true)) }), Button({ label: "Register local", variant: "primary", icon: "plus", onClick: () => openReg(ctx, () => load(true)) })));
   main.replaceChildren(
     U.div("dg-tb", th, U.row(
       U.fld("dg-sq", "Search", U.el("input", { id:"dg-sq", className: "dg-i", type: "search", value: q, onInput: (e) => { q = e.target.value; U.resetScroll(); drawRes(); } })),
