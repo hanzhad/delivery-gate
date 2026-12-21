@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
 // CoreReleaseAPI is the default GitHub Releases endpoint for delivery-gate core upgrades.
@@ -199,7 +201,74 @@ func parseChecksum(stxt, aname string) string {
 	return ""
 }
 
-// Setup initializes homeDir, verifies home trust, installs default or requested apps, and installs default presets.
+func autoEnableGlobalRequiredApps(homeDir string, reqApps []string) error {
+	if len(reqApps) == 0 {
+		return nil
+	}
+	lock, err := ReadAppsLock(homeDir)
+	if err != nil {
+		return mktFromTrust(err)
+	}
+	var globalReq []string
+	for _, nm := range reqApps {
+		mf, err := LoadVerifiedAppManifest(homeDir, nm, lock)
+		if err != nil {
+			return mktFromTrust(err)
+		}
+		scopes := []string{"project"}
+		if scRaw, has := mf["scopes"]; has && scRaw != nil {
+			if scopes, err = core.ValidateScopes(scRaw, "CONFIG_ERROR"); err != nil {
+				return err
+			}
+		}
+		if slices.Contains(scopes, "global") {
+			globalReq = append(globalReq, nm)
+		}
+	}
+	if len(globalReq) == 0 {
+		return nil
+	}
+	rawHC, err := loadHomeConfigRaw(homeDir)
+	if err != nil {
+		return mktFromTrust(err)
+	}
+	appsMap, _ := rawHC["apps"].(map[string]any)
+	if appsMap == nil {
+		appsMap = map[string]any{}
+	}
+	isConfigured := func(nm string) bool {
+		if _, exists := appsMap[nm]; exists {
+			return true
+		}
+		for _, v := range appsMap {
+			if vm, ok := v.(map[string]any); ok && strVal(vm["app"]) == nm {
+				return true
+			}
+		}
+		return false
+	}
+	changed := false
+	for _, nm := range globalReq {
+		if isConfigured(nm) {
+			continue
+		}
+		appsMap[nm] = map[string]any{"enabled": true}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if _, hasVer := rawHC["version"]; !hasVer {
+		rawHC["version"] = core.ConfigVersion
+	}
+	rawHC["apps"] = appsMap
+	if _, _, err := SaveHomeConfig(homeDir, rawHC); err != nil {
+		return mktFromTrust(err)
+	}
+	return nil
+}
+
+// Setup initializes homeDir, verifies home trust, installs required and default or requested apps, auto-enables global required apps, and installs default presets.
 func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return SetupResult{}, err
@@ -214,17 +283,54 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err != nil {
 		return SetupResult{}, err
 	}
-	want := opts.Apps
-	if len(want) == 0 {
-		if defs, ok := offIdx["default_apps"].([]any); ok {
-			for _, item := range defs {
-				if nm := strings.TrimSpace(strVal(item)); nm != "" {
-					if _, _, found := lookupIndexApp(offIdx, nm); found {
-						want = append(want, nm)
-					}
+	reqSet := map[string]bool{}
+	var reqApps []string
+	addReq := func(nm string) {
+		if nm == "" || reqSet[nm] {
+			return
+		}
+		if _, _, found := lookupIndexApp(offIdx, nm); found {
+			reqSet[nm] = true
+			reqApps = append(reqApps, nm)
+		}
+	}
+	if reqs, ok := offIdx["required_apps"].([]any); ok {
+		for _, item := range reqs {
+			addReq(strings.TrimSpace(strVal(item)))
+		}
+	}
+	if appsMap, ok := offIdx["apps"].(map[string]any); ok {
+		for _, nm := range slices.Sorted(maps.Keys(appsMap)) {
+			if meta, ok := appsMap[nm].(map[string]any); ok && meta["required"] == true {
+				addReq(strings.TrimSpace(nm))
+			}
+		}
+	}
+	var want []string
+	wantSeen := map[string]bool{}
+	addWant := func(nm string) {
+		nm = strings.TrimSpace(nm)
+		if nm == "" || wantSeen[nm] {
+			return
+		}
+		wantSeen[nm] = true
+		want = append(want, nm)
+	}
+	if len(opts.Apps) > 0 {
+		for _, nm := range opts.Apps {
+			addWant(nm)
+		}
+	} else if defs, ok := offIdx["default_apps"].([]any); ok {
+		for _, item := range defs {
+			if nm := strings.TrimSpace(strVal(item)); nm != "" {
+				if _, _, found := lookupIndexApp(offIdx, nm); found {
+					addWant(nm)
 				}
 			}
 		}
+	}
+	for _, nm := range reqApps {
+		addWant(nm)
 	}
 	var installedApps, installedPresets []string
 	for _, nm := range want {
@@ -233,6 +339,9 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 			return SetupResult{}, err
 		}
 		installedApps = append(installedApps, strVal(ent["name"]))
+	}
+	if err := autoEnableGlobalRequiredApps(homeDir, reqApps); err != nil {
+		return SetupResult{}, err
 	}
 	installSeeds := func(prov string, idx, src map[string]any, fallbackAll bool) error {
 		pMap, _ := idx["presets"].(map[string]any)
