@@ -79,7 +79,7 @@ function openSources(ctx, done) {
           const srcName = String(src?.name || "");
           const srcUrl = String(src?.url || "");
           const srcRef = String(src?.ref || "");
-          const meta = srcRef ? ${srcUrl} () : srcUrl;
+          const meta = srcRef ? `${srcUrl} (${srcRef})` : srcUrl;
           return renderRow(
             srcName,
             meta,
@@ -90,7 +90,7 @@ function openSources(ctx, done) {
               icon: "trash",
               onClick: () => {
                 ctx.confirmOwner({
-                  title: Remove source ,
+                  title: `Remove source ${srcName}`,
                   subtitle: srcUrl || "Remove configured registry source.",
                   confirmLabel: "Remove",
                   onConfirm: async () => {
@@ -101,7 +101,7 @@ function openSources(ctx, done) {
                       });
                       catCache = null;
                       done();
-                      ctx.toast(Removed source .);
+                      ctx.toast(`Removed source ${srcName}.`);
                       openSources(ctx, done);
                     } catch (e) {
                       ctx.toast(e.message);
