@@ -1,6 +1,6 @@
 ﻿// Zone A1: Delivery Gate Control Plane UI Kit Primitives
 import { Icon } from "./icons.js";
-import { highlightCode, renderMarkdown } from "./rich.js";
+import { JsonView, highlightCode, renderMarkdown } from "./rich.js";
 
 function add(parent, child) {
   if (child === null || child === undefined || child === false) return;
@@ -114,10 +114,74 @@ export function MarkdownView(opts = {}) {
   return renderMarkdown(opts, CodeWell);
 }
 
+function formatBytes(n) {
+  if (n === null || n === undefined) return "";
+  return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
+}
+
+export function FileViewer({
+  filename = "",
+  content = "",
+  kind = "code",
+  language = "",
+  data = null,
+  size = null,
+  sha256 = "",
+  projectSlug = "",
+  onNavigate,
+  onLink,
+  onCopy,
+  emptyTitle = "No content",
+  emptyDescription = "",
+} = {}) {
+  const canCopy = kind !== "binary" && kind !== "empty";
+  const copyText = () => {
+    if (kind === "json" && data !== null && data !== undefined) return JSON.stringify(data, null, 2);
+    return String(content || "");
+  };
+  const copyBtn = canCopy ? Button({
+    label: "Copy",
+    variant: "ghost",
+    icon: "copy",
+    onClick: () => {
+      const raw = copyText();
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(raw).catch(() => {});
+      if (onCopy) onCopy(raw);
+    },
+  }) : null;
+  const meta = el("div", { className: "dg-fv-meta" },
+    size !== null && size !== undefined ? Badge({ label: formatBytes(size), tone: "neutral" }) : null,
+    sha256 ? Badge({ label: String(sha256).slice(0, 8), tone: "secondary" }) : null,
+    copyBtn);
+  let bodyContent;
+  if (kind === "markdown") {
+    bodyContent = MarkdownView({ source: content, onNavigate, onLink });
+  } else if (kind === "json") {
+    let parsed = data;
+    let ok = parsed !== null && parsed !== undefined;
+    if (!ok) {
+      try { parsed = JSON.parse(String(content || "")); ok = true; } catch { ok = false; }
+    }
+    bodyContent = ok
+      ? JsonView({ data: parsed, projectSlug, onNavigate, bare: true })
+      : el("pre", { className: "dg-fv-pre" }, el("code", {}, highlightCode(String(content || ""), "json")));
+  } else if (kind === "binary") {
+    bodyContent = EmptyState({ icon: "file", title: filename || "Binary file", description: emptyDescription || "Binary file cannot be previewed." });
+  } else if (kind === "empty") {
+    bodyContent = EmptyState({ icon: "file-text", title: emptyTitle, description: emptyDescription });
+  } else {
+    bodyContent = el("pre", { className: "dg-fv-pre" }, el("code", {}, highlightCode(String(content || ""), language)));
+  }
+  return el("div", { className: "dg-fv" },
+    el("div", { className: "dg-fv-bar" },
+      el("span", { className: "dg-fv-name dg-mono", title: filename }, filename),
+      meta),
+    el("div", { className: "dg-fv-body" }, bodyContent));
+}
+
 export function AppShell({ navItems = [], activeId, onNavigate, theme = "light", onToggleTheme, header, main } = {}) {
   const nextLabel = theme === "dark" ? "Switch to light theme" : "Switch to dark theme";
   const rail = el("aside", { className: "dg-rail" },
-    el("div", { className: "dg-rail-brand", title: "Delivery Gate" }, Icon("shield", { size: 22, label: "Delivery Gate" })),
     el("nav", { className: "dg-rail-nav", "aria-label": "Primary" },
       navItems.map((it) => el("button", { className: "dg-rail-item", type: "button", title: it.label, "aria-label": it.label, "aria-current": it.id === activeId ? "page" : null, onClick: () => onNavigate && onNavigate(it.id) }, Icon(it.icon || "layers", { size: 20 })))),
     Button({ label: nextLabel, variant: "icon", icon: theme === "dark" ? "sun" : "moon", ariaLabel: nextLabel, onClick: onToggleTheme }));

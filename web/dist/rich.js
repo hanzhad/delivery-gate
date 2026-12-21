@@ -333,7 +333,9 @@ function renderJsonNode(val, path, depth, opts) {
   return frag;
 }
 
-export function JsonView({ data = {}, projectSlug = "", onNavigate, onCopy } = {}) {
+export function JsonView({ data = {}, projectSlug = "", onNavigate, onCopy, bare = false } = {}) {
+  const pre = el("pre", { className: bare ? "dg-fv-pre" : null }, el("code", {}, renderJsonNode(data, [], 0, { projectSlug, onNavigate })));
+  if (bare) return pre;
   const raw = JSON.stringify(data, null, 2);
   const copyBtn = el("button", {
     type: "button",
@@ -345,5 +347,5 @@ export function JsonView({ data = {}, projectSlug = "", onNavigate, onCopy } = {
   }, "Copy");
   return el("div", { className: "dg-codewell" },
     el("div", { className: "dg-codewell-bar" }, el("span", { className: "dg-mono" }, "json"), copyBtn),
-    el("pre", {}, el("code", {}, renderJsonNode(data, [], 0, { projectSlug, onNavigate }))));
+    pre);
 }

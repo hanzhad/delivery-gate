@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -168,5 +169,20 @@ func TestWave2BMarkdownSameIndentListSwitching(t *testing.T) {
 	want := "indent < listStack[listStack.length - 1].indent || (indent === listStack[listStack.length - 1].indent && listStack[listStack.length - 1].tag !== tag)"
 	if !strings.Contains(richJS, want) {
 		t.Errorf("web/dist/rich.js listStack pop loop must pop same-indent mismatched ul/ol lists so they render as siblings")
+	}
+}
+
+func TestJsonViewBareModeContract(t *testing.T) {
+	richJS := readDistFile(t, "rich.js")
+	if !regexp.MustCompile(`export\s+function\s+JsonView\([^)]*\bbare\b`).MatchString(richJS) {
+		t.Errorf("web/dist/rich.js JsonView signature must accept a bare option")
+	}
+	idx := strings.Index(richJS, "export function JsonView(")
+	if idx < 0 {
+		t.Fatalf("web/dist/rich.js missing export function JsonView")
+	}
+	body := richJS[idx:]
+	if !strings.Contains(body, "dg-fv-pre") {
+		t.Errorf("web/dist/rich.js JsonView bare mode must render a dg-fv-pre container")
 	}
 }

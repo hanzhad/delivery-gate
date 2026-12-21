@@ -477,3 +477,128 @@ func TestPinnedDetailHeaderAndNonCollapsingTabs(t *testing.T) {
 	}
 }
 
+func responsiveCSS(css string) string {
+	if idx := strings.Index(css, "@media"); idx >= 0 {
+		return css[idx:]
+	}
+	return ""
+}
+
+func compactCSS(rule string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(rule, " ", ""), "\t", "")
+}
+
+func TestFileViewerInnerScrollAndMiniIDEContract(t *testing.T) {
+	kitCSS := readDistFile(t, "kit.css")
+	desktopKit := desktopCSS(kitCSS)
+	kitChecks := []struct {
+		sel   string
+		wants []string
+	}{
+		{sel: ".dg-fv", wants: []string{"flex:1", "min-height:0", "overflow:hidden"}},
+		{sel: ".dg-fv-bar", wants: []string{"flex-shrink:0"}},
+		{sel: ".dg-fv-body", wants: []string{"flex:1", "min-height:0", "overflow:auto"}},
+	}
+	for _, tc := range kitChecks {
+		rule, ok := cssRule(desktopKit, tc.sel)
+		if !ok {
+			t.Errorf("web/dist/kit.css missing desktop %s rule", tc.sel)
+			continue
+		}
+		norm := compactCSS(rule)
+		for _, want := range tc.wants {
+			if !strings.Contains(norm, want) {
+				t.Errorf("web/dist/kit.css %s must set %q, got %q", tc.sel, want, rule)
+			}
+		}
+	}
+	respKit := compactCSS(responsiveCSS(kitCSS))
+	for _, want := range []string{".dg-fv", ".dg-fv-body", "overflow:visible"} {
+		if !strings.Contains(respKit, want) {
+			t.Errorf("web/dist/kit.css responsive @media rules missing %q", want)
+		}
+	}
+
+	appCSS := readDistFile(t, "app.css")
+	desktopApp := desktopCSS(appCSS)
+	appChecks := []struct {
+		sel   string
+		wants []string
+	}{
+		{sel: ".dg-split-main>.dg-fv", wants: []string{"flex:1", "min-height:0", "overflow:hidden"}},
+		{sel: ".dg-side-pin", wants: []string{"flex-shrink:0"}},
+		{sel: ".dg-side-col .dg-ib-main", wants: []string{"flex-direction:column"}},
+		{sel: ".dg-side-col .dg-ib-badges", wants: []string{"flex-wrap:wrap"}},
+		{sel: ".dg-ide", wants: []string{"minmax(190px,240px)", "min-height:0", "overflow:hidden"}},
+		{sel: ".dg-ide-tree", wants: []string{"min-height:0", "overflow-y:auto"}},
+		{sel: ".dg-ide-pane", wants: []string{"min-height:0", "overflow:hidden"}},
+		{sel: ".dg-cfg-body", wants: []string{"flex:1", "min-height:0", "overflow:hidden"}},
+		{sel: ".dg-cfg-scroll", wants: []string{"flex:1", "min-height:0", "overflow-y:auto"}},
+	}
+	for _, tc := range appChecks {
+		rule, ok := cssRule(desktopApp, tc.sel)
+		if !ok {
+			t.Errorf("web/dist/app.css missing desktop %s rule", tc.sel)
+			continue
+		}
+		norm := compactCSS(rule)
+		for _, want := range tc.wants {
+			if !strings.Contains(norm, want) {
+				t.Errorf("web/dist/app.css %s must set %q, got %q", tc.sel, want, rule)
+			}
+		}
+	}
+	respApp := compactCSS(responsiveCSS(appCSS))
+	for _, want := range []string{".dg-ide", ".dg-ide-tree", ".dg-ide-pane", ".dg-cfg"} {
+		if !strings.Contains(respApp, want) {
+			t.Errorf("web/dist/app.css responsive @media rules missing %q", want)
+		}
+	}
+
+	appJS := readDistFile(t, "app.js")
+	if idx := strings.Index(appJS, "const itemRow"); idx < 0 {
+		t.Fatalf("web/dist/app.js missing itemRow")
+	} else {
+		block := appJS[idx:]
+		if end := strings.Index(block, "\nfunction "); end > 0 {
+			block = block[:end]
+		}
+		for _, want := range []string{"dg-ib-main", "dg-ib-badges"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("web/dist/app.js itemRow missing %q for 3-line narrow card layout", want)
+			}
+		}
+	}
+
+	if idx := strings.Index(appJS, "function configEditor("); idx < 0 {
+		t.Fatalf("web/dist/app.js missing configEditor")
+	} else {
+		block := appJS[idx:]
+		if end := strings.Index(block, "\nfunction configPage("); end > 0 {
+			block = block[:end]
+		}
+		for _, want := range []string{"dg-cfg", "dg-cfg-body", "dg-cfg-scroll", "FileViewer"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("web/dist/app.js configEditor missing %q", want)
+			}
+		}
+	}
+
+	if idx := strings.Index(appJS, "function appFilesView("); idx < 0 {
+		t.Fatalf("web/dist/app.js missing appFilesView")
+	} else {
+		block := appJS[idx:]
+		if end := strings.Index(block, "\nfunction addToProjectModal("); end > 0 {
+			block = block[:end]
+		}
+		for _, want := range []string{"dg-ide", "dg-ide-tree", "dg-ide-pane", "dg-tree-node", "folder-open", "aria-expanded", "FileViewer"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("web/dist/app.js appFilesView missing %q", want)
+			}
+		}
+		if !strings.Contains(block, "reqId") || !reReqIdAdvance.MatchString(block) {
+			t.Errorf("web/dist/app.js appFilesView must guard file fetches with a monotonic reqId counter")
+		}
+	}
+}
+
