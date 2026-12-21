@@ -10,10 +10,9 @@ import (
 func TestSaveAndReadConfigJSONAtomic(t *testing.T) {
 	root := t.TempDir()
 	payload := map[string]any{
-		"version":          3,
+		"version":          4,
 		"kind":             "repo",
 		"repo":             "acme/example",
-		"pr_gate_required": true,
 	}
 
 	if err := SaveConfigJSON(root, payload); err != nil {
@@ -85,7 +84,7 @@ func TestReadConfigJSONErrors(t *testing.T) {
 
 func TestFindProjectRoot(t *testing.T) {
 	root := t.TempDir()
-	if err := SaveConfigJSON(root, map[string]any{"version": 3}); err != nil {
+	if err := SaveConfigJSON(root, map[string]any{"version": 4}); err != nil {
 		t.Fatalf("SaveConfigJSON failed: %v", err)
 	}
 
@@ -139,7 +138,7 @@ func TestCheckConfigSymlinks(t *testing.T) {
 		t.Fatalf("MkdirAll sym-cfg: %v", err)
 	}
 	targetFile := filepath.Join(root, "target.json")
-	if err := os.WriteFile(targetFile, []byte(`{"version":3}`), 0o600); err != nil {
+	if err := os.WriteFile(targetFile, []byte(`{"version":4}`), 0o600); err != nil {
 		t.Fatalf("write target.json: %v", err)
 	}
 	if err := os.Symlink(targetFile, filepath.Join(dgDir, "config.json")); err == nil {
@@ -148,7 +147,7 @@ func TestCheckConfigSymlinks(t *testing.T) {
 		}
 		_, err := checkConfigSymlinks(symRoot, "CONFIG_ERROR")
 		assertConfigErr(t, err, "CONFIG_ERROR")
-		err = SaveConfigJSON(symRoot, map[string]any{"version": 3})
+		err = SaveConfigJSON(symRoot, map[string]any{"version": 4})
 		assertConfigErr(t, err, "CONFIG_ERROR")
 	}
 

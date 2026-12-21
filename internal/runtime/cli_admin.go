@@ -402,11 +402,11 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 	for i, b := range eff.Apps {
 		effApps[i] = core.AppBindingToDict(b)
 	}
-	pay := map[string]any{"ok": true, "resolved": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(eff), "pr_gate_required": eff.Gates.PRGateRequired, "reviewer_health": map[string]any{}}
+	pay := map[string]any{"ok": true, "resolved": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(eff), "reviewer_health": map[string]any{}}
 	for k, v := range meta {
 		pay[k] = v
 	}
-	return pay, fmt.Sprintf("repo=%s pr_gate_required=%v", cfg.Repo, eff.Gates.PRGateRequired), nil
+	return pay, fmt.Sprintf("repo=%s", cfg.Repo), nil
 }
 
 func runOverrideSub(cli CLIContext, args []string) (map[string]any, string, error) {

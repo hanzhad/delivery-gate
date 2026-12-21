@@ -16,7 +16,7 @@ func writeMinimalV3Config(t *testing.T, root string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
-	raw := `{"version":3,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
+	raw := `{"version":4,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(raw), 0o600); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 	resSet := rwSrv.CallTool(context.Background(), "gate_config_set", map[string]any{
 		"project_root": root,
 		"config": map[string]any{
-			"version": 3, "repo": "owner/repo", "default_branch": "main",
+			"version": 4, "repo": "owner/repo", "default_branch": "main",
 			"apps": map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
 		},
 	})
@@ -169,7 +169,7 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 		"project_root": root,
 		"override": map[string]any{
 			"id": "ovr-1", "scope": map[string]any{"session": "evil-sess"},
-			"reason": "test", "expires_at": "2026-12-16T14:00:00Z", "pr_gate_required": false,
+			"reason": "test", "expires_at": "2026-12-16T14:00:00Z", "apps": map[string]any{"fg": map[string]any{"enabled": false}},
 		},
 	})
 	if resBadOvr["ok"] != false || resBadOvr["code"] != "SESSION_MISMATCH" {
@@ -179,7 +179,7 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 		"project_root": root,
 		"override": map[string]any{
 			"id": "ovr-1", "scope": map[string]any{"pr": 42},
-			"reason": "test", "expires_at": "2026-12-16T14:00:00Z", "pr_gate_required": false,
+			"reason": "test", "expires_at": "2026-12-16T14:00:00Z", "apps": map[string]any{"fg": map[string]any{"enabled": false}},
 		},
 	})
 	if resOvr["ok"] != true {

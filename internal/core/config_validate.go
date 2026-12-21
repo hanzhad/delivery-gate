@@ -24,17 +24,19 @@ func keySet(fields string) map[string]bool {
 	return out
 }
 
-// SupportedVersions and v3 schema key sets.
+// SupportedVersions and v4 schema key sets.
+const removedV3GateKeyMsg = "pr_gate_required was removed in config v4; enable/override specific apps instead"
+
 var (
 	SupportedVersions   = [1]int{ConfigVersion}
 	LegacyTopKeys       = keySet("workspace forge trackers hooks gates")
-	TopKeysV3           = keySet("version kind inherit repo default_branch pr_gate_required presets roles apps path_rules overrides repos")
+	TopKeysV4           = keySet("version kind inherit repo default_branch presets roles apps path_rules overrides repos")
 	GlobalConfigKeys    = keySet("version presets roles apps")
 	ManifestOnlyKeys    = keySet("provides priority run_last evaluates_on_findings singleton option_weakening default_hooks")
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version presets pr_gate_required roles apps path_rules tags replaces_guidance suppress_guidance")
+	PresetKeys          = keySet("version presets roles apps path_rules tags replaces_guidance suppress_guidance")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
@@ -375,6 +377,13 @@ func validateRolesMap(raw any, path, code string) error {
 	})
 }
 
+func rejectRemovedV3GateKey(m map[string]any, code string) error {
+	if _, exists := m["pr_gate_required"]; exists {
+		return NewConfigError(code, removedV3GateKeyMsg)
+	}
+	return nil
+}
+
 func validateRuleOrOverrideList(raw any, listKey, code string) error {
 	return eachSliceItem(raw, listKey, code, func(x any) error {
 		xm, err := requireMap(x, listKey, code)
@@ -384,11 +393,13 @@ func validateRuleOrOverrideList(raw any, listKey, code string) error {
 		if _, hasGates := xm["gates"]; hasGates {
 			return NewConfigError(code, "gates")
 		}
+		if err := rejectRemovedV3GateKey(xm, code); err != nil {
+			return err
+		}
 		return firstErr(
 			checkKey(xm, "apps", false, func(v any) error { return validateAppsMap(v, listKey, code) }),
 			checkKey(xm, "roles", false, func(v any) error { return validateRolesMap(v, listKey, code) }),
 			checkKey(xm, "when_all_files_match", false, func(v any) error { return validateRelSlashList(v, "gl", code) }),
-			checkKey(xm, "pr_gate_required", true, checkBool("pr", code)),
 		)
 	})
 }
@@ -409,6 +420,9 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 			return NewConfigError(code, lk)
 		}
 	}
+	if err := rejectRemovedV3GateKey(m, code); err != nil {
+		return err
+	}
 	if !allowPresetGuidance {
 		for _, pk := range []string{"replaces_guidance", "suppress_guidance"} {
 			if _, exists := m[pk]; exists {
@@ -420,7 +434,6 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		checkKey(m, "tags", false, func(v any) error { return ValidateTags(v, code) }),
 		checkKey(m, "repo", true, func(v any) error { _, e := ValidateSlug(v, "repo", code); return e }),
 		checkKey(m, "default_branch", true, func(v any) error { _, e := ValidateRelSlash(v, "dbr", code); return e }),
-		checkKey(m, "pr_gate_required", false, checkBool("pr", code)),
 		checkKey(m, "replaces_guidance", false, checkBool("replaces_guidance", code)),
 		checkKey(m, "suppress_guidance", false, func(v any) error {
 			return eachSliceItem(v, "suppress_guidance", code, func(it any) error {

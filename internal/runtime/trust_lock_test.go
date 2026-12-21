@@ -187,7 +187,7 @@ func TestResolvePresetPathVerifyAndLoadVerifiedPreset(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(officialPath), 0o700); err != nil {
 		t.Fatalf("mkdir presets: %v", err)
 	}
-	if err := os.WriteFile(officialPath, []byte(`{"version":3,"roles":{}}`), 0o600); err != nil {
+	if err := os.WriteFile(officialPath, []byte(`{"version":4,"roles":{}}`), 0o600); err != nil {
 		t.Fatalf("write preset: %v", err)
 	}
 	sha, err := SHA256File(officialPath)
@@ -199,7 +199,7 @@ func TestResolvePresetPathVerifyAndLoadVerifiedPreset(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(appPresetPath), 0o700); err != nil {
 		t.Fatalf("mkdir app presets: %v", err)
 	}
-	if err := os.WriteFile(appPresetPath, []byte(`{"version":3}`), 0o600); err != nil {
+	if err := os.WriteFile(appPresetPath, []byte(`{"version":4}`), 0o600); err != nil {
 		t.Fatalf("write app preset: %v", err)
 	}
 
@@ -223,7 +223,7 @@ func TestResolvePresetPathVerifyAndLoadVerifiedPreset(t *testing.T) {
 		t.Fatalf("VerifyInstalledPreset = (%q, %v)", gotPath, err)
 	}
 	loaded, err := LoadVerifiedPreset(home, "official", "base", lock, nil)
-	if err != nil || loaded["version"] != float64(3) {
+	if err != nil || loaded["version"] != float64(4) {
 		t.Fatalf("LoadVerifiedPreset = (%#v, %v)", loaded, err)
 	}
 
@@ -232,7 +232,7 @@ func TestResolvePresetPathVerifyAndLoadVerifiedPreset(t *testing.T) {
 	assertTrustErr(t, uErr, "BLOCKED_INFRA")
 
 	// Tampered preset -> TAMPER_DETECTED with recovery hint.
-	if err := os.WriteFile(officialPath, []byte(`{"version":3,"tampered":true}`), 0o600); err != nil {
+	if err := os.WriteFile(officialPath, []byte(`{"version":4,"tampered":true}`), 0o600); err != nil {
 		t.Fatalf("tamper preset: %v", err)
 	}
 	_, pErr := VerifyInstalledPreset(home, "official", "base", lock, nil)
@@ -360,7 +360,7 @@ func TestDirectoryPresetTrustAndTamperMatrix(t *testing.T) {
 	}
 	presetJSONPath := filepath.Join(presetDir, "preset.json")
 	agentsMDPath := filepath.Join(presetDir, "AGENTS.md")
-	if err := os.WriteFile(presetJSONPath, []byte(`{"version":3,"roles":{}}`), 0o600); err != nil {
+	if err := os.WriteFile(presetJSONPath, []byte(`{"version":4,"roles":{}}`), 0o600); err != nil {
 		t.Fatalf("write preset.json: %v", err)
 	}
 	if err := os.WriteFile(agentsMDPath, []byte("# Strict Guidance\n"), 0o600); err != nil {
@@ -412,7 +412,7 @@ func TestDirectoryPresetTrustAndTamperMatrix(t *testing.T) {
 		t.Fatalf("VerifyInstalledPreset dir = (%q, %v)", gotPath, err)
 	}
 	loaded, err := LoadVerifiedPreset(home, "official", "strict", lock, nil)
-	if err != nil || loaded["version"] != float64(3) {
+	if err != nil || loaded["version"] != float64(4) {
 		t.Fatalf("LoadVerifiedPreset dir = (%#v, %v)", loaded, err)
 	}
 
@@ -428,7 +428,7 @@ func TestDirectoryPresetTrustAndTamperMatrix(t *testing.T) {
 
 	// Dirty-world 1: ambiguous co-existing flat .json and directory preset.json -> TAMPER_DETECTED.
 	flatConflict := filepath.Join(home, "presets", "official", "strict.json")
-	if err := os.WriteFile(flatConflict, []byte(`{"version":3}`), 0o600); err != nil {
+	if err := os.WriteFile(flatConflict, []byte(`{"version":4}`), 0o600); err != nil {
 		t.Fatalf("write flat conflict: %v", err)
 	}
 	_, _, ambErr := ResolvePresetPath(home, "official", "strict", nil)

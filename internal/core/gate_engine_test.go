@@ -67,7 +67,6 @@ func baseGateConfig(root string) ProjectConfig {
 		ProjectRoot:   root,
 		Repo:          "acme/example",
 		DefaultBranch: "main",
-		Gates:         GatePolicy{PRGateRequired: true},
 		Apps: []AppBinding{
 			{ID: "forge", App: "forge-app", Enabled: true, Provides: []string{"forge"}, Options: map[string]any{}},
 			{ID: "rev1", App: "rev-app", Enabled: true, Provides: []string{"reviewer"}, Priority: 20},

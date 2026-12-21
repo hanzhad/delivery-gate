@@ -42,7 +42,7 @@ func TestWorkspaceValidationAndMultiLevelLoadConfigInherit(t *testing.T) {
 	opts := ParseOptions{AppManifestLoader: weakeningManifestLoader}
 
 	wsPayload := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "workspace",
 		"apps": map[string]any{
 			"ws": map[string]any{"app": "ws-app"},
@@ -65,7 +65,7 @@ func TestWorkspaceValidationAndMultiLevelLoadConfigInherit(t *testing.T) {
 
 	// Invalid child entry (nested kind) fails ParseConfig.
 	badChild := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "workspace",
 		"repos": map[string]any{
 			"services/api": map[string]any{"kind": "repo", "repo": "acme/api"},
@@ -78,7 +78,7 @@ func TestWorkspaceValidationAndMultiLevelLoadConfigInherit(t *testing.T) {
 		t.Fatalf("SaveConfigJSON workspace: %v", err)
 	}
 	childPayload := map[string]any{
-		"version": 3,
+		"version": 4,
 		"inherit": "../..",
 		"roles":   map[string]any{"reviewer": map[string]any{"enabled": false}},
 		"apps":    map[string]any{"ci": map[string]any{"max_lines": 300}},
@@ -111,7 +111,7 @@ func TestWorkspaceValidationAndMultiLevelLoadConfigInherit(t *testing.T) {
 	}
 
 	// Workspace with inherit: true rejected.
-	badWS := map[string]any{"version": 3, "kind": "workspace", "inherit": true, "repos": map[string]any{}}
+	badWS := map[string]any{"version": 4, "kind": "workspace", "inherit": true, "repos": map[string]any{}}
 	_, err = ParseConfig(badWS, wsRoot, opts)
 	assertConfigErr(t, err, "CONFIG_ERROR")
 
@@ -120,7 +120,7 @@ func TestWorkspaceValidationAndMultiLevelLoadConfigInherit(t *testing.T) {
 	if err := os.MkdirAll(tooDeepRoot, 0o755); err != nil {
 		t.Fatalf("MkdirAll tooDeepRoot: %v", err)
 	}
-	if err := SaveConfigJSON(tooDeepRoot, map[string]any{"version": 3, "inherit": "../../../.."}); err != nil {
+	if err := SaveConfigJSON(tooDeepRoot, map[string]any{"version": 4, "inherit": "../../../.."}); err != nil {
 		t.Fatalf("SaveConfigJSON tooDeepRoot: %v", err)
 	}
 	_, err = LoadConfig(tooDeepRoot, opts)
@@ -163,7 +163,6 @@ func TestIsWeakeningOverrideAllModesAndMissingBase(t *testing.T) {
 
 	// Weakening cases (including missing base for directional modes and undeclared option).
 	weak := []GateOverride{
-		{ID: "w1", PRGateRequired: boolPtr(false)},
 		{ID: "w2", Apps: map[string]map[string]any{"ci": {"enabled": false}}},
 		{ID: "w3", Apps: map[string]map[string]any{"ci": {"max_lines": 600}}},
 		{ID: "w4", Apps: map[string]map[string]any{"ci": {"require_ci": false}}},

@@ -79,7 +79,7 @@ func setupGuardBenchFixture(b *testing.B) (string, string, RuntimeEnv) {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		b.Fatalf("mkdir repo config dir: %v", err)
 	}
-	cfg := `{"version":3,"kind":"repo","repo":"acme/bench","default_branch":"main","apps":{}}`
+	cfg := `{"version":4,"kind":"repo","repo":"acme/bench","default_branch":"main","apps":{}}`
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(cfg), 0o600); err != nil {
 		b.Fatalf("write config.json: %v", err)
 	}

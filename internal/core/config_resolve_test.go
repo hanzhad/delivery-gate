@@ -127,10 +127,6 @@ func TestResolveEffectiveConfigPathRulesOverridesAndSessionLease(t *testing.T) {
 		}
 	}
 
-	gates, _, err := ResolveEffectiveGates(context.Background(), cfg, ResolveOptions{Now: &now})
-	if err != nil || !gates.PRGateRequired {
-		t.Errorf("ResolveEffectiveGates = (%+v, %v), want PRGateRequired=true", gates, err)
-	}
 }
 
 func TestWriteConfigAddOverrideAutoPruneAndClearOverride(t *testing.T) {

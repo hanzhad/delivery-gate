@@ -85,7 +85,7 @@ func healthPayload(cfg core.ProjectConfig, opts kv) kv {
 	}
 	om := kv{}
 	maps.Copy(om, opts)
-	return kv{"repo": cfg.Repo, "default_branch": cfg.DefaultBranch, "pr_gate_required": cfg.Gates.PRGateRequired, "options": om, "active_apps": apps}
+	return kv{"repo": cfg.Repo, "default_branch": cfg.DefaultBranch, "options": om, "active_apps": apps}
 }
 
 // SubprocessWorkspaceAdapter implements core.WorkspacePort over an api_version: 1 subprocess.

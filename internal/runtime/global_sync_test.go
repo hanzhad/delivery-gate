@@ -145,7 +145,7 @@ func TestHomeConfigV3ValidationAndAtomicity(t *testing.T) {
 	}
 
 	// Unknown top-level key rejected by LoadHomeConfig.
-	if err := os.WriteFile(cfgPath, []byte(`{"version":3,"harnesses":[],"bogus":true}`), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(`{"version":4,"harnesses":[],"bogus":true}`), 0o600); err != nil {
 		t.Fatalf("write unknown key config: %v", err)
 	}
 	_, err = LoadHomeConfig(homeDir)
@@ -156,11 +156,11 @@ func TestHomeConfigV3ValidationAndAtomicity(t *testing.T) {
 
 	// SaveHomeConfig writes valid v3 config atomically.
 	savedHC, savedCfg, err := SaveHomeConfig(homeDir, map[string]any{
-		"version":   3,
+		"version":   4,
 		"harnesses": []any{"h-one"},
 		"apps":      map[string]any{"glob-skill": map[string]any{}},
 	})
-	if err != nil || savedHC.Version != 3 || len(savedCfg.Apps) != 1 || savedCfg.Apps[0].App != "glob-skill" {
+	if err != nil || savedHC.Version != 4 || len(savedCfg.Apps) != 1 || savedCfg.Apps[0].App != "glob-skill" {
 		t.Fatalf("SaveHomeConfig(valid) = (%+v, %+v, %v)", savedHC, savedCfg, err)
 	}
 	beforeBytes, err := os.ReadFile(cfgPath)
@@ -170,8 +170,8 @@ func TestHomeConfigV3ValidationAndAtomicity(t *testing.T) {
 
 	// Failure atomicity: rejecting unknown key or project-only app leaves config.json untouched.
 	for _, bad := range []map[string]any{
-		{"version": 3, "unexpected": 1},
-		{"version": 3, "apps": map[string]any{"proj-only": map[string]any{}}},
+		{"version": 4, "unexpected": 1},
+		{"version": 4, "apps": map[string]any{"proj-only": map[string]any{}}},
 		{"version": 2, "apps": map[string]any{"glob-skill": map[string]any{}}},
 	} {
 		if _, _, err := SaveHomeConfig(homeDir, bad); err == nil {
@@ -207,7 +207,7 @@ func TestDoctorHomeConfigCheck(t *testing.T) {
 
 	// Valid v3 home config passes home_config check.
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"glob-app": map[string]any{}},
 	}); err != nil {
 		t.Fatalf("SaveHomeConfig: %v", err)
@@ -234,7 +234,7 @@ func TestDoctorHomeConfigCheck(t *testing.T) {
 		{
 			id: "unknown top-level key",
 			setup: func(t *testing.T) {
-				if err := os.WriteFile(cfgPath, []byte(`{"version":3,"extra_key":1}`), 0o600); err != nil {
+				if err := os.WriteFile(cfgPath, []byte(`{"version":4,"extra_key":1}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -242,7 +242,7 @@ func TestDoctorHomeConfigCheck(t *testing.T) {
 		{
 			id: "invalid global app scope",
 			setup: func(t *testing.T) {
-				if err := os.WriteFile(cfgPath, []byte(`{"version":3,"apps":{"proj-app":{}}}`), 0o600); err != nil {
+				if err := os.WriteFile(cfgPath, []byte(`{"version":4,"apps":{"proj-app":{}}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -251,7 +251,7 @@ func TestDoctorHomeConfigCheck(t *testing.T) {
 			id: "symlink config.json",
 			setup: func(t *testing.T) {
 				target := filepath.Join(t.TempDir(), "real.json")
-				if err := os.WriteFile(target, []byte(`{"version":3}`), 0o600); err != nil {
+				if err := os.WriteFile(target, []byte(`{"version":4}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				_ = os.Remove(cfgPath)
@@ -296,12 +296,12 @@ func TestSyncGlobalRulesWireSeamCapabilitySkipAndIsolation(t *testing.T) {
 		"assets/badge.svg":     []byte("<svg/>\n"),
 	})
 	installDirPreset(t, homeDir, "official", "host-safety", map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"fast-skill": map[string]any{}},
 	}, "# Host Safety Preset\n")
 
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version":   3,
+		"version":   4,
 		"harnesses": []any{"capable-h", "legacy-h"},
 		"rules_dir": rulesDir,
 		"presets":   []any{map[string]any{"app": "official", "name": "host-safety"}},
@@ -475,7 +475,7 @@ func TestSyncGlobalRulesSizeCapBVA(t *testing.T) {
 				"provides": []any{"guard"}, "scopes": []any{"global"},
 			}, tc.files)
 			if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-				"version":   3,
+				"version":   4,
 				"harnesses": []any{"h1"},
 				"apps":      map[string]any{"cap-skill": map[string]any{}},
 			}); err != nil {
@@ -511,7 +511,7 @@ func TestCLIGlobalFlagArityAndMultiTickLifecycle(t *testing.T) {
 		"capabilities": []any{"global_rules_sync"},
 	}, nil)
 	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
-		"version":   3,
+		"version":   4,
 		"harnesses": []any{"cap-h"},
 	}); err != nil {
 		t.Fatalf("SaveHomeConfig: %v", err)
@@ -629,7 +629,7 @@ func TestCLIGlobalFlagArityAndMultiTickLifecycle(t *testing.T) {
 
 	// Tick 3: config set -g disabling fast-skill prunes on sync.
 	rc, pay = runCmd("config", []string{"set", "-g", "--stdin-json", "--json"},
-		`{"version":3,"harnesses":["cap-h"],"apps":{"fast-skill":{"enabled":false}}}`)
+		`{"version":4,"harnesses":["cap-h"],"apps":{"fast-skill":{"enabled":false}}}`)
 	if rc != 0 || pay["ok"] != true {
 		t.Fatalf("Tick 3 config set -g disable -> rc=%d pay=%v", rc, pay)
 	}
@@ -640,7 +640,7 @@ func TestCLIGlobalFlagArityAndMultiTickLifecycle(t *testing.T) {
 
 	// Tick 4: re-enable fast-skill, then app remove fast-skill prunes global binding and syncs.
 	rc, pay = runCmd("config", []string{"set", "--global", "--stdin-json", "--json"},
-		`{"version":3,"harnesses":["cap-h"],"apps":{"fast-skill":{}}}`)
+		`{"version":4,"harnesses":["cap-h"],"apps":{"fast-skill":{}}}`)
 	if rc != 0 || pay["ok"] != true {
 		t.Fatalf("Tick 4 re-enable -> rc=%d pay=%v", rc, pay)
 	}

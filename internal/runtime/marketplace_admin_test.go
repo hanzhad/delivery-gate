@@ -37,7 +37,7 @@ func TestResolveCoreReleaseURLAndSetupAndDoctor(t *testing.T) {
 		"schema": 1, "api_version": 1, "name": "core-app", "version": "1.0.0",
 		"entrypoint": "run.sh", "files": map[string]any{"run.sh": shaHex(scriptBody)},
 	})
-	presetBody := []byte(`{"version":3,"pr_gate_required":true}`)
+	presetBody := []byte(`{"version":4,"roles":{}}`)
 	idxBytes, _ := json.Marshal(map[string]any{
 		"schema":          1,
 		"default_apps":    []any{"core-app"},

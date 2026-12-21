@@ -60,7 +60,7 @@ func testManifestLoader(name string) (map[string]any, error) {
 
 func baseRepoRaw() map[string]any {
 	return map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/example",
 		"apps": map[string]any{
@@ -79,7 +79,6 @@ func TestParseConfigFlatOptionsExplicitPrecedenceAndOrdering(t *testing.T) {
 	root := t.TempDir()
 	raw := baseRepoRaw()
 	raw["default_branch"] = "develop"
-	raw["pr_gate_required"] = false
 	raw["apps"].(map[string]any)["policy"] = map[string]any{"app": "policy-app"}
 	raw["apps"].(map[string]any)["ci"] = map[string]any{
 		"app":        "check-app",
@@ -92,11 +91,11 @@ func TestParseConfigFlatOptionsExplicitPrecedenceAndOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseConfig failed: %v", err)
 	}
-	if cfg.Version != 3 || cfg.Kind != ProjectKindRepo || cfg.Repo != "acme/example" {
+	if cfg.Version != 4 || cfg.Kind != ProjectKindRepo || cfg.Repo != "acme/example" {
 		t.Fatalf("unexpected header: %+v", cfg)
 	}
-	if cfg.DefaultBranch != "develop" || cfg.Gates.PRGateRequired {
-		t.Errorf("default_branch=%q pr_gate_required=%v, want develop/false", cfg.DefaultBranch, cfg.Gates.PRGateRequired)
+	if cfg.DefaultBranch != "develop" {
+		t.Errorf("default_branch=%q, want develop", cfg.DefaultBranch)
 	}
 	if len(cfg.Apps) != 4 {
 		t.Fatalf("len(cfg.Apps) = %d, want 4", len(cfg.Apps))
@@ -184,7 +183,7 @@ func TestParseConfigCardinalityAndVersionGuards(t *testing.T) {
 
 	// Missing forge fails for repo config.
 	noForge := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/example",
 		"apps":    map[string]any{"ws": map[string]any{"app": "ws-app"}},
@@ -253,7 +252,7 @@ func TestLoadConfigRoundTripAndSymlinkRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
-	if cfg.Repo != "acme/example" || cfg.DefaultBranch != "main" || !cfg.Gates.PRGateRequired {
+	if cfg.Repo != "acme/example" || cfg.DefaultBranch != "main" {
 		t.Errorf("unexpected loaded config: %+v", cfg)
 	}
 	if len(cfg.Apps) != 3 {
@@ -311,7 +310,7 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 	opts.RequireUnexpired = true
 
 	// ParseGlobalConfig: unknown top-level key and unsupported version.
-	_, err := ParseGlobalConfig(map[string]any{"version": 3, "bogus_key": true}, opts)
+	_, err := ParseGlobalConfig(map[string]any{"version": 4, "bogus_key": true}, opts)
 	assertDescriptiveConfigErr(t, err, "global unknown key", []string{"hdr"}, []string{"unknown", "bogus_key", "key"})
 
 	_, err = ParseGlobalConfig(map[string]any{"version": 99}, opts)
@@ -346,14 +345,14 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 	// Override validation: missing expires_at, expired, exceeds MaxOverrideTTL, empty scope, unknown scope key.
 	missingExp := baseRepoRaw()
 	missingExp["overrides"] = []any{map[string]any{
-		"id": "ovr-no-exp", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+		"id": "ovr-no-exp", "reason": "test", "scope": map[string]any{"pr": 7}, "apps": map[string]any{"ci": map[string]any{"enabled": false}},
 	}}
 	_, err = ParseConfig(missingExp, "/repo", opts)
 	assertDescriptiveConfigErr(t, err, "override missing expires_at", []string{"exp"}, []string{"expires_at", "expir"})
 
 	pastExp := baseRepoRaw()
 	pastExp["overrides"] = []any{map[string]any{
-		"id": "ovr-past", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+		"id": "ovr-past", "reason": "test", "scope": map[string]any{"pr": 7}, "apps": map[string]any{"ci": map[string]any{"enabled": false}},
 		"expires_at": now.Add(-time.Minute).Format(time.RFC3339),
 	}}
 	_, err = ParseConfig(pastExp, "/repo", opts)
@@ -361,7 +360,7 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 
 	farExp := baseRepoRaw()
 	farExp["overrides"] = []any{map[string]any{
-		"id": "ovr-far", "reason": "test", "scope": map[string]any{"pr": 7}, "pr_gate_required": false,
+		"id": "ovr-far", "reason": "test", "scope": map[string]any{"pr": 7}, "apps": map[string]any{"ci": map[string]any{"enabled": false}},
 		"expires_at": now.Add(MaxOverrideTTL + time.Hour).Format(time.RFC3339),
 	}}
 	_, err = ParseConfig(farExp, "/repo", opts)
@@ -369,7 +368,7 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 
 	emptyScope := baseRepoRaw()
 	emptyScope["overrides"] = []any{map[string]any{
-		"id": "ovr-empty-scope", "reason": "test", "scope": map[string]any{}, "pr_gate_required": false,
+		"id": "ovr-empty-scope", "reason": "test", "scope": map[string]any{}, "apps": map[string]any{"ci": map[string]any{"enabled": false}},
 		"expires_at": now.Add(time.Hour).Format(time.RFC3339),
 	}}
 	_, err = ParseConfig(emptyScope, "/repo", opts)
@@ -377,7 +376,7 @@ func TestConfigParseAndOverrideDescriptiveErrors(t *testing.T) {
 
 	badScopeKey := baseRepoRaw()
 	badScopeKey["overrides"] = []any{map[string]any{
-		"id": "ovr-bad-scope", "reason": "test", "scope": map[string]any{"unknown_k": "v"}, "pr_gate_required": false,
+		"id": "ovr-bad-scope", "reason": "test", "scope": map[string]any{"unknown_k": "v"}, "apps": map[string]any{"ci": map[string]any{"enabled": false}},
 		"expires_at": now.Add(time.Hour).Format(time.RFC3339),
 	}}
 	_, err = ParseConfig(badScopeKey, "/repo", opts)

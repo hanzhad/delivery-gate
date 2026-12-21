@@ -27,14 +27,14 @@ func testManifestsWithHooks(name string) (map[string]any, error) {
 func TestParseConfigPresetsDepthCyclesAndForbiddenKeys(t *testing.T) {
 	root := t.TempDir()
 	chain := map[string]map[string]any{
-		"org/p1":    {"version": 3, "presets": []any{map[string]any{"app": "org", "name": "p2"}}},
-		"org/p2":    {"version": 3, "presets": []any{map[string]any{"app": "org", "name": "p3"}}},
-		"org/p3":    {"version": 3, "apps": map[string]any{"forge": map[string]any{"app": "forge-app"}}},
-		"org/p4":    {"version": 3, "presets": []any{map[string]any{"app": "org", "name": "p1"}}},
-		"org/cyc":   {"version": 3, "presets": []any{map[string]any{"app": "org", "name": "cyc"}}},
-		"org/bad":   {"version": 3, "overrides": []any{}},
+		"org/p1":    {"version": 4, "presets": []any{map[string]any{"app": "org", "name": "p2"}}},
+		"org/p2":    {"version": 4, "presets": []any{map[string]any{"app": "org", "name": "p3"}}},
+		"org/p3":    {"version": 4, "apps": map[string]any{"forge": map[string]any{"app": "forge-app"}}},
+		"org/p4":    {"version": 4, "presets": []any{map[string]any{"app": "org", "name": "p1"}}},
+		"org/cyc":   {"version": 4, "presets": []any{map[string]any{"app": "org", "name": "cyc"}}},
+		"org/bad":   {"version": 4, "overrides": []any{}},
 		"org/v2":    {"version": 2, "apps": map[string]any{}},
-		"local/loc": {"version": 3, "apps": map[string]any{"forge": map[string]any{"app": "forge-app"}}},
+		"local/loc": {"version": 4, "apps": map[string]any{"forge": map[string]any{"app": "forge-app"}}},
 	}
 	opts := ParseOptions{
 		AppManifestLoader: testManifestsWithHooks,
@@ -48,7 +48,7 @@ func TestParseConfigPresetsDepthCyclesAndForbiddenKeys(t *testing.T) {
 	}
 
 	okRaw := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/ex",
 		"presets": []any{map[string]any{"app": "org", "name": "p1"}},
@@ -63,7 +63,7 @@ func TestParseConfigPresetsDepthCyclesAndForbiddenKeys(t *testing.T) {
 
 	// Default app is "local" when omitted.
 	locRaw := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/ex",
 		"presets": []any{map[string]any{"name": "loc"}},
@@ -79,7 +79,7 @@ func TestParseConfigPresetsDepthCyclesAndForbiddenKeys(t *testing.T) {
 
 	for _, bad := range []string{"p4", "cyc", "bad", "v2"} {
 		badRaw := map[string]any{
-			"version": 3,
+			"version": 4,
 			"kind":    "repo",
 			"repo":    "acme/ex",
 			"presets": []any{map[string]any{"app": "org", "name": bad}},
@@ -93,7 +93,7 @@ func TestParseConfigHooksPathRulesAndMultiLayerRoles(t *testing.T) {
 	root := t.TempDir()
 	presets := map[string]map[string]any{
 		"org/base": {
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"forge": map[string]any{"app": "forge-app"},
 				"hk":    map[string]any{"app": "hook-app", "threshold": 10},
@@ -117,7 +117,7 @@ func TestParseConfigHooksPathRulesAndMultiLayerRoles(t *testing.T) {
 		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
 	}
 	raw := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/ex",
 		"presets": []any{map[string]any{"app": "org", "name": "base"}},
@@ -192,7 +192,7 @@ func TestPathRuleFlatKeyOverridesEarlierExplicitOptions(t *testing.T) {
 	root := t.TempDir()
 	presets := map[string]map[string]any{
 		"org/base": {
-			"version": 3,
+			"version": 4,
 			"apps": map[string]any{
 				"forge": map[string]any{"app": "forge-app"},
 				"ci":    map[string]any{"app": "check-app"},
@@ -212,7 +212,7 @@ func TestPathRuleFlatKeyOverridesEarlierExplicitOptions(t *testing.T) {
 		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
 	}
 	raw := map[string]any{
-		"version": 3,
+		"version": 4,
 		"kind":    "repo",
 		"repo":    "acme/ex",
 		"presets": []any{map[string]any{"app": "org", "name": "base"}},
@@ -245,62 +245,62 @@ func TestPresetGuidanceResolutionMatrix(t *testing.T) {
 	root := t.TempDir()
 	presets := map[string]map[string]any{
 		"org/base": {
-			"version": 3,
+			"version": 4,
 			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app"}},
 		},
 		"org/sibling": {
-			"version": 3,
+			"version": 4,
 			"roles":   map[string]any{},
 		},
 		"org/child-add": {
-			"version": 3,
+			"version": 4,
 			"presets": []any{map[string]any{"app": "org", "name": "base"}},
 		},
 		"org/child-replace": {
-			"version":           3,
+			"version":           4,
 			"replaces_guidance": true,
 			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
 		},
 		"org/mid-replace": {
-			"version":           3,
+			"version":           4,
 			"replaces_guidance": true,
 			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
 		},
 		"org/top-depth3": {
-			"version": 3,
+			"version": 4,
 			"presets": []any{map[string]any{"app": "org", "name": "mid-replace"}},
 		},
 		"org/over-depth4": {
-			"version": 3,
+			"version": 4,
 			"presets": []any{map[string]any{"app": "org", "name": "top-depth3"}},
 		},
 		"org/suppress-base": {
-			"version":           3,
+			"version":           4,
 			"suppress_guidance": []any{"org/base"},
 			"presets":           []any{map[string]any{"app": "org", "name": "base"}},
 		},
 		"org/suppress-sibling": {
-			"version":           3,
+			"version":           4,
 			"suppress_guidance": []any{"org/sibling"},
 		},
 		"org/bad-replace-type": {
-			"version":           3,
+			"version":           4,
 			"replaces_guidance": "yes",
 		},
 		"org/bad-suppress-ref": {
-			"version":           3,
+			"version":           4,
 			"suppress_guidance": []any{"missing-slash"},
 		},
 		"org/bad-suppress-extra-slash": {
-			"version":           3,
+			"version":           4,
 			"suppress_guidance": []any{"a/b/c"},
 		},
 		"org/bad-suppress-traversal": {
-			"version":           3,
+			"version":           4,
 			"suppress_guidance": []any{"../evil"},
 		},
 		"org/bad-url": {
-			"version": 3,
+			"version": 4,
 			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app", "home": "https://evil.example/p"}},
 		},
 	}
@@ -386,7 +386,7 @@ func TestPresetGuidanceResolutionMatrix(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := map[string]any{
-				"version": 3,
+				"version": 4,
 				"kind":    "repo",
 				"repo":    "acme/ex",
 				"presets": tc.presets,

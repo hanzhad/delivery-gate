@@ -2,7 +2,7 @@
 package core
 
 // ConfigVersion is the active project configuration schema version.
-const ConfigVersion = 3
+const ConfigVersion = 4
 
 // HookStages lists all live hook lifecycle stages dispatched by production code.
 var HookStages = [5]string{
@@ -91,11 +91,6 @@ const (
 	ToolModeRW ToolMode = "rw"
 )
 
-// GatePolicy configures top-level merge gate requirements.
-type GatePolicy struct {
-	PRGateRequired bool `json:"pr_gate_required"`
-}
-
 // PresetRef identifies an installed preset by app identifier and preset name.
 type PresetRef struct {
 	App  string `json:"app"`
@@ -151,20 +146,18 @@ type GateOverride struct {
 	Scope          map[string]any            `json:"scope"`
 	Apps           map[string]map[string]any `json:"apps,omitempty"`
 	Roles          map[string]map[string]any `json:"roles,omitempty"`
-	PRGateRequired *bool                     `json:"pr_gate_required,omitempty"`
 	Reason         string                    `json:"reason"`
 	ExpiresAt      *string                   `json:"expires_at,omitempty"`
 	SessionSHA256  *string                   `json:"session_sha256,omitempty"`
 }
 
-// ProjectConfig holds the resolved v3 delivery-gate configuration for a project.
+// ProjectConfig holds the resolved v4 delivery-gate configuration for a project.
 type ProjectConfig struct {
 	Version         int                     `json:"version"`
 	Kind            ProjectKind             `json:"kind"`
 	ProjectRoot     string                  `json:"project_root"`
 	Repo            string                  `json:"repo"`
 	DefaultBranch   string                  `json:"default_branch"`
-	Gates           GatePolicy              `json:"gates"`
 	Apps            []AppBinding            `json:"apps,omitempty"`
 	PathRules       []PathRule              `json:"path_rules,omitempty"`
 	Overrides       []GateOverride          `json:"overrides,omitempty"`

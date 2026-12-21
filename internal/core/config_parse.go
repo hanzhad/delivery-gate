@@ -434,7 +434,6 @@ func ParseGlobalConfig(raw map[string]any, opts ParseOptions) (ProjectConfig, er
 			Version:       ConfigVersion,
 			Kind:          ProjectKindGlobal,
 			DefaultBranch: "main",
-			Gates:         GatePolicy{PRGateRequired: true},
 			Roles:         map[string]RoleOverride{},
 		}, nil
 	}
@@ -470,7 +469,7 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	if kindStr != "repo" && kindStr != "workspace" {
 		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("invalid config kind %q (expected \"repo\" or \"workspace\")", kindStr))
 	}
-	if unk := unknownKeys(m, TopKeysV3); len(unk) > 0 {
+	if unk := unknownKeys(m, TopKeysV4); len(unk) > 0 {
 		return ProjectConfig{}, NewConfigError("", fmt.Sprintf("config contains unknown key(s): %s", strings.Join(unk, ", ")))
 	}
 	if inh, exists := m["inherit"]; exists {
@@ -508,7 +507,7 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	if opts.Now != nil {
 		ts = opts.Now.UTC()
 	}
-	repo, dbr, prReq := "", "main", true
+	repo, dbr := "", "main"
 	var rr, orw []any
 	var err error
 	mc, bds, rst := map[string]validatedManifest{}, map[string]*bindingRec{}, map[string]roleState{}
@@ -521,11 +520,6 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 		}
 		if v, ok := lm["default_branch"]; ok && v != nil {
 			if dbr, err = ValidateRelSlash(v, "dbr", ""); err != nil {
-				return ProjectConfig{}, err
-			}
-		}
-		if _, ok := lm["pr_gate_required"]; ok {
-			if prReq, err = optBool(lm, "pr_gate_required", true, "pr"); err != nil {
 				return ProjectConfig{}, err
 			}
 		}
@@ -616,7 +610,7 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	}
 	cfg := ProjectConfig{
 		Version: ConfigVersion, Kind: kind, ProjectRoot: projectRoot,
-		Repo: repo, DefaultBranch: dbr, Gates: GatePolicy{PRGateRequired: prReq},
+		Repo: repo, DefaultBranch: dbr,
 		Apps: ordered, PathRules: rules, Presets: refs, GuidancePresets: guidance, Roles: rmap,
 	}
 	seenOvr := map[string]bool{}

@@ -70,7 +70,7 @@ func writeTestProjectConfig(t *testing.T, projRoot, repo string, apps map[string
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
 	raw, err := json.Marshal(map[string]any{
-		"version": 3, "repo": repo, "default_branch": "main", "apps": apps,
+		"version": 4, "repo": repo, "default_branch": "main", "apps": apps,
 	})
 	if err != nil {
 		t.Fatalf("marshal project config: %v", err)
@@ -315,11 +315,11 @@ func TestSyncProjectRulesPresetGuidanceWireSeamAndFallback(t *testing.T) {
 
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge Rules\n", "")
 	installTestDirPreset(t, homeDir, "official", "base", map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
 	}, "# Base Preset Guidance\n")
 	installTestDirPreset(t, homeDir, "official", "strict", map[string]any{
-		"version":           3,
+		"version":           4,
 		"replaces_guidance": true,
 		"presets":           []any{map[string]any{"app": "official", "name": "base"}},
 	}, "# Strict Preset Guidance\n")
@@ -329,7 +329,7 @@ func TestSyncProjectRulesPresetGuidanceWireSeamAndFallback(t *testing.T) {
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
 	cfgBytes, _ := json.Marshal(map[string]any{
-		"version":        3,
+		"version":        4,
 		"repo":           "owner/repo",
 		"default_branch": "main",
 		"presets":        []any{map[string]any{"app": "official", "name": "strict"}},
@@ -415,7 +415,7 @@ func TestSyncProjectRulesPresetGuidanceWireSeamAndFallback(t *testing.T) {
 
 	// Tick 2: update preset removing AGENTS.md -> prunes managed preset rule, keeps user file.
 	installTestDirPreset(t, homeDir, "official", "strict", map[string]any{
-		"version":           3,
+		"version":           4,
 		"replaces_guidance": true,
 		"presets":           []any{map[string]any{"app": "official", "name": "base"}},
 	}, "")
@@ -432,7 +432,7 @@ func TestSyncProjectRulesPresetGuidanceWireSeamAndFallback(t *testing.T) {
 
 	// Tick 3: re-add AGENTS.md, then tamper 1 byte -> TAMPER_DETECTED and no writes.
 	installTestDirPreset(t, homeDir, "official", "strict", map[string]any{
-		"version":           3,
+		"version":           4,
 		"replaces_guidance": true,
 		"presets":           []any{map[string]any{"app": "official", "name": "base"}},
 	}, "# Strict Preset Guidance\n")
@@ -459,7 +459,7 @@ func TestDefaultAppHostHarnessSyncInvokedWhenNil(t *testing.T) {
 
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge\n", "")
 	installTestDirPreset(t, homeDir, "official", "strict", map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
 	}, "# Strict Guidance\n")
 
@@ -518,7 +518,7 @@ for line in sys.stdin:
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
 	cfgBytes, _ := json.Marshal(map[string]any{
-		"version": 3, "repo": "owner/repo", "default_branch": "main",
+		"version": 4, "repo": "owner/repo", "default_branch": "main",
 		"presets": []any{map[string]any{"app": "official", "name": "strict"}},
 	})
 	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), cfgBytes, 0o600); err != nil {
@@ -549,7 +549,7 @@ func TestSyncProjectRulesFallbackPrunesDoubleHyphenProviderPreset(t *testing.T) 
 	}
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "# Forge\n", "")
 	installTestDirPreset(t, homeDir, "my--org", "strict", map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
 	}, "# Double Hyphen Provider Guidance\n")
 
@@ -558,7 +558,7 @@ func TestSyncProjectRulesFallbackPrunesDoubleHyphenProviderPreset(t *testing.T) 
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
 	cfgWithPreset, _ := json.Marshal(map[string]any{
-		"version": 3, "repo": "owner/repo", "default_branch": "main",
+		"version": 4, "repo": "owner/repo", "default_branch": "main",
 		"presets": []any{map[string]any{"app": "my--org", "name": "strict"}},
 	})
 	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), cfgWithPreset, 0o600); err != nil {
@@ -576,7 +576,7 @@ func TestSyncProjectRulesFallbackPrunesDoubleHyphenProviderPreset(t *testing.T) 
 
 	// Tick 2: remove preset from config; re-sync must prune dg-preset-my--org--strict.md.
 	cfgWithoutPreset, _ := json.Marshal(map[string]any{
-		"version": 3, "repo": "owner/repo", "default_branch": "main",
+		"version": 4, "repo": "owner/repo", "default_branch": "main",
 		"apps": map[string]any{"fg": map[string]any{"app": "fg-app", "enabled": true}},
 	})
 	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), cfgWithoutPreset, 0o600); err != nil {

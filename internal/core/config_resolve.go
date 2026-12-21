@@ -66,14 +66,11 @@ func sortedDeltaKeys(m map[string]map[string]any) []string {
 	return keys
 }
 
-func applyDelta(appsMap map[string]AppBinding, rolesMap map[string]RoleOverride, prReq bool, baseEn map[string]bool, appsDelta, rolesDelta map[string]map[string]any, prGateDelta *bool) (bool, error) {
-	if prGateDelta != nil {
-		prReq = *prGateDelta
-	}
+func applyDelta(appsMap map[string]AppBinding, rolesMap map[string]RoleOverride, baseEn map[string]bool, appsDelta, rolesDelta map[string]map[string]any) error {
 	for _, rk := range sortedDeltaKeys(rolesDelta) {
 		rd, err := normalizeDelta(rolesDelta[rk], RoleKeys, false)
 		if err != nil {
-			return false, err
+			return err
 		}
 		cur, hasCur := rolesMap[rk]
 		nextEn := cur.Enabled
@@ -107,7 +104,7 @@ func applyDelta(appsMap map[string]AppBinding, rolesMap map[string]RoleOverride,
 	for _, aid := range sortedDeltaKeys(appsDelta) {
 		ad, err := normalizeDelta(appsDelta[aid], AppReservedKeys, true)
 		if err != nil {
-			return false, err
+			return err
 		}
 		b, known := appsMap[aid]
 		if !known {
@@ -116,7 +113,7 @@ func applyDelta(appsMap map[string]AppBinding, rolesMap map[string]RoleOverride,
 			if hasEn && !en && len(adOpts) == 0 && ad["hooks"] == nil {
 				continue
 			}
-			return false, NewConfigError("", "unknown app in delta: "+aid)
+			return NewConfigError("", "unknown app in delta: "+aid)
 		}
 		if en, ok := ad["enabled"].(bool); ok {
 			b.Enabled = en
@@ -131,15 +128,15 @@ func applyDelta(appsMap map[string]AppBinding, rolesMap map[string]RoleOverride,
 			}
 			merged, err := mergeHooks(baseHooks, adHooks, false)
 			if err != nil {
-				return false, err
+				return err
 			}
 			if b.Hooks, err = parseHooks(merged, b.App); err != nil {
-				return false, err
+				return err
 			}
 		}
 		appsMap[aid] = b
 	}
-	return prReq, nil
+	return nil
 }
 
 // ResolveEffectiveConfig evaluates path rules and scoped overrides on cfg.
@@ -162,7 +159,6 @@ func ResolveEffectiveConfig(ctx context.Context, cfg ProjectConfig, opts Resolve
 	for k, v := range cfg.Roles {
 		rolesMap[k] = v
 	}
-	prReq := cfg.Gates.PRGateRequired
 	matched := []string{}
 	if len(opts.ChangedFiles) > 0 {
 		for _, rule := range cfg.PathRules {
@@ -174,8 +170,7 @@ func ResolveEffectiveConfig(ctx context.Context, cfg ProjectConfig, opts Resolve
 				}
 			}
 			if allMatch {
-				var err error
-				if prReq, err = applyDelta(appsMap, rolesMap, prReq, baseEn, rule.Apps, rule.Roles, nil); err != nil {
+				if err := applyDelta(appsMap, rolesMap, baseEn, rule.Apps, rule.Roles); err != nil {
 					return ProjectConfig{}, nil, err
 				}
 				matched = append(matched, rule.Name)
@@ -229,8 +224,7 @@ func ResolveEffectiveConfig(ctx context.Context, cfg ProjectConfig, opts Resolve
 				continue
 			}
 		}
-		var err error
-		if prReq, err = applyDelta(appsMap, rolesMap, prReq, baseEn, ovr.Apps, ovr.Roles, ovr.PRGateRequired); err != nil {
+		if err := applyDelta(appsMap, rolesMap, baseEn, ovr.Apps, ovr.Roles); err != nil {
 			return ProjectConfig{}, nil, err
 		}
 		applied = append(applied, OverrideToDict(ovr))
@@ -263,7 +257,6 @@ func ResolveEffectiveConfig(ctx context.Context, cfg ProjectConfig, opts Resolve
 		return ProjectConfig{}, nil, NewConfigError("", "role_card")
 	}
 	eff := cfg
-	eff.Gates = GatePolicy{PRGateRequired: prReq}
 	eff.Apps = effApps
 	eff.Roles = rolesMap
 	meta := map[string]any{
@@ -272,15 +265,6 @@ func ResolveEffectiveConfig(ctx context.Context, cfg ProjectConfig, opts Resolve
 		"skipped_overrides":  skipped,
 	}
 	return eff, meta, nil
-}
-
-// ResolveEffectiveGates returns the effective GatePolicy and resolution metadata for cfg.
-func ResolveEffectiveGates(ctx context.Context, cfg ProjectConfig, opts ResolveOptions) (GatePolicy, map[string]any, error) {
-	eff, meta, err := ResolveEffectiveConfig(ctx, cfg, opts)
-	if err != nil {
-		return GatePolicy{}, nil, err
-	}
-	return eff.Gates, meta, nil
 }
 
 func isExpiredOverride(o any, ts time.Time) bool {
@@ -363,12 +347,12 @@ func AddOverride(projectRoot string, rawOverride map[string]any, sessionID *stri
 	if err != nil {
 		return GateOverride{}, err
 	}
-	if v, ok := asInt(raw["version"]); ok && (v == 1 || v == 2) {
-		return GateOverride{}, NewConfigError("", "migrate config to v3 before adding override")
+	if v, ok := asInt(raw["version"]); ok && (v == 1 || v == 2 || v == 3) {
+		return GateOverride{}, NewConfigError("", "migrate config to v4 before adding override")
 	}
 	for lk := range LegacyTopKeys {
 		if _, exists := raw[lk]; exists {
-			return GateOverride{}, NewConfigError("", "migrate config to v3 before adding override")
+			return GateOverride{}, NewConfigError("", "migrate config to v4 before adding override")
 		}
 	}
 	baseOpts := opts
@@ -379,7 +363,7 @@ func AddOverride(projectRoot string, rawOverride map[string]any, sessionID *stri
 		return GateOverride{}, err
 	}
 	if baseCfg.Version != ConfigVersion {
-		return GateOverride{}, NewConfigError("", "migrate config to v3 before adding override")
+		return GateOverride{}, NewConfigError("", "migrate config to v4 before adding override")
 	}
 	if err := WalkUntrusted(rawOverride, "override", "CONFIG_ERROR", false); err != nil {
 		return GateOverride{}, err
@@ -390,7 +374,10 @@ func AddOverride(projectRoot string, rawOverride map[string]any, sessionID *stri
 	}
 	om := copyMap(omRaw)
 	if _, hasGates := om["gates"]; hasGates {
-		return GateOverride{}, NewConfigError("", "legacy override.gates requires v3 apps/roles")
+		return GateOverride{}, NewConfigError("", "legacy override.gates requires v4 apps/roles")
+	}
+	if err := rejectRemovedV3GateKey(om, ""); err != nil {
+		return GateOverride{}, err
 	}
 	if v, ok := om["apps"]; ok {
 		if err := validateAppsMap(v, "override.apps", "CONFIG_ERROR"); err != nil {
@@ -584,7 +571,6 @@ func ConfigToDict(cfg ProjectConfig) map[string]any {
 		"kind":             cfg.Kind,
 		"repo":             cfg.Repo,
 		"default_branch":   cfg.DefaultBranch,
-		"pr_gate_required": cfg.Gates.PRGateRequired,
 		"presets":          presets,
 		"roles":            roles,
 		"apps":             apps,

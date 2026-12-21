@@ -85,10 +85,10 @@ func setupTestEnv(t *testing.T) (runtime.RuntimeEnv, string, string, string) {
 
 	// Write project .delivery-gate/config.json and .delivery-gate/.env with a secret
 	projCfg := `{
-  "version": 3,
+  "version": 4,
   "kind": "repo",
   "repo": "acme/demo",
-  "default_branch": "main", "pr_gate_required": false,
+  "default_branch": "main",
   "apps": {
     "demo-guard": { "enabled": true }
   }
@@ -102,7 +102,7 @@ func setupTestEnv(t *testing.T) (runtime.RuntimeEnv, string, string, string) {
 
 	// Write global config referencing demo-guard
 	globalCfg := map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"demo-guard": map[string]any{"enabled": true},
 		},
@@ -256,7 +256,7 @@ func TestSecurityCSRFAndOwnerConfirmGuards(t *testing.T) {
 
 	// Owner-confirmed route without confirm_owner -> 403 NEEDS_OWNER
 	rec = doJSONReq(t, h, http.MethodPut, "/api/v1/global/config", srv.Token(), map[string]any{
-		"config": map[string]any{"version": 3},
+		"config": map[string]any{"version": 4},
 	}, nil)
 	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "NEEDS_OWNER") {
 		t.Fatalf("expected 403 NEEDS_OWNER, got %d %s", rec.Code, rec.Body.String())
@@ -289,7 +289,7 @@ func TestProjectEndpointsAndZeroSecretLeak(t *testing.T) {
 
 	// Validate config (valid + invalid)
 	rec = doJSONReq(t, h, http.MethodPost, "/api/v1/projects/"+slug+"/config/validate", srv.Token(), map[string]any{
-		"config": map[string]any{"version": 3, "kind": "repo", "repo": "acme/demo", "apps": map[string]any{"demo-guard": map[string]any{"enabled": true}}},
+		"config": map[string]any{"version": 4, "kind": "repo", "repo": "acme/demo", "apps": map[string]any{"demo-guard": map[string]any{"enabled": true}}},
 	}, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("validate valid config failed: %d %s", rec.Code, rec.Body.String())
@@ -305,10 +305,10 @@ func TestProjectEndpointsAndZeroSecretLeak(t *testing.T) {
 	rec = doJSONReq(t, h, http.MethodPut, "/api/v1/projects/"+slug+"/config", srv.Token(), map[string]any{
 		"confirm_owner": true,
 		"config": map[string]any{
-			"version":        3,
+			"version":        4,
 			"kind":           "repo",
 			"repo":           "acme/demo",
-			"default_branch": "main", "pr_gate_required": false,
+			"default_branch": "main",
 			"apps": map[string]any{"demo-guard": map[string]any{"enabled": true}},
 		},
 	}, nil)
@@ -389,7 +389,7 @@ func TestGlobalStoreAndUpdatesEndpoints(t *testing.T) {
 
 	rec = doJSONReq(t, h, http.MethodPut, "/api/v1/global/config", srv.Token(), map[string]any{
 		"confirm_owner": true,
-		"config":        map[string]any{"version": 3, "apps": map[string]any{"demo-guard": map[string]any{"enabled": true}}},
+		"config":        map[string]any{"version": 4, "apps": map[string]any{"demo-guard": map[string]any{"enabled": true}}},
 	}, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT /api/v1/global/config failed: %d %s", rec.Code, rec.Body.String())
@@ -523,7 +523,7 @@ func TestGlobalGetReturnsAllInstalledGlobalGuardsWithStatus(t *testing.T) {
 	registerGuard("project-only-guard", []string{"project"})
 
 	globalCfg := map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps": map[string]any{
 			"zeta-guard": map[string]any{"enabled": true},
 			"mid-guard":  map[string]any{"enabled": false},
@@ -790,7 +790,7 @@ func TestProjectAppToggleEndpoint(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("re-register demo-guard failed: %v", err)
 	}
-	projCfgWithForge := `{"version":3,"kind":"repo","repo":"acme/demo","default_branch":"main","pr_gate_required":false,"apps":{"demo-forge":{"enabled":true},"demo-guard":{"enabled":true}}}`
+	projCfgWithForge := `{"version":4,"kind":"repo","repo":"acme/demo","default_branch":"main","apps":{"demo-forge":{"enabled":true},"demo-guard":{"enabled":true}}}`
 	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), []byte(projCfgWithForge), 0o600); err != nil {
 		t.Fatal(err)
 	}

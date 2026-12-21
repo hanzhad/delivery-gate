@@ -31,6 +31,9 @@ func validatePresetData(data map[string]any) error {
 	if data == nil {
 		return mktErr("CONFIG_ERROR", "invalid preset keys", nil)
 	}
+	if _, hasPR := data["pr_gate_required"]; hasPR {
+		return mktErr("CONFIG_ERROR", "pr_gate_required was removed in config v4; enable/override specific apps instead", nil)
+	}
 	for k := range data {
 		if core.PresetForbiddenKeys[k] || !core.PresetKeys[k] {
 			return mktErr("CONFIG_ERROR", "invalid preset keys", nil)

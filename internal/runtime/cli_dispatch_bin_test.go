@@ -74,7 +74,7 @@ func TestCompiledBinaryEndToEnd(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(repo, "."+"delivery-gate"), 0o700); err != nil {
 		t.Fatalf("mkdir repo config dir: %v", err)
 	}
-	cfgJSON := `{"version":3,"repo":"acme/demo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
+	cfgJSON := `{"version":4,"repo":"acme/demo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true}}}`
 	if err := os.WriteFile(filepath.Join(repo, "."+"delivery-gate", "config.json"), []byte(cfgJSON), 0o600); err != nil {
 		t.Fatalf("write config.json: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestCompiledBinaryLayerAGlobalGuardDeny(t *testing.T) {
 		},
 	})
 	if _, _, err := SaveHomeConfig(home, map[string]any{
-		"version": 3,
+		"version": 4,
 		"apps":    map[string]any{"no-host-node": map[string]any{}},
 	}); err != nil {
 		t.Fatalf("SaveHomeConfig: %v", err)

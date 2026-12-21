@@ -132,9 +132,6 @@ func hasOwnerCauses(details map[string]any) bool {
 
 func formatOverrideTargets(o map[string]any) string {
 	var parts []string
-	if o["pr_gate_required"] != nil {
-		parts = append(parts, "pr_gate_required")
-	}
 	for _, spec := range []struct{ key, prefix string }{{"apps", "apps."}, {"roles", "roles."}} {
 		if m, ok := o[spec.key].(map[string]any); ok {
 			keys := make([]string, 0, len(m))

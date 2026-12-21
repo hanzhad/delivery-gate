@@ -124,9 +124,6 @@ func isWeakeningOption(rule any, hasBase bool, bv, nv any) bool {
 
 // IsWeakeningOverride reports whether ovr weakens any active policy or option in cfg.
 func IsWeakeningOverride(ovr GateOverride, cfg ProjectConfig) bool {
-	if ovr.PRGateRequired != nil && !*ovr.PRGateRequired && cfg.Gates.PRGateRequired {
-		return true
-	}
 	active, byID := map[string]AppBinding{}, map[string]AppBinding{}
 	for _, b := range cfg.Apps {
 		byID[b.ID] = b
@@ -212,9 +209,6 @@ func OverrideToDict(o GateOverride) map[string]any {
 		}
 		out["roles"] = cp
 	}
-	if o.PRGateRequired != nil {
-		out["pr_gate_required"] = *o.PRGateRequired
-	}
 	if o.ExpiresAt != nil {
 		out["expires_at"] = *o.ExpiresAt
 	}
@@ -238,6 +232,9 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 	if _, hasGates := m["gates"]; hasGates {
 		return GateOverride{}, nil, NewConfigError("", "gates")
 	}
+	if err := rejectRemovedV3GateKey(m, ""); err != nil {
+		return GateOverride{}, nil, err
+	}
 	if len(sc) == 0 {
 		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q scope must not be empty", oid))
 	}
@@ -255,16 +252,8 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 			return GateOverride{}, nil, err
 		}
 	}
-	var prReq *bool
-	if v, ok := m["pr_gate_required"]; ok && v != nil {
-		b, ok := v.(bool)
-		if !ok {
-			return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q field 'pr_gate_required' must be a boolean", oid))
-		}
-		prReq = &b
-	}
-	if len(ar) == 0 && len(rr) == 0 && prReq == nil {
-		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q must specify at least one of apps, roles, or pr_gate_required", oid))
+	if len(ar) == 0 && len(rr) == 0 {
+		return GateOverride{}, nil, NewConfigError("", fmt.Sprintf("override %q must specify at least one of apps or roles", oid))
 	}
 	an, rn := map[string]map[string]any{}, map[string]map[string]any{}
 	if err := eachIdentObject(ar, "a", "", func(aid string, obj map[string]any) error {
@@ -335,7 +324,7 @@ func validateOverride(raw any, baseCfg ProjectConfig, now time.Time, requireUnex
 	if sSHA != nil {
 		ns["session_sha256"] = *sSHA
 	}
-	ovr := GateOverride{ID: oid, Scope: ns, Apps: an, Roles: rn, PRGateRequired: prReq, Reason: rsn, SessionSHA256: sSHA}
+	ovr := GateOverride{ID: oid, Scope: ns, Apps: an, Roles: rn, Reason: rsn, SessionSHA256: sSHA}
 	wk, wd := IsWeakeningOverride(ovr, baseCfg), ns["repo"] == "*"
 	hasNarrow := ns["pr"] != nil || ns["task"] != nil || ns["session_sha256"] != nil
 	if (wk && wd) || (wk && !hasNarrow) {
@@ -493,7 +482,7 @@ func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions)
 	}, {
 		"config", m,
 	}} {
-		if unk := unknownKeys(pair.data, TopKeysV3); len(unk) > 0 {
+		if unk := unknownKeys(pair.data, TopKeysV4); len(unk) > 0 {
 			return ProjectConfig{}, NewConfigError("", fmt.Sprintf("%s contains unknown key(s): %s", pair.label, strings.Join(unk, ", ")))
 		}
 	}
