@@ -29,6 +29,9 @@ export const ICONS = {
   "alert-triangle": ["M10.3 3.9L1.8 18a2 2 0 001.7 3h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z", "M12 9v4", "M12 17h.01"],
   "x-circle": ["M12 2a10 10 0 100 20 10 10 0 000-20z", "M15 9l-6 6", "M9 9l6 6"],
   "info": ["M12 2a10 10 0 100 20 10 10 0 000-20z", "M12 16v-4", "M12 8h.01"],
+  "folder": ["M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"],
+  "folder-open": ["M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v1H3V7z", "M3 10h18l-1.5 8a2 2 0 01-2 1.5H6.5a2 2 0 01-2-1.5L3 10z"],
+  "file": ["M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z", "M14 2v6h6"],
 };
 
 export function Icon(name, { size = 18, label = "", className = "" } = {}) {

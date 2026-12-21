@@ -1,5 +1,5 @@
 import { Icon } from "./icons.js";
-import { AppShell, Badge, Button, Card, CodeWell, EmptyState, Modal, Skeleton, Snackbar, Tabs } from "./kit.js";
+import { AppShell, Badge, Button, Card, CodeWell, EmptyState, FileViewer, Modal, Skeleton, Snackbar, Tabs } from "./kit.js";
 import { renderProjects } from "./screens/projects.js";
 import { renderGlobal } from "./screens/global.js";
 import { renderStore } from "./screens/store.js";
@@ -65,26 +65,40 @@ function listState(loading,settling,items,empty,fn){
 }
 
 const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",className:"dg-ib","aria-current":active?"true":null,onClick:fn},
-  div("dg-il",el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null)),
-  div("dg-ir",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip)),Icon("chevron-right",{size:16})));
+  div("dg-il",
+    el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),
+    div("dg-ib-main",
+      div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null),
+      bs&&bs.length?div("dg-ib-badges",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip))):null)),
+  div("dg-ir",Icon("chevron-right",{size:16})));
 
-function configEditor(ctx,{title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,onSaved,initialData}){
-  const host=div("dg-stack");
+function configEditor(ctx,{title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,projectSlug,onSaved,initialData}){
+  const host=div("dg-cfg");
   const mountData=(d)=>{
     let base=JSON.stringify(d[rawKey]||{},null,2),mode="form",draft=base,res=d.resolved,msg="",err="",saving=false;
     const parse=()=>{try{return{ok:1,obj:JSON.parse(draft)};}catch(e){return{ok:0,err:e.message};}};
     const fmtP=(x)=>typeof x==="string"?x:x?.app&&x?.name?`${x.app}/${x.name}`:"";
     const draw=()=>{
       const p=parse(),diff=draft===base?"No changes.":`--- current\n+++ draft\n${draft}`;
-      const body=div("dg-stack",tabs("Mode",mode,[["form","Form"],["json","Raw JSON"],["resolved","Resolved"]],(id)=>{mode=id;draw();}),err?Err(err):null,msg?div("dg-hb",Icon("check-circle",{size:16}),msg):null);
-      if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});body.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).map(fmtP).filter(Boolean).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
-      else if(mode==="json")body.appendChild(crd("Raw JSON",fld("dg-cr","JSON",el("textarea",{id:"dg-cr",className:"dg-ta",value:draft,onInput:(e)=>{draft=e.target.value;}}))));
-      else body.appendChild(crd("Resolved",renderResolved?renderResolved(res||{}):CodeWell({code:JSON.stringify(res||{},null,2),language:"json"})));
-      body.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
         Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{const sv=await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});base=draft;res=sv.resolved||res;saving=false;msg="Saved.";ctx.toast("Saved.");draw();if(onSaved)onSaved(sv);}catch(e){err=e.message;saving=false;draw();}}});}}));
-      set(host,div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),body);
+      const body=div("dg-cfg-body");
+      if(mode==="resolved"){
+        body.appendChild(renderResolved?renderResolved(res||{}):FileViewer({filename:"resolved.json",kind:"json",data:res||{},projectSlug:projectSlug||"",onNavigate:ctx.navigate}));
+      }else{
+        const sc=div("dg-cfg-scroll");
+        if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});sc.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).map(fmtP).filter(Boolean).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
+        else sc.appendChild(crd("Raw JSON",fld("dg-cr","JSON",el("textarea",{id:"dg-cr",className:"dg-ta",value:draft,onInput:(e)=>{draft=e.target.value;}}))));
+        sc.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
+        body.appendChild(sc);
+      }
+      set(host,
+        div("dg-rb",el("div",{},el("h2",{className:"dg-t"},title),subtitle?sub(subtitle):null),acts),
+        tabs("Mode",mode,[["form","Form"],["json","Raw JSON"],["resolved","Resolved"]],(id)=>{mode=id;draw();}),
+        err?Err(err):null,
+        msg?div("dg-hb",Icon("check-circle",{size:16}),msg):null,
+        body);
     };
     draw();
   };
@@ -99,38 +113,84 @@ function configPage(ctx,hdr,main,opts){
   set(main,configEditor(ctx,{...opts,onSaved:(sv)=>{if(opts.onSaved)opts.onSaved(sv);if(opts.back)navTo(opts.back);}}));
 }
 
-function appFilesView(ctx,appName){
-  const host=div("dg-stack"),viewer=div("dg-stack");
-  const fmtSz=(n)=>n>=1024?`${(n/1024).toFixed(1)} KB`:`${n||0} B`;
+function buildFileTree(files){
+  const root={name:"",path:"",isDir:true,children:new Map()};
+  for(const f of files||[]){
+    const parts=String(f.path||"").split("/").filter(Boolean);
+    let node=root,acc="";
+    for(let i=0;i<parts.length;i++){
+      const part=parts[i],isLast=i===parts.length-1;
+      acc=acc?`${acc}/${part}`:part;
+      if(!node.children.has(part))node.children.set(part,{name:part,path:acc,isDir:!isLast,file:isLast?f:null,children:new Map()});
+      node=node.children.get(part);
+      if(isLast){node.isDir=false;node.file=f;}
+    }
+  }
+  return root;
+}
+
+function appFilesView(ctx,appName,{onNavigate}={}){
+  const host=div("dg-ide"),treePane=div("dg-ide-tree"),viewerPane=div("dg-ide-pane");
   const langOf=(p)=>{const m=String(p||"").toLowerCase().match(/\.([a-z0-9]+)$/);return({json:"json",md:"markdown",js:"javascript",ts:"typescript",py:"python",sh:"bash",go:"go",yaml:"yaml",yml:"yaml",css:"css",html:"html"})[m?.[1]]||"text";};
+  const kindOf=(p,bin)=>{if(bin)return"binary";const l=String(p||"").toLowerCase();if(l.endsWith(".md"))return"markdown";if(l.endsWith(".json"))return"json";return"code";};
   let files=[],cur="",reqId=0;
-  const rowEls=new Map();
+  const rowEls=new Map(),byPath=new Map();
+  const resolveRelMd=(href)=>{
+    const clean=String(href||"").split(/[?#]/)[0].trim();
+    if(!clean)return;
+    const baseParts=cur.includes("/")?cur.split("/").slice(0,-1):[];
+    const out=[...baseParts];
+    for(const seg of clean.split("/")){
+      if(!seg||seg===".")continue;
+      if(seg==="..")out.pop();
+      else out.push(seg);
+    }
+    const target=byPath.get(out.join("/"));
+    if(target)openFile(target);
+  };
   const openFile=(f)=>{
     const prev=rowEls.get(cur);if(prev)prev.removeAttribute("aria-current");
     cur=f.path;
     const next=rowEls.get(cur);if(next)next.setAttribute("aria-current","true");
-    if(f.binary){set(viewer,EmptyState({icon:"file-text",title:f.path,description:"Binary file cannot be previewed."}));return;}
+    if(f.binary){set(viewerPane,FileViewer({filename:f.path,kind:"binary",size:f.size}));return;}
     const myReq=++reqId;
-    set(viewer,Skeleton({lines:4}));
+    set(viewerPane,Skeleton({lines:4}));
     ctx.api(`/api/v1/apps/${enc(appName)}/files?path=${enc(f.path)}`).then((res)=>{
       if(myReq!==reqId)return;
-      set(viewer,div("dg-rb",el("span",{className:"dg-in"},res.path),row(bdg(fmtSz(res.size),"neutral"),res.sha256?bdg(res.sha256.slice(0,8),"secondary"):null)),CodeWell({code:res.content||"",language:langOf(res.path)}));
-    }).catch((e)=>{if(myReq===reqId)set(viewer,Err(e.message));});
+      const k=kindOf(res.path,res.binary);
+      set(viewerPane,FileViewer({filename:res.path,content:res.content||"",kind:k,language:langOf(res.path),size:res.size,sha256:res.sha256||"",onNavigate:onNavigate||ctx.navigate,onLink:resolveRelMd}));
+    }).catch((e)=>{if(myReq===reqId)set(viewerPane,Err(e.message));});
+  };
+  const renderNode=(node)=>{
+    const kids=Array.from(node.children.values()).sort((a,b)=>a.isDir!==b.isDir?(a.isDir?-1:1):a.name.localeCompare(b.name));
+    return kids.map((child)=>{
+      if(child.isDir){
+        let expanded=true;
+        const ic=el("span",{},Icon("folder-open",{size:15}));
+        const childrenEl=div("dg-tree-children",renderNode(child));
+        const btnEl=el("button",{type:"button",className:"dg-tree-node","aria-expanded":"true",onClick:()=>{
+          expanded=!expanded;
+          btnEl.setAttribute("aria-expanded",String(expanded));
+          set(ic,Icon(expanded?"folder-open":"folder",{size:15}));
+          childrenEl.hidden=!expanded;
+        }},ic,el("span",{className:"dg-tree-label",title:child.path},child.name));
+        return div("dg-tree-dir",btnEl,childrenEl);
+      }
+      const btnEl=el("button",{type:"button",className:"dg-tree-node",onClick:()=>openFile(child.file)},
+        Icon("file",{size:15}),el("span",{className:"dg-tree-label",title:child.path},child.name));
+      rowEls.set(child.path,btnEl);
+      return btnEl;
+    });
   };
   set(host,Skeleton({lines:4}));
   ctx.api(`/api/v1/apps/${enc(appName)}/files`).then((d)=>{
     files=d.files||[];
     if(!files.length){set(host,EmptyState({icon:"file-text",title:"No files"}));return;}
-    rowEls.clear();
-    const list=div("dg-file-list",files.map((f)=>{
-      const r=el("button",{type:"button",className:"dg-file-row",onClick:()=>openFile(f)},
-        el("span",{className:"dg-in"},f.path),
-        div("dg-file-meta",f.binary?bdg("Binary","secondary"):null,el("span",{className:"dg-im"},fmtSz(f.size))));
-      rowEls.set(f.path,r);
-      return r;
-    }));
-    set(host,list,viewer);
-    const first=files.find((f)=>f.path==="app.json"&&!f.binary)||files.find((f)=>!f.binary)||files[0];
+    rowEls.clear();byPath.clear();
+    for(const f of files)byPath.set(f.path,f);
+    set(treePane,renderNode(buildFileTree(files)));
+    set(host,treePane,viewerPane);
+    const first=files.find((f)=>f.path==="app.json"&&!f.binary)||files.find((f)=>f.path==="README.md"&&!f.binary)||files.find((f)=>!f.binary)||files[0];
     if(first)openFile(first);
   }).catch((e)=>set(host,Err(e.message)));
   return host;
