@@ -47,14 +47,17 @@ function collectGlobal(data) {
       badges,
     };
   }).sort(cmp);
+  const seen = new Set();
+  const claim = (list) => list.filter((it) => { if (seen.has(it.key)) return false; seen.add(it.key); return true; });
+  const gSkills = claim(skills), gGuards = claim(guards), gHarnesses = claim(harnesses), gInstalled = claim(installed);
   return {
     groups: [
-      { label: "Global Skills", items: skills },
-      { label: "Global Guards", items: guards },
-      { label: "Global Rules", items: harnesses },
-      { label: "Installed on this PC", items: installed },
+      { label: "Global Skills", items: gSkills },
+      { label: "Global Guards", items: gGuards },
+      { label: "Global Rules", items: gHarnesses },
+      { label: "Installed on this PC", items: gInstalled },
     ],
-    total: installed.length || (skills.length + guards.length + harnesses.length),
+    total: seen.size,
   };
 }
 

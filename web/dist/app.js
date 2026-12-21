@@ -263,17 +263,18 @@ function splitWorkbench({title,subtitle="",actions=null,pinnedRow=null,groups=nu
   let curKey=selectedKey||"";
   const rightPane=div("dg-split-main");
   const setRight=(...ch)=>set(rightPane,...ch);
+  const setCurrent=(key,on)=>{for(const el of (rowEls.get(key)||[])){if(on)el.setAttribute("aria-current","true");else el.removeAttribute("aria-current");}};
   const select=(key)=>{
-    const prev=rowEls.get(curKey);if(prev)prev.removeAttribute("aria-current");
+    setCurrent(curKey,false);
     curKey=key;
-    const next=rowEls.get(curKey);if(next)next.setAttribute("aria-current","true");
+    setCurrent(curKey,true);
     rightPane.scrollTop=0;
     if(onSelect)onSelect(curKey,itemByKey.get(curKey)||null);
   };
   const makeRow=(it)=>{
     const r=itemRow(it.icon,it.title,it.subtitle||"",it.badges||[],()=>select(it.key),it.tip||it.title,it.key===curKey);
-    rowEls.set(it.key,r);
-    itemByKey.set(it.key,it);
+    const list=rowEls.get(it.key)||[];list.push(r);rowEls.set(it.key,list);
+    if(!itemByKey.has(it.key))itemByKey.set(it.key,it);
     return r;
   };
   const pinEl=pinnedRow?div("dg-side-pin",makeRow(pinnedRow)):null;

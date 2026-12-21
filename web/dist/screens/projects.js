@@ -33,14 +33,14 @@ function appBadges(a) {
 function groupProjectItems(ins) {
   const cmp = (a, b) => String(a.title).localeCompare(String(b.title));
   const presets = (ins?.presets || []).map((p) => ({
-    key: p.ref, icon: U.ti("preset"), title: p.ref, subtitle: p.source || "preset",
+    key: `preset:${p.ref}`, icon: U.ti("preset"), title: p.ref, subtitle: p.source || "preset",
     badges: [["Preset", "primary", "Active project preset"]],
   })).sort(cmp);
   const adapters = [], apps = [], skills = [];
   for (const a of ins?.apps || []) {
     const provs = Array.isArray(a.provides) ? a.provides : [];
     const k = provs[0] || "layers";
-    const row = { key: a.name, icon: U.ti(k), title: a.name, subtitle: a.description || k, badges: appBadges(a) };
+    const row = { key: `app:${a.name}`, icon: U.ti(k), title: a.name, subtitle: a.description || k, badges: appBadges(a) };
     if (provs.some((x) => ADAPTER_KINDS.has(x))) adapters.push(row);
     else if (provs.includes("skill")) skills.push(row);
     else apps.push(row);
@@ -72,16 +72,31 @@ function detail(ctx, slug, initialItem, header, main) {
   let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, diff = null, err = "", wb = null;
   const e = U.enc(slug), p = `/api/v1/projects/${e}`, title = U.projName(slug);
 
-  const resolveItem = (nm) => {
-    if (!nm || nm === "__config__") return null;
+  const keyToName = (k) => String(k || "").replace(/^(?:preset|app):/, "");
+  const normalizeKey = (raw) => {
+    if (!raw || raw === "__config__") return "__config__";
+    if (raw.startsWith("preset:") || raw.startsWith("app:")) return raw;
+    if ((ins?.presets || []).some((x) => x.ref === raw)) return `preset:${raw}`;
+    if ((ins?.apps || []).some((a) => a.name === raw)) return `app:${raw}`;
+    return raw;
+  };
+  const resolveItem = (key) => {
+    if (!key || key === "__config__") return null;
+    if (key.startsWith("preset:")) {
+      const ref = key.slice(7);
+      const pr = (ins?.presets || []).find((x) => x.ref === ref);
+      return pr ? { ...pr, name: pr.ref, provides: ["preset"], isPreset: true } : null;
+    }
+    const nm = key.startsWith("app:") ? key.slice(4) : key;
+    const app = (ins?.apps || []).find((a) => a.name === nm);
+    if (app) return app;
     const pr = (ins?.presets || []).find((x) => x.ref === nm);
-    if (pr) return { ...pr, name: pr.ref, provides: ["preset"], isPreset: true };
-    return (ins?.apps || []).find((a) => a.name === nm) || null;
+    return pr ? { ...pr, name: pr.ref, provides: ["preset"], isPreset: true } : null;
   };
 
   const drawHeader = () => {
     const isItem = curKey && curKey !== "__config__";
-    const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [curKey]] : [["Projects", "#/projects"], [title, null, slug]];
+    const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
       U.btn("Diff check", async () => { try { diff = await ctx.api(`${p}/diff-check`); if (wb) wb.select("__config__"); } catch (x) { ctx.toast(x.message); } }, "activity", "ghost"),
       U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
@@ -112,7 +127,7 @@ function detail(ctx, slug, initialItem, header, main) {
     if (item.isPreset) {
       const entity = {
         id: curKey,
-        name: curKey,
+        name: item.name,
         entityType: "preset",
         kind: "preset",
         provides: ["preset"],
@@ -137,7 +152,7 @@ function detail(ctx, slug, initialItem, header, main) {
     if (item.overridden) badges.push(["Overridden", "secondary"]);
     const entity = {
       id: curKey,
-      name: curKey,
+      name: item.name,
       entityType: "app",
       kind: k,
       provides: item.provides || [],
@@ -160,6 +175,7 @@ function detail(ctx, slug, initialItem, header, main) {
   };
 
   const mountSplit = () => {
+    curKey = normalizeKey(curKey);
     const groups = groupProjectItems(ins);
     const total = groups.reduce((n, g) => n + g.items.length, 0);
     wb = U.splitWorkbench({
@@ -172,7 +188,7 @@ function detail(ctx, slug, initialItem, header, main) {
       footer: envCard(ins?.env_status),
       onSelect: (key) => {
         curKey = key;
-        history.replaceState(null, "", key === "__config__" ? `#/projects/${e}` : `#/projects/${e}/item/${U.enc(key)}`);
+        history.replaceState(null, "", key === "__config__" ? `#/projects/${e}` : `#/projects/${e}/item/${U.enc(keyToName(key))}`);
         drawHeader();
         drawRight();
       },
