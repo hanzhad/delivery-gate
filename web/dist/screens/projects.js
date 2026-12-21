@@ -141,7 +141,7 @@ function detail(ctx, slug, initialItem, header, main) {
       }
       const editor = U.configEditor(ctx, {
         title: `${title} config`,
-        subtitle: "Form, Raw JSON, Resolved.",
+        subtitle: "Raw JSON, Resolved.",
         getUrl: `${p}/config`,
         rawKey: "raw",
         saveUrl: `${p}/config`,
@@ -238,7 +238,7 @@ function detail(ctx, slug, initialItem, header, main) {
     wb = U.splitWorkbench({
       title: "Installed",
       subtitle: `${total} configured`,
-      pinnedRow: { key: "__config__", icon: "sliders", title: "Project configuration", subtitle: "Form, Raw JSON, Resolved" },
+      pinnedRow: { key: "__config__", icon: "sliders", title: "Project configuration", subtitle: "Raw JSON, Resolved" },
       groups,
       selectedKey: curKey,
       empty: { icon: "layers", title: "No items" },
