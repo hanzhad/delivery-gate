@@ -112,7 +112,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 				"Connect project", "Presets", "Adapters", "Apps", "Skills", "Overridden",
 				".env", "EntityInspector", "U.splitWorkbench", "Project configuration",
 				"Override in this project", "Edit preset", "Push to GitHub",
-				"Form", "Raw JSON", "Resolved", "Skeleton", "EmptyState",
+				"Raw JSON", "Resolved", "Skeleton", "EmptyState",
 			},
 		},
 		{

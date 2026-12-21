@@ -281,7 +281,7 @@ export function renderGlobal({ ctx, route, header, main }) {
         key: "__config__",
         icon: "sliders",
         title: "Global configuration",
-        subtitle: "Form, Raw JSON, Resolved",
+        subtitle: "Raw JSON, Resolved",
         badges: [],
       },
       groups,
