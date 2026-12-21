@@ -1,8 +1,12 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -885,5 +889,165 @@ func TestProjectAppsAddEndpoint(t *testing.T) {
 	if enabled, ok := extraEntry["enabled"].(bool); !ok || !enabled {
 		t.Errorf("project config.json apps.extra-guard.enabled = %#v, want true", extraEntry["enabled"])
 	}
+}
+
+func TestRunUIStaticDirFlag(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	t.Run("missing path returns error", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "missing")
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cliCtx := &runtime.CLIContext{
+			Env:    env,
+			Net:    runtime.MarketplaceNet{Offline: true},
+			Stdout: &stdoutBuf,
+			Stderr: &stderrBuf,
+		}
+
+		code := RunUI(context.Background(), cliCtx, []string{"--static-dir", missingDir})
+		if code == 0 {
+			t.Fatalf("RunUI with missing --static-dir returned 0, want non-zero")
+		}
+		stderr := stderrBuf.String()
+		if strings.TrimSpace(stderr) == "" {
+			t.Fatalf("expected error message on stderr for missing --static-dir, got empty stderr")
+		}
+		if strings.Contains(stderr, "flag provided but not defined") {
+			t.Fatalf("expected --static-dir flag to be recognized, got flag parse error: %q", stderr)
+		}
+	})
+
+	t.Run("regular file returns error", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "not-a-dir.html")
+		if err := os.WriteFile(filePath, []byte("<html></html>"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cliCtx := &runtime.CLIContext{
+			Env:    env,
+			Net:    runtime.MarketplaceNet{Offline: true},
+			Stdout: &stdoutBuf,
+			Stderr: &stderrBuf,
+		}
+
+		code := RunUI(context.Background(), cliCtx, []string{"--static-dir", filePath})
+		if code == 0 {
+			t.Fatalf("RunUI with file --static-dir returned 0, want non-zero")
+		}
+		stderr := stderrBuf.String()
+		if strings.TrimSpace(stderr) == "" {
+			t.Fatalf("expected error message on stderr for file --static-dir, got empty stderr")
+		}
+		if strings.Contains(stderr, "flag provided but not defined") {
+			t.Fatalf("expected --static-dir flag to be recognized, got flag parse error: %q", stderr)
+		}
+	})
+
+	t.Run("serves directory and reflects live edits", func(t *testing.T) {
+		dir := t.TempDir()
+		indexPath := filepath.Join(dir, "index.html")
+		const initialBody = "<!doctype html><html><body>initial-ui-v1</body></html>"
+		const updatedBody = "<!doctype html><html><body>updated-ui-v2</body></html>"
+		if err := os.WriteFile(indexPath, []byte(initialBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		stdoutR, stdoutW := io.Pipe()
+		var stderrBuf bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		cliCtx := &runtime.CLIContext{
+			Env:    env,
+			Net:    runtime.MarketplaceNet{Offline: true},
+			Stdout: stdoutW,
+			Stderr: &stderrBuf,
+		}
+
+		exitCh := make(chan int, 1)
+		go func() {
+			code := RunUI(ctx, cliCtx, []string{"--host", "127.0.0.1", "--port", "0", "--static-dir", dir})
+			_ = stdoutW.Close()
+			exitCh <- code
+		}()
+
+		lineCh := make(chan string, 1)
+		go func() {
+			sc := bufio.NewScanner(stdoutR)
+			if sc.Scan() {
+				lineCh <- sc.Text()
+			}
+			_, _ = io.Copy(io.Discard, stdoutR)
+			close(lineCh)
+		}()
+
+		var baseURL string
+		select {
+		case line, ok := <-lineCh:
+			if !ok {
+				code := <-exitCh
+				t.Fatalf("RunUI exited early (code=%d) before printing listen URL; stderr=%q", code, stderrBuf.String())
+			}
+			const prefix = "delivery-gate ui listening on "
+			if !strings.HasPrefix(line, prefix) {
+				t.Fatalf("unexpected stdout line %q, want prefix %q", line, prefix)
+			}
+			baseURL = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			if !strings.HasPrefix(baseURL, "http://127.0.0.1:") {
+				t.Fatalf("unexpected listen URL %q, want http://127.0.0.1:<port>/", baseURL)
+			}
+		case <-time.After(5 * time.Second):
+			cancel()
+			t.Fatalf("timed out waiting for RunUI listen URL")
+		}
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		getIndex := func() (string, http.Header) {
+			t.Helper()
+			resp, err := client.Get(baseURL)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", baseURL, err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body from %s: %v", baseURL, err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body: %q)", baseURL, resp.StatusCode, string(body))
+			}
+			return string(body), resp.Header
+		}
+
+		body1, hdr1 := getIndex()
+		if body1 != initialBody {
+			t.Fatalf("initial index.html = %q, want %q", body1, initialBody)
+		}
+		if got := hdr1.Get("Content-Security-Policy"); got != StrictCSP {
+			t.Errorf("Content-Security-Policy = %q, want %q", got, StrictCSP)
+		}
+		if got := hdr1.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want %q", got, "no-store")
+		}
+
+		if err := os.WriteFile(indexPath, []byte(updatedBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		body2, _ := getIndex()
+		if body2 != updatedBody {
+			t.Fatalf("updated index.html = %q, want %q", body2, updatedBody)
+		}
+
+		cancel()
+		select {
+		case code := <-exitCh:
+			if code != 0 {
+				t.Fatalf("RunUI exit code = %d, want 0 (stderr=%q)", code, stderrBuf.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for RunUI to exit after context cancel")
+		}
+	})
 }
 
