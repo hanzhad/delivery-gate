@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -398,4 +399,260 @@ func TestCanonicalSessionDTOJSONTags(t *testing.T) {
 			t.Errorf("SessionSpawnResponse JSON missing canonical key %q (got %s)", key, string(b))
 		}
 	}
+}
+
+type fakeInitializingHookApp struct {
+	initCalled bool
+	initParams map[string]any
+	initErr    error
+	callOrder  []string
+	outcome    HookOutcome
+}
+
+var _ Initializer = (*fakeInitializingHookApp)(nil)
+
+func (f *fakeInitializingHookApp) Initialize(_ context.Context, params map[string]any) error {
+	f.initCalled = true
+	f.initParams = params
+	f.callOrder = append(f.callOrder, "initialize")
+	return f.initErr
+}
+
+func (f *fakeInitializingHookApp) RunAction(_ context.Context, action string, _ map[string]any) (HookOutcome, error) {
+	f.callOrder = append(f.callOrder, "action:"+action)
+	return f.outcome, nil
+}
+
+func TestServeInitializerReceivesParamsAndHandlesErrors(t *testing.T) {
+	t.Run("receives_params_and_config_before_init_result", func(t *testing.T) {
+		app := &fakeInitializingHookApp{
+			outcome: HookOutcome{
+				Decision: "allow",
+				Reason:   "ok",
+				Extra: map[string]any{
+					"reminder":      "hi",
+					"matched_files": []string{"a.go"},
+				},
+			},
+		}
+		in := strings.NewReader(encodeNDJSON(t,
+			map[string]any{
+				"api_version": 1,
+				"id":          1,
+				"method":      "initialize",
+				"params":      map[string]any{
+					"config": map[string]any{
+						"repo":           "acme/demo",
+						"project_root":   "/work/demo",
+						"state_dir":      "/state/demo",
+						"default_branch": "main",
+						"options":        map[string]any{"strict": true},
+					},
+					"trace_id": "t-123",
+				},
+			},
+			map[string]any{
+				"api_version": 1,
+				"id":          2,
+				"method":      "action.run",
+				"params":      map[string]any{"action": "ping"},
+			},
+			map[string]any{"api_version": 1, "id": 3, "method": "shutdown", "params": map[string]any{}},
+		))
+		var out bytes.Buffer
+		if err := Serve(context.Background(), app, AppMeta{Name: "init-hook", Version: "1.0.0"}, in, &out); err != nil {
+			t.Fatalf("Serve failed: %v", err)
+		}
+		if !app.initCalled {
+			t.Fatalf("expected Initializer.Initialize to be called")
+		}
+		if got := app.initParams["trace_id"]; got != "t-123" {
+			t.Fatalf("initParams[trace_id] = %v, want t-123", got)
+		}
+		cfg, ok := app.initParams["config"].(map[string]any)
+		if !ok {
+			t.Fatalf("initParams[config] = %T, want map[string]any", app.initParams["config"])
+		}
+		if cfg["repo"] != "acme/demo" || cfg["project_root"] != "/work/demo" || cfg["state_dir"] != "/state/demo" || cfg["default_branch"] != "main" {
+			t.Fatalf("unexpected config map: %#v", cfg)
+		}
+		opts, ok := cfg["options"].(map[string]any)
+		if !ok || opts["strict"] != true {
+			t.Fatalf("unexpected config.options: %#v", cfg["options"])
+		}
+		if !slices.Equal(app.callOrder, []string{"initialize", "action:ping"}) {
+			t.Fatalf("callOrder = %v, want [initialize action:ping]", app.callOrder)
+		}
+
+		resps := decodeNDJSON(t, out.String())
+		if len(resps) != 3 {
+			t.Fatalf("expected 3 responses, got %d: %v", len(resps), resps)
+		}
+		if okFlag, _ := resps[0]["ok"].(bool); !okFlag {
+			t.Fatalf("initialize response not ok: %v", resps[0])
+		}
+		initRes, _ := resps[0]["result"].(map[string]any)
+		if initRes["name"] != "init-hook" {
+			t.Fatalf("initRes[name] = %v, want init-hook", initRes["name"])
+		}
+		if okFlag, _ := resps[1]["ok"].(bool); !okFlag {
+			t.Fatalf("action.run response not ok: %v", resps[1])
+		}
+		actRes, _ := resps[1]["result"].(map[string]any)
+		if actRes["decision"] != "allow" || actRes["reason"] != "ok" || actRes["reminder"] != "hi" {
+			t.Fatalf("unexpected action.run result: %#v", actRes)
+		}
+	})
+
+	t.Run("preserves_sdk_error", func(t *testing.T) {
+		app := &fakeInitializingHookApp{
+			initErr: NewError(ErrCodeConfigError, "bad config option", map[string]any{"field": "strict"}),
+		}
+		in := strings.NewReader(encodeNDJSON(t,
+			map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}},
+			map[string]any{"api_version": 1, "id": 2, "method": "shutdown", "params": map[string]any{}},
+		))
+		var out bytes.Buffer
+		if err := Serve(context.Background(), app, AppMeta{Name: "init-hook"}, in, &out); err != nil {
+			t.Fatalf("Serve failed: %v", err)
+		}
+		resps := decodeNDJSON(t, out.String())
+		if len(resps) < 1 {
+			t.Fatalf("expected initialize response, got none")
+		}
+		if okFlag, _ := resps[0]["ok"].(bool); okFlag {
+			t.Fatalf("expected initialize error response, got ok: %v", resps[0])
+		}
+		if resps[0]["result"] != nil {
+			t.Fatalf("expected nil result on initialize error, got %v", resps[0]["result"])
+		}
+		errObj, _ := resps[0]["error"].(map[string]any)
+		if errObj["code"] != ErrCodeConfigError || errObj["message"] != "bad config option" {
+			t.Fatalf("unexpected initialize error: %#v", errObj)
+		}
+		details, _ := errObj["details"].(map[string]any)
+		if details["field"] != "strict" {
+			t.Fatalf("unexpected initialize error details: %#v", details)
+		}
+	})
+
+	t.Run("plain_error_defaults_to_invalid_params", func(t *testing.T) {
+		app := &fakeInitializingHookApp{
+			initErr: errors.New("missing required option"),
+		}
+		in := strings.NewReader(encodeNDJSON(t,
+			map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}},
+			map[string]any{"api_version": 1, "id": 2, "method": "shutdown", "params": map[string]any{}},
+		))
+		var out bytes.Buffer
+		if err := Serve(context.Background(), app, AppMeta{Name: "init-hook"}, in, &out); err != nil {
+			t.Fatalf("Serve failed: %v", err)
+		}
+		resps := decodeNDJSON(t, out.String())
+		if len(resps) < 1 {
+			t.Fatalf("expected initialize response, got none")
+		}
+		if okFlag, _ := resps[0]["ok"].(bool); okFlag {
+			t.Fatalf("expected initialize error response, got ok: %v", resps[0])
+		}
+		errObj, _ := resps[0]["error"].(map[string]any)
+		if errObj["code"] != ErrCodeInvalidParams || errObj["message"] != "missing required option" {
+			t.Fatalf("unexpected initialize error: %#v", errObj)
+		}
+	})
+}
+
+func TestHookOutcomeExtraFlattenedJSONMarshaling(t *testing.T) {
+	t.Run("flattens_extra_without_mutating_map", func(t *testing.T) {
+		extra := map[string]any{
+			"reminder":      "hi",
+			"matched_files": []string{"a.go"},
+		}
+		outcome := HookOutcome{
+			Decision: "allow",
+			Reason:   "ok",
+			Extra:    extra,
+		}
+		b, err := json.Marshal(outcome)
+		if err != nil {
+			t.Fatalf("marshal HookOutcome: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal HookOutcome JSON: %v", err)
+		}
+		if got["decision"] != "allow" || got["reason"] != "ok" || got["reminder"] != "hi" {
+			t.Fatalf("unexpected marshaled HookOutcome: %s", string(b))
+		}
+		if _, hasExtraKey := got["extra"]; hasExtraKey {
+			t.Fatalf("expected flattened JSON without nested extra key, got %s", string(b))
+		}
+		if _, hasVerdict := got["verdict"]; hasVerdict {
+			t.Fatalf("expected empty verdict to be omitted, got %s", string(b))
+		}
+		files, ok := got["matched_files"].([]any)
+		if !ok || len(files) != 1 || files[0] != "a.go" {
+			t.Fatalf("matched_files = %#v, want [a.go]", got["matched_files"])
+		}
+		if len(extra) != 2 {
+			t.Fatalf("Extra map was mutated: %#v", extra)
+		}
+		if _, hasDecision := extra["decision"]; hasDecision {
+			t.Fatalf("Extra map was mutated with decision key: %#v", extra)
+		}
+	})
+
+	t.Run("does_not_clobber_non_empty_standard_fields", func(t *testing.T) {
+		extra := map[string]any{
+			"decision": "deny",
+			"reason":   "clobbered",
+			"verdict":  map[string]any{"status": "FAIL"},
+			"custom":   true,
+		}
+		outcome := HookOutcome{
+			Decision: "allow",
+			Reason:   "ok",
+			Verdict:  map[string]any{"status": "OK"},
+			Extra:    extra,
+		}
+		b, err := json.Marshal(outcome)
+		if err != nil {
+			t.Fatalf("marshal HookOutcome: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal HookOutcome JSON: %v", err)
+		}
+		if got["decision"] != "allow" {
+			t.Fatalf("decision = %v, want allow (Extra must not clobber)", got["decision"])
+		}
+		if got["reason"] != "ok" {
+			t.Fatalf("reason = %v, want ok (Extra must not clobber)", got["reason"])
+		}
+		verdict, _ := got["verdict"].(map[string]any)
+		if verdict["status"] != "OK" {
+			t.Fatalf("verdict = %#v, want status OK (Extra must not clobber)", verdict)
+		}
+		if got["custom"] != true {
+			t.Fatalf("custom = %v, want true", got["custom"])
+		}
+		if len(extra) != 4 || extra["decision"] != "deny" {
+			t.Fatalf("Extra map was mutated: %#v", extra)
+		}
+	})
+
+	t.Run("nil_extra_preserves_standard_fields", func(t *testing.T) {
+		outcome := HookOutcome{Decision: "allow", Reason: "ok"}
+		b, err := json.Marshal(outcome)
+		if err != nil {
+			t.Fatalf("marshal HookOutcome: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("unmarshal HookOutcome JSON: %v", err)
+		}
+		if len(got) != 2 || got["decision"] != "allow" || got["reason"] != "ok" {
+			t.Fatalf("unexpected marshaled HookOutcome with nil Extra: %s", string(b))
+		}
+	})
 }

@@ -312,7 +312,26 @@ func Serve(ctx context.Context, app any, meta AppMeta, in io.Reader, out io.Writ
 		} else if fr.ID = req.ID; req.APIVersion != APIVersion {
 			fr.Error = NewError(ErrCodeUnsupportedAPIVersion, "unsupported api_version", nil)
 		} else if req.Method == "initialize" {
-			fr.OK, fr.Result = true, initRes
+			if initApp, ok := app.(Initializer); ok {
+				if ierr := func() (e error) {
+					defer func() {
+						if p := recover(); p != nil {
+							e = NewError(ErrCodeInternalError, fmt.Sprintf("panic: %v", p), nil)
+						}
+					}()
+					return initApp.Initialize(callCtx, req.Params)
+				}(); ierr != nil {
+					var se *Error
+					if !errors.As(ierr, &se) {
+						se = ErrInvalidParams(ierr.Error())
+					}
+					fr.Error = se
+				} else {
+					fr.OK, fr.Result = true, initRes
+				}
+			} else {
+				fr.OK, fr.Result = true, initRes
+			}
 		} else if req.Method == "shutdown" {
 			fr.OK, fr.Result = true, map[string]any{"ok": true}
 			return write(fr)
