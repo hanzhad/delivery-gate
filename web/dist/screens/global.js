@@ -252,19 +252,23 @@ export function renderGlobal({ ctx, route, header, main }) {
     const mySeq = ++loadSeq;
     ctx.api("/api/v1/global").then((d) => {
       if (mySeq !== loadSeq || !main.isConnected) return;
+      const unchanged = data && JSON.stringify(d) === JSON.stringify(data);
       data = d;
       glCache = d;
-      mountWorkbench();
+      if (!unchanged) mountWorkbench();
     }).catch((e) => {
       if (mySeq !== loadSeq || !main.isConnected) return;
-      drawHeader();
-      U.set(main, U.Err(e.message));
+      if (!data) {
+        drawHeader();
+        U.set(main, U.Err(e.message));
+      }
     });
   };
 
   drawHeader();
   if (data) {
     mountWorkbench();
+    load();
     return;
   }
   U.set(main, Skeleton({ lines: 5 }));

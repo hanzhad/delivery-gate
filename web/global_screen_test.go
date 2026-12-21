@@ -61,3 +61,11 @@ func TestGlobalScreenWorkbenchAndEntityInspectorContract(t *testing.T) {
 		t.Errorf("web/dist/screens/global.js passes nullable ternary directly to replaceChildren (renders literal 'null'): %s", m)
 	}
 }
+
+func TestGlobalScreenRevalidatesCacheOnEntry(t *testing.T) {
+	src := readDistFile(t, "screens/global.js")
+	reCachedBranch := regexp.MustCompile(`if\s*\(\s*data\s*\)\s*\{[^}]*mountWorkbench\(\)[^}]*load\(\)[^}]*return;`)
+	if !reCachedBranch.MatchString(src) {
+		t.Errorf("web/dist/screens/global.js must revalidate glCache by calling load() after mountWorkbench() on cached entry")
+	}
+}
