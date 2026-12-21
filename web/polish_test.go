@@ -236,8 +236,26 @@ func TestSingleScrollbarOnFullLists(t *testing.T) {
 	splitMainRule, ok := cssRule(desktopApp, ".dg-split-main")
 	if !ok {
 		t.Errorf("web/dist/app.css missing .dg-split-main rule")
-	} else if !strings.Contains(splitMainRule, "overflow-y:auto") {
-		t.Errorf("web/dist/app.css .dg-split-main must set overflow-y:auto, got %q", splitMainRule)
+	} else {
+		if !strings.Contains(splitMainRule, "overflow:hidden") {
+			t.Errorf("web/dist/app.css .dg-split-main must set overflow:hidden, got %q", splitMainRule)
+		}
+		if strings.Contains(splitMainRule, "overflow-y:auto") {
+			t.Errorf("web/dist/app.css .dg-split-main must not set overflow-y:auto, got %q", splitMainRule)
+		}
+	}
+
+	for _, sel := range []string{".dg-split-main>.dg-card:last-child", ".dg-split-main>.dg-stack:last-child"} {
+		rule, ok := cssRule(desktopApp, sel)
+		if !ok {
+			t.Errorf("web/dist/app.css missing %s rule", sel)
+			continue
+		}
+		for _, want := range []string{"flex:1", "min-height:0", "overflow-y:auto"} {
+			if !strings.Contains(rule, want) {
+				t.Errorf("web/dist/app.css %s must set %q, got %q", sel, want, rule)
+			}
+		}
 	}
 
 	scrollRule, hasScroll := cssRule(desktopApp, ".dg-scroll-list")
@@ -438,6 +456,24 @@ func TestTwoStepInstallDependencyUninstallAndInstalledOnPC(t *testing.T) {
 		if !strings.Contains(gl, want) {
 			t.Errorf("web/dist/screens/global.js missing %q", want)
 		}
+	}
+}
+
+func TestPinnedDetailHeaderAndNonCollapsingTabs(t *testing.T) {
+	desktopKit := desktopCSS(readDistFile(t, "kit.css"))
+	tabsRule, ok := cssRule(desktopKit, ".dg-tabs")
+	if !ok {
+		t.Errorf("web/dist/kit.css missing .dg-tabs rule")
+	} else if !strings.Contains(tabsRule, "flex-shrink:0") {
+		t.Errorf("web/dist/kit.css .dg-tabs must set flex-shrink:0, got %q", tabsRule)
+	}
+
+	desktopApp := desktopCSS(readDistFile(t, "app.css"))
+	splitChildRule, ok := cssRule(desktopApp, ".dg-split-main>*")
+	if !ok {
+		t.Errorf("web/dist/app.css missing .dg-split-main>* rule")
+	} else if !strings.Contains(splitChildRule, "flex-shrink:0") {
+		t.Errorf("web/dist/app.css .dg-split-main>* must set flex-shrink:0, got %q", splitChildRule)
 	}
 }
 

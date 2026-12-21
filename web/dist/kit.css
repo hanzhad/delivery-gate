@@ -45,7 +45,7 @@ code,pre,.dg-mono{font-family:var(--font-mono)}
 .dg-badge--tertiary{background:var(--tertiary-container);color:var(--on-tertiary-container)}
 .dg-badge--error{background:var(--error-container);color:var(--on-error-container)}
 
-.dg-tabs{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:var(--space-1);padding:var(--space-1);border-radius:var(--radius-md);background:var(--surface-container-low);width:fit-content;max-width:100%}
+.dg-tabs{display:flex;flex-wrap:nowrap;flex-shrink:0;overflow-x:auto;scrollbar-width:none;gap:var(--space-1);padding:var(--space-1);border-radius:var(--radius-md);background:var(--surface-container-low);width:fit-content;max-width:100%}
 .dg-tabs::-webkit-scrollbar{display:none}
 .dg-tab{border:0;background:transparent;color:var(--on-surface-variant);padding:var(--space-2) var(--space-3);border-radius:var(--radius-sm);font-family:var(--font-body);font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer;transition:background var(--motion-state),color var(--motion-state)}
 .dg-tab[aria-selected="true"]{background:var(--surface-container-lowest);color:var(--on-surface);box-shadow:var(--shadow-card)}
