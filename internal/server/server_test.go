@@ -14,6 +14,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/hanzhad/delivery-gate/internal/core"
 	"github.com/hanzhad/delivery-gate/internal/runtime"
 )
 
@@ -588,6 +589,414 @@ func TestGlobalGetReturnsAllInstalledGlobalGuardsWithStatus(t *testing.T) {
 	for _, g := range resp.Guards {
 		if g["app"] == "project-only-guard" {
 			t.Errorf("project-only-guard must be excluded from global guards")
+		}
+	}
+}
+
+func registerGlobalGuardApp(t *testing.T, base, home, name string, manifest map[string]any) {
+	t.Helper()
+	srcDir := filepath.Join(base, "src-"+name)
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mb, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "app.json"), mb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterLocalApp(home, srcDir, runtime.RegisterLocalAppOptions{
+		Name:         name,
+		ConfirmOwner: true,
+	}); err != nil {
+		t.Fatalf("RegisterLocalApp(%s) failed: %v", name, err)
+	}
+}
+
+func TestGlobalAppToggleEndpoint(t *testing.T) {
+	base := t.TempDir()
+	ensureWritableCleanup(t, base)
+	home := filepath.Join(base, "home")
+	state := filepath.Join(base, "state")
+	for _, d := range []string{home, state} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	registerGlobalGuardApp(t, base, home, "engine-self-protection", map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "engine-self-protection",
+		"version":     "0.1.0",
+		"kind":        "guard",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"global"},
+		"default":     true,
+		"required":    true,
+		"guard": map[string]any{
+			"barriers": []string{"engine_perimeter"},
+		},
+	})
+	registerGlobalGuardApp(t, base, home, "custom-guard", map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "custom-guard",
+		"version":     "1.0.0",
+		"kind":        "guard",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"global", "project"},
+		"guard": map[string]any{
+			"ask_rules": []map[string]any{
+				{"regex": "danger-custom", "action": "ask", "reason": "confirm custom", "exec_only": true},
+			},
+		},
+	})
+
+	initCfg := map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"engine-self-protection": map[string]any{"enabled": true},
+		},
+	}
+	if _, _, err := runtime.SaveHomeConfig(home, initCfg); err != nil {
+		t.Fatalf("SaveHomeConfig failed: %v", err)
+	}
+
+	env := runtime.RuntimeEnv{
+		HomeDir:    home,
+		StateDir:   state,
+		AppsDir:    filepath.Join(home, "apps"),
+		PresetsDir: filepath.Join(home, "presets"),
+	}
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+	validHeaders := map[string]string{
+		"Origin":         "http://127.0.0.1:8080",
+		"Sec-Fetch-Site": "same-origin",
+	}
+	endpoint := "/api/v1/global/apps/engine-self-protection/toggle"
+
+	// Reject missing token, wrong token, non-loopback Origin, cross-site Sec-Fetch-Site, and missing/false confirm_owner.
+	for _, tc := range []struct {
+		name    string
+		token   string
+		headers map[string]string
+		body    map[string]any
+		want    int
+	}{
+		{"missing token", "", validHeaders, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"wrong token", "wrong-token", validHeaders, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"bad origin", srv.Token(), map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"cross-site fetch", srv.Token(), map[string]string{"Origin": "http://127.0.0.1:8080", "Sec-Fetch-Site": "cross-site"}, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"missing confirm_owner", srv.Token(), validHeaders, map[string]any{"enabled": false}, http.StatusForbidden},
+		{"false confirm_owner", srv.Token(), validHeaders, map[string]any{"enabled": false, "confirm_owner": false}, http.StatusForbidden},
+		{"missing enabled", srv.Token(), validHeaders, map[string]any{"confirm_owner": true}, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONReq(t, h, http.MethodPost, endpoint, tc.token, tc.body, tc.headers)
+			if rec.Code != tc.want {
+				t.Errorf("%s: status = %d, want %d; body=%s", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// Toggle engine-self-protection OFF.
+	rec := doJSONReq(t, h, http.MethodPost, endpoint, srv.Token(), map[string]any{
+		"enabled":       false,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle engine-self-protection off failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK      bool           `json:"ok"`
+		App     string         `json:"app"`
+		Enabled bool           `json:"enabled"`
+		Config  map[string]any `json:"config"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal toggle response: %v", err)
+	}
+	if !resp.OK || resp.App != "engine-self-protection" || resp.Enabled || resp.Config == nil {
+		t.Fatalf("unexpected toggle off response: %+v", resp)
+	}
+	diskCfg, err := core.ReadConfigJSON(filepath.Join(home, "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON home config: %v", err)
+	}
+	appsMap, _ := diskCfg["apps"].(map[string]any)
+	espEntry, _ := appsMap["engine-self-protection"].(map[string]any)
+	if got, ok := espEntry["enabled"].(bool); !ok || got {
+		t.Fatalf("home config apps.engine-self-protection.enabled = %v (ok=%v), want false", got, ok)
+	}
+
+	// Toggle engine-self-protection back ON.
+	rec = doJSONReq(t, h, http.MethodPost, endpoint, srv.Token(), map[string]any{
+		"enabled":       true,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle engine-self-protection on failed: %d %s", rec.Code, rec.Body.String())
+	}
+	diskCfg, err = core.ReadConfigJSON(filepath.Join(home, "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON home config after re-enable: %v", err)
+	}
+	appsMap, _ = diskCfg["apps"].(map[string]any)
+	espEntry, _ = appsMap["engine-self-protection"].(map[string]any)
+	if got, ok := espEntry["enabled"].(bool); !ok || !got {
+		t.Fatalf("home config apps.engine-self-protection.enabled = %v (ok=%v), want true", got, ok)
+	}
+
+	// Toggle an app that is absent from home config.json to verify entry creation.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/v1/global/apps/custom-guard/toggle", srv.Token(), map[string]any{
+		"enabled":       true,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle custom-guard on failed: %d %s", rec.Code, rec.Body.String())
+	}
+	diskCfg, err = core.ReadConfigJSON(filepath.Join(home, "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON home config for custom-guard: %v", err)
+	}
+	appsMap, _ = diskCfg["apps"].(map[string]any)
+	cgEntry, _ := appsMap["custom-guard"].(map[string]any)
+	if got, ok := cgEntry["enabled"].(bool); !ok || !got {
+		t.Fatalf("home config apps.custom-guard.enabled = %v (ok=%v), want true", got, ok)
+	}
+}
+
+func TestProjectAppToggleEndpoint(t *testing.T) {
+	env, proj, slug, _ := setupTestEnv(t)
+	// Ensure project has a dedicated forge app so disabling demo-guard keeps repo config valid.
+	fBase := t.TempDir()
+	registerGlobalGuardApp(t, fBase, env.HomeDir, "demo-forge", map[string]any{
+		"schema": 1, "api_version": 1, "name": "demo-forge", "version": "1.0.0",
+		"provides": []string{"forge"}, "command": []string{"true"}, "scopes": []string{"project"},
+	})
+	guardSrc := filepath.Join(fBase, "src-demo-guard-only")
+	if err := os.MkdirAll(guardSrc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gm, _ := json.MarshalIndent(map[string]any{
+		"schema": 1, "api_version": 1, "name": "demo-guard", "version": "1.0.0",
+		"provides": []string{"guard"}, "command": []string{"true"}, "scopes": []string{"project", "global"},
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(guardSrc, "app.json"), gm, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterLocalApp(env.HomeDir, guardSrc, runtime.RegisterLocalAppOptions{
+		Name: "demo-guard", ConfirmOwner: true, Force: true,
+	}); err != nil {
+		t.Fatalf("re-register demo-guard failed: %v", err)
+	}
+	projCfgWithForge := `{"version":3,"kind":"repo","repo":"acme/demo","default_branch":"main","pr_gate_required":false,"apps":{"demo-forge":{"enabled":true},"demo-guard":{"enabled":true}}}`
+	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), []byte(projCfgWithForge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	h := srv.Handler()
+	validHeaders := map[string]string{
+		"Origin":         "http://127.0.0.1:8080",
+		"Sec-Fetch-Site": "same-origin",
+	}
+	endpoint := "/api/v1/projects/" + slug + "/apps/demo-guard/toggle"
+
+	for _, tc := range []struct {
+		name    string
+		token   string
+		headers map[string]string
+		body    map[string]any
+		want    int
+	}{
+		{"missing token", "", validHeaders, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"wrong token", "wrong-token", validHeaders, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"bad origin", srv.Token(), map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"}, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"cross-site fetch", srv.Token(), map[string]string{"Origin": "http://127.0.0.1:8080", "Sec-Fetch-Site": "cross-site"}, map[string]any{"enabled": false, "confirm_owner": true}, http.StatusForbidden},
+		{"missing confirm_owner", srv.Token(), validHeaders, map[string]any{"enabled": false}, http.StatusForbidden},
+		{"false confirm_owner", srv.Token(), validHeaders, map[string]any{"enabled": false, "confirm_owner": false}, http.StatusForbidden},
+		{"missing enabled", srv.Token(), validHeaders, map[string]any{"confirm_owner": true}, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doJSONReq(t, h, http.MethodPost, endpoint, tc.token, tc.body, tc.headers)
+			if rec.Code != tc.want {
+				t.Errorf("%s: status = %d, want %d; body=%s", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// Toggle project app OFF.
+	rec := doJSONReq(t, h, http.MethodPost, endpoint, srv.Token(), map[string]any{
+		"enabled":       false,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle project demo-guard off failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		OK       bool           `json:"ok"`
+		App      string         `json:"app"`
+		Enabled  bool           `json:"enabled"`
+		Resolved map[string]any `json:"resolved"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal project toggle response: %v", err)
+	}
+	if !resp.OK || resp.App != "demo-guard" || resp.Enabled || resp.Resolved == nil {
+		t.Fatalf("unexpected project toggle off response: %+v", resp)
+	}
+	diskCfg, err := core.ReadConfigJSON(filepath.Join(proj, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON project config: %v", err)
+	}
+	appsMap, _ := diskCfg["apps"].(map[string]any)
+	dgEntry, _ := appsMap["demo-guard"].(map[string]any)
+	if got, ok := dgEntry["enabled"].(bool); !ok || got {
+		t.Fatalf("project config apps.demo-guard.enabled = %v (ok=%v), want false", got, ok)
+	}
+
+	// Toggle project app back ON.
+	rec = doJSONReq(t, h, http.MethodPost, endpoint, srv.Token(), map[string]any{
+		"enabled":       true,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("toggle project demo-guard on failed: %d %s", rec.Code, rec.Body.String())
+	}
+	diskCfg, err = core.ReadConfigJSON(filepath.Join(proj, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON project config after re-enable: %v", err)
+	}
+	appsMap, _ = diskCfg["apps"].(map[string]any)
+	dgEntry, _ = appsMap["demo-guard"].(map[string]any)
+	if got, ok := dgEntry["enabled"].(bool); !ok || !got {
+		t.Fatalf("project config apps.demo-guard.enabled = %v (ok=%v), want true", got, ok)
+	}
+
+	// Unknown project returns 404.
+	rec = doJSONReq(t, h, http.MethodPost, "/api/v1/projects/nonexistent-slug/apps/demo-guard/toggle", srv.Token(), map[string]any{
+		"enabled":       false,
+		"confirm_owner": true,
+	}, validHeaders)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown project toggle status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGlobalGetEnrichesGuardsWithSystemMetadata(t *testing.T) {
+	base := t.TempDir()
+	ensureWritableCleanup(t, base)
+	home := filepath.Join(base, "home")
+	state := filepath.Join(base, "state")
+	for _, d := range []string{home, state} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	registerGlobalGuardApp(t, base, home, "engine-self-protection", map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "engine-self-protection",
+		"version":     "0.1.0",
+		"kind":        "guard",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"global"},
+		"default":     true,
+		"required":    true,
+		"guard": map[string]any{
+			"barriers": []string{"engine_perimeter"},
+		},
+	})
+	registerGlobalGuardApp(t, base, home, "custom-guard", map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "custom-guard",
+		"version":     "1.0.0",
+		"kind":        "guard",
+		"provides":    []string{"guard"},
+		"scopes":      []string{"global"},
+		"guard": map[string]any{
+			"ask_rules": []map[string]any{
+				{"regex": "danger-custom", "action": "ask", "reason": "confirm custom", "exec_only": true},
+			},
+		},
+	})
+
+	globalCfg := map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"engine-self-protection": map[string]any{"enabled": true},
+		},
+	}
+	if _, _, err := runtime.SaveHomeConfig(home, globalCfg); err != nil {
+		t.Fatalf("SaveHomeConfig failed: %v", err)
+	}
+
+	env := runtime.RuntimeEnv{
+		HomeDir:    home,
+		StateDir:   state,
+		AppsDir:    filepath.Join(home, "apps"),
+		PresetsDir: filepath.Join(home, "presets"),
+	}
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	rec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/global", "", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/global failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Guards []map[string]any `json:"guards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal /api/v1/global: %v", err)
+	}
+
+	byApp := map[string]map[string]any{}
+	for _, g := range resp.Guards {
+		if appName, ok := g["app"].(string); ok {
+			byApp[appName] = g
+		}
+	}
+
+	checks := []struct {
+		app      string
+		required bool
+		def      bool
+		isSystem bool
+	}{
+		{app: "engine-self-protection", required: true, def: true, isSystem: true},
+		{app: "custom-guard", required: false, def: false, isSystem: false},
+	}
+	for _, tc := range checks {
+		g, ok := byApp[tc.app]
+		if !ok {
+			t.Fatalf("guards[] missing %q; got=%+v", tc.app, resp.Guards)
+		}
+		for _, field := range []struct {
+			key  string
+			want bool
+		}{
+			{"required", tc.required},
+			{"default", tc.def},
+			{"is_system", tc.isSystem},
+		} {
+			raw, exists := g[field.key]
+			if !exists {
+				t.Errorf("guards[%s] missing boolean field %q", tc.app, field.key)
+				continue
+			}
+			got, isBool := raw.(bool)
+			if !isBool {
+				t.Errorf("guards[%s].%s is %T, want bool", tc.app, field.key, raw)
+				continue
+			}
+			if got != field.want {
+				t.Errorf("guards[%s].%s = %v, want %v", tc.app, field.key, got, field.want)
+			}
 		}
 	}
 }

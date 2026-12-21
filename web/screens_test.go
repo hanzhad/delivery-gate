@@ -108,7 +108,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 		{
 			file: "screens/projects.js",
 			wants: []string{
-				"/api/v1/projects", "/config", "/config/validate", "/inspector", "/rules-sync", "/diff-check",
+				"/api/v1/projects", "/config", "/config/validate", "/inspector", "/rules-sync",
 				"Connect project", "Presets", "Adapters", "Apps", "Skills", "Overridden",
 				".env", "EntityInspector", "U.splitWorkbench", "Project configuration",
 				"Override in this project", "Edit preset", "Push to GitHub",
@@ -326,6 +326,42 @@ func TestGlobalGuardsEnabledStatusUI(t *testing.T) {
 	for _, label := range []string{`"Enabled"`, `"Disabled"`} {
 		if !strings.Contains(globalSrc, label) {
 			t.Errorf("web/dist/screens/global.js must render %s status in Global Guards card", label)
+		}
+	}
+}
+
+func TestGlobalScreenSystemProtectionAndToggles(t *testing.T) {
+	globalSrc := readDistFile(t, "screens/global.js")
+	for _, want := range []string{
+		"System Protection",
+		"is_system",
+		"/api/v1/global/apps/",
+		"/toggle",
+		"confirm_owner",
+	} {
+		if !strings.Contains(globalSrc, want) {
+			t.Errorf("web/dist/screens/global.js missing expected S12 toggle contract %q", want)
+		}
+	}
+}
+
+func TestProjectScreenAppTogglesAndNoDiffCheck(t *testing.T) {
+	projSrc := readDistFile(t, "screens/projects.js")
+	for _, want := range []string{
+		"/apps/",
+		"/toggle",
+		"confirm_owner",
+	} {
+		if !strings.Contains(projSrc, want) {
+			t.Errorf("web/dist/screens/projects.js missing expected S12 project toggle contract %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"Diff check",
+		"/diff-check",
+	} {
+		if strings.Contains(projSrc, forbidden) {
+			t.Errorf("web/dist/screens/projects.js must omit obsolete %q", forbidden)
 		}
 	}
 }

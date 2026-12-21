@@ -319,3 +319,74 @@ func TestValidateLockAndVerifyInstalledSkillApp(t *testing.T) {
 	_, err = VerifyInstalledApp(home, "doc-skill", nil)
 	assertTrustErrCode(t, err, "TAMPER_DETECTED")
 }
+
+func TestIsDeclarativeOnlyGuardBarriersAndAskRules(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest map[string]any
+		want     bool
+	}{
+		{
+			name: "barriers-only guard without command or entrypoint",
+			manifest: map[string]any{
+				"provides": []any{"guard"},
+				"guard":    map[string]any{"barriers": []any{"engine_perimeter"}},
+			},
+			want: true,
+		},
+		{
+			name: "ask_rules-only guard without command or entrypoint",
+			manifest: map[string]any{
+				"provides": []any{"guard"},
+				"guard": map[string]any{
+					"ask_rules": []any{
+						map[string]any{"regex": "danger", "action": "ask", "reason": "confirm"},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "empty guard without command or entrypoint",
+			manifest: map[string]any{
+				"provides": []any{"guard"},
+				"guard":    map[string]any{},
+			},
+			want: false,
+		},
+		{
+			name: "barriers guard with command is not declarative-only",
+			manifest: map[string]any{
+				"provides": []any{"guard"},
+				"command":  []any{"bin/guard"},
+				"guard":    map[string]any{"barriers": []any{"engine_perimeter"}},
+			},
+			want: false,
+		},
+		{
+			name: "barriers guard with entrypoint is not declarative-only",
+			manifest: map[string]any{
+				"provides":   []any{"guard"},
+				"entrypoint": "guard.sh",
+				"guard":      map[string]any{"barriers": []any{"engine_perimeter"}},
+			},
+			want: false,
+		},
+		{
+			name: "pure skill manifest is not declarative-only guard",
+			manifest: map[string]any{
+				"kind":     "skill",
+				"provides": []any{"skill"},
+				"guard":    map[string]any{"barriers": []any{"engine_perimeter"}},
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isDeclarativeOnlyGuard(tc.manifest); got != tc.want {
+				t.Fatalf("isDeclarativeOnlyGuard(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

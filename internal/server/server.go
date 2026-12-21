@@ -329,6 +329,12 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			return M{"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion, "platform": res.Platform, "upgraded_apps": res.UpgradedApps}, err
 		}
 	}
+	if r.Method == http.MethodPost && strings.HasPrefix(p, "global/apps/") && strings.HasSuffix(p, "/toggle") {
+		name := strings.TrimSuffix(strings.TrimPrefix(p, "global/apps/"), "/toggle")
+		if !strings.Contains(name, "/") {
+			return s.handleGlobalAppToggle(r, name)
+		}
+	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet {
 		switch parts[1] {
 		case "files":
@@ -542,8 +548,115 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 	case "GET diff-check":
 		return runtime.RunDiffCheck(runtime.DiffCheckOptions{Cwd: kp.ProjectRoot, RevRange: r.URL.Query().Get("range"), GitDiff: s.GitDiff})
 	}
+	if strings.HasPrefix(route, "POST apps/") && strings.HasSuffix(route, "/toggle") {
+		name := strings.TrimSuffix(strings.TrimPrefix(route, "POST apps/"), "/toggle")
+		if !strings.Contains(name, "/") {
+			return s.handleProjAppToggle(r, kp, lock, name)
+		}
+	}
 	return nil, core.NewConfigError("NOT_FOUND", "unknown project endpoint")
 }
+
+func buildGlobalGuardEntry(name string, enabled bool, mf M) M {
+	gd := mapOrNil(mf["guard"])
+	req, _ := mf["required"].(bool)
+	def, _ := mf["default"].(bool)
+	barriers := strSl(gd["barriers"])
+	isSystem := req || slices.Contains(barriers, "engine_perimeter")
+	return M{
+		"app":       name,
+		"enabled":   enabled,
+		"layer":     "A+B",
+		"ask_rules": gd["ask_rules"],
+		"triggers":  gd["triggers"],
+		"barriers":  barriers,
+		"required":  req,
+		"default":   def,
+		"is_system": isSystem,
+	}
+}
+
+func (s *Server) handleGlobalAppToggle(r *http.Request, name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	body, err := decodeBody(r, true)
+	if err != nil {
+		return nil, err
+	}
+	enabled, ok := body["enabled"].(bool)
+	if !ok {
+		return nil, core.NewConfigError("INVALID_ARGS", "enabled boolean required")
+	}
+	cfgPath := filepath.Join(s.Env.HomeDir, "config.json")
+	var rawCfg M
+	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+		rawCfg = M{"version": core.ConfigVersion}
+	} else {
+		rawCfg, err = core.ReadConfigJSON(cfgPath, "CONFIG_ERROR")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if rawCfg["version"] == nil {
+		rawCfg["version"] = core.ConfigVersion
+	}
+	apps := mapOrNil(rawCfg["apps"])
+	if apps == nil {
+		apps = M{}
+		rawCfg["apps"] = apps
+	}
+	ent := mapOrNil(apps[name])
+	if ent == nil {
+		ent = M{}
+	}
+	ent["enabled"] = enabled
+	apps[name] = ent
+	saved, _, err := runtime.SaveHomeConfig(s.Env.HomeDir, rawCfg)
+	if err != nil {
+		return nil, err
+	}
+	return M{"ok": true, "app": name, "enabled": enabled, "config": saved}, nil
+}
+
+func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, lock M, name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	body, err := decodeBody(r, true)
+	if err != nil {
+		return nil, err
+	}
+	enabled, ok := body["enabled"].(bool)
+	if !ok {
+		return nil, core.NewConfigError("INVALID_ARGS", "enabled boolean required")
+	}
+	rawCfg, err := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		return nil, err
+	}
+	apps := mapOrNil(rawCfg["apps"])
+	if apps == nil {
+		apps = M{}
+		rawCfg["apps"] = apps
+	}
+	ent := mapOrNil(apps[name])
+	if ent == nil {
+		ent = M{}
+	}
+	ent["enabled"] = enabled
+	apps[name] = ent
+	cfg, err := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock))
+	if err != nil {
+		return nil, err
+	}
+	cfg, err = core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
+	if err != nil {
+		return nil, err
+	}
+	return M{"ok": true, "app": name, "enabled": enabled, "resolved": core.ConfigToDict(cfg)}, nil
+}
+
 func (s *Server) handleGlobalGet() (any, error) {
 	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
@@ -578,8 +691,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 		}
 		provs := strSl(mf["provides"])
 		if slices.Contains(provs, "guard") {
-			gd := mapOrNil(mf["guard"])
-			guardByApp[b.App] = M{"app": b.App, "enabled": b.Enabled, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
+			guardByApp[b.App] = buildGlobalGuardEntry(b.App, b.Enabled, mf)
 			addAppMeta(b.App, mf, provs)
 		}
 		if !b.Enabled {
@@ -602,8 +714,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 		}
 		if slices.Contains(provs, "guard") && slices.Contains(strSl(mf["scopes"]), "global") {
 			if _, exists := guardByApp[name]; !exists {
-				gd := mapOrNil(mf["guard"])
-				guardByApp[name] = M{"app": name, "enabled": false, "layer": "A+B", "ask_rules": gd["ask_rules"], "triggers": gd["triggers"]}
+				guardByApp[name] = buildGlobalGuardEntry(name, false, mf)
 			}
 			addAppMeta(name, mf, provs)
 		}

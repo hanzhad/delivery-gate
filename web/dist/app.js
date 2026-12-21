@@ -64,13 +64,29 @@ function listState(loading,settling,items,empty,fn){
   return div("dg-l",items.map(fn));
 }
 
-const itemRow=(i,t,s,bs,fn,tip,active=false)=>el("button",{type:"button",className:"dg-ib","aria-current":active?"true":null,onClick:fn},
+const itemRow=(i,t,s,bs,fn,tip,active=false,trailing=null)=>el("button",{type:"button",className:"dg-ib","aria-current":active?"true":null,onClick:fn},
   div("dg-il",
     el("span",{className:"dg-ii"},Icon(i||"layers",{size:18})),
     div("dg-ib-main",
       div("dg-it",el("div",{className:"dg-in",title:tip||t},t),s?el("div",{className:"dg-im",title:s},s):null),
       bs&&bs.length?div("dg-ib-badges",bs.map(([l,tn,btip])=>bdg(l,tn,null,btip))):null)),
-  div("dg-ir",Icon("chevron-right",{size:16})));
+  div("dg-ir",trailing,Icon("chevron-right",{size:16})));
+
+function toggleSwitch({checked=false,label="Toggle",onToggle,disabled=false}={}){
+  let busy=false;
+  const sw=el("span",{
+    className:checked?"dg-sw dg-sw--on":"dg-sw",
+    role:"switch",
+    tabindex:disabled?"-1":"0",
+    "aria-checked":checked?"true":"false",
+    "aria-label":label,
+    "aria-disabled":disabled?"true":null,
+    title:label,
+    onClick:(ev)=>{ev.stopPropagation();ev.preventDefault();if(disabled||busy||!onToggle)return;busy=true;sw.setAttribute("aria-busy","true");Promise.resolve(onToggle(!checked)).finally(()=>{busy=false;sw.removeAttribute("aria-busy");});},
+    onKeydown:(ev)=>{if(ev.key===" "||ev.key==="Enter"){ev.stopPropagation();ev.preventDefault();sw.click();}},
+  },el("span",{className:"dg-sw-thumb"}));
+  return sw;
+}
 
 function configEditor(ctx,{title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderResolved,projectSlug,onSaved,initialData}){
   const host=div("dg-cfg");
@@ -275,7 +291,7 @@ function splitWorkbench({title,subtitle="",actions=null,pinnedRow=null,groups=nu
     if(onSelect)onSelect(curKey,item);
   };
   const makeRow=(it)=>{
-    const r=itemRow(it.icon,it.title,it.subtitle||"",it.badges||[],()=>select(it.key),it.tip||it.title,it.key===curKey);
+    const r=itemRow(it.icon,it.title,it.subtitle||"",it.badges||[],()=>select(it.key),it.tip||it.title,it.key===curKey,it.trailing||null);
     const list=rowEls.get(it.key)||[];list.push(r);rowEls.set(it.key,list);
     if(!itemByKey.has(it.key))itemByKey.set(it.key,it);
     return r;
@@ -296,7 +312,7 @@ function splitWorkbench({title,subtitle="",actions=null,pinnedRow=null,groups=nu
   return{root,rightPane,select,setRight};
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench};
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};

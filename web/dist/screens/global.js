@@ -1,3 +1,4 @@
+import { Icon } from "../icons.js";
 import { DisclosureCard, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
 import { U } from "../app.js";
@@ -23,7 +24,44 @@ function healthBtn(ctx, data) {
   return U.btn(bad ? `System Health (${bad})` : "System Health", open, bad ? "alert-triangle" : "check-circle", "ghost");
 }
 
-function collectGlobalGroups(data) {
+
+async function toggleGlobalApp(ctx, name, nextEnabled, onDone) {
+  try {
+    await ctx.api(`/api/v1/global/apps/${U.enc(name)}/toggle`, {
+      method: "POST",
+      body: { enabled: Boolean(nextEnabled), confirm_owner: true },
+    });
+    ctx.toast(`${name} ${nextEnabled ? "enabled" : "disabled"}.`);
+    if (onDone) onDone();
+  } catch (e) {
+    ctx.toast(e.message);
+  }
+}
+
+function systemProtectionBanner(ctx, data, onToggled) {
+  const sysGuards = (data?.guards || []).filter((g) => Boolean(g.is_system));
+  if (!sysGuards.length) return null;
+  const g = sysGuards[0];
+  const on = g.enabled !== false;
+  return U.div(on ? "dg-sys-banner" : "dg-sys-banner dg-sys-banner--off",
+    U.div("dg-sys-banner-info",
+      Icon(on ? "shield" : "alert-triangle", { size: 18 }),
+      U.div("",
+        U.el("div", { className: "dg-in" }, `System Protection: ${on ? "Active" : "Disabled"}`),
+        U.el("div", { className: "dg-im" }, on
+          ? `${g.app} protects delivery-gate config and guard perimeter.`
+          : `${g.app} kill-switch active. Self-protection barriers are bypassed.`))),
+    U.row(
+      U.toggleSwitch({
+        checked: on,
+        label: `Toggle System Protection (${g.app})`,
+        onToggle: (next) => toggleGlobalApp(ctx, g.app, next, onToggled),
+      }),
+      U.btn(on ? "Disable" : "Re-enable", () => toggleGlobalApp(ctx, g.app, !on, onToggled), on ? "alert-triangle" : "shield", "tonal"),
+    ));
+}
+
+function collectGlobalGroups(data, onToggleGuard) {
   const byName = new Map((data?.apps || []).map((a) => [a.name, a]));
   const cmp = (a, b) => String(a.title).localeCompare(String(b.title));
   const seen = new Set();
@@ -52,6 +90,11 @@ function collectGlobalGroups(data) {
       title: g.app,
       subtitle: byName.get(g.app)?.description || `${rules.length} ask, ${execCount} exec_only`,
       badges: [[status, on ? "primary" : "neutral"], [`Layer ${g.layer || "A+B"}`, "secondary"]],
+      trailing: onToggleGuard ? U.toggleSwitch({
+        checked: on,
+        label: `Toggle ${g.app}`,
+        onToggle: (next) => onToggleGuard(g.app, next),
+      }) : null,
     };
   }).sort(cmp));
 
@@ -175,9 +218,14 @@ export function renderGlobal({ ctx, route, header, main }) {
     ));
   };
 
+  const onToggled = () => {
+    glCache = null;
+    load();
+  };
+
   const mountWorkbench = () => {
     drawHeader();
-    const { groups, total } = collectGlobalGroups(data);
+    const { groups, total } = collectGlobalGroups(data, (name, next) => toggleGlobalApp(ctx, name, next, onToggled));
     let wb = null;
 
     const renderRight = (key) => {
@@ -205,7 +253,9 @@ export function renderGlobal({ ctx, route, header, main }) {
 
       const isInstalledApp = (data?.installed_apps || []).some((a) => a.name === key);
       const openConfig = () => wb.select("__config__");
+      const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
+        item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => toggleGlobalApp(ctx, key, !guardOn, onToggled), guardOn ? "alert-triangle" : "shield", "tonal") : null,
         isInstalledApp ? U.btn("Add to project", () => U.addToProjectModal(ctx, { name: key, kind: "app" }), "plus", "tonal") : null,
         isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
           glCache = null;
@@ -245,7 +295,8 @@ export function renderGlobal({ ctx, route, header, main }) {
     });
 
     renderRight(curKey);
-    U.set(main, wb.root);
+    const sysBanner = systemProtectionBanner(ctx, data, onToggled);
+    U.set(main, sysBanner, wb.root);
   };
 
   const load = () => {
