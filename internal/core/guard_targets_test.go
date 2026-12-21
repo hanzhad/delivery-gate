@@ -144,3 +144,61 @@ func TestFormatExternalTargetReason(t *testing.T) {
 		t.Errorf("64-hex token was not redacted: %q", redacted)
 	}
 }
+
+func TestFindTargetRootAndExtractGuardTargetsIgnoreDeliveryGateHome(t *testing.T) {
+	fakeHome := t.TempDir()
+	dgHome := filepath.Join(fakeHome, ".delivery-gate")
+	if err := os.MkdirAll(dgHome, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dgHome, err)
+	}
+	if err := os.WriteFile(filepath.Join(dgHome, "config.json"), []byte(`{"version":4,"apps":{}}`), 0o600); err != nil {
+		t.Fatalf("write global config.json: %v", err)
+	}
+	t.Setenv("DELIVERY_GATE_HOME", dgHome)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	brainDir := filepath.Join(fakeHome, ".state", "brain", "conv")
+	if err := os.MkdirAll(brainDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", brainDir, err)
+	}
+	brainPlan := filepath.Join(brainDir, "plan.json")
+
+	proj := filepath.Join(fakeHome, "projects", "my-repo")
+	makeGatedRepoFixture(t, proj)
+
+	if got := FindTargetRoot(brainPlan, proj, nil, ""); got != "" {
+		t.Errorf("FindTargetRoot(home-child) = %q, want empty (must ignore parent of DELIVERY_GATE_HOME)", got)
+	}
+
+	homePlan := ExtractGuardTargets("write_file", map[string]any{"Path": brainPlan}, GuardTargetOptions{
+		Cwd: proj,
+	})
+	if len(homePlan.TargetRoots) != 0 || homePlan.EnforceLayerB || !homePlan.HasUngatedPaths {
+		t.Errorf("ExtractGuardTargets(home-child) = (roots=%v, layerB=%v, ungated=%v), want ([], false, true)",
+			homePlan.TargetRoots, homePlan.EnforceLayerB, homePlan.HasUngatedPaths)
+	}
+	if filepath.Clean(homePlan.CwdRoot) != filepath.Clean(proj) {
+		t.Errorf("CwdRoot = %q, want %q", homePlan.CwdRoot, proj)
+	}
+
+	homeCwdPlan := ExtractGuardTargets("write_file", map[string]any{"Path": brainPlan}, GuardTargetOptions{
+		Cwd: fakeHome,
+	})
+	if homeCwdPlan.CwdRoot != "" || len(homeCwdPlan.TargetRoots) != 0 || homeCwdPlan.EnforceLayerB {
+		t.Errorf("ExtractGuardTargets(cwd=home) = (cwdRoot=%q, roots=%v, layerB=%v), want (\"\", [], false)",
+			homeCwdPlan.CwdRoot, homeCwdPlan.TargetRoots, homeCwdPlan.EnforceLayerB)
+	}
+
+	projFile := filepath.Join(proj, "src", "main.go")
+	if got := FindTargetRoot(projFile, proj, nil, ""); filepath.Clean(got) != filepath.Clean(proj) {
+		t.Errorf("FindTargetRoot(subproject) = %q, want %q", got, proj)
+	}
+	projPlan := ExtractGuardTargets("write_file", map[string]any{"Path": projFile}, GuardTargetOptions{
+		Cwd: proj,
+	})
+	if len(projPlan.TargetRoots) != 1 || filepath.Clean(projPlan.TargetRoots[0]) != filepath.Clean(proj) || !projPlan.EnforceLayerB {
+		t.Errorf("ExtractGuardTargets(subproject) = (roots=%v, layerB=%v), want ([%s], true)",
+			projPlan.TargetRoots, projPlan.EnforceLayerB, proj)
+	}
+}

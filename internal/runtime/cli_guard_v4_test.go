@@ -265,3 +265,75 @@ func TestRunGuardCheckV4ProjectOverrideCannotDisableGlobalBarriers(t *testing.T)
 		t.Fatalf("project override against global engine-self-protection (.delivery-gate/config.json) = %v, want ask or deny", res)
 	}
 }
+
+func TestRunGuardCheckIgnoresDeliveryGateHomeParentAsProjectRoot(t *testing.T) {
+	fakeHome := t.TempDir()
+	homeDir := filepath.Join(fakeHome, ".delivery-gate")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("mkdir homeDir: %v", err)
+	}
+	t.Setenv("DELIVERY_GATE_HOME", homeDir)
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	installTestApp(t, homeDir, "github", []string{"forge"}, "", "")
+	installV4BarrierGuardApp(t, homeDir, "host-barrier", []string{"global", "project"}, []string{"host_checkout_write"})
+	installTestGuardManifest(t, homeDir, "harness-exec", []string{"harness"}, map[string]any{
+		"exec_tools":     []any{"run_command"},
+		"mutating_tools": []any{"write_file", "edit_file"},
+	})
+
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 4,
+		"apps":    map[string]any{},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig v4: %v", err)
+	}
+
+	repoDir := filepath.Join(fakeHome, "projects", "my-repo")
+	writeV4ProjectConfig(t, repoDir, "acme/demo", map[string]any{
+		"github":       map[string]any{},
+		"host-barrier": map[string]any{},
+	}, nil)
+
+	brainDir := filepath.Join(fakeHome, ".gemini", "antigravity", "brain", "conv")
+	if err := os.MkdirAll(brainDir, 0o755); err != nil {
+		t.Fatalf("mkdir brainDir: %v", err)
+	}
+	brainPlan := filepath.Join(brainDir, "plan.json")
+
+	// Writing outside any project under $HOME must not load $HOME/.delivery-gate/config.json as a project config.
+	brainPay := `{"session_id":"s-home","tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(brainPlan) + `","Content":"{}"},"cwd":"` + filepath.ToSlash(repoDir) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repoDir, brainPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check home brain write rc=%d out=%s", rc, out.String())
+	}
+	if res := decodeCLIJSON(t, out); res["action"] != "allow" {
+		t.Fatalf("write to $HOME/.gemini/antigravity/brain/conv/plan.json = %v, want allow", res)
+	}
+
+	// Genuine project config under $HOME/projects/my-repo must still be discovered and enforced.
+	repoPay := `{"session_id":"s-home","tool_name":"write_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repoDir, "main.go")) + `","Content":"package main\n"},"cwd":"` + filepath.ToSlash(repoDir) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, repoDir, repoPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check genuine project write rc=%d out=%s", rc, out.String())
+	}
+	if res := decodeCLIJSON(t, out); res["action"] != "deny" {
+		t.Fatalf("write to genuine project under $HOME = %v, want deny", res)
+	}
+}
+
+func TestLoadHomeConfigStripsUTF8BOM(t *testing.T) {
+	homeDir := t.TempDir()
+	payload := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"version":4,"apps":{}}`)...)
+	if err := os.WriteFile(filepath.Join(homeDir, "config.json"), payload, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	hc, err := LoadHomeConfig(homeDir)
+	if err != nil {
+		t.Fatalf("LoadHomeConfig failed on UTF-8 BOM config.json: %v", err)
+	}
+	if hc.Version != 4 {
+		t.Errorf("LoadHomeConfig BOM version = %d, want 4", hc.Version)
+	}
+}
