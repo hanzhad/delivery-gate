@@ -142,6 +142,9 @@ function openSources(ctx, done) {
           method: "POST",
           body: { url: cleanUrl, name: cleanName, ref: cleanRef, confirm_owner: true },
         });
+        catCache = null;
+        done();
+        ctx.toast("Source added.");
         if (!listHost.isConnected) return;
         url = "";
         name = "";
@@ -149,9 +152,6 @@ function openSources(ctx, done) {
         urlInput.value = "";
         nameInput.value = "";
         refInput.value = "";
-        catCache = null;
-        done();
-        ctx.toast("Source added.");
         await loadSources();
       } catch (e) {
         if (!listHost.isConnected) return;
