@@ -207,12 +207,17 @@ function appFilesView(ctx,appName,{onNavigate}={}){
 }
 
 function addToProjectModal(ctx,{name,kind="app",onDone}={}){
-  ctx.openModal({title:`Add ${name} to projects`,subtitle:"Loading projects...",body:Skeleton({lines:3}),footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost")]});
+  const loadingBody=Skeleton({lines:3});
+  let active=true;
+  const close=()=>{active=false;ctx.closeModal();};
+  const isActive=()=>active&&loadingBody.isConnected;
+  ctx.openModal({title:`Add / Remove ${name}`,subtitle:"Loading targets...",body:loadingBody,footer:[btn("Cancel",close,null,"ghost")]});
   const normKey=(p)=>String(p.project_root||p.project_slug||"").replace(/[\\/]+$/,"").toLowerCase();
   Promise.all([
     ctx.api("/api/v1/projects"),
     ctx.api(`/api/v1/apps/${enc(name)}/usage`).catch(()=>({global:false,projects:[]})),
   ]).then(([res,usage])=>{
+    if(!isActive())return;
     const byKey=new Map();
     for(const p of (res.projects||[])){
       const k=normKey(p);
@@ -243,69 +248,120 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
         added:isAdded(p),
       })),
     ];
-    const selected=new Set();
+    const checked=new Set(targets.filter((t)=>t.added).map((t)=>t.id));
+    const getDiff=()=>({
+      toAdd:targets.filter((t)=>!t.added&&checked.has(t.id)),
+      toRemove:targets.filter((t)=>t.added&&!checked.has(t.id)),
+    });
+    const removeFromConfig=(base)=>{
+      if(kind==="preset"){
+        const cur=Array.isArray(base.presets)?base.presets.filter((x)=>x!==name):[];
+        return Object.assign({},base,{presets:cur});
+      }
+      const nextApps=Object.assign({},base.apps||{});
+      const cfg=Object.assign({},base,{apps:nextApps});
+      if(Object.prototype.hasOwnProperty.call(cfg.apps,name))delete cfg.apps[name];
+      else cfg.apps[name]={enabled:false};
+      return cfg;
+    };
+    const applyChanges=async(toAdd,toRemove)=>{
+      const ops=[
+        ...toAdd.map((t)=>({t,op:"add"})),
+        ...toRemove.map((t)=>({t,op:"remove"})),
+      ];
+      const results=await Promise.allSettled(ops.map(async({t,op})=>{
+        if(t.isGlobal){
+          const g=await ctx.api("/api/v1/global");
+          const base=(g&&(g.config||g.raw))||{};
+          let cfg;
+          if(op==="remove"){
+            cfg=removeFromConfig(base);
+          }else if(kind==="preset"){
+            const cur=Array.isArray(base.presets)?base.presets.slice():[];
+            if(!cur.includes(name))cur.push(name);
+            cfg=Object.assign({},base,{presets:cur});
+          }else{
+            cfg=Object.assign({},base,{
+              apps:Object.assign({},base.apps||{},{
+                [name]:Object.assign({},(base.apps&&base.apps[name])||{},{enabled:true}),
+              }),
+            });
+          }
+          await ctx.api("/api/v1/global/config",{method:"PUT",body:{config:cfg,confirm_owner:true}});
+          return t.label;
+        }
+        if(op==="remove"){
+          const pCfg=await ctx.api(`/api/v1/projects/${enc(t.slug)}/config`);
+          const base=(pCfg&&(pCfg.raw||pCfg.config))||{};
+          const cfg=removeFromConfig(base);
+          await ctx.api(`/api/v1/projects/${enc(t.slug)}/config`,{method:"PUT",body:{config:cfg,confirm_owner:true}});
+          return t.label;
+        }
+        await ctx.api(`/api/v1/projects/${enc(t.slug)}/apps/add`,{method:"POST",body:{name,kind,confirm_owner:true}});
+        return t.label;
+      }));
+      const addedOk=[];
+      const removedOk=[];
+      const failed=[];
+      results.forEach((r,i)=>{
+        const item=ops[i];
+        if(r.status==="fulfilled"){
+          if(item.op==="add")addedOk.push(item.t.label);
+          else removedOk.push(item.t.label);
+        }else{
+          failed.push(`${item.t.label}: ${r.reason?.message||String(r.reason||"failed")}`);
+        }
+      });
+      const parts=[];
+      if(addedOk.length)parts.push(`Added ${name} to ${addedOk.join(", ")}`);
+      if(removedOk.length)parts.push(`Removed ${name} from ${removedOk.join(", ")}`);
+      if(failed.length)parts.push(`Failed (${failed.length}): ${failed.join("; ")}`);
+      if(parts.length)ctx.toast(`${parts.join(". ")}.`);
+      if((addedOk.length||removedOk.length)&&onDone)onDone({added:addedOk,removed:removedOk});
+    };
     const submitBtn=Button({
-      label:"Add",
+      label:"Apply",
       variant:"primary",
-      icon:"plus",
+      icon:"check",
       disabled:true,
       onClick:async()=>{
-        const chosen=targets.filter((t)=>selected.has(t.id));
-        if(!chosen.length)return;
-        ctx.closeModal();
-        const results=await Promise.allSettled(chosen.map(async(t)=>{
-          if(t.isGlobal){
-            const g=await ctx.api("/api/v1/global");
-            const base=(g&&(g.config||g.raw))||{};
-            let cfg;
-            if(kind==="preset"){
-              const cur=Array.isArray(base.presets)?base.presets.slice():[];
-              if(!cur.includes(name))cur.push(name);
-              cfg=Object.assign({},base,{presets:cur});
-            }else{
-              cfg=Object.assign({},base,{
-                apps:Object.assign({},base.apps||{},{
-                  [name]:Object.assign({},(base.apps&&base.apps[name])||{},{enabled:true}),
-                }),
-              });
-            }
-            await ctx.api("/api/v1/global/config",{method:"PUT",body:{config:cfg,confirm_owner:true}});
-            return t.label;
-          }
-          await ctx.api(`/api/v1/projects/${enc(t.slug)}/apps/add`,{method:"POST",body:{name,kind,confirm_owner:true}});
-          return t.label;
-        }));
-        const ok=[];
-        const failed=[];
-        results.forEach((r,i)=>{
-          if(r.status==="fulfilled")ok.push(chosen[i].label);
-          else failed.push(`${chosen[i].label}: ${r.reason?.message||String(r.reason||"failed")}`);
-        });
-        if(failed.length&&ok.length){
-          ctx.toast(`Added ${name} to ${ok.length} (${ok.join(", ")}); failed ${failed.length}: ${failed.join("; ")}`);
-        }else if(failed.length){
-          ctx.toast(`Failed to add ${name}: ${failed.join("; ")}`);
-        }else{
-          ctx.toast(`Added ${name} to ${ok.join(", ")}.`);
+        const {toAdd,toRemove}=getDiff();
+        if(!toAdd.length&&!toRemove.length)return;
+        if(toRemove.length>0){
+          const rmNames=toRemove.map((t)=>t.label).join(", ");
+          const addNote=toAdd.length?` Also adding to: ${toAdd.map((t)=>t.label).join(", ")}.`:"";
+          ctx.confirmOwner({
+            title:`Remove ${name}?`,
+            subtitle:`Will remove ${name} from: ${rmNames}.${addNote}`,
+            confirmLabel:toAdd.length?"Apply changes":"Remove",
+            onConfirm:()=>applyChanges(toAdd,toRemove),
+          });
+          return;
         }
-        if(ok.length&&onDone)onDone(chosen.map((t)=>t.id));
+        close();
+        await applyChanges(toAdd,toRemove);
       },
     });
     const syncSubmit=()=>{
-      const n=selected.size;
-      const lbl=n===0?"Add":n===1?(selected.has("__global__")?"Add to Global":"Add to 1 project"):`Add to ${n} projects`;
-      submitBtn.disabled=n===0;
-      set(submitBtn,Icon("plus",{size:16}),lbl);
+      const {toAdd,toRemove}=getDiff();
+      const a=toAdd.length;
+      const r=toRemove.length;
+      let lbl="Apply";
+      let ic="check";
+      if(a&&r){lbl=`Add ${a}, Remove ${r}`;ic="check";}
+      else if(a){lbl=a===1?(toAdd[0].isGlobal?"Add to Global":"Add to 1 project"):`Add to ${a} targets`;ic="plus";}
+      else if(r){lbl=r===1?(toRemove[0].isGlobal?"Remove from Global":"Remove from 1 project"):`Remove from ${r} targets`;ic="trash";}
+      submitBtn.disabled=(a+r)===0;
+      set(submitBtn,Icon(ic,{size:16}),lbl);
     };
     const checklist=div("dg-proj-pick",targets.map((t)=>{
       const cb=el("input",{
         type:"checkbox",
         className:"dg-proj-pick-cb",
-        disabled:t.added,
         checked:t.added,
         onChange:(e)=>{
-          if(e.target.checked)selected.add(t.id);
-          else selected.delete(t.id);
+          if(e.target.checked)checked.add(t.id);
+          else checked.delete(t.id);
           syncSubmit();
         },
       });
@@ -319,13 +375,14 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
       );
     }));
     ctx.openModal({
-      title:`Add ${name} to projects`,
-      subtitle:"Select one or more targets. Sends confirm_owner: true.",
+      title:`Add / Remove ${name}`,
+      subtitle:"Check to add, uncheck to remove. Sends confirm_owner: true.",
       body:checklist,
-      footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),submitBtn],
+      footer:[btn("Cancel",close,null,"ghost"),submitBtn],
     });
   }).catch((e)=>{
-    ctx.openModal({title:`Add ${name} to projects`,subtitle:"Failed to load projects.",body:Err(e.message),footer:[btn("Close",()=>ctx.closeModal(),null,"ghost")]});
+    if(!isActive())return;
+    ctx.openModal({title:`Add / Remove ${name}`,subtitle:"Failed to load targets.",body:Err(e.message),footer:[btn("Close",close,null,"ghost")]});
   });
 }
 

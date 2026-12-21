@@ -256,7 +256,7 @@ export function renderGlobal({ ctx, route, header, main }) {
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
         item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => toggleGlobalApp(ctx, key, !guardOn, onToggled), guardOn ? "alert-triangle" : "shield", "tonal") : null,
-        isInstalledApp ? U.btn("Add to project", () => U.addToProjectModal(ctx, { name: key, kind: "app" }), "plus", "tonal") : null,
+        isInstalledApp ? U.btn("Add / Remove", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "plus", "tonal") : null,
         isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
           glCache = null;
           curKey = "__config__";
