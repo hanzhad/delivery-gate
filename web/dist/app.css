@@ -20,7 +20,9 @@
 .dg-side-col .dg-in{font-size:13px}
 .dg-side-col .dg-im{font-size:12px}
 .dg-side-col .dg-ir{gap:6px}
-.dg-split-main{height:100%;min-height:0;overflow-y:auto;min-width:0;display:flex;flex-direction:column;gap:16px;padding-right:4px}
+.dg-split-main{height:100%;min-height:0;overflow:hidden;min-width:0;display:flex;flex-direction:column;gap:16px;padding-right:4px}
+.dg-split-main>*{flex-shrink:0}
+.dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:1;min-height:0;overflow-y:auto}
 .dg-side-list{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:8px;min-width:0;padding-right:4px}
 .dg-i,.dg-ta{width:100%;border:0;border-radius:6px;background:var(--surface-container-low);color:var(--on-surface);padding:8px 12px;font:13.5px var(--font-body)}
 .dg-ta{font:12.5px/1.5 var(--font-mono);min-height:200px;resize:vertical}.dg-tb{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -33,5 +35,5 @@
 .dg-file-row:hover{background:var(--surface-container-high)}
 .dg-file-row[aria-current="true"]{background:var(--primary-tint);color:var(--on-primary-tint)}
 .dg-file-meta{display:flex;align-items:center;gap:8px;flex-shrink:0}
-@media(max-width:900px){.dg-main:has(.dg-scroll-list),.dg-main:has(.dg-split){overflow:visible}.dg-split{grid-template-columns:minmax(0,1fr);flex:none;align-items:start}.dg-side-col{height:auto;overflow:visible}.dg-split-main{height:auto;overflow-y:visible;order:-1;padding-right:0}.dg-side-list{max-height:320px}}
+@media(max-width:900px){.dg-main:has(.dg-scroll-list),.dg-main:has(.dg-split){overflow:visible}.dg-split{grid-template-columns:minmax(0,1fr);flex:none;align-items:start}.dg-side-col{height:auto;overflow:visible}.dg-split-main{height:auto;overflow:visible;order:-1;padding-right:0}.dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:none;overflow-y:visible}.dg-side-list{max-height:320px}}
 @media(max-width:720px){.dg-tb{flex-wrap:wrap}.dg-ib{padding:12px 14px;gap:10px}.dg-scroll-list{max-height:none;overflow-y:visible}.dg-cc{max-width:160px}}
