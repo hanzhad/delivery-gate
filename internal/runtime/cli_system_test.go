@@ -167,32 +167,6 @@ func TestRunDiffCheckStagingAndReceiptCLI(t *testing.T) {
 		t.Fatalf("RunStagingCLI check = (code=%d, out=%q)", code, out.String())
 	}
 
-	st := core.NewStateStore(stateDir)
-	headSHA := strings.Repeat("b", 40)
-	if _, err := st.SaveReceipt(core.GateReceipt{
-		Schema:       1,
-		AllowRelease: true,
-		Repo:         "acme/demo",
-		PR:           12,
-		HeadSHA:      headSHA,
-		BaseRef:      "main",
-		Status:       core.ReceiptStatusMerged,
-		RecordedAt:   time.Now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		t.Fatalf("SaveReceipt: %v", err)
-	}
-
-	out.Reset()
-	code = RunReceiptCLI([]string{"verify", "--repo", "acme/demo", "--workspace-id", "ws-1", "--branch", "feat/demo", "--head-sha", headSHA, "--json"}, &out, &errBuf, SysCLIOptions{Env: env})
-	if code != 0 {
-		t.Fatalf("RunReceiptCLI verify = (code=%d, out=%q)", code, out.String())
-	}
-
-	out.Reset()
-	code = RunReceiptCLI([]string{"verify", "--repo", "acme/demo", "--workspace-id", "ws-1", "--branch", "feat/demo", "--head-sha", strings.Repeat("c", 40), "--json"}, &out, &errBuf, SysCLIOptions{Env: env})
-	if code == 0 {
-		t.Errorf("RunReceiptCLI verify missing receipt should return non-zero, got 0")
-	}
 }
 
 func TestRunStagingCLIFlagOrderingAndHelp(t *testing.T) {

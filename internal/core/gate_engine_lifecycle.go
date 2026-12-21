@@ -14,9 +14,6 @@ import (
 // MaxInfraFailures caps consecutive infrastructure failures during WatchPR polling.
 const MaxInfraFailures = 6
 
-// PostMergeSyncFn syncs the local repository after a default-branch merge and returns an optional warning.
-type PostMergeSyncFn func(projectRoot, defaultBranch string) (string, error)
-
 // WatchPROptions configures WatchPR polling and evaluation.
 type WatchPROptions struct {
 	GateEvalOptions
@@ -31,7 +28,6 @@ type WatchPROptions struct {
 type MergePROptions struct {
 	GateEvalOptions
 	ExpectedHeadSHA *string
-	PostMergeSync   PostMergeSyncFn
 	RunEvalHooks    *bool
 }
 
@@ -45,7 +41,7 @@ type AcquireWorkspaceOptions struct {
 	Options           map[string]any
 }
 
-// ReleaseWorkspaceOptions configures ReleaseWorkspace receipt checks and lease release.
+// ReleaseWorkspaceOptions configures ReleaseWorkspace hook dispatch and lease release.
 type ReleaseWorkspaceOptions struct {
 	Workspace           WorkspacePort
 	WorkspaceID, Holder string
@@ -366,11 +362,6 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 		if v.ExitCode != 0 || v.Status != "OK" {
 			return v, true
 		}
-		if boolDetail(v.Details, "approve_on_merge") {
-			if err := opts.Forge.ApprovePR(ctx, repo, prNumber, pr.HeadSHA, ""); err != nil {
-				return makeVerdict(1, "ERROR", fmt.Sprintf("approve failed: %v", err), nil), true
-			}
-		}
 		out, err := opts.Forge.SquashMerge(ctx, repo, prNumber, pr.HeadSHA)
 		if err != nil {
 			return makeVerdict(1, "ERROR", err.Error(), nil), true
@@ -420,15 +411,6 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 		hOpts.ReadOnly = false
 		mv = applyHookResultPreserve(&mv, DispatchHooks(ctx, hooks, makeHookEvent("merge", "after", pr, effM, hOpts, &mv), HookDispatchOptions{ActionResolver: opts.ActionResolver, BaseVerdict: &mv}))
 	}
-	if opts.PostMergeSync != nil && pr.BaseRef == cfg.DefaultBranch {
-		warn, err := opts.PostMergeSync(cfg.ProjectRoot, cfg.DefaultBranch)
-		if err != nil {
-			warn = fmt.Sprintf("local sync failed: %v", err)
-		}
-		if warn != "" {
-			mv.Details = mergeDetails(mv.Details, map[string]any{"sync_warning": warn})
-		}
-	}
 	return mv
 }
 
@@ -465,13 +447,39 @@ func AcquireWorkspace(ctx context.Context, cfg ProjectConfig, opts AcquireWorksp
 	return lease, nil
 }
 
-// ReleaseWorkspace verifies gate receipts when required, runs release hooks, and releases the workspace.
+// ReleaseWorkspace runs release hooks and releases the workspace.
 func ReleaseWorkspace(ctx context.Context, cfg ProjectConfig, opts ReleaseWorkspaceOptions) GateVerdict {
-	eff, _, err := ResolveEffectiveConfig(ctx, cfg, ResolveOptions{TaskID: opts.TaskID, SessionID: opts.SessionID, HeadRef: opts.Branch, Workspace: opts.Workspace})
+	br, sha, repo := strings.TrimSpace(derefStr(opts.Branch)), strings.TrimSpace(derefStr(opts.HeadSHA)), cfg.Repo
+	if !opts.Discard && opts.Workspace != nil {
+		if br == "" {
+			wid := opts.WorkspaceID
+			leases, err := opts.Workspace.Status(ctx, cfg.ProjectRoot, &wid)
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			if len(leases) > 0 {
+				br = strings.TrimSpace(leases[0].Branch)
+			}
+		}
+		if sha == "" {
+			commits, err := opts.Workspace.CommitLog(ctx, cfg.ProjectRoot, opts.WorkspaceID, nil)
+			if err != nil {
+				return makeVerdict(1, "ERROR", err.Error(), nil)
+			}
+			if len(commits) > 0 {
+				sha = strings.TrimSpace(commits[0].SHA)
+			}
+		}
+	}
+	var headRefPtr *string
+	if br != "" {
+		headRefPtr = &br
+	}
+	eff, _, err := ResolveEffectiveConfig(ctx, cfg, ResolveOptions{TaskID: opts.TaskID, SessionID: opts.SessionID, HeadRef: headRefPtr, Workspace: opts.Workspace})
 	if err != nil {
 		return makeVerdict(1, "ERROR", err.Error(), nil)
 	}
-	br, sha, repo, hooks := strings.TrimSpace(derefStr(opts.Branch)), strings.TrimSpace(derefStr(opts.HeadSHA)), cfg.Repo, eff.Hooks()
+	hooks := eff.Hooks()
 	if len(hooks) > 0 {
 		ev0 := StageHookEvent{
 			Stage: "release", When: "before", Repo: repo, ProjectRoot: cfg.ProjectRoot,
@@ -483,43 +491,6 @@ func ReleaseWorkspace(ctx context.Context, cfg ProjectConfig, opts ReleaseWorksp
 		}
 	}
 
-	receiptVerified := false
-	if !opts.Discard {
-		if br == "" && opts.Workspace != nil {
-			wid := opts.WorkspaceID
-			leases, err := opts.Workspace.Status(ctx, cfg.ProjectRoot, &wid)
-			if err != nil {
-				return makeVerdict(1, "ERROR", err.Error(), nil)
-			}
-			if len(leases) > 0 {
-				br = strings.TrimSpace(leases[0].Branch)
-			}
-		}
-		if sha == "" && opts.Workspace != nil {
-			commits, err := opts.Workspace.CommitLog(ctx, cfg.ProjectRoot, opts.WorkspaceID, nil)
-			if err != nil {
-				return makeVerdict(1, "ERROR", err.Error(), nil)
-			}
-			if len(commits) > 0 {
-				sha = strings.TrimSpace(commits[0].SHA)
-			}
-		}
-		var hsid *string
-		if sid := strings.TrimSpace(derefStr(opts.SessionID)); sid != "" {
-			h := HashSessionID(sid)
-			hsid = &h
-		}
-		if vr := VerifyReceipt(cfg, opts.State, VerifyReceiptOptions{
-			WorkspaceID: opts.WorkspaceID, Branch: br, HeadSHA: sha, HolderSessionSHA256: hsid,
-		}); vr.ExitCode != 0 {
-			return vr
-		}
-		if cfg.Gates.PRGateRequired && (br == "" || sha == "") {
-			return makeVerdict(3, "RECEIPT_MISSING", "branch/head unresolved", nil)
-		}
-		receiptVerified = true
-	}
-
 	var stateDir *string
 	if opts.State != nil {
 		sd := opts.State.StateDir
@@ -527,7 +498,7 @@ func ReleaseWorkspace(ctx context.Context, cfg ProjectConfig, opts ReleaseWorksp
 	}
 	if err := opts.Workspace.Release(ctx, ReleaseOptions{
 		ProjectRoot: cfg.ProjectRoot, WorkspaceID: opts.WorkspaceID, Holder: opts.Holder,
-		Discard: opts.Discard, ReceiptVerified: receiptVerified, Repo: repo, Branch: br, StateDir: stateDir,
+		Discard: opts.Discard, Repo: repo, Branch: br, StateDir: stateDir,
 	}); err != nil {
 		return makeVerdict(1, "ERROR", err.Error(), nil)
 	}

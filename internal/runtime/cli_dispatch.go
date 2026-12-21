@@ -25,7 +25,6 @@ Commands:
   upgrade       Check for or install a verified core release
   diff-check    Check local git diff against line and byte budgets
   staging       Initialize or verify a staging branch
-  receipt       Verify a merge-gate receipt
   guard         Evaluate pre-tool or stop-hook guard checks
   mcp           Run the delivery-gate MCP server over stdio
   ui            Run the local Control Plane web UI server
@@ -155,8 +154,6 @@ dispatch:
 		return RunDiffCheckCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "staging":
 		return RunStagingCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
-	case "receipt":
-		return RunReceiptCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "guard":
 		return RunGuardCLI(context.Background(), &nc, sysArgs)
 	case "mcp":

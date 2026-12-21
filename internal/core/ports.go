@@ -14,7 +14,6 @@ type ReleaseOptions struct {
 	WorkspaceID     string
 	Holder          string
 	Discard         bool
-	ReceiptVerified bool
 	Repo            string
 	Branch          string
 	StateDir        *string
@@ -47,7 +46,6 @@ type ForgePort interface {
 	AssignPR(ctx context.Context, repo string, prNumber int, assignees []string) error
 	PostComment(ctx context.Context, repo string, prNumber int, body string) error
 	CurrentActor(ctx context.Context) (string, error)
-	ApprovePR(ctx context.Context, repo string, prNumber int, headSHA, body string) error
 	SquashMerge(ctx context.Context, repo string, prNumber int, expectedHeadSHA string) (MergeOutcome, error)
 	GuardRules() []CommandGuardRule
 }

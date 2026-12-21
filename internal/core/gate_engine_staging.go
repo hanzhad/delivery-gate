@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -12,16 +11,6 @@ import (
 
 // BranchValidator validates a staging branch name and returns an error string when invalid.
 type BranchValidator func(branch string) string
-
-// VerifyReceiptOptions configures VerifyReceipt validation.
-type VerifyReceiptOptions struct {
-	WorkspaceID         string
-	Branch              string
-	HeadSHA             string
-	HolderSessionSHA256 *string
-}
-
-var sha40Re = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 func badStagingBranch(branch, defBranch string, validator BranchValidator) string {
 	s := strings.TrimSpace(branch)
@@ -378,55 +367,3 @@ func CheckStaging(ctx context.Context, repo, branch string, cfg ProjectConfig, s
 	return makeVerdict(0, "OK", "ok", map[string]any{"staging": *rec})
 }
 
-// VerifyReceipt validates a gate receipt or staging tip before workspace release.
-func VerifyReceipt(cfg ProjectConfig, st *StateStore, opts VerifyReceiptOptions) GateVerdict {
-	rp := cfg.Repo
-	cb, err := st.FindCircuitBreaker(CircuitBreakerFilter{
-		Repo: rp, Branch: opts.Branch, WorkspaceID: opts.WorkspaceID,
-	})
-	if err != nil {
-		return makeVerdict(1, "ERROR", err.Error(), nil)
-	}
-	if cb != nil {
-		return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), mergeDetails(circuitBreakerDetails, map[string]any{"circuit_breaker": *cb}))
-	}
-	if !cfg.Gates.PRGateRequired {
-		return makeVerdict(0, "NOT_REQUIRED", "not required", nil)
-	}
-	if (opts.Branch != "") != (opts.HeadSHA != "") || (opts.HolderSessionSHA256 != nil && !hex64Re.MatchString(*opts.HolderSessionSHA256)) {
-		return makeVerdict(1, "ERROR", "bad args", nil)
-	}
-	if opts.Branch == "" && opts.HeadSHA == "" {
-		return makeVerdict(0, "OK", "ok", nil)
-	}
-	if !sha40Re.MatchString(opts.HeadSHA) {
-		return makeVerdict(1, "ERROR", "bad sha", nil)
-	}
-	stRec, err := st.ReadStaging(rp, opts.Branch)
-	if err != nil {
-		return makeVerdict(1, "ERROR", err.Error(), nil)
-	}
-	if stRec != nil {
-		if strings.EqualFold(opts.HeadSHA, stRec.LatestVerifiedTip) {
-			return makeVerdict(0, "VERIFIED", "staging", map[string]any{"staging": *stRec})
-		}
-		return makeVerdict(3, "RECEIPT_MISSING", "tip mismatch", nil)
-	}
-	r, err := st.ReadReceipt(rp, opts.HeadSHA)
-	if err != nil {
-		return makeVerdict(1, "ERROR", err.Error(), nil)
-	}
-	if r == nil {
-		return makeVerdict(3, "RECEIPT_MISSING", "no receipt", nil)
-	}
-	validStatus := r.Status == ReceiptStatusMerged || r.Status == ReceiptStatusReadyNoMerge || r.Status == ReceiptStatusNeedsOwner
-	if !r.AllowRelease || r.Repo != rp || !strings.EqualFold(r.HeadSHA, opts.HeadSHA) || !validStatus {
-		return makeVerdict(3, "RECEIPT_INVALID", "invalid", nil)
-	}
-	if r.OverrideSessionSHA256 != nil && *r.OverrideSessionSHA256 != "" {
-		if opts.HolderSessionSHA256 == nil || *opts.HolderSessionSHA256 != *r.OverrideSessionSHA256 {
-			return makeVerdict(3, "SESSION_MISMATCH", "session mismatch", nil)
-		}
-	}
-	return makeVerdict(0, "VERIFIED", string(r.Status), map[string]any{"receipt": *r})
-}

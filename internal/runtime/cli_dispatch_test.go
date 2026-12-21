@@ -75,14 +75,10 @@ func TestRunCLIVersionHelpUnknownAndSubcommandDispatch(t *testing.T) {
 		t.Fatalf("--json guard check = (code=%d, out=%q, err=%q)", code, out.String(), errBuf.String())
 	}
 
-	// Staging --help and Receipt --help.
+	// Staging --help.
 	c, _, _ = newCtx("")
 	if code := RunCLI(c, []string{"staging", "init", "--help"}); code != 0 {
 		t.Errorf("staging init --help = %d, want 0", code)
-	}
-	c, _, _ = newCtx("")
-	if code := RunCLI(c, []string{"receipt", "verify", "--help"}); code != 0 {
-		t.Errorf("receipt verify --help = %d, want 0", code)
 	}
 
 	// pr create routes to RunOpenPRCLI (not RunPRGateCLI's "PR required").

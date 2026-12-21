@@ -180,7 +180,7 @@ func TestDecidePRGateRollupBypassAndStagingBase(t *testing.T) {
 	}
 }
 
-func TestInitStagingCheckStagingAndVerifyReceipt(t *testing.T) {
+func TestInitStagingAndCheckStaging(t *testing.T) {
 	root := t.TempDir()
 	cfg := baseGateConfig(root)
 	st := NewStateStore(t.TempDir())
@@ -209,37 +209,6 @@ func TestInitStagingCheckStagingAndVerifyReceipt(t *testing.T) {
 		t.Errorf("CheckStaging with non-default open PR = %+v, want 3/FIX_CONTRACT", vBadPR)
 	}
 
-	// VerifyReceipt: staging tip match, mismatch, receipt valid, and session mismatch.
-	vStOK := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "staging/s1", HeadSHA: tipOID})
-	if vStOK.Status != "VERIFIED" || vStOK.Reason != "staging" {
-		t.Errorf("VerifyReceipt staging match = %+v, want VERIFIED staging", vStOK)
-	}
-	otherSHA := strings.Repeat("e", 40)
-	vStMiss := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "staging/s1", HeadSHA: otherSHA})
-	if vStMiss.Status != "RECEIPT_MISSING" || vStMiss.ExitCode != 3 {
-		t.Errorf("VerifyReceipt staging mismatch = %+v, want 3/RECEIPT_MISSING", vStMiss)
-	}
-
-	sessSHA := HashSessionID("sess-1")
-	wrongSHA := HashSessionID("sess-2")
-	if _, err := st.SaveReceipt(GateReceipt{
-		Schema: 1, AllowRelease: true, Status: ReceiptStatusMerged, Repo: cfg.Repo, PR: 42,
-		HeadSHA: otherSHA, BaseRef: "main", OverrideSessionSHA256: &sessSHA, RecordedAt: "2026-12-16T12:00:00Z",
-	}); err != nil {
-		t.Fatalf("SaveReceipt: %v", err)
-	}
-	vSessBad := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "feat/x", HeadSHA: otherSHA, HolderSessionSHA256: &wrongSHA})
-	if vSessBad.Status != "SESSION_MISMATCH" || vSessBad.ExitCode != 3 {
-		t.Errorf("VerifyReceipt wrong session = %+v, want 3/SESSION_MISMATCH", vSessBad)
-	}
-	vSessOK := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "feat/x", HeadSHA: otherSHA, HolderSessionSHA256: &sessSHA})
-	if vSessOK.Status != "VERIFIED" || vSessOK.ExitCode != 0 {
-		t.Errorf("VerifyReceipt matching session = %+v, want 0/VERIFIED", vSessOK)
-	}
-	vBadArgs := VerifyReceipt(cfg, st, VerifyReceiptOptions{Branch: "feat/x"})
-	if vBadArgs.Status != "ERROR" || vBadArgs.ExitCode != 1 {
-		t.Errorf("VerifyReceipt bad args = %+v, want 1/ERROR", vBadArgs)
-	}
 }
 
 func TestStagingErrorsReturnErrorNotFixContract(t *testing.T) {

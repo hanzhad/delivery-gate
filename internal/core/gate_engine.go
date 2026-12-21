@@ -42,15 +42,6 @@ var reviewerStatusMap = map[ReviewerStatus]rvMapping{
 	ReviewerStatusWait:         {2, "WAIT_REVIEW"},
 }
 
-var circuitBreakerDetails = map[string]any{
-	"classification_required": []string{"implementation_bug", "requirements_gap"},
-	"next_actions": []string{
-		"Classify root cause: implementation_bug vs requirements_gap",
-		"Require owner confirmation on requirements_gap before updating spec/task",
-		"Clear breaker with delivery-gate breaker clear before resuming",
-	},
-}
-
 // FormatVerdict formats a GateVerdict into the canonical pipe-delimited summary line.
 func FormatVerdict(v GateVerdict) string {
 	admin := 0
@@ -139,45 +130,32 @@ func applyHookResult(res *GateVerdict, dr HookDispatchResult) GateVerdict {
 	return out
 }
 
-func tripCircuitBreaker(ctx context.Context, opts GateEvalOptions, cfg ProjectConfig, pr PRSnapshot, vtask string, rounds int, reason string, ts time.Time, cm, extra map[string]any) GateVerdict {
+func tripCircuitBreaker(opts GateEvalOptions, pr PRSnapshot, vtask string, rounds int, reason string, ts time.Time, cm, extra map[string]any) GateVerdict {
 	rnd := rounds
 	if rnd == 0 && extra != nil {
 		if n, ok := asInt(extra["finding_rounds"]); ok {
 			rnd = n
 		}
 	}
-	sid, sidSHA := "", ""
+	sidSHA := ""
 	if opts.SessionID != nil && *opts.SessionID != "" {
-		sid = *opts.SessionID
-		sidSHA = HashSessionID(sid)
+		sidSHA = HashSessionID(*opts.SessionID)
 	}
 	rec := CircuitBreakerRecord{
 		Schema: 1, Repo: pr.Repo, PR: pr.Number, Branch: pr.HeadRef,
 		WorkspaceID: opts.WorkspaceID, TaskID: vtask, SessionSHA256: sidSHA,
 		FindingRounds: rnd, TrippedAt: utcISO(&ts),
 	}
-	parked := false
 	if !opts.ReadOnly && opts.State != nil {
 		if _, err := opts.State.SaveCircuitBreaker(rec); err != nil {
 			return makeVerdict(1, "ERROR", err.Error(), nil)
-		}
-		if opts.Workspace != nil && opts.WorkspaceID != "" {
-			holder := sid
-			if holder == "" {
-				holder = "delivery-gate"
-			}
-			parkReason := fmt.Sprintf("CIRCUIT_BREAKER: pr=%d (%d finding commits)", pr.Number, rnd)
-			if _, err := opts.Workspace.Park(ctx, cfg.ProjectRoot, opts.WorkspaceID, holder, &parkReason); err == nil {
-				parked = true
-			}
 		}
 	}
 	if reason == "" {
 		reason = fmt.Sprintf("%d commits", rnd)
 	}
-	return makeVerdict(5, "CIRCUIT_BREAKER", reason, mergeDetails(cm, extra, circuitBreakerDetails, map[string]any{
-		"circuit_breaker":  rec,
-		"workspace_parked": parked,
+	return makeVerdict(5, "CIRCUIT_BREAKER", reason, mergeDetails(cm, extra, map[string]any{
+		"circuit_breaker": rec,
 	}))
 }
 
@@ -288,7 +266,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			return makeVerdict(1, "ERROR", err.Error(), nil)
 		}
 		if cb != nil {
-			return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), mergeDetails(circuitBreakerDetails, map[string]any{"circuit_breaker": *cb}))
+			return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), map[string]any{"circuit_breaker": *cb})
 		}
 	}
 	rollup, sliceCount := false, 0
@@ -336,7 +314,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 				return makeVerdict(1, "ERROR", err.Error(), nil)
 			}
 			if cb != nil {
-				return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), mergeDetails(circuitBreakerDetails, map[string]any{"circuit_breaker": *cb}))
+				return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), map[string]any{"circuit_breaker": *cb})
 			}
 		}
 	}
@@ -464,7 +442,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			}
 		}
 		if rv.Status == ReviewerStatusCircuitBreaker {
-			return tripCircuitBreaker(ctx, opts, cfg, pr, vtask, len(fcs), rv.Reason, ts, cm, rv.Details)
+			return tripCircuitBreaker(opts, pr, vtask, len(fcs), rv.Reason, ts, cm, rv.Details)
 		}
 		if m, ok := reviewerStatusMap[rv.Status]; ok && firstStop == nil && cbRV == nil {
 			st := m.status
@@ -480,7 +458,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 		}
 	}
 	if cbRV != nil {
-		return tripCircuitBreaker(ctx, opts, cfg, pr, vtask, len(fcs), cbRV.Reason, ts, cm, cbRV.Details)
+		return tripCircuitBreaker(opts, pr, vtask, len(fcs), cbRV.Reason, ts, cm, cbRV.Details)
 	}
 	if firstStop != nil {
 		return *firstStop
@@ -507,7 +485,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 		if rv.Reason != "" {
 			crsns = append(crsns, rv.Reason)
 		}
-		if !rv.ReceiptEligible || slices.Contains(rcs, "no_review_label") {
+		if !rv.ReceiptEligible {
 			rElig = false
 		}
 		for k, v := range rv.Details {
@@ -525,43 +503,8 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			}
 		}
 	}
-	rd := strings.ToUpper(strings.TrimSpace(pr.ReviewDecision))
-	if rd == "ERROR" {
+	if strings.EqualFold(strings.TrimSpace(pr.ReviewDecision), "ERROR") {
 		return makeVerdict(1, "ERROR", "review_decision=error", cm)
-	}
-	aomOpt, aom := false, false
-	for _, b := range eff.Apps {
-		if b.Enabled && slices.Contains(b.Provides, "forge") {
-			aomOpt, _ = b.Options["approve_on_merge"].(bool)
-			break
-		}
-	}
-	canAutoApprove := func() (bool, string) {
-		if opts.Forge == nil {
-			return false, "cannot resolve actor"
-		}
-		actor, err := opts.Forge.CurrentActor(ctx)
-		actor, pa := strings.TrimSpace(actor), strings.TrimSpace(pr.Author)
-		if err != nil || actor == "" {
-			return false, "cannot resolve actor"
-		}
-		if pa == "" || strings.EqualFold(actor, pa) {
-			return false, "cannot self-approve"
-		}
-		return true, ""
-	}
-	if rd == "REVIEW_REQUIRED" {
-		if !aomOpt {
-			ckeys = append(ckeys, "review_required")
-			crsns = append(crsns, "review_required")
-		} else if len(ckeys) == 0 {
-			if ok, why := canAutoApprove(); !ok {
-				ckeys = append(ckeys, "review_required")
-				crsns = append(crsns, why)
-			} else {
-				aom = true
-			}
-		}
 	}
 	if len(ckeys) > 0 {
 		sidS := ""
@@ -586,11 +529,6 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			if cm["override_session_sha256"] == nil {
 				cm["override_session_sha256"] = ovr.SessionSHA256
 			}
-			if rd == "REVIEW_REQUIRED" && aomOpt && !aom {
-				if ok, _ := canAutoApprove(); ok {
-					aom = true
-				}
-			}
 		} else {
 			reason := strings.Join(ckeys, ";")
 			if len(crsns) > 0 {
@@ -598,16 +536,13 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			}
 			return makeVerdict(5, "NEEDS_OWNER", reason, mergeDetails(cm, oext, map[string]any{
 				"owner_causes":     ckeys,
-				"receipt_eligible": rElig && !slices.Contains(ckeys, "no_review_label"),
+				"receipt_eligible": rElig,
 			}))
 		}
 	}
 	if len(rnmRVs) > 0 {
 		rv := rnmRVs[0]
 		return makeVerdict(0, "READY_NO_MERGE", rv.Reason, mergeDetails(cm, rv.Details, map[string]any{"receipt_eligible": rv.ReceiptEligible}))
-	}
-	if aom {
-		return makeVerdict(0, "OK", "ok", mergeDetails(cm, map[string]any{"approve_on_merge": true}))
 	}
 	return makeVerdict(0, "OK", "ok", cm)
 }

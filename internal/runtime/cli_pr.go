@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -27,6 +28,18 @@ var (
 	watchSleepFn func(time.Duration)
 	gitBranchFn  = defaultGitBranch
 )
+
+func buildGitEnv() []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+1)
+	for _, entry := range base {
+		if key, _, ok := strings.Cut(entry, "="); ok && strings.EqualFold(key, "GIT_TERMINAL_PROMPT") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0")
+}
 
 func defaultGitBranch(projectRoot string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -216,9 +229,6 @@ func RunPRGateCLI(c *CLIContext, args []string) int {
 		ActionResolver: reg.ActionResolver(),
 		ConfirmOwner:   pf.b("confirm-owner"),
 	}
-	postSync := func(projectRoot, defaultBranch string) (string, error) {
-		return SyncLocalCheckout(bgCtx, projectRoot, defaultBranch, SyncOptions{}), nil
-	}
 	var verdict core.GateVerdict
 	switch {
 	case pf.b("watch"):
@@ -232,7 +242,6 @@ func RunPRGateCLI(c *CLIContext, args []string) int {
 			verdict = core.MergePR(bgCtx, rp, prNum, cfg, core.MergePROptions{
 				GateEvalOptions: evalOpts,
 				ExpectedHeadSHA: optStrPtr(pf.s("expected-head-sha")),
-				PostMergeSync:   postSync,
 				RunEvalHooks:    &runEval,
 			})
 		}
@@ -240,7 +249,6 @@ func RunPRGateCLI(c *CLIContext, args []string) int {
 		verdict = core.MergePR(bgCtx, rp, prNum, cfg, core.MergePROptions{
 			GateEvalOptions: evalOpts,
 			ExpectedHeadSHA: optStrPtr(pf.s("expected-head-sha")),
-			PostMergeSync:   postSync,
 		})
 	default:
 		snap, err := forge.FetchPRSnapshot(bgCtx, rp, prNum)
