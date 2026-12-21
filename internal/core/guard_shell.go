@@ -21,6 +21,13 @@ type ShellSegment struct {
 	JoinerAfter string
 }
 
+// MCPWrapperSpec declares an MCP wrapper tool and the argument keys carrying inner tool name and args.
+type MCPWrapperSpec struct {
+	Tool     string   `json:"tool"`
+	NameKeys []string `json:"name_keys"`
+	ArgsKeys []string `json:"args_keys"`
+}
+
 // UnwrapMCPResult reports the normalized MCP tool name, arguments, and optional denial.
 type UnwrapMCPResult struct {
 	ToolName string
@@ -119,10 +126,24 @@ func NormalizeMCPToolName(name string, mcpToolSuffixes []string) string {
 	return c
 }
 
-// UnwrapMCPCall normalizes direct MCP calls and validates call_mcp_tool wrapper payloads.
-func UnwrapMCPCall(toolName string, args any, mcpToolSuffixes []string) UnwrapMCPResult {
+func findMCPWrapper(toolName string, wrappers []MCPWrapperSpec) (MCPWrapperSpec, bool) {
 	c := strings.TrimSpace(toolName)
-	if c != "call_mcp_tool" {
+	if c == "" {
+		return MCPWrapperSpec{}, false
+	}
+	for _, w := range wrappers {
+		if strings.TrimSpace(w.Tool) == c {
+			return w, true
+		}
+	}
+	return MCPWrapperSpec{}, false
+}
+
+// UnwrapMCPCall normalizes direct MCP calls and validates declared MCP wrapper payloads.
+func UnwrapMCPCall(toolName string, args any, mcpToolSuffixes []string, wrappers []MCPWrapperSpec) UnwrapMCPResult {
+	c := strings.TrimSpace(toolName)
+	spec, ok := findMCPWrapper(c, wrappers)
+	if !ok {
 		m, _ := args.(map[string]any)
 		return UnwrapMCPResult{ToolName: NormalizeMCPToolName(c, mcpToolSuffixes), Args: m}
 	}
@@ -131,29 +152,34 @@ func UnwrapMCPCall(toolName string, args any, mcpToolSuffixes []string) UnwrapMC
 	}
 	argMap, ok := args.(map[string]any)
 	if !ok || argMap == nil {
-		return deny(c, "", "invalid call_mcp_tool")
+		return deny(c, "", "invalid mcp wrapper payload")
 	}
 	var rawName string
-	for _, key := range []string{"ToolName", "tool_name", "name"} {
+	for _, key := range spec.NameKeys {
 		if v, ok := argMap[key].(string); ok && strings.TrimSpace(v) != "" {
 			rawName = strings.TrimSpace(v)
 			break
 		}
 	}
 	if rawName == "" {
-		return deny(c, "", "missing ToolName")
+		return deny(c, "", "missing wrapped MCP tool name")
 	}
-	_, hasUpper := argMap["Arguments"]
-	_, hasLower := argMap["arguments"]
-	argsKey := "Arguments"
-	if hasLower && !hasUpper {
-		argsKey = "arguments"
+	argsKey := ""
+	var rawArgs any
+	for _, key := range spec.ArgsKeys {
+		if v, exists := argMap[key]; exists {
+			argsKey = key
+			rawArgs = v
+			break
+		}
 	}
-	rawArgs := argMap[argsKey]
+	if argsKey == "" && len(spec.ArgsKeys) > 0 {
+		argsKey = spec.ArgsKeys[0]
+	}
 	if strArgs, isStr := rawArgs.(string); isStr {
 		var parsed any
 		if err := json.Unmarshal([]byte(strArgs), &parsed); err != nil {
-			return deny(rawName, argsKey, "malformed call_mcp_tool JSON")
+			return deny(rawName, argsKey, "malformed wrapped MCP JSON")
 		}
 		rawArgs = parsed
 	}
@@ -161,7 +187,7 @@ func UnwrapMCPCall(toolName string, args any, mcpToolSuffixes []string) UnwrapMC
 	if rawArgs != nil {
 		m, isMap := rawArgs.(map[string]any)
 		if !isMap {
-			return deny(rawName, argsKey, "non-dict call_mcp_tool Arguments")
+			return deny(rawName, argsKey, "non-dict wrapped MCP args")
 		}
 		for k, v := range m {
 			outArgs[k] = v

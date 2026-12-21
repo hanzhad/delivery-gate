@@ -34,6 +34,13 @@ func installTestGuardApp(t *testing.T, homeDir, name string, sensKeys []string) 
 		"guard": map[string]any{
 			"sensitive_keys": sensKeys,
 			"mutating_tools": []string{"edit_file", "write_file"},
+			"mcp_wrappers": []any{
+				map[string]any{
+					"tool":      "call_mcp_tool",
+					"name_keys": []any{"ToolName", "tool_name", "name"},
+					"args_keys": []any{"Arguments", "arguments"},
+				},
+			},
 		},
 	}
 	b, _ := json.Marshal(mf)
@@ -605,5 +612,55 @@ func TestRunGuardCoordinatorExternalPathAllowedAndRepoPathDenied(t *testing.T) {
 	res := decodeCLIJSON(t, out)
 	if res["action"] != "deny" || !strings.Contains(strVal(res["reason"]), "coordinator barrier") {
 		t.Errorf("coordinator write_file repo path = %v, want action=deny with coordinator barrier", res)
+	}
+}
+
+func TestRunGuardDeclarativeROToolsAndMCPWrappers(t *testing.T) {
+	homeDir := t.TempDir()
+	repo := t.TempDir()
+	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	writeTestProjectConfig(t, repo, "owner/repo", map[string]any{
+		"fg": map[string]any{"app": "fg-app", "enabled": true},
+	})
+	installTestGuardManifest(t, homeDir, "harness-custom", []string{"harness"}, map[string]any{
+		"ro_tools":        []any{"custom_read"},
+		"read_only_tools": []any{"legacy_read"},
+		"mcp_wrappers": []any{
+			map[string]any{
+				"tool":      "invoke_mcp",
+				"name_keys": []any{"mcp_name"},
+				"args_keys": []any{"mcp_args"},
+			},
+		},
+	})
+
+	gm, err := loadGlobalGuardMeta(homeDir, false)
+	if err != nil {
+		t.Fatalf("loadGlobalGuardMeta: %v", err)
+	}
+	foundCustom, foundLegacy := false, false
+	for _, rt := range gm.readOnlyTools {
+		if rt == "custom_read" {
+			foundCustom = true
+		}
+		if rt == "legacy_read" {
+			foundLegacy = true
+		}
+	}
+	if !foundCustom || !foundLegacy {
+		t.Errorf("gm.readOnlyTools = %v, want both custom_read and legacy_read", gm.readOnlyTools)
+	}
+
+	rwPay := `{"session_id":"child-1","root_session_id":"root-42","tool_name":"invoke_mcp","args":{"mcp_name":"gate_merge","mcp_args":{"pr":5,"project_root":"` + filepath.ToSlash(repo) + `"}},"cwd":"` + filepath.ToSlash(repo) + `"}`
+	cli, out, _ := newTestCLI(t, homeDir, repo, rwPay)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard check custom wrapper rc=%d out=%s", rc, out.String())
+	}
+	rwRes := decodeCLIJSON(t, out)
+	if rwRes["action"] != "rewrite" {
+		t.Fatalf("custom wrapper gate_merge = %v, want rewrite", rwRes)
+	}
+	if rwa, ok := rwRes["rewritten_args"].(map[string]any); !ok || rwa["session"] != "root-42" {
+		t.Errorf("custom wrapper rewritten_args = %v, want session=root-42", rwRes)
 	}
 }

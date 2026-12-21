@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
@@ -22,7 +23,8 @@ var (
 	trustAskRuleActions = rtSet("ask deny")
 	trustAskRuleTargets = rtSet("all_args paths_and_exec exec")
 	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
-	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools", "trigger_tools", "trigger_commands"}
+	trustMCPWrapperKeys = rtSet("tool name_keys args_keys")
+	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
 
 func rtSet(words string) map[string]bool {
@@ -191,6 +193,11 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 			return nil, trustErr("TRUST_ERROR", l+err.Error(), err)
 		}
 	}
+	if slices.Contains(asStrSliceRT(m["provides"]), "harness") {
+		if _, hasDH := m["default_hooks"]; hasDH {
+			return nil, trustErr("TRUST_ERROR", l+"harness app cannot declare default_hooks", nil)
+		}
+	}
 	if err := validatePureSkillManifest(m, l); err != nil {
 		return nil, err
 	}
@@ -340,6 +347,32 @@ func validateManifestGuard(raw any, l string) error {
 			}
 			if !hasPat {
 				return trustErr("TRUST_ERROR", l+"missing guard.ask_rules pattern", nil)
+			}
+		}
+	}
+	if v, ok := gd["mcp_wrappers"]; ok {
+		ws, ok := v.([]any)
+		if !ok {
+			return trustErr("TRUST_ERROR", l+"bad guard.mcp_wrappers", nil)
+		}
+		for _, it := range ws {
+			w, ok := it.(map[string]any)
+			if !ok {
+				return trustErr("TRUST_ERROR", l+"bad guard.mcp_wrappers", nil)
+			}
+			if err := checkKeys(w, trustMCPWrapperKeys, trustMCPWrapperKeys, l+"bad guard.mcp_wrappers"); err != nil {
+				return err
+			}
+			if !isCleanStr(w["tool"]) {
+				return trustErr("TRUST_ERROR", l+"bad guard.mcp_wrappers.tool", nil)
+			}
+			for _, kk := range []string{"name_keys", "args_keys"} {
+				if err := checkNonEmptyStrList(w[kk], l+"bad guard.mcp_wrappers."+kk); err != nil {
+					return err
+				}
+				if sq, _ := w[kk].([]any); len(sq) == 0 {
+					return trustErr("TRUST_ERROR", l+"empty guard.mcp_wrappers."+kk, nil)
+				}
 			}
 		}
 	}

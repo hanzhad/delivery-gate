@@ -16,7 +16,13 @@ func TestNormalizeMCPToolNameAndUnwrapMCPCall(t *testing.T) {
 		t.Errorf("NormalizeMCPToolName plain = %q, want run_command", got)
 	}
 
-	plain := UnwrapMCPCall("mcp_dg_gate_merge", map[string]any{"pr": 5}, nil)
+	defaultWrappers := []MCPWrapperSpec{{
+		Tool:     "call_mcp_tool",
+		NameKeys: []string{"ToolName", "tool_name", "name"},
+		ArgsKeys: []string{"Arguments", "arguments"},
+	}}
+
+	plain := UnwrapMCPCall("mcp_dg_gate_merge", map[string]any{"pr": 5}, nil, defaultWrappers)
 	if plain.Decision != nil || plain.ToolName != "gate_merge" || plain.Args["pr"] != 5 {
 		t.Errorf("UnwrapMCPCall non-wrapper = %#v, want gate_merge with pr=5", plain)
 	}
@@ -24,7 +30,7 @@ func TestNormalizeMCPToolNameAndUnwrapMCPCall(t *testing.T) {
 	okRes := UnwrapMCPCall("call_mcp_tool", map[string]any{
 		"ToolName":  "mcp_dg_gate_config_get",
 		"Arguments": `{"project_root":"/repo"}`,
-	}, nil)
+	}, nil, defaultWrappers)
 	if okRes.Decision != nil || okRes.ToolName != "gate_config_get" || okRes.ArgsKey != "Arguments" || okRes.Args["project_root"] != "/repo" {
 		t.Errorf("UnwrapMCPCall JSON string args = %#v", okRes)
 	}
@@ -32,7 +38,7 @@ func TestNormalizeMCPToolNameAndUnwrapMCPCall(t *testing.T) {
 	lowerRes := UnwrapMCPCall("call_mcp_tool", map[string]any{
 		"tool_name": "mcp_custom_exec",
 		"arguments": map[string]any{"cmd": "ls"},
-	}, []string{"exec"})
+	}, []string{"exec"}, defaultWrappers)
 	if lowerRes.Decision != nil || lowerRes.ToolName != "exec" || lowerRes.ArgsKey != "arguments" || lowerRes.Args["cmd"] != "ls" {
 		t.Errorf("UnwrapMCPCall lowercase args = %#v", lowerRes)
 	}
@@ -49,9 +55,61 @@ func TestNormalizeMCPToolNameAndUnwrapMCPCall(t *testing.T) {
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
-			res := UnwrapMCPCall("call_mcp_tool", tc.args, nil)
+			res := UnwrapMCPCall("call_mcp_tool", tc.args, nil, defaultWrappers)
 			if res.Decision == nil || res.Decision.Action != GuardActionDeny {
 				t.Errorf("UnwrapMCPCall(%s) = %#v, want deny decision", tc.name, res)
+			}
+		})
+	}
+}
+
+func TestUnwrapMCPCallDeclarativeWrappers(t *testing.T) {
+	// With no wrappers configured, call_mcp_tool must not be unwrapped.
+	noWrapArgs := map[string]any{
+		"ToolName":  "mcp_dg_gate_merge",
+		"Arguments": map[string]any{"pr": 5},
+	}
+	noWrap := UnwrapMCPCall("call_mcp_tool", noWrapArgs, nil, nil)
+	if noWrap.Decision != nil || noWrap.ToolName != "call_mcp_tool" || noWrap.ArgsKey != "" || noWrap.Args["ToolName"] != "mcp_dg_gate_merge" {
+		t.Errorf("UnwrapMCPCall with nil wrappers = %#v, want unchanged call_mcp_tool", noWrap)
+	}
+
+	// Custom declarative wrapper unwraps using configured name_keys and args_keys.
+	customWrappers := []MCPWrapperSpec{{
+		Tool:     "invoke_mcp",
+		NameKeys: []string{"mcp_tool", "name"},
+		ArgsKeys: []string{"payload", "params"},
+	}}
+	jsonRes := UnwrapMCPCall("invoke_mcp", map[string]any{
+		"mcp_tool": "srv__mcp_custom_acquire",
+		"payload":  `{"project":"acme/demo"}`,
+	}, []string{"acquire"}, customWrappers)
+	if jsonRes.Decision != nil || jsonRes.ToolName != "acquire" || jsonRes.ArgsKey != "payload" || jsonRes.Args["project"] != "acme/demo" {
+		t.Errorf("UnwrapMCPCall custom JSON payload = %#v", jsonRes)
+	}
+
+	mapRes := UnwrapMCPCall("invoke_mcp", map[string]any{
+		"name":   "mcp_dg_pr_gate_status",
+		"params": map[string]any{"pr": 12},
+	}, nil, customWrappers)
+	if mapRes.Decision != nil || mapRes.ToolName != "pr_gate_status" || mapRes.ArgsKey != "params" || mapRes.Args["pr"] != 12 {
+		t.Errorf("UnwrapMCPCall custom map params = %#v", mapRes)
+	}
+
+	badCustom := []struct {
+		name string
+		args any
+	}{
+		{"non_map", 42},
+		{"missing_name", map[string]any{"payload": map[string]any{}}},
+		{"malformed_json", map[string]any{"mcp_tool": "x", "payload": "{bad"}},
+		{"non_dict_args", map[string]any{"mcp_tool": "x", "params": []any{"a"}}},
+	}
+	for _, tc := range badCustom {
+		t.Run(tc.name, func(t *testing.T) {
+			res := UnwrapMCPCall("invoke_mcp", tc.args, nil, customWrappers)
+			if res.Decision == nil || res.Decision.Action != GuardActionDeny {
+				t.Errorf("UnwrapMCPCall custom(%s) = %#v, want deny", tc.name, res)
 			}
 		})
 	}

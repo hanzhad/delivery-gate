@@ -24,7 +24,31 @@ const guardStopStatusTimeout = 3 * time.Second
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string
 	execTools, sensitiveKeys, readOnlyTools, workspaceIDKeys           []string
+	mcpWrappers                                                        []core.MCPWrapperSpec
 	payloadMapping, responseMapping                                    map[string]any
+}
+
+func appendMCPWrapperUnique(dst []core.MCPWrapperSpec, spec core.MCPWrapperSpec) []core.MCPWrapperSpec {
+	spec.Tool = strings.TrimSpace(spec.Tool)
+	if spec.Tool == "" || len(spec.NameKeys) == 0 || len(spec.ArgsKeys) == 0 {
+		return dst
+	}
+	for i := range dst {
+		if dst[i].Tool == spec.Tool {
+			for _, nk := range spec.NameKeys {
+				if s := strings.TrimSpace(nk); s != "" && !slices.Contains(dst[i].NameKeys, s) {
+					dst[i].NameKeys = append(dst[i].NameKeys, s)
+				}
+			}
+			for _, ak := range spec.ArgsKeys {
+				if s := strings.TrimSpace(ak); s != "" && !slices.Contains(dst[i].ArgsKeys, s) {
+					dst[i].ArgsKeys = append(dst[i].ArgsKeys, s)
+				}
+			}
+			return dst
+		}
+	}
+	return append(dst, spec)
 }
 
 func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
@@ -78,13 +102,26 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		addU(&gm.coordinatorBlocked, asStrSliceRT(gd["coordinator_blocked_tools"]))
 		addU(&gm.execTools, asStrSliceRT(gd["exec_tools"]))
 		addU(&gm.sensitiveKeys, asStrSliceRT(gd["sensitive_keys"]))
+		addU(&gm.readOnlyTools, asStrSliceRT(gd["ro_tools"]))
 		addU(&gm.readOnlyTools, asStrSliceRT(gd["read_only_tools"]))
+		for _, rawW := range asAnySliceRT(gd["mcp_wrappers"]) {
+			if wm, ok := rawW.(map[string]any); ok {
+				gm.mcpWrappers = appendMCPWrapperUnique(gm.mcpWrappers, core.MCPWrapperSpec{
+					Tool:     strVal(wm["tool"]),
+					NameKeys: asStrSliceRT(wm["name_keys"]),
+					ArgsKeys: asStrSliceRT(wm["args_keys"]),
+				})
+			}
+		}
 		if pm, ok := gd["payload_mapping"].(map[string]any); ok {
 			gm.payloadMapping = mergeGuardMappingMap(gm.payloadMapping, pm)
 		}
 		if rm, ok := gd["response_mapping"].(map[string]any); ok {
 			gm.responseMapping = mergeGuardMappingMap(gm.responseMapping, rm)
 		}
+	}
+	for _, spec := range legacyMCPWrappersFromPayloadMapping(gm.payloadMapping) {
+		gm.mcpWrappers = appendMCPWrapperUnique(gm.mcpWrappers, spec)
 	}
 	gm.workspaceIDKeys = guardPayloadKeys(gm.payloadMapping, "workspace_id")
 	if rd, err := ResolveRulesDir(homeDir); err == nil && rd != "" {
@@ -93,9 +130,9 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 	return gm, nil
 }
 
-func extractWSID(pay, toolArgs map[string]any, keys []string) string {
+func extractWSID(pay, toolArgs, evalArgs map[string]any, keys []string) string {
 	for _, k := range append([]string{"workspace_id", "slot_id"}, keys...) {
-		if v := firstNonEmptyRT(strings.TrimSpace(strVal(pay[k])), strings.TrimSpace(strVal(toolArgs[k]))); v != "" {
+		if v := firstNonEmptyRT(strings.TrimSpace(strVal(pay[k])), strings.TrimSpace(strVal(evalArgs[k])), strings.TrimSpace(strVal(toolArgs[k]))); v != "" {
 			return v
 		}
 		if inner, ok := toolArgs["Arguments"].(map[string]any); ok {
@@ -312,10 +349,10 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 }
 
 func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	_, _, _, tn, ta := extractGuardPayload(pay, gm.payloadMapping)
+	_, _, _, tn, ta := extractGuardPayload(pay, gm.payloadMapping, gm.mcpWrappers)
 	cwd, prArg := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"]))
 	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
-		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes,
+		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers,
 		CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: goruntime.GOOS == "windows",
 	})
 	var po, cwdRoot any
@@ -405,12 +442,12 @@ func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload Guar
 }
 
 func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	sid, rsid, isCoord, tn, ta := extractGuardPayload(pay, gm.payloadMapping)
+	sid, rsid, isCoord, tn, ta := extractGuardPayload(pay, gm.payloadMapping, gm.mcpWrappers)
 	if tn == "" {
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "missing tool_name"}, "deny"
 	}
 	cwd, prArg, isWin, pOpts := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"])), goruntime.GOOS == "windows", cli.parseOpts()
-	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin}
+	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin}
 	plan := core.ExtractGuardTargets(tn, ta, tOpts)
 	if plan.HasUngatedPaths {
 		if fb := firstNonEmptyRT(plan.CwdRoot, prArg); fb != "" {
@@ -420,7 +457,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 		}
 	}
-	unwrapped := core.UnwrapMCPCall(tn, ta, gm.mcpToolSuffixes)
+	unwrapped := core.UnwrapMCPCall(tn, ta, gm.mcpToolSuffixes, gm.mcpWrappers)
 	roots := plan.TargetRoots
 	if len(roots) == 0 {
 		if (!plan.HasExplicitPaths || slices.Contains(gm.mcpToolSuffixes, unwrapped.ToolName)) && prArg != "" {
@@ -455,7 +492,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		firstToks = cmdSegs[0]
 	}
 	isMutCall := isMutCmd || slices.Contains(gm.mutatingTools, unwrapped.ToolName)
-	baseWSID, effSID := extractWSID(pay, ta, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
+	baseWSID, effSID := extractWSID(pay, ta, evalArgs, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
 
 	globalEval, gErr := loadGlobalGuardEvaluation(ctx, cli, GuardEvalPayload{
 		ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs,
@@ -575,7 +612,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			StagingBranches: stgBranches, ProtectedPaths: gm.protectedPaths, MCPToolSuffixes: gm.mcpToolSuffixes,
 			MutatingTools: gm.mutatingTools, CoordinatorBlockedTools: gm.coordinatorBlocked,
 			ExecTools: gm.execTools, ReadOnlyTools: gm.readOnlyTools, SensitiveKeys: gm.sensitiveKeys,
-			CLIModuleAliases: []string{"core.cli", "runtime.cli"}, WritableRoots: wrs,
+			MCPWrappers: gm.mcpWrappers, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, WritableRoots: wrs,
 			ProtectedEnvVars: []string{"DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"},
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
@@ -607,7 +644,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 }
 
 func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
-	sid, rsid, _, _, _ := extractGuardPayload(pay, gm.payloadMapping)
+	sid, rsid, _, _, _ := extractGuardPayload(pay, gm.payloadMapping, gm.mcpWrappers)
 	eff, sha, maxRetries := firstNonEmptyRT(rsid, sid), strings.TrimSpace(strVal(pay["head_sha"])), 3
 	if v, ok := pay["max_retries"].(float64); ok && int(v) > 0 {
 		maxRetries = int(v)

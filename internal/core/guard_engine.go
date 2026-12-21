@@ -31,6 +31,7 @@ type GuardContext struct {
 	IsCoordinator, IsWindows                                                                                      bool
 	StagingBranches, ProtectedPaths, MCPToolSuffixes, MutatingTools, CoordinatorBlockedTools                      []string
 	ExecTools, CLIModuleAliases, WritableRoots, ProtectedEnvVars, SensitiveKeys, ReadOnlyTools                    []string
+	MCPWrappers                                                                                                   []MCPWrapperSpec
 	ResolveHeadBranch                                                                                             func(dir string) string
 }
 
@@ -66,7 +67,6 @@ type PreToolOptions struct {
 var (
 	guardActionRank       = map[GuardAction]int{GuardActionAllow: 0, GuardActionRewrite: 1, GuardActionAsk: 2, GuardActionDeny: 3}
 	guardTerminalStatuses = wordSet("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
-	guardDefaultROTools   = wordSet("read_file grep_search find_by_name list_dir view_file view_file_outline view_code_item")
 	guardEnvTemplates     = wordSet(".env.example .env.sample .env.template")
 	guardAppAskVerbs      = wordSet("register remove install update")
 	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body")
@@ -310,7 +310,7 @@ func isSecretDGFile(sub string) bool {
 	return (strings.HasPrefix(bn, ".env") && !guardEnvTemplates[bn]) ||
 		strings.HasSuffix(bn, ".key") || strings.HasSuffix(bn, ".pem")
 }
-func checkDGSubpath(chk string, dgAction GuardAction, isRead, _ bool) *GuardDecision {
+func checkDGSubpath(chk string, dgAction GuardAction, isRead bool) *GuardDecision {
 	var best *GuardDecision
 	for _, m := range guardDGSubRe.FindAllStringSubmatch(chk, -1) {
 		sub := path.Clean(strings.Trim(strings.ToLower(strings.ReplaceAll(m[1], `\`, "/")), "/"))
@@ -335,14 +335,14 @@ func checkDGSubpath(chk string, dgAction GuardAction, isRead, _ bool) *GuardDeci
 	}
 	return best
 }
-func checkSensitivePaths(paths []string, ctx GuardContext, allowDir bool) *GuardDecision {
+func checkSensitivePaths(paths []string, ctx GuardContext) *GuardDecision {
 	base := guardBaseDir(ctx)
 	for _, raw := range paths {
 		if raw == "" || strings.HasPrefix(raw, "-") {
 			continue
 		}
 		ap := firstNonEmpty(normAbsPath(raw, base), raw)
-		if d := checkDGSubpath(strings.ToLower(strings.ReplaceAll(ap, `\`, "/")), GuardActionAllow, true, allowDir); d != nil {
+		if d := checkDGSubpath(strings.ToLower(strings.ReplaceAll(ap, `\`, "/")), GuardActionAllow, true); d != nil {
 			return d
 		}
 	}
@@ -379,7 +379,7 @@ func checkPerimeter(paths []string, mutating, layerB bool, ctx GuardContext, dgA
 			if wrHit != "" && len(rk) > len(wrHit) {
 				chk = strings.TrimPrefix(rk[len(wrHit):], "/")
 			}
-			if d := checkDGSubpath(chk, dgAction, false, false); d != nil {
+			if d := checkDGSubpath(chk, dgAction, false); d != nil {
 				return d
 			}
 			if wrHit == "" && sdKey != "" && isPathInside(rk, sdKey) {
@@ -524,9 +524,10 @@ func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
 }
 func shouldRunMCPMatcher(toolName, ts string, ctx GuardContext, hasSeg bool) bool {
 	rn := strings.TrimSpace(toolName)
-	return rn == "call_mcp_tool" || strings.HasPrefix(rn, "mcp_") || strings.Contains(rn, "__") || strings.Contains(rn, ":") ||
+	_, isWrapper := findMCPWrapper(rn, ctx.MCPWrappers)
+	return isWrapper || strings.HasPrefix(rn, "mcp_") || strings.Contains(rn, "__") || strings.Contains(rn, ":") ||
 		slices.Contains(guardBuiltinMCPSuffixes, ts) || toSet(ctx.MCPToolSuffixes, false)[ts] ||
-		(!hasSeg && !toSet(ctx.ExecTools, false)[ts] && !toSet(ctx.MutatingTools, false)[ts] && !toSet(ctx.ReadOnlyTools, false)[ts] && !guardDefaultROTools[ts])
+		(!hasSeg && !toSet(ctx.ExecTools, false)[ts] && !toSet(ctx.MutatingTools, false)[ts] && !toSet(ctx.ReadOnlyTools, false)[ts])
 }
 
 func collectStringLeaves(v any, out *[]string) {
@@ -632,7 +633,7 @@ func evalAskRules(ts string, uArgs map[string]any, ps, views, redirs []string, c
 
 // EvaluatePreTool evaluates security barriers, policy rules, and adapter guard matchers for a tool call.
 func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOptions) GuardDecision {
-	uw := UnwrapMCPCall(toolName, args, ctx.MCPToolSuffixes)
+	uw := UnwrapMCPCall(toolName, args, ctx.MCPToolSuffixes, ctx.MCPWrappers)
 	if uw.Decision != nil {
 		return *uw.Decision
 	}
@@ -698,7 +699,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		}
 		cmdMut := IsMutatingCommand(cmdOnly, c.IsWindows)
 		allArgs := append(append([]string(nil), cmdToks[min(1, len(cmdToks)):]...), redirs...)
-		dec = pickDecision(dec, checkSensitivePaths(allArgs, c, false))
+		dec = pickDecision(dec, checkSensitivePaths(allArgs, c))
 		var writeArgs []string
 		if cmdMut {
 			wt := segWriteTargets(cmdToks)
@@ -725,7 +726,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		}
 	}
 	if len(ps) > 0 {
-		dec = pickDecision(dec, checkSensitivePaths(ps, ctx, ts == "list_dir"))
+		dec = pickDecision(dec, checkSensitivePaths(ps, ctx))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
 	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, ctx, opts.AskRules))

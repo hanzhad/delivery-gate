@@ -210,6 +210,33 @@ func TestCorePurity(t *testing.T) {
 	}
 }
 
+func TestCoreNoHardcodedHarnessToolsOrMCPWrapper(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbidden := []string{
+		`guardDefaultROTools`,
+		`"list_dir"`,
+		`"call_mcp_tool"`,
+		`"ToolName"`,
+		`"Arguments"`,
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden hardcoded harness token "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core harness purity violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
 func TestGoModHasZeroExternalDependencies(t *testing.T) {
 	goModPath := filepath.Join("..", "..", "go.mod")
 	data, err := os.ReadFile(goModPath)

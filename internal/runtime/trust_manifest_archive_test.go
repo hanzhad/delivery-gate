@@ -130,6 +130,109 @@ func TestValidateAppManifestAskRuleTarget(t *testing.T) {
 	}
 }
 
+func TestValidateAppManifestHarnessSchemaAndDefaultHooks(t *testing.T) {
+	validCases := []struct {
+		name string
+		mf   map[string]any
+	}{
+		{
+			name: "ro_tools_and_mcp_wrappers",
+			mf: map[string]any{
+				"provides": []any{"harness"},
+				"guard": map[string]any{
+					"ro_tools": []any{"Read", "Grep"},
+					"mcp_wrappers": []any{
+						map[string]any{
+							"tool":      "call_mcp_tool",
+							"name_keys": []any{"ToolName", "tool_name"},
+							"args_keys": []any{"Arguments", "arguments"},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "read_only_tools_alias_and_ro_tools",
+			mf: map[string]any{
+				"provides": []any{"harness"},
+				"guard": map[string]any{
+					"ro_tools":        []any{"Read"},
+					"read_only_tools": []any{"read_file"},
+				},
+			},
+		},
+		{
+			name: "hooks_app_allows_default_hooks",
+			mf: map[string]any{
+				"provides": []any{"hooks"},
+				"default_hooks": []any{
+					map[string]any{"stage": "merge", "when": "after", "mode": "sync", "action": "notify"},
+				},
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ValidateAppManifest(tc.mf, tc.name); err != nil {
+				t.Fatalf("ValidateAppManifest(%s) rejected valid manifest: %v", tc.name, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		mf   map[string]any
+	}{
+		{"ro_tools_non_list", map[string]any{"guard": map[string]any{"ro_tools": "Read"}}},
+		{"ro_tools_empty_elem", map[string]any{"guard": map[string]any{"ro_tools": []any{""}}}},
+		{"ro_tools_non_string", map[string]any{"guard": map[string]any{"ro_tools": []any{123}}}},
+		{"mcp_wrappers_non_list", map[string]any{"guard": map[string]any{"mcp_wrappers": "bad"}}},
+		{"mcp_wrappers_non_map", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{"bad"}}}},
+		{"mcp_wrappers_missing_tool", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"name_keys": []any{"n"}, "args_keys": []any{"a"}},
+		}}}},
+		{"mcp_wrappers_empty_tool", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "  ", "name_keys": []any{"n"}, "args_keys": []any{"a"}},
+		}}}},
+		{"mcp_wrappers_missing_name_keys", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "args_keys": []any{"a"}},
+		}}}},
+		{"mcp_wrappers_empty_name_keys", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "name_keys": []any{}, "args_keys": []any{"a"}},
+		}}}},
+		{"mcp_wrappers_missing_args_keys", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "name_keys": []any{"n"}},
+		}}}},
+		{"mcp_wrappers_empty_args_keys", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "name_keys": []any{"n"}, "args_keys": []any{}},
+		}}}},
+		{"mcp_wrappers_bad_key_elem", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "name_keys": []any{""}, "args_keys": []any{"a"}},
+		}}}},
+		{"mcp_wrappers_unknown_field", map[string]any{"guard": map[string]any{"mcp_wrappers": []any{
+			map[string]any{"tool": "w", "name_keys": []any{"n"}, "args_keys": []any{"a"}, "extra": true},
+		}}}},
+		{"harness_rejects_default_hooks", map[string]any{
+			"provides": []any{"harness"},
+			"default_hooks": []any{
+				map[string]any{"stage": "merge", "when": "after", "mode": "sync", "action": "notify"},
+			},
+		}},
+		{"harness_plus_guard_rejects_default_hooks", map[string]any{
+			"provides": []any{"harness", "guard"},
+			"default_hooks": []any{
+				map[string]any{"stage": "release", "when": "before", "mode": "sync", "action": "check"},
+			},
+		}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateAppManifest(tc.mf, tc.name)
+			assertTrustErr(t, err, "TRUST_ERROR")
+		})
+	}
+}
+
 func TestSafeExtractZipTarGzAndArchiveRejections(t *testing.T) {
 	tmp := t.TempDir()
 	t.Cleanup(func() { _ = ClearReadonlyTree(tmp) })

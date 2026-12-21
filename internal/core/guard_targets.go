@@ -36,6 +36,7 @@ type GuardTargetPlan struct {
 type GuardTargetOptions struct {
 	Cwd, ProjectRoot, FallbackRoot                   string
 	MCPToolSuffixes, CLIModuleAliases, WritableRoots []string
+	MCPWrappers                                      []MCPWrapperSpec
 	IsWindows                                        bool
 }
 
@@ -492,7 +493,7 @@ func hasControlOp(toks []ShellToken) bool {
 
 // ExtractGuardTargets extracts target paths, governing roots, and command segments for a tool call.
 func ExtractGuardTargets(toolName string, args any, opts GuardTargetOptions) GuardTargetPlan {
-	unwrapped := UnwrapMCPCall(toolName, args, opts.MCPToolSuffixes)
+	unwrapped := UnwrapMCPCall(toolName, args, opts.MCPToolSuffixes, opts.MCPWrappers)
 	baseDir := firstNonEmpty(opts.Cwd, opts.ProjectRoot)
 	cwdRoot := ""
 	if opts.Cwd != "" {
