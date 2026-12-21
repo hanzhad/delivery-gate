@@ -18,10 +18,9 @@ import (
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
-const (
-	guardStopStatusTimeout    = 3 * time.Second
-	guardWritableRootsTimeout = 1500 * time.Millisecond
-)
+const guardStopStatusTimeout = 3 * time.Second
+
+var guardWritableRootsTimeout = 1500 * time.Millisecond
 
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string

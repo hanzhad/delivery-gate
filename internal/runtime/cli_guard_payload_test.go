@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,17 @@ import (
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
+
+type blockingWritableRootsStub struct {
+	core.WorkspacePort
+	ctxErr error
+}
+
+func (s *blockingWritableRootsStub) WritableRootsContext(ctx context.Context, _ string) []string {
+	<-ctx.Done()
+	s.ctxErr = ctx.Err()
+	return nil
+}
 
 type gate0GuardTrace struct {
 	Repo        string `json:"repo"`
@@ -411,6 +423,19 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 	})
 
 	t.Run("bounded_timeout_on_slow_writable_roots", func(t *testing.T) {
+		stub := &blockingWritableRootsStub{}
+		roots := queryWorkspaceWritableRoots(context.Background(), stub, t.TempDir(), 20*time.Millisecond)
+		if len(roots) != 0 {
+			t.Errorf("queryWorkspaceWritableRoots on timeout = %v, want nil/empty", roots)
+		}
+		if !errors.Is(stub.ctxErr, context.DeadlineExceeded) {
+			t.Errorf("stub ctx.Err() = %v, want context.DeadlineExceeded", stub.ctxErr)
+		}
+
+		origTimeout := guardWritableRootsTimeout
+		guardWritableRootsTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { guardWritableRootsTimeout = origTimeout })
+
 		homeDir := t.TempDir()
 		repo := t.TempDir()
 		outsideDir := t.TempDir()
@@ -429,12 +454,11 @@ func TestGuardDynamicWritableRootsFallbackAndBoundedTimeout(t *testing.T) {
 
 		pay := `{"tool_name":"edit_file","args":{"path":"` + filepath.ToSlash(filepath.Join(outsideDir, "main.go")) + `"},"cwd":"` + filepath.ToSlash(repo) + `"}`
 		cli, out, _ := newTestCLI(t, homeDir, repo, pay)
-		start := time.Now()
 		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
 			t.Fatalf("guard check slow writable root rc=%d out=%s", rc, out.String())
 		}
-		if elapsed := time.Since(start); elapsed >= 3500*time.Millisecond {
-			t.Errorf("ws.WritableRoots fallback took %v, want bounded timeout < 3.5s", elapsed)
+		if res := decodeCLIJSON(t, out); res["action"] != "allow" {
+			t.Errorf("guard check slow writable root = %v, want allow after timeout", res)
 		}
 	})
 }
