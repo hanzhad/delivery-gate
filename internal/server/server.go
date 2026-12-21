@@ -548,6 +548,8 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		}
 		cfg, err = core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
 		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
+	case "PUT env":
+		return s.handleProjectDotenvPut(r, kp)
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
 	}
