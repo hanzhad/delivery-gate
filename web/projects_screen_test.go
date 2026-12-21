@@ -88,3 +88,31 @@ func TestProjectsScreenStrongInvariants(t *testing.T) {
 		t.Errorf("web/dist/kit.js FileViewer must retain JsonView wiring")
 	}
 }
+
+var (
+	reOpenConfigTonalBtn = regexp.MustCompile(`Button\(\{[^}]*label\s*:\s*"Open config"[^}]*variant\s*:\s*"tonal"|Button\(\{[^}]*variant\s*:\s*"tonal"[^}]*label\s*:\s*"Open config"`)
+)
+
+func TestProjectConfigErrorBannerHasOpenConfigButton(t *testing.T) {
+	src := readDistFile(t, "screens/projects.js")
+	for _, want := range []string{
+		"config_error",
+		"configBannerDismissed",
+		"dg-eb",
+		"alert-triangle",
+		`"Open config"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("web/dist/screens/projects.js missing %q for broken-config recovery banner", want)
+		}
+	}
+	if !reOpenConfigTonalBtn.MatchString(src) {
+		t.Errorf(`web/dist/screens/projects.js must render "Open config" as a tonal Button inside the broken-config banner`)
+	}
+	if !regexp.MustCompile(`!configBannerDismissed|configBannerDismissed\s*===\s*false`).MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js must gate U.configEditor behind explicit Open config click (configBannerDismissed guard) instead of auto-opening on config_error")
+	}
+	if primCount := len(rePrimaryCTA.FindAllString(src, -1)); primCount > 3 {
+		t.Errorf("web/dist/screens/projects.js defines %d primary CTAs, want <= 3", primCount)
+	}
+}
