@@ -60,7 +60,7 @@ export function EntityInspector({ ctx, entity, actions = [], projectSlug = "", o
       U.row(ghBtn, ...actions));
   };
 
-  const renderDoc = (tabId) => {
+  const renderDoc = (tabId, myReq) => {
     const meta = DOC_META[tabId];
     const text = docs[tabId];
     if (text) {
@@ -69,7 +69,6 @@ export function EntityInspector({ ctx, entity, actions = [], projectSlug = "", o
     }
     const appName = !isPreset && installed ? (entity.filesAppName || entity.name) : "";
     if (appName && ctx?.api) {
-      const myReq = ++reqId;
       U.set(bodyEl, Skeleton({ lines: 4 }));
       const loadIndex = appFilesIndex
         ? Promise.resolve(appFilesIndex)
@@ -98,7 +97,6 @@ export function EntityInspector({ ctx, entity, actions = [], projectSlug = "", o
       return;
     }
     if (entity.storeDocSource && ctx?.api) {
-      const myReq = ++reqId;
       U.set(bodyEl, Skeleton({ lines: 4 }));
       const prefix = isPreset ? "presets" : "apps";
       const rel = `${prefix}/${entity.name}/${meta.file}`;
@@ -117,9 +115,10 @@ export function EntityInspector({ ctx, entity, actions = [], projectSlug = "", o
   };
 
   const drawBody = () => {
+    const myReq = ++reqId;
     U.set(tabHost, U.tabs("Detail", curTab, tabItems, (id) => { curTab = id; drawBody(); }));
     if (curTab === "readme" || curTab === "rules" || curTab === "skill") {
-      renderDoc(curTab);
+      renderDoc(curTab, myReq);
     } else if (curTab === "settings") {
       const acts = entity.settingsActions && entity.settingsActions.length ? U.row(...entity.settingsActions) : null;
       U.set(bodyEl, acts, entity.settingsBanner || null, FileViewer({ filename: "settings.json", kind: "json", data: entity.settings || {}, projectSlug, onNavigate: nav }));
