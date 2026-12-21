@@ -105,7 +105,10 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
     body: loadingBody,
     footer: [U.btn("Cancel", () => { cancelled = true; ctx.closeModal(); }, null, "ghost")],
   });
-  ctx.api("/api/v1/global").then((g) => {
+  Promise.all([
+    ctx.api("/api/v1/global"),
+    ins ? Promise.resolve(ins) : ctx.api(`${p}/inspector`),
+  ]).then(([g, projIns]) => {
     if (!isActive()) return;
     const seen = new Set();
     const list = (Array.isArray(g?.installed_apps) ? g.installed_apps : []).filter((a) => {
@@ -126,7 +129,7 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
       });
       return;
     }
-    const present = new Set((ins?.apps || []).map((a) => String(a.name || "").toLowerCase()));
+    const present = new Set((projIns?.apps || []).map((a) => String(a.name || "").toLowerCase()));
     const selected = new Set();
     const submitBtn = Button({
       label: "Add",
@@ -235,8 +238,10 @@ function detail(ctx, slug, initialItem, header, main) {
   const drawHeader = () => {
     const isItem = curKey && curKey !== "__config__";
     const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
+    const addBtn = U.btn("Add apps", () => openAddAppsModal(ctx, { title, p, ins, onAdded: () => { cache.ins.delete(slug); cache.cfg.delete(slug); reload(); } }), "plus", "tonal");
+    addBtn.disabled = !ins;
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
-      U.btn("Add apps", () => openAddAppsModal(ctx, { title, p, ins, onAdded: () => { cache.ins.delete(slug); cache.cfg.delete(slug); reload(); } }), "plus", "tonal"),
+      addBtn,
       U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
   };
 
