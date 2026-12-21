@@ -117,12 +117,11 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 		t.Errorf("confirm_owner without session = %v, want MISSING_SESSION", resNoSess)
 	}
 
-	// RW server with bound session enforces SESSION_MISMATCH, HEAD_DRIFTED, sync_warning, config_set, override_set.
+	// RW server with bound session enforces SESSION_MISMATCH, HEAD_DRIFTED, config_set, override_set.
 	fg.fetchIdx = 0
 	rwSrv, err := NewMCPServer(MCPServerOptions{
 		Mode: ToolModeRW, Config: &cfg, Forge: fg, State: st, SessionID: "bound-sess", Now: &now,
 		AppManifestLoader: stubMCPManifestLoader,
-		PostMergeSync:     func(_, _ string) (string, error) { return "", errors.New("sync-dirty") },
 	})
 	if err != nil {
 		t.Fatalf("NewMCPServer(rw): %v", err)
@@ -144,16 +143,13 @@ func TestMCPServerGateToolsSessionBindingAndSyncWarning(t *testing.T) {
 		t.Errorf("head drift = %v, want 6/HEAD_DRIFTED", resDrift)
 	}
 
-	// Valid merge forwards sync_warning.
+	// Valid merge succeeds.
 	fg.fetchIdx = 0
 	resMerge := rwSrv.CallTool(context.Background(), "gate_merge", map[string]any{
 		"project_root": root, "pr": pr.Number, "expected_head_sha": pr.HeadSHA,
 	})
 	if resMerge["ok"] != true || resMerge["status"] != "MERGED" {
 		t.Fatalf("gate_merge = %v, want ok/MERGED", resMerge)
-	}
-	if warn, _ := resMerge["sync_warning"].(string); !strings.Contains(warn, "sync-dirty") {
-		t.Errorf("expected sync_warning forwarded, got %v", resMerge)
 	}
 
 	// gate_config_set writes v3 config.

@@ -62,9 +62,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 		t.Fatalf("CurrentActor = (%q, %v), want non-empty actor", actor, err)
 	}
 
-	if err := fg.ApprovePR(ctx, "acme/demo", 7, snap.HeadSHA, "approved"); err != nil {
-		t.Fatalf("ApprovePR failed: %v", err)
-	}
 
 	out, err := fg.SquashMerge(ctx, "acme/demo", 7, snap.HeadSHA)
 	if err != nil || !out.Merged || out.MergeCommitOID == "" {

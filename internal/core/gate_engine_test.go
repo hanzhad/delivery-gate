@@ -174,8 +174,8 @@ func TestDecidePRGateTwoPhaseReviewersAndCircuitBreaker(t *testing.T) {
 	if v.Status != "CIRCUIT_BREAKER" || v.ExitCode != 5 {
 		t.Fatalf("expected 5/CIRCUIT_BREAKER, got %+v", v)
 	}
-	if len(ws.parkedIDs) != 1 || ws.parkedIDs[0] != "ws-1" {
-		t.Errorf("expected workspace ws-1 to be parked, got %v", ws.parkedIDs)
+	if len(ws.parkedIDs) != 0 {
+		t.Errorf("expected tripCircuitBreaker not to park workspace, got %v", ws.parkedIDs)
 	}
 	cb, err := st.FindCircuitBreaker(CircuitBreakerFilter{Repo: pr.Repo, PR: &pr.Number})
 	if err != nil || cb == nil {
@@ -191,16 +191,14 @@ func TestDecidePRGateTwoPhaseReviewersAndCircuitBreaker(t *testing.T) {
 	}
 }
 
-func TestDecidePRGateOwnerCausesApproveOnMergeConfirmOwnerAndReadyNoMerge(t *testing.T) {
+func TestDecidePRGateOwnerCausesConfirmOwnerAndReadyNoMerge(t *testing.T) {
 	root := t.TempDir()
 	cfg := baseGateConfig(root)
-	cfg.Apps[0].Options = map[string]any{"approve_on_merge": true}
 	st := NewStateStore(t.TempDir())
 	fg := &stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 	pr := baseOpenPR()
-	pr.ReviewDecision = "REVIEW_REQUIRED"
 
 	// Protected path triggers NEEDS_OWNER.
 	vOwner := DecidePRGate(context.Background(), pr, cfg, GateEvalOptions{
@@ -210,7 +208,7 @@ func TestDecidePRGateOwnerCausesApproveOnMergeConfirmOwnerAndReadyNoMerge(t *tes
 		t.Fatalf("protected path verdict = %+v, want 5/NEEDS_OWNER", vOwner)
 	}
 
-	// ConfirmOwner with matching OwnerOverrideRecord clears causes and enables approve_on_merge.
+	// ConfirmOwner with matching OwnerOverrideRecord clears causes.
 	sessID := "owner-sess"
 	if _, err := st.SaveOwnerOverride(OwnerOverrideRecord{
 		Schema: 1, ID: "ovr-owner", Repo: pr.Repo, PR: pr.Number, HeadSHA: pr.HeadSHA,
@@ -223,9 +221,6 @@ func TestDecidePRGateOwnerCausesApproveOnMergeConfirmOwnerAndReadyNoMerge(t *tes
 	})
 	if vCleared.Status != "OK" || vCleared.ExitCode != 0 {
 		t.Fatalf("ConfirmOwner verdict = %+v, want 0/OK", vCleared)
-	}
-	if vCleared.Details["approve_on_merge"] != true {
-		t.Errorf("expected approve_on_merge=true, got %v", vCleared.Details)
 	}
 	evalRec, err := st.ReadEvalReceipt(pr.Repo, pr.Number, pr.HeadSHA)
 	if err != nil || evalRec == nil || evalRec.Status != "OK" {

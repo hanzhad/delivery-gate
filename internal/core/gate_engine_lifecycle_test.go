@@ -13,8 +13,6 @@ type stubLifecycleForge struct {
 	snapshots    []PRSnapshot
 	fetchIdx     int
 	fetchErr     error
-	approvedSHAs []string
-	approveErr   error
 	mergeOut     MergeOutcome
 	mergeErr     error
 	createdPRNum int
@@ -31,13 +29,6 @@ func (f *stubLifecycleForge) FetchPRSnapshot(_ context.Context, _ string, _ int)
 	}
 	f.fetchIdx++
 	return f.snapshots[idx], nil
-}
-func (f *stubLifecycleForge) ApprovePR(_ context.Context, _ string, _ int, headSHA, _ string) error {
-	if f.approveErr != nil {
-		return f.approveErr
-	}
-	f.approvedSHAs = append(f.approvedSHAs, headSHA)
-	return nil
 }
 func (f *stubLifecycleForge) SquashMerge(_ context.Context, _ string, _ int, _ string) (MergeOutcome, error) {
 	return f.mergeOut, f.mergeErr
@@ -141,15 +132,13 @@ func TestWatchPRPollsDriftsAndCapsInfraFailures(t *testing.T) {
 	}
 }
 
-func TestMergePRConfirmOwnerApproveStagingAndPostMergeSync(t *testing.T) {
+func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 	root := t.TempDir()
 	cfg := baseGateConfig(root)
-	cfg.Apps[0].Options = map[string]any{"approve_on_merge": true}
 	st := NewStateStore(t.TempDir())
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 	pr := baseOpenPR()
-	pr.ReviewDecision = "REVIEW_REQUIRED"
 	mergeOID := strings.Repeat("c", 40)
 	fg := &stubLifecycleForge{
 		stubStagingForge: stubStagingForge{stubForge: stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}},
@@ -175,22 +164,15 @@ func TestMergePRConfirmOwnerApproveStagingAndPostMergeSync(t *testing.T) {
 		t.Errorf("expected_head_sha mismatch = %+v, want 6/HEAD_DRIFTED", vDrift)
 	}
 
-	// Full merge with confirm_owner, approve_on_merge, and non-blocking post_merge_sync warning.
+	// Full merge with confirm_owner.
 	fg.fetchIdx = 0
 	sessID := "owner-session"
 	vMerged := MergePR(context.Background(), cfg.Repo, pr.Number, cfg, MergePROptions{
 		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, SessionID: &sessID, ConfirmOwner: true, Now: &now},
 		ExpectedHeadSHA: &pr.HeadSHA,
-		PostMergeSync:   func(_, _ string) (string, error) { return "", errors.New("dirty worktree") },
 	})
 	if vMerged.ExitCode != 0 || vMerged.Status != "MERGED" {
 		t.Fatalf("MergePR = %+v, want 0/MERGED", vMerged)
-	}
-	if len(fg.approvedSHAs) != 1 || fg.approvedSHAs[0] != pr.HeadSHA {
-		t.Errorf("expected ApprovePR for %s, got %v", pr.HeadSHA, fg.approvedSHAs)
-	}
-	if warn, _ := vMerged.Details["sync_warning"].(string); !strings.Contains(warn, "dirty worktree") {
-		t.Errorf("expected sync_warning in details, got %v", vMerged.Details)
 	}
 	// Owner override must be cleaned up after merge.
 	if ovr, err := st.ReadOwnerOverride(cfg.Repo, pr.Number, pr.HeadSHA, HashSessionID(sessID)); err != nil || ovr != nil {
@@ -246,26 +228,12 @@ func TestAcquireReleaseWorkspaceAndOpenPR(t *testing.T) {
 		t.Fatalf("AcquireWorkspace = (%+v, %v), want ws-1", lease, err)
 	}
 
-	// Release without receipt fails with RECEIPT_MISSING.
-	vMiss := ReleaseWorkspace(context.Background(), cfg, ReleaseWorkspaceOptions{
-		Workspace: ws, WorkspaceID: "ws-1", Holder: "agent", State: st,
-	})
-	if vMiss.Status != "RECEIPT_MISSING" || vMiss.ExitCode != 3 {
-		t.Errorf("ReleaseWorkspace without receipt = %+v, want 3/RECEIPT_MISSING", vMiss)
-	}
-
-	// Save valid receipt -> ReleaseWorkspace succeeds.
-	if _, err := st.SaveReceipt(GateReceipt{
-		Schema: 1, AllowRelease: true, Status: ReceiptStatusMerged, Repo: cfg.Repo, PR: 42,
-		HeadSHA: headSHA, BaseRef: "main", RecordedAt: "2026-12-16T12:00:00Z",
-	}); err != nil {
-		t.Fatalf("SaveReceipt: %v", err)
-	}
+	// ReleaseWorkspace succeeds when no before-release hook blocks.
 	vRel := ReleaseWorkspace(context.Background(), cfg, ReleaseWorkspaceOptions{
 		Workspace: ws, WorkspaceID: "ws-1", Holder: "agent", State: st,
 	})
-	if vRel.Status != "OK" || vRel.ExitCode != 0 || len(ws.releasedReqs) != 1 || !ws.releasedReqs[0].ReceiptVerified {
-		t.Errorf("ReleaseWorkspace verified = (%+v, reqs=%+v)", vRel, ws.releasedReqs)
+	if vRel.Status != "OK" || vRel.ExitCode != 0 || len(ws.releasedReqs) != 1 {
+		t.Errorf("ReleaseWorkspace = (%+v, reqs=%+v)", vRel, ws.releasedReqs)
 	}
 
 	// OpenPR checks trackers and creates PR.

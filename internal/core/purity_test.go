@@ -240,13 +240,12 @@ func TestCoreNoHardcodedHarnessToolsOrMCPWrapper(t *testing.T) {
 func TestCoreNoExtractedGateOrLifecycleSymbols(t *testing.T) {
 	files := listCoreProdGoFiles(t)
 	forbidden := []string{
-		circuitBreakerDetails,
-		
-o_review_label,
-		REVIEW_REQUIRED,
-		pprove_on_merge,
-		PostMergeSync,
-		VerifyReceipt,
+		"circuitBreakerDetails",
+		"no_review_label",
+		"REVIEW_REQUIRED",
+		"approve_on_merge",
+		"PostMergeSync",
+		"VerifyReceipt",
 	}
 	var violations []string
 	for _, rel := range files {

@@ -191,9 +191,6 @@ func (a *SubprocessForgeAdapter) PostComment(ctx context.Context, repo string, p
 func (a *SubprocessForgeAdapter) CurrentActor(ctx context.Context) (string, error) {
 	return callStr(ctx, a.proc, "forge.current_actor", kv{}, "actor")
 }
-func (a *SubprocessForgeAdapter) ApprovePR(ctx context.Context, repo string, pr int, headSHA, body string) error {
-	return callErr(ctx, a.proc, "forge.approve_pr", kv{"repo": repo, "pr_number": pr, "head_sha": headSHA, "body": body})
-}
 func (a *SubprocessForgeAdapter) SquashMerge(ctx context.Context, repo string, pr int, expectedHeadSHA string) (core.MergeOutcome, error) {
 	return callDecode[core.MergeOutcome](ctx, a.proc, "forge.squash_merge", kv{"repo": repo, "pr_number": pr, "expected_head_sha": expectedHeadSHA})
 }

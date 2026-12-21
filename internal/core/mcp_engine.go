@@ -47,7 +47,6 @@ type MCPServerOptions struct {
 	PresetLoader           PresetLoader
 	AppManifestLoader      AppManifestLoader
 	ActionResolver         HookActionResolver
-	PostMergeSync          PostMergeSyncFn
 	SensitiveKeys          []string
 	AdapterTools           []AdapterMCPTool
 	AdapterToolRunner      func(ctx context.Context, tool AdapterMCPTool, args map[string]any, sessionID *string) (map[string]any, error)
@@ -68,7 +67,6 @@ type MCPServer struct {
 	presetLoader                   PresetLoader
 	manifestLoader                 AppManifestLoader
 	actionResolver                 HookActionResolver
-	postMergeSync                  PostMergeSyncFn
 	sensitiveKeys                  map[string]bool
 	sensitiveRe                    *regexp.Regexp
 	adapterTools                   map[string]AdapterMCPTool
@@ -165,7 +163,7 @@ func NewMCPServer(opts MCPServerOptions) (*MCPServer, error) {
 		Mode: mode, SessionID: opts.SessionID, serverVersion: firstNonEmpty(strings.TrimSpace(opts.ServerVersion), "3.0.0"),
 		root: root, cfg: opts.Config, ws: opts.Workspace, fg: opts.Forge, st: opts.State,
 		cfgLoader: loader, adapterFactory: opts.AdapterFactory, presetLoader: opts.PresetLoader,
-		manifestLoader: opts.AppManifestLoader, actionResolver: opts.ActionResolver, postMergeSync: opts.PostMergeSync,
+		manifestLoader: opts.AppManifestLoader, actionResolver: opts.ActionResolver,
 		sensitiveKeys: sk, sensitiveRe: skr, adapterTools: byMode, adapterOrder: order, adapterRunner: runner, now: opts.Now,
 	}, nil
 }
@@ -490,16 +488,12 @@ func (s *MCPServer) handleReadOrMerge(ctx context.Context, name string, a map[st
 			Forge: fg, State: s.st, Trackers: trs, Reviewers: rvs, Workspace: ws,
 			StagingBase: sbPtr, SessionID: sessPtr, WorkspaceID: wid, ActionResolver: ar, ConfirmOwner: confirmOwner, Now: s.now,
 		},
-		ExpectedHeadSHA: &headToUse, PostMergeSync: s.postMergeSync,
+		ExpectedHeadSHA: &headToUse,
 	})
 	details, _ := s.redactVal(copyMap(v.Details)).(map[string]any)
 	resp := map[string]any{
 		"ok": v.ExitCode == 0, "exit_code": v.ExitCode, "status": v.Status,
 		"allow_admin": v.AllowAdmin, "reason": s.redactStr(v.Reason), "details": details,
-	}
-	if warn, ok := details["sync_warning"].(string); ok && warn != "" {
-		safeWarn := s.redactStr(warn)
-		details["sync_warning"], resp["sync_warning"] = safeWarn, safeWarn
 	}
 	return resp
 }

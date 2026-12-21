@@ -816,9 +816,6 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 			}
 			return map[string]any{"result": raw}, nil
 		},
-		PostMergeSync: func(projectRoot, defaultBranch string) (string, error) {
-			return SyncLocalCheckout(ctx, projectRoot, defaultBranch, SyncOptions{}), nil
-		},
 		SensitiveKeys: sensKeys, AdapterTools: adTools, Now: cli.Now,
 	})
 	if err != nil {
