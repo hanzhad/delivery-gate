@@ -92,6 +92,20 @@ func TestAdapterHelperProcess(t *testing.T) {
 			ok(id, map[string]any{"prs": []any{map[string]any{"repo": params["repo"], "number": 7, "head_ref": params["head_ref"], "state": "OPEN", "files_status": "ok"}}})
 		case "forge.compare_commits":
 			ok(id, map[string]any{"files": []any{map[string]any{"path": "b.go", "additions": 5}}})
+		case "forge.get_commit_tree":
+			sha := strVal(params["sha"])
+			if sha == "fallback-sha" {
+				ok(id, map[string]any{"sha": "tree-fallback-111"})
+			} else {
+				ok(id, map[string]any{"tree_sha": "tree-" + sha})
+			}
+		case "forge.get_merge_base":
+			baseOID, headOID := strVal(params["base_oid"]), strVal(params["head_oid"])
+			if headOID == "fallback-head" {
+				ok(id, map[string]any{"sha": "mb-fallback-222"})
+			} else {
+				ok(id, map[string]any{"merge_base_sha": "mb-" + baseOID + "-" + headOID})
+			}
 		case "forge.ensure_remote_branch":
 			ok(id, map[string]any{"oid": "cafebabe"})
 		case "forge.create_pr":
@@ -111,6 +125,33 @@ func TestAdapterHelperProcess(t *testing.T) {
 		case "tracker.get_tickets":
 			ok(id, map[string]any{"status": "INVALID", "error": "closed ticket", "tickets": []any{map[string]any{"key": "#168"}}})
 		case "reviewer.evaluate":
+			ctxObj, _ := params["context"].(map[string]any)
+			optsObj, _ := ctxObj["options"].(map[string]any)
+			if strVal(optsObj["callback_mode"]) == "commit_tree_and_merge_base" {
+				callCB := func(cbID int, cbMethod string, cbParams map[string]any) map[string]any {
+					_ = enc.Encode(map[string]any{
+						"api_version": 1, "id": cbID,
+						"method": cbMethod,
+						"params": cbParams,
+					})
+					cbLine, _ := reader.ReadString('\n')
+					var cbResp map[string]any
+					_ = json.Unmarshal([]byte(cbLine), &cbResp)
+					return cbResp
+				}
+				ok(id, map[string]any{
+					"status": "CLEAN",
+					"reason": "callbacks tested",
+					"details": map[string]any{
+						"tree_ok":            callCB(711, "host.forge_commit_tree", map[string]any{"sha": "head123"}),
+						"tree_missing_sha":   callCB(712, "host.forge_commit_tree", map[string]any{}),
+						"mb_ok":              callCB(713, "host.forge_merge_base", map[string]any{"base_oid": "base111", "head_oid": "head222"}),
+						"mb_missing_head":    callCB(714, "host.forge_merge_base", map[string]any{"base_oid": "base111"}),
+						"mb_missing_base":    callCB(715, "host.forge_merge_base", map[string]any{"head_oid": "head222"}),
+					},
+				})
+				continue
+			}
 			// Omit parent_id to match sdk.App.CallHost wire format.
 			_ = enc.Encode(map[string]any{
 				"api_version": 1, "id": 701,
@@ -450,5 +491,87 @@ func TestSubprocessForgeToReviewerPreservesCommitVerification(t *testing.T) {
 	}
 	if val, exists := c2["verification_reason"]; exists {
 		t.Errorf("pr.commits[2].verification_reason present with %v, want omitted", val)
+	}
+}
+
+func TestSubprocessForgeCommitTreeAndMergeBase(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+	})
+	ctx := context.Background()
+
+	fg, err := reg.Forge()
+	if err != nil || fg == nil {
+		t.Fatalf("Forge() = (%v, %v), want non-nil", fg, err)
+	}
+
+	treeSHA, err := fg.GetCommitTree(ctx, "acme/demo", "abc123")
+	if err != nil || treeSHA != "tree-abc123" {
+		t.Fatalf("GetCommitTree(abc123) = (%q, %v), want (%q, nil)", treeSHA, err, "tree-abc123")
+	}
+	fallbackTree, err := fg.GetCommitTree(ctx, "acme/demo", "fallback-sha")
+	if err != nil || fallbackTree != "tree-fallback-111" {
+		t.Fatalf("GetCommitTree(fallback-sha) = (%q, %v), want (%q, nil)", fallbackTree, err, "tree-fallback-111")
+	}
+
+	mergeBase, err := fg.GetMergeBase(ctx, "acme/demo", "111", "222")
+	if err != nil || mergeBase != "mb-111-222" {
+		t.Fatalf("GetMergeBase(111, 222) = (%q, %v), want (%q, nil)", mergeBase, err, "mb-111-222")
+	}
+	fallbackMB, err := fg.GetMergeBase(ctx, "acme/demo", "111", "fallback-head")
+	if err != nil || fallbackMB != "mb-fallback-222" {
+		t.Fatalf("GetMergeBase(111, fallback-head) = (%q, %v), want (%q, nil)", fallbackMB, err, "mb-fallback-222")
+	}
+}
+
+func TestSubprocessReviewerForgeTreeAndMergeBaseCallbacks(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "rev", App: "rev-app", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"callback_mode": "commit_tree_and_merge_base"}},
+	})
+	ctx := context.Background()
+
+	revs, err := reg.Reviewers()
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("Reviewers() = (%v, %v), want 1 reviewer", revs, err)
+	}
+
+	verdict, err := revs[0].Evaluate(ctx, core.PRSnapshot{Repo: "acme/demo", Number: 7, BaseSHA: "base111", HeadSHA: "head222"}, core.ReviewEvalContext{
+		Repo:     "acme/demo",
+		PRNumber: 7,
+		HeadSHA:  "head222",
+	})
+	if err != nil || verdict.Status != core.ReviewerStatusClean {
+		t.Fatalf("Evaluate = (%+v, %v), want CLEAN", verdict, err)
+	}
+
+	treeOK, _ := verdict.Details["tree_ok"].(map[string]any)
+	if okVal, _ := treeOK["ok"].(bool); !okVal {
+		t.Fatalf("host.forge_commit_tree ok = %v, want true (resp=%#v)", treeOK["ok"], treeOK)
+	}
+	treeRes, _ := treeOK["result"].(map[string]any)
+	if got := strVal(treeRes["tree_sha"]); got != "tree-head123" {
+		t.Errorf("host.forge_commit_tree result.tree_sha = %q, want %q", got, "tree-head123")
+	}
+
+	mbOK, _ := verdict.Details["mb_ok"].(map[string]any)
+	if okVal, _ := mbOK["ok"].(bool); !okVal {
+		t.Fatalf("host.forge_merge_base ok = %v, want true (resp=%#v)", mbOK["ok"], mbOK)
+	}
+	mbRes, _ := mbOK["result"].(map[string]any)
+	if got := strVal(mbRes["merge_base_sha"]); got != "mb-base111-head222" {
+		t.Errorf("host.forge_merge_base result.merge_base_sha = %q, want %q", got, "mb-base111-head222")
+	}
+
+	for _, key := range []string{"tree_missing_sha", "mb_missing_head", "mb_missing_base"} {
+		resp, _ := verdict.Details[key].(map[string]any)
+		if okVal, _ := resp["ok"].(bool); okVal {
+			t.Errorf("%s ok = true, want false", key)
+			continue
+		}
+		errObj, _ := resp["error"].(map[string]any)
+		if code := strVal(errObj["code"]); code != "INVALID_PARAMS" {
+			t.Errorf("%s error.code = %q, want INVALID_PARAMS (resp=%#v)", key, code, resp)
+		}
 	}
 }

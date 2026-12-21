@@ -167,6 +167,26 @@ func TestHelperProcess(t *testing.T) {
 				"ok":          true,
 				"result":      map[string]any{"cb_resp": cbResp},
 			})
+		case "callback_method":
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          904,
+				"parent_id":   id,
+				"method":      params["method"],
+				"params":      params["cb_params"],
+			})
+			cbLine, err := reader.ReadString('\n')
+			if err != nil {
+				os.Exit(3)
+			}
+			var cbResp map[string]any
+			_ = json.Unmarshal([]byte(cbLine), &cbResp)
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          true,
+				"result":      map[string]any{"cb_resp": cbResp},
+			})
 		case "callback_forbidden":
 			_ = enc.Encode(map[string]any{
 				"api_version": 1,
@@ -607,4 +627,42 @@ func TestAppProcessSatisfiesProtocolContract(t *testing.T) {
 	contracttest.RunAppProtocolContract(t, func(t *testing.T) contracttest.ProtocolHarness {
 		return newAppProcessProtocolHarness(newHelperAppProcess(t, nil))
 	})
+}
+
+func TestAppProcessCallbacksAllowlistForgeTreeAndMergeBase(t *testing.T) {
+	proc := newHelperAppProcess(t, nil)
+
+	for _, tc := range []struct {
+		method string
+		params map[string]any
+	}{
+		{method: "host.forge_commit_tree", params: map[string]any{"repo": "acme/demo", "sha": "abc123"}},
+		{method: "host.forge_merge_base", params: map[string]any{"repo": "acme/demo", "base_oid": "111", "head_oid": "222"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			if !allowedHostCallbacks[tc.method] {
+				t.Errorf("allowedHostCallbacks[%q] = false, want true", tc.method)
+			}
+			var seenMethod string
+			res, err := proc.Call(context.Background(), "callback_method", map[string]any{
+				"method":    tc.method,
+				"cb_params": tc.params,
+			}, CallOptions{
+				CallbackHandler: func(_ context.Context, method string, params map[string]any) (any, error) {
+					seenMethod = method
+					return map[string]any{"handled": method, "repo": params["repo"]}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("callback_method(%s) failed: %v", tc.method, err)
+			}
+			cbResp := res.(map[string]any)["cb_resp"].(map[string]any)
+			if okVal, _ := cbResp["ok"].(bool); !okVal {
+				t.Fatalf("expected ok=true for %s callback, got %v", tc.method, cbResp)
+			}
+			if seenMethod != tc.method {
+				t.Errorf("handler saw method %q, want %q", seenMethod, tc.method)
+			}
+		})
+	}
 }
