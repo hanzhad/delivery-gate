@@ -19,6 +19,12 @@ func (f *stubForge) CurrentActor(_ context.Context) (string, error) { return f.a
 func (f *stubForge) CompareCommits(_ context.Context, _, _, _ string) ([]ChangedFile, error) {
 	return []ChangedFile{{Path: "a.go", Additions: 1}}, nil
 }
+func (f *stubForge) GetCommitTree(_ context.Context, _, sha string) (string, error) {
+	return "tree-" + sha, nil
+}
+func (f *stubForge) GetMergeBase(_ context.Context, _, baseOID, headOID string) (string, error) {
+	return "mb-" + baseOID + "-" + headOID, nil
+}
 func (f *stubForge) AssignPR(_ context.Context, _ string, _ int, _ []string) error { return nil }
 func (f *stubForge) GuardRules() []CommandGuardRule                                { return nil }
 
