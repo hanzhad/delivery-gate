@@ -116,3 +116,60 @@ func TestProjectConfigErrorBannerHasOpenConfigButton(t *testing.T) {
 		t.Errorf("web/dist/screens/projects.js defines %d primary CTAs, want <= 3", primCount)
 	}
 }
+
+var (
+	reSplitWorkbenchFooter = regexp.MustCompile(`(?m)\bfooter\s*:`)
+	reDetailsElem          = regexp.MustCompile(`(?:U\.el|el|createElement)\(\s*["']details["']`)
+	reSummaryElem          = regexp.MustCompile(`(?:U\.el|el|createElement)\(\s*["']summary["']`)
+	reDetailsOpenDefault   = regexp.MustCompile(`["']details["']\s*,\s*\{[^}]*\bopen\s*:\s*true`)
+	reEnvMissingErrTone    = regexp.MustCompile(`(?:"missing"[^;\n]*"err"|"err"[^;\n]*"missing"|\bpresent\s*\?[^;\n]*"err")`)
+	reEnvSecondaryTone     = regexp.MustCompile(`\bpresent\s*\?[^;\n]*"secondary"`)
+	reEnvHelperCall        = regexp.MustCompile(`(?i)\benv[A-Za-z0-9_]*\(`)
+)
+
+func TestProjectsScreenEnvKeysCollapsibleConfigStrip(t *testing.T) {
+	src := readDistFile(t, "screens/projects.js")
+
+	wbIdx := strings.Index(src, "U.splitWorkbench({")
+	if wbIdx < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing U.splitWorkbench({")
+	}
+	wbEnd := strings.Index(src[wbIdx:], "});")
+	if wbEnd < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing closing }); for U.splitWorkbench")
+	}
+	wbBlock := src[wbIdx : wbIdx+wbEnd+3]
+	if reSplitWorkbenchFooter.MatchString(wbBlock) {
+		t.Errorf("web/dist/screens/projects.js must not pass footer with .env keys to U.splitWorkbench")
+	}
+
+	if !strings.Contains(src, ".env keys") || !strings.Contains(src, "env_status") {
+		t.Errorf(`web/dist/screens/projects.js must retain ".env keys" and "env_status"`)
+	}
+	if !reDetailsElem.MatchString(src) || !reSummaryElem.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js must render .env keys inside a <details>/<summary> strip")
+	}
+	if reDetailsOpenDefault.MatchString(src) {
+		t.Errorf("web/dist/screens/projects.js .env keys <details> strip must be collapsed by default (no open: true)")
+	}
+
+	cfgIdx := strings.Index(src, `if (curKey === "__config__")`)
+	if cfgIdx < 0 {
+		t.Fatalf(`web/dist/screens/projects.js missing if (curKey === "__config__") branch`)
+	}
+	cfgEnd := strings.Index(src[cfgIdx:], "const item = resolveItem(curKey)")
+	if cfgEnd < 0 {
+		t.Fatalf("web/dist/screens/projects.js missing resolveItem(curKey) after __config__ branch")
+	}
+	cfgBlock := src[cfgIdx : cfgIdx+cfgEnd]
+	if !strings.Contains(cfgBlock, "env_status") && !reEnvHelperCall.MatchString(cfgBlock) {
+		t.Errorf("web/dist/screens/projects.js must render .env keys strip inside the Project configuration (__config__) view")
+	}
+
+	if reEnvMissingErrTone.MatchString(src) {
+		t.Errorf(`web/dist/screens/projects.js must not use "err" tone for missing .env keys`)
+	}
+	if !reEnvSecondaryTone.MatchString(src) {
+		t.Errorf(`web/dist/screens/projects.js must use neutral "secondary" tone for missing .env keys`)
+	}
+}
