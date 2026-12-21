@@ -1,5 +1,5 @@
 import { Icon } from "./icons.js";
-import { AppShell, Badge, Button, Card, CodeWell, EmptyState, FileViewer, Modal, Skeleton, Snackbar, Tabs } from "./kit.js";
+import { AppShell, Badge, Button, Card, EmptyState, FileViewer, Modal, Skeleton, Snackbar, Tabs } from "./kit.js";
 import { renderProjects } from "./screens/projects.js";
 import { renderGlobal } from "./screens/global.js";
 import { renderStore } from "./screens/store.js";
@@ -95,18 +95,19 @@ function configEditor(ctx,{title,subtitle,getUrl,rawKey,saveUrl,valUrl,renderRes
     const parse=()=>{try{return{ok:1,obj:JSON.parse(draft)};}catch(e){return{ok:0,err:e.message};}};
     const fmtP=(x)=>typeof x==="string"?x:x?.app&&x?.name?`${x.app}/${x.name}`:"";
     const draw=()=>{
-      const p=parse(),diff=draft===base?"No changes.":`--- current\n+++ draft\n${draft}`;
+      const p=parse();
       const acts=row(
         valUrl?btn("Validate",async()=>{const c=parse();if(!c.ok){err=c.err;msg="";draw();return;}err=msg="";try{res=(await ctx.api(valUrl,{method:"POST",body:{config:c.obj}})).resolved||res;msg="Valid.";}catch(e){err=e.message;}draw();},"check"):null,
         Button({label:saving?"Saving...":"Save",variant:"primary",icon:"check-circle",disabled:saving,onClick:()=>{const c=parse();if(!c.ok){err=c.err;draw();return;}ctx.confirmOwner({title:"Save config",subtitle:"Confirm write.",confirmLabel:"Save",onConfirm:async()=>{saving=true;draw();try{const sv=await ctx.api(saveUrl,{method:"PUT",body:{config:c.obj,confirm_owner:true}});base=draft;res=sv.resolved||res;saving=false;msg="Saved.";ctx.toast("Saved.");draw();if(onSaved)onSaved(sv);}catch(e){err=e.message;saving=false;draw();}}});}}));
       const body=div("dg-cfg-body");
       if(mode==="resolved"){
         body.appendChild(renderResolved?renderResolved(res||{}):FileViewer({filename:"resolved.json",kind:"json",data:res||{},projectSlug:projectSlug||"",onNavigate:ctx.navigate}));
+      }else if(mode==="json"){
+        body.appendChild(FileViewer({filename:"config.json",kind:"code",language:"json",content:draft,editable:true,initialContent:base,onChange:(v)=>{draft=v;}}));
       }else{
         const sc=div("dg-cfg-scroll");
-        if(mode==="form"){const o=p.ok?p.obj:(d[rawKey]||{});sc.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).map(fmtP).filter(Boolean).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));}
-        else sc.appendChild(crd("Raw JSON",fld("dg-cr","JSON",el("textarea",{id:"dg-cr",className:"dg-ta",value:draft,onInput:(e)=>{draft=e.target.value;}}))));
-        sc.appendChild(crd("Diff",CodeWell({code:diff,language:"diff"}),{tone:"low"}));
+        const o=p.ok?p.obj:(d[rawKey]||{});
+        sc.appendChild(crd("Presets",fld("dg-cp","Presets",el("input",{id:"dg-cp",className:"dg-i",type:"text",value:(o.presets||[]).map(fmtP).filter(Boolean).join(", "),onInput:(e)=>{draft=JSON.stringify({...o,presets:e.target.value.split(",").map((s)=>s.trim()).filter(Boolean)},null,2);}}))));
         body.appendChild(sc);
       }
       set(host,

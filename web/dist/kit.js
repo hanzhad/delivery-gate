@@ -1,4 +1,4 @@
-﻿// Zone A1: Delivery Gate Control Plane UI Kit Primitives
+// Zone A1: Delivery Gate Control Plane UI Kit Primitives
 import { Icon } from "./icons.js";
 import { JsonView, highlightCode, renderMarkdown } from "./rich.js";
 
@@ -119,6 +119,103 @@ function formatBytes(n) {
   return n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
 }
 
+const GUT_CLS = { add: "dg-gut-add", mod: "dg-gut-mod", del: "dg-gut-del" };
+
+function splitLines(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").split("\n");
+}
+
+function computeDiffHunks(baseText, curText) {
+  const baseLines = splitLines(baseText);
+  const curLines = splitLines(curText);
+  if (baseLines.length === curLines.length && baseLines.every((l, i) => l === curLines[i])) {
+    return { curLines, hunks: [], lineMap: new Map() };
+  }
+  let pre = 0;
+  const minLen = Math.min(baseLines.length, curLines.length);
+  while (pre < minLen && baseLines[pre] === curLines[pre]) pre++;
+  let suf = 0;
+  while (
+    suf < minLen - pre &&
+    baseLines[baseLines.length - 1 - suf] === curLines[curLines.length - 1 - suf]
+  ) suf++;
+
+  const a = baseLines.slice(pre, baseLines.length - suf);
+  const b = curLines.slice(pre, curLines.length - suf);
+  const m = a.length;
+  const n = b.length;
+  const hunks = [];
+
+  if (m === 0 || n === 0 || m * n > 400000) {
+    hunks.push({
+      baseStart: pre,
+      baseEnd: pre + m,
+      curStart: pre,
+      curEnd: pre + n,
+      oldLines: a,
+      newLines: b,
+      kind: m > 0 && n > 0 ? "mod" : n > 0 ? "add" : "del",
+    });
+  } else {
+    const stride = n + 1;
+    const dp = new Int32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i * stride + j] = a[i] === b[j]
+          ? dp[(i + 1) * stride + (j + 1)] + 1
+          : Math.max(dp[(i + 1) * stride + j], dp[i * stride + (j + 1)]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    let hBase = -1;
+    let hCur = -1;
+    const flush = () => {
+      if (hBase < 0) return;
+      const bStart = pre + hBase;
+      const bEnd = pre + i;
+      const cStart = pre + hCur;
+      const cEnd = pre + j;
+      const oldLines = baseLines.slice(bStart, bEnd);
+      const newLines = curLines.slice(cStart, cEnd);
+      hunks.push({
+        baseStart: bStart,
+        baseEnd: bEnd,
+        curStart: cStart,
+        curEnd: cEnd,
+        oldLines,
+        newLines,
+        kind: oldLines.length > 0 && newLines.length > 0 ? "mod" : newLines.length > 0 ? "add" : "del",
+      });
+      hBase = -1;
+      hCur = -1;
+    };
+    while (i < m || j < n) {
+      if (i < m && j < n && a[i] === b[j]) {
+        flush();
+        i++;
+        j++;
+      } else {
+        if (hBase < 0) { hBase = i; hCur = j; }
+        if (j < n && (i >= m || dp[i * stride + (j + 1)] >= dp[(i + 1) * stride + j])) j++;
+        else i++;
+      }
+    }
+    flush();
+  }
+
+  const lineMap = new Map();
+  for (const h of hunks) {
+    if (h.kind === "del") {
+      const idx = Math.min(h.curStart, Math.max(0, curLines.length - 1));
+      if (!lineMap.has(idx)) lineMap.set(idx, h);
+    } else {
+      for (let k = h.curStart; k < h.curEnd; k++) lineMap.set(k, h);
+    }
+  }
+  return { curLines, hunks, lineMap };
+}
+
 export function FileViewer({
   filename = "",
   content = "",
@@ -128,14 +225,19 @@ export function FileViewer({
   size = null,
   sha256 = "",
   projectSlug = "",
+  editable = false,
+  initialContent = null,
+  onChange,
   onNavigate,
   onLink,
   onCopy,
   emptyTitle = "No content",
   emptyDescription = "",
 } = {}) {
+  let curText = String(content || "");
   const canCopy = kind !== "binary" && kind !== "empty";
   const copyText = () => {
+    if (editable) return curText;
     if (kind === "json" && data !== null && data !== undefined) return JSON.stringify(data, null, 2);
     return String(content || "");
   };
@@ -149,10 +251,150 @@ export function FileViewer({
       if (onCopy) onCopy(raw);
     },
   }) : null;
+  const chgSlot = editable ? el("span", { className: "dg-fv-chg" }) : null;
   const meta = el("div", { className: "dg-fv-meta" },
+    chgSlot,
     size !== null && size !== undefined ? Badge({ label: formatBytes(size), tone: "neutral" }) : null,
     sha256 ? Badge({ label: String(sha256).slice(0, 8), tone: "secondary" }) : null,
     copyBtn);
+
+  if (editable) {
+    const baseText = initialContent === null || initialContent === undefined ? curText : String(initialContent);
+    const lang = language || (kind === "json" ? "json" : "text");
+    const gut = el("div", { className: "dg-ed-gut", "aria-label": "Diff gutter" });
+    const codeEl = el("code", {});
+    const pre = el("pre", { className: "dg-ed-hl", "aria-hidden": "true" }, codeEl);
+    const ta = el("textarea", {
+      className: "dg-ed-ta",
+      spellcheck: "false",
+      wrap: "off",
+      "aria-label": filename || "Editor",
+    });
+    ta.value = curText;
+    const stage = el("div", { className: "dg-ed-stage" }, pre, ta);
+    const wrap = el("div", { className: "dg-ed-wrap" }, gut, stage);
+    const pop = el("div", { className: "dg-gut-pop", hidden: true });
+    let activeHunk = null;
+    let latest = { curLines: [], hunks: [], lineMap: new Map() };
+
+    const syncScroll = () => {
+      pre.scrollTop = ta.scrollTop;
+      pre.scrollLeft = ta.scrollLeft;
+      gut.scrollTop = ta.scrollTop;
+    };
+
+    const renderPop = () => {
+      if (!activeHunk) {
+        pop.hidden = true;
+        pop.replaceChildren();
+        return;
+      }
+      pop.hidden = false;
+      const h = activeHunk;
+      const kindLabel = h.kind === "add" ? "Added" : h.kind === "del" ? "Deleted" : "Modified";
+      const startLn = h.curStart + 1;
+      const endLn = Math.max(startLn, h.curEnd);
+      const rangeLabel = h.kind === "del" ? `Line ${startLn}` : startLn === endLn ? `Line ${startLn}` : `Lines ${startLn}-${endLn}`;
+      const revertBtn = Button({
+        label: "Revert",
+        variant: "ghost",
+        icon: "refresh",
+        onClick: () => {
+          const nextLines = latest.curLines.slice(0, h.curStart).concat(h.oldLines, latest.curLines.slice(h.curEnd));
+          curText = nextLines.join("\n");
+          ta.value = curText;
+          activeHunk = null;
+          renderEditor();
+          syncScroll();
+          if (onChange) onChange(curText);
+        },
+      });
+      const closeBtn = Button({
+        label: "Close",
+        variant: "ghost",
+        icon: "close",
+        onClick: () => {
+          activeHunk = null;
+          renderPop();
+        },
+      });
+      const boxes = [];
+      if (h.oldLines.length > 0) {
+        boxes.push(el("div", { className: "dg-gut-diff-box dg-gut-diff-was" },
+          el("div", { className: "dg-gut-diff-lbl" }, "Was"),
+          el("pre", { className: "dg-gut-diff-pre" }, h.oldLines.join("\n"))));
+      }
+      if (h.newLines.length > 0) {
+        boxes.push(el("div", { className: "dg-gut-diff-box dg-gut-diff-now" },
+          el("div", { className: "dg-gut-diff-lbl" }, "Now"),
+          el("pre", { className: "dg-gut-diff-pre" }, h.newLines.join("\n"))));
+      }
+      pop.replaceChildren(
+        el("div", { className: "dg-gut-pop-bar" },
+          el("span", { className: "dg-gut-pop-title" }, `${kindLabel} (${rangeLabel})`),
+          el("div", { className: "dg-gut-pop-acts" }, revertBtn, closeBtn)),
+        el("div", { className: "dg-gut-pop-grid" }, boxes));
+    };
+
+    const renderEditor = () => {
+      latest = computeDiffHunks(baseText, curText);
+      const hlText = curText.endsWith("\n") ? `${curText} ` : `${curText}\n`;
+      codeEl.replaceChildren(highlightCode(hlText, lang));
+      const rows = latest.curLines.map((_, idx) => {
+        const h = latest.lineMap.get(idx);
+        const marker = h
+          ? el("button", {
+            type: "button",
+            className: `dg-gut-mark ${GUT_CLS[h.kind]}`,
+            "aria-label": `Inspect ${h.kind} change at line ${idx + 1}`,
+            onClick: () => {
+              activeHunk = activeHunk === h ? null : h;
+              renderPop();
+            },
+          })
+          : el("span", { className: "dg-gut-slot", "aria-hidden": "true" });
+        return el("div", { className: "dg-ed-gline" }, el("span", { className: "dg-ed-lnum" }, String(idx + 1)), marker);
+      });
+      gut.replaceChildren(...rows);
+      if (latest.hunks.length > 0) {
+        const n = latest.hunks.length;
+        chgSlot.replaceChildren(Badge({ label: `${n} ${n === 1 ? "change" : "changes"}`, tone: "secondary" }));
+      } else {
+        chgSlot.replaceChildren();
+      }
+      renderPop();
+    };
+
+    ta.addEventListener("scroll", syncScroll);
+    ta.addEventListener("input", () => {
+      curText = ta.value;
+      activeHunk = null;
+      renderEditor();
+      syncScroll();
+      if (onChange) onChange(curText);
+    });
+    ta.addEventListener("keydown", (ev) => {
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        const s = ta.selectionStart;
+        const e = ta.selectionEnd;
+        ta.value = `${ta.value.slice(0, s)}  ${ta.value.slice(e)}`;
+        ta.selectionStart = ta.selectionEnd = s + 2;
+        curText = ta.value;
+        activeHunk = null;
+        renderEditor();
+        syncScroll();
+        if (onChange) onChange(curText);
+      }
+    });
+    renderEditor();
+    return el("div", { className: "dg-fv" },
+      el("div", { className: "dg-fv-bar" },
+        el("span", { className: "dg-fv-name dg-mono", title: filename }, filename),
+        meta),
+      el("div", { className: "dg-fv-body dg-fv-body--ed" }, wrap, pop));
+  }
+
   let bodyContent;
   if (kind === "markdown") {
     bodyContent = MarkdownView({ source: content, onNavigate, onLink });
