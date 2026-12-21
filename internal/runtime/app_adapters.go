@@ -169,10 +169,26 @@ func (a *SubprocessForgeAdapter) CompareCommits(ctx context.Context, repo, baseO
 	return callDecode[[]core.ChangedFile](ctx, a.proc, "forge.compare_commits", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "files")
 }
 func (a *SubprocessForgeAdapter) GetCommitTree(ctx context.Context, repo, sha string) (string, error) {
-	return callStr(ctx, a.proc, "forge.get_commit_tree", kv{"repo": repo, "sha": sha}, "tree_sha", "sha")
+	treeSHA, err := callStr(ctx, a.proc, "forge.get_commit_tree", kv{"repo": repo, "sha": sha}, "tree_sha", "sha")
+	if err != nil {
+		return "", err
+	}
+	treeSHA = strings.TrimSpace(treeSHA)
+	if treeSHA == "" {
+		return "", newAppHostError("forge.get_commit_tree returned empty tree_sha", "APP_ERROR", "", "", nil)
+	}
+	return treeSHA, nil
 }
 func (a *SubprocessForgeAdapter) GetMergeBase(ctx context.Context, repo, baseOID, headOID string) (string, error) {
-	return callStr(ctx, a.proc, "forge.get_merge_base", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "merge_base_sha", "sha")
+	mbSHA, err := callStr(ctx, a.proc, "forge.get_merge_base", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "merge_base_sha", "sha")
+	if err != nil {
+		return "", err
+	}
+	mbSHA = strings.TrimSpace(mbSHA)
+	if mbSHA == "" {
+		return "", newAppHostError("forge.get_merge_base returned empty merge_base_sha", "APP_ERROR", "", "", nil)
+	}
+	return mbSHA, nil
 }
 func (a *SubprocessForgeAdapter) CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error) {
 	res, err := a.proc.Call(ctx, "forge.create_pr", kv{"repo": repo, "head": head, "base": base, "title": title, "body": body}, CallOptions{})
@@ -316,14 +332,28 @@ func forgeReviewerCallback(forge core.ForgePort, defaultRepo string) CallbackHan
 				return nil, newAppHostError("missing repo/sha", "INVALID_PARAMS", "", "", nil)
 			}
 			treeSHA, err := forge.GetCommitTree(ctx, repo, sha)
-			return kv{"tree_sha": treeSHA}, err
+			if err != nil {
+				return nil, err
+			}
+			treeSHA = strings.TrimSpace(treeSHA)
+			if treeSHA == "" {
+				return nil, newAppHostError("forge.get_commit_tree returned empty tree_sha", "APP_ERROR", "", "", nil)
+			}
+			return kv{"tree_sha": treeSHA}, nil
 		case "host.forge_merge_base":
 			bOID, hOID := strVal(params["base_oid"]), strVal(params["head_oid"])
 			if repo == "" || bOID == "" || hOID == "" {
 				return nil, newAppHostError("missing repo/base_oid/head_oid", "INVALID_PARAMS", "", "", nil)
 			}
 			mbSHA, err := forge.GetMergeBase(ctx, repo, bOID, hOID)
-			return kv{"merge_base_sha": mbSHA}, err
+			if err != nil {
+				return nil, err
+			}
+			mbSHA = strings.TrimSpace(mbSHA)
+			if mbSHA == "" {
+				return nil, newAppHostError("forge.get_merge_base returned empty merge_base_sha", "APP_ERROR", "", "", nil)
+			}
+			return kv{"merge_base_sha": mbSHA}, nil
 		default:
 			return nil, newAppHostError("forbidden:"+method, "FORBIDDEN_CALLBACK", "", "", nil)
 		}

@@ -96,6 +96,8 @@ func TestAdapterHelperProcess(t *testing.T) {
 			sha := strVal(params["sha"])
 			if sha == "fallback-sha" {
 				ok(id, map[string]any{"sha": "tree-fallback-111"})
+			} else if sha == "empty-result" {
+				ok(id, map[string]any{})
 			} else {
 				ok(id, map[string]any{"tree_sha": "tree-" + sha})
 			}
@@ -103,6 +105,8 @@ func TestAdapterHelperProcess(t *testing.T) {
 			baseOID, headOID := strVal(params["base_oid"]), strVal(params["head_oid"])
 			if headOID == "fallback-head" {
 				ok(id, map[string]any{"sha": "mb-fallback-222"})
+			} else if headOID == "empty-result" {
+				ok(id, map[string]any{})
 			} else {
 				ok(id, map[string]any{"merge_base_sha": "mb-" + baseOID + "-" + headOID})
 			}
@@ -148,6 +152,28 @@ func TestAdapterHelperProcess(t *testing.T) {
 						"mb_ok":              callCB(713, "host.forge_merge_base", map[string]any{"base_oid": "base111", "head_oid": "head222"}),
 						"mb_missing_head":    callCB(714, "host.forge_merge_base", map[string]any{"base_oid": "base111"}),
 						"mb_missing_base":    callCB(715, "host.forge_merge_base", map[string]any{"head_oid": "head222"}),
+					},
+				})
+				continue
+			}
+			if strVal(optsObj["callback_mode"]) == "empty_tree_and_merge_base" {
+				callCB := func(cbID int, cbMethod string, cbParams map[string]any) map[string]any {
+					_ = enc.Encode(map[string]any{
+						"api_version": 1, "id": cbID,
+						"method": cbMethod,
+						"params": cbParams,
+					})
+					cbLine, _ := reader.ReadString('\n')
+					var cbResp map[string]any
+					_ = json.Unmarshal([]byte(cbLine), &cbResp)
+					return cbResp
+				}
+				ok(id, map[string]any{
+					"status": "CLEAN",
+					"reason": "empty callbacks tested",
+					"details": map[string]any{
+						"tree_empty": callCB(721, "host.forge_commit_tree", map[string]any{"sha": "empty-result"}),
+						"mb_empty":   callCB(722, "host.forge_merge_base", map[string]any{"base_oid": "base111", "head_oid": "empty-result"}),
 					},
 				})
 				continue
@@ -573,5 +599,67 @@ func TestSubprocessReviewerForgeTreeAndMergeBaseCallbacks(t *testing.T) {
 		if code := strVal(errObj["code"]); code != "INVALID_PARAMS" {
 			t.Errorf("%s error.code = %q, want INVALID_PARAMS (resp=%#v)", key, code, resp)
 		}
+	}
+}
+
+type emptySHAForgeStub struct{ core.ForgePort }
+
+func (emptySHAForgeStub) GetCommitTree(_ context.Context, _, _ string) (string, error) {
+	return "", nil
+}
+func (emptySHAForgeStub) GetMergeBase(_ context.Context, _, _, _ string) (string, error) {
+	return "   ", nil
+}
+
+func TestSubprocessForgeEmptyTreeAndMergeBaseRejects(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "rev", App: "rev-app", Enabled: true, Provides: []string{"reviewer"}, Options: map[string]any{"callback_mode": "empty_tree_and_merge_base"}},
+	})
+	ctx := context.Background()
+
+	fg, err := reg.Forge()
+	if err != nil || fg == nil {
+		t.Fatalf("Forge() = (%v, %v), want non-nil", fg, err)
+	}
+
+	if got, err := fg.GetCommitTree(ctx, "acme/demo", "empty-result"); err == nil || got != "" {
+		t.Fatalf("GetCommitTree(empty-result) = (%q, %v), want empty string with non-nil error", got, err)
+	}
+	if got, err := fg.GetMergeBase(ctx, "acme/demo", "111", "empty-result"); err == nil || got != "" {
+		t.Fatalf("GetMergeBase(empty-result) = (%q, %v), want empty string with non-nil error", got, err)
+	}
+
+	revs, err := reg.Reviewers()
+	if err != nil || len(revs) != 1 {
+		t.Fatalf("Reviewers() = (%v, %v), want 1 reviewer", revs, err)
+	}
+	verdict, err := revs[0].Evaluate(ctx, core.PRSnapshot{Repo: "acme/demo", Number: 7, BaseSHA: "base111", HeadSHA: "head222"}, core.ReviewEvalContext{
+		Repo:     "acme/demo",
+		PRNumber: 7,
+		HeadSHA:  "head222",
+	})
+	if err != nil || verdict.Status != core.ReviewerStatusClean {
+		t.Fatalf("Evaluate = (%+v, %v), want CLEAN", verdict, err)
+	}
+
+	for _, key := range []string{"tree_empty", "mb_empty"} {
+		resp, _ := verdict.Details[key].(map[string]any)
+		if okVal, _ := resp["ok"].(bool); okVal {
+			t.Errorf("%s ok = true, want false (resp=%#v)", key, resp)
+			continue
+		}
+		errObj, _ := resp["error"].(map[string]any)
+		if code := strVal(errObj["code"]); code != "APP_ERROR" {
+			t.Errorf("%s error.code = %q, want APP_ERROR (resp=%#v)", key, code, resp)
+		}
+	}
+
+	cb := forgeReviewerCallback(emptySHAForgeStub{}, "acme/demo")
+	if _, err := cb(ctx, "host.forge_commit_tree", kv{"sha": "abc123"}); err == nil {
+		t.Errorf("forgeReviewerCallback(host.forge_commit_tree) with empty forge result returned nil error")
+	}
+	if _, err := cb(ctx, "host.forge_merge_base", kv{"base_oid": "111", "head_oid": "222"}); err == nil {
+		t.Errorf("forgeReviewerCallback(host.forge_merge_base) with empty forge result returned nil error")
 	}
 }
