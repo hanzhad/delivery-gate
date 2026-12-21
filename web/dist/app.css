@@ -24,6 +24,11 @@
 .dg-side-col .dg-im{font-size:12px}
 .dg-side-col .dg-ir{gap:6px;align-self:center}
 .dg-side-pin{flex-shrink:0;padding-bottom:8px}
+.dg-side-search{flex-shrink:0;display:flex;align-items:center;gap:8px;padding:0 10px;border-radius:var(--radius-sm);background:var(--surface-container-low);color:var(--on-surface-variant)}
+.dg-side-search:focus-within{background:var(--surface-container)}
+.dg-side-search input{width:100%;border:0;background:transparent;color:var(--on-surface);padding:7px 0;font:13px var(--font-body);outline:none;min-width:0}
+.dg-side-search input::placeholder{color:var(--on-surface-variant)}
+.dg-side-col .dg-side-list [hidden]{display:none}
 .dg-split-main{height:100%;min-height:0;overflow:hidden;min-width:0;display:flex;flex-direction:column;gap:16px;padding-right:4px}
 .dg-split-main>*{flex-shrink:0}
 .dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:1;min-height:0;overflow-y:auto}
