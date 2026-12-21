@@ -664,3 +664,195 @@ func TestRunGuardDeclarativeROToolsAndMCPWrappers(t *testing.T) {
 		t.Errorf("custom wrapper rewritten_args = %v, want session=root-42", rwRes)
 	}
 }
+
+func installDeclarativeBarrierApp(t *testing.T, homeDir, name string, scopes, barriers []string) {
+	t.Helper()
+	appDir := filepath.Join(homeDir, "apps", name)
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", appDir, err)
+	}
+	files := map[string]any{}
+	writeHash := func(rel, content string) {
+		fp := filepath.Join(appDir, rel)
+		if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", fp, err)
+		}
+		h, err := SHA256File(fp)
+		if err != nil {
+			t.Fatalf("hash %s: %v", fp, err)
+		}
+		files[rel] = h
+	}
+	mf := map[string]any{
+		"schema": 1, "name": name, "api_version": 1, "version": "1.0.0",
+		"provides": []string{"guard"}, "scopes": scopes,
+		"guard": map[string]any{"barriers": barriers},
+	}
+	b, _ := json.Marshal(mf)
+	writeHash("app.json", string(b))
+	if _, err := UpdateAppsLock(homeDir, func(lock map[string]any) error {
+		apps, _ := lock["apps"].(map[string]any)
+		if apps == nil {
+			apps = map[string]any{}
+			lock["apps"] = apps
+		}
+		apps[name] = map[string]any{
+			"version": "1.0.0", "source": "official", "source_url": "", "platform": "any",
+			"installed_at": "2026-12-21T00:00:00Z", "api_version": 1, "kind": "script",
+			"entrypoint": "", "files": files,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateAppsLock: %v", err)
+	}
+}
+
+func TestRunGuardGlobalPriorityDedupAndBarriers(t *testing.T) {
+	t.Run("global_priority_dedup_by_canonical_app", func(t *testing.T) {
+		homeDir := t.TempDir()
+		repoDir := t.TempDir()
+		countFile := filepath.Join(t.TempDir(), "count.txt")
+		t.Setenv("DG_GLOBAL_GUARD_HELPER", "1")
+		t.Setenv("DG_GLOBAL_GUARD_COUNT_FILE", countFile)
+
+		installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+		installSubprocessGuardApp(t, homeDir, "sub-guard", []string{"global", "project"})
+		installSubprocessGuardApp(t, homeDir, "proj-extra-guard", []string{"project"})
+
+		if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+			"version": 3,
+			"apps": map[string]any{
+				"sub-guard": map[string]any{
+					"enabled": true,
+					"options": map[string]any{"action": "deny", "reason": "global-wins"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveHomeConfig: %v", err)
+		}
+
+		// Project defines the same canonical app under a different binding ID with different (weaker) options.
+		writeTestProjectConfig(t, repoDir, "acme/demo", map[string]any{
+			"fg": map[string]any{"app": "fg-app", "enabled": true},
+			"proj-sub-alias": map[string]any{
+				"app":     "sub-guard",
+				"enabled": true,
+				"options": map[string]any{"action": "allow", "reason": "project-weaken"},
+			},
+		})
+
+		pay := `{"tool_name":"run_command","args":{"CommandLine":"git status"},"cwd":"` + filepath.ToSlash(repoDir) + `"}`
+		cli, out, _ := newTestCLI(t, homeDir, repoDir, pay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check rc=%d out=%s", rc, out.String())
+		}
+		res := decodeCLIJSON(t, out)
+		if res["action"] != "deny" || !strings.Contains(strVal(res["reason"]), "global-wins") {
+			t.Fatalf("global priority dedup result = %v, want deny(global-wins)", res)
+		}
+		cntBytes, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatalf("read countFile: %v", err)
+		}
+		if got := strings.TrimSpace(string(cntBytes)); got != "1" {
+			t.Fatalf("sub-guard invocation count = %q, want 1 (deduplicated by canonical b.App)", got)
+		}
+
+		// Separate project-only guard still runs when global guard allows.
+		_ = os.Remove(countFile)
+		if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+			"version": 3,
+			"apps": map[string]any{
+				"sub-guard": map[string]any{
+					"enabled": true,
+					"options": map[string]any{"action": "allow", "reason": "global-allow"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveHomeConfig(allow): %v", err)
+		}
+		writeTestProjectConfig(t, repoDir, "acme/demo", map[string]any{
+			"fg":               map[string]any{"app": "fg-app", "enabled": true},
+			"sub-guard":        map[string]any{"enabled": true, "options": map[string]any{"action": "deny", "reason": "project-dup"}},
+			"proj-extra-guard": map[string]any{"enabled": true, "options": map[string]any{"action": "ask", "reason": "proj-extra-ask"}},
+		})
+		cli, out, _ = newTestCLI(t, homeDir, repoDir, pay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check extra rc=%d out=%s", rc, out.String())
+		}
+		res = decodeCLIJSON(t, out)
+		if res["action"] != "ask" || !strings.Contains(strVal(res["reason"]), "proj-extra-ask") {
+			t.Fatalf("project-only guard with global dedup = %v, want ask(proj-extra-ask)", res)
+		}
+	})
+
+	t.Run("engine_perimeter_declarative_and_fallback", func(t *testing.T) {
+		// Without engine-self-protection installed, transitional fallback keeps EnginePerimeter active.
+		homeNoESP := t.TempDir()
+		repoNoESP := t.TempDir()
+		installTestApp(t, homeNoESP, "fg-app", []string{"forge"}, "", "")
+		writeTestProjectConfig(t, repoNoESP, "acme/demo", map[string]any{
+			"fg": map[string]any{"app": "fg-app", "enabled": true},
+		})
+		cliPay := `{"tool_name":"run_command","args":{"CommandLine":"delivery-gate config set x 1"},"cwd":"` + filepath.ToSlash(repoNoESP) + `"}`
+		cli, out, _ := newTestCLI(t, homeNoESP, repoNoESP, cliPay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check fallback rc=%d out=%s", rc, out.String())
+		}
+		if res := decodeCLIJSON(t, out); res["action"] != "ask" {
+			t.Fatalf("fallback without engine-self-protection = %v, want ask", res)
+		}
+
+		// With engine-self-protection installed and explicitly disabled globally, EnginePerimeter is bypassed.
+		homeWithESP := t.TempDir()
+		repoWithESP := t.TempDir()
+		installTestApp(t, homeWithESP, "fg-app", []string{"forge"}, "", "")
+		installDeclarativeBarrierApp(t, homeWithESP, "engine-self-protection", []string{"global"}, []string{"engine_perimeter"})
+		writeTestProjectConfig(t, repoWithESP, "acme/demo", map[string]any{
+			"fg": map[string]any{"app": "fg-app", "enabled": true},
+		})
+		if _, _, err := SaveHomeConfig(homeWithESP, map[string]any{
+			"version": 3,
+			"apps": map[string]any{
+				"engine-self-protection": map[string]any{"enabled": false},
+			},
+		}); err != nil {
+			t.Fatalf("SaveHomeConfig(disable esp): %v", err)
+		}
+
+		cliPayESP := `{"tool_name":"run_command","args":{"CommandLine":"delivery-gate config set x 1"},"cwd":"` + filepath.ToSlash(repoWithESP) + `"}`
+		cli, out, _ = newTestCLI(t, homeWithESP, repoWithESP, cliPayESP)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check esp-disabled rc=%d out=%s", rc, out.String())
+		}
+		if res := decodeCLIJSON(t, out); res["action"] != "allow" {
+			t.Fatalf("engine-self-protection disabled config set = %v, want allow", res)
+		}
+
+		envPay := `{"tool_name":"read_file","args":{"Path":"` + filepath.ToSlash(filepath.Join(repoWithESP, ".delivery-gate", ".env")) + `"},"cwd":"` + filepath.ToSlash(repoWithESP) + `"}`
+		cli, out, _ = newTestCLI(t, homeWithESP, repoWithESP, envPay)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check esp-disabled env rc=%d out=%s", rc, out.String())
+		}
+		if res := decodeCLIJSON(t, out); res["action"] != "allow" {
+			t.Fatalf("engine-self-protection disabled .env read = %v, want allow", res)
+		}
+
+		// Re-enabling engine-self-protection restores EnginePerimeter enforcement.
+		if _, _, err := SaveHomeConfig(homeWithESP, map[string]any{
+			"version": 3,
+			"apps": map[string]any{
+				"engine-self-protection": map[string]any{"enabled": true},
+			},
+		}); err != nil {
+			t.Fatalf("SaveHomeConfig(enable esp): %v", err)
+		}
+		cli, out, _ = newTestCLI(t, homeWithESP, repoWithESP, cliPayESP)
+		if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+			t.Fatalf("guard check esp-enabled rc=%d out=%s", rc, out.String())
+		}
+		if res := decodeCLIJSON(t, out); res["action"] != "ask" {
+			t.Fatalf("engine-self-protection enabled config set = %v, want ask", res)
+		}
+	})
+}

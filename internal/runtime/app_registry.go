@@ -411,6 +411,47 @@ func (r *AppRegistry) buildGuardCallback(payload GuardEvalPayload) CallbackHandl
 	}
 }
 
+// CollectDeclarativeBarriers collects declarative guard.barriers from active guard apps without launching subprocesses.
+func (r *AppRegistry) CollectDeclarativeBarriers() (core.GuardBarriers, error) {
+	var out core.GuardBarriers
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return out, err
+	}
+	am := r.aliasMap(lockData)
+	for _, b := range r.apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "guard") {
+			continue
+		}
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, err := r.loadManifest(canon, lockData)
+		if err != nil {
+			return out, err
+		}
+		gd, _ := mf["guard"].(map[string]any)
+		rawBarriers, hasBarriers := gd["barriers"]
+		if !hasBarriers {
+			continue
+		}
+		if err := checkNonEmptyStrList(rawBarriers, canon+":bad guard.barriers"); err != nil {
+			return out, err
+		}
+		for _, item := range rawBarriers.([]any) {
+			switch strings.TrimSpace(strVal(item)) {
+			case "host_checkout_write":
+				out.HostCheckoutWrite = true
+			case "coordinator_mutating_tools":
+				out.CoordinatorMutating = true
+			case "engine_perimeter":
+				out.EnginePerimeter = true
+			default:
+				return out, trustErr("TRUST_ERROR", fmt.Sprintf("%s:bad guard.barriers:%v", canon, item), nil)
+			}
+		}
+	}
+	return out, nil
+}
+
 // CollectDeclarativeAskRules collects compiled declarative guard.ask_rules from active guard apps.
 func (r *AppRegistry) CollectDeclarativeAskRules() ([]core.AskRule, error) {
 	lockData, err := ReadAppsLock(r.homeDir)

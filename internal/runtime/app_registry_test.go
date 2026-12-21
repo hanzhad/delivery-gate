@@ -563,3 +563,76 @@ func TestAppRegistryCollectDeclarativeAskRulesTarget(t *testing.T) {
 		t.Fatalf("expected TRUST_ERROR for invalid target, got %v", badErr)
 	}
 }
+
+func TestAppRegistryCollectDeclarativeBarriers(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	lockApps := map[string]any{}
+	installLockedTestApp(t, home, "host-barrier", map[string]any{
+		"name": "host-barrier", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{"barriers": []any{"host_checkout_write"}},
+	}, lockApps)
+	installLockedTestApp(t, home, "coordinator-barrier", map[string]any{
+		"name": "coordinator-barrier", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{"barriers": []any{"coordinator_mutating_tools"}},
+	}, lockApps)
+	installLockedTestApp(t, home, "engine-self-protection", map[string]any{
+		"name": "engine-self-protection", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{"barriers": []any{"engine_perimeter"}},
+	}, lockApps)
+	installLockedTestApp(t, home, "bad-barrier-app", map[string]any{
+		"name": "bad-barrier-app", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{"barriers": []any{"nonexistent_barrier"}},
+	}, lockApps)
+	writeTestLockfile(t, home, lockApps)
+
+	noSubprocess := func(_, appName string) (ResolvedApp, error) {
+		t.Fatalf("CollectDeclarativeBarriers unexpectedly launched subprocess for %s", appName)
+		return ResolvedApp{}, errors.New("unexpected subprocess")
+	}
+
+	// Unions enabled guard apps and ignores disabled or non-guard bindings with zero subprocess launches.
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:   home,
+		GuardOnly: true,
+		Resolver:  noSubprocess,
+		Apps: []core.AppBinding{
+			{ID: "host-barrier", App: "host-barrier", Enabled: true, Provides: []string{"guard"}},
+			{ID: "coordinator-barrier", App: "coordinator-barrier", Enabled: false, Provides: []string{"guard"}},
+			{ID: "engine-self-protection", App: "engine-self-protection", Enabled: true, Provides: []string{"guard"}},
+			{ID: "non-guard", App: "coordinator-barrier", Enabled: true, Provides: []string{"forge"}},
+		},
+	})
+	defer reg.Close()
+
+	got, err := reg.CollectDeclarativeBarriers()
+	if err != nil {
+		t.Fatalf("CollectDeclarativeBarriers failed: %v", err)
+	}
+	want := core.GuardBarriers{
+		HostCheckoutWrite:   true,
+		CoordinatorMutating: false,
+		EnginePerimeter:     true,
+	}
+	if got != want {
+		t.Fatalf("CollectDeclarativeBarriers = %+v, want %+v", got, want)
+	}
+
+	// Rejects unknown barrier name with TRUST_ERROR.
+	badReg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:   home,
+		GuardOnly: true,
+		Resolver:  noSubprocess,
+		Apps: []core.AppBinding{
+			{ID: "bad-barrier-app", App: "bad-barrier-app", Enabled: true, Provides: []string{"guard"}},
+		},
+	})
+	defer badReg.Close()
+	_, badErr := badReg.CollectDeclarativeBarriers()
+	var te *TrustError
+	if !errors.As(badErr, &te) || te.Code != "TRUST_ERROR" {
+		t.Fatalf("expected TRUST_ERROR for unknown barrier, got %v", badErr)
+	}
+}
