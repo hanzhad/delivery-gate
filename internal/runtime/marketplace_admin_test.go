@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
 func TestResolveCoreReleaseURLAndSetupAndDoctor(t *testing.T) {
@@ -227,4 +230,166 @@ func TestUpgradeRejectsPathTraversalInAssetName(t *testing.T) {
 		},
 	})
 	assertMktErr(t, err, "TAMPER_DETECTED")
+}
+
+func makeRequiredAppsSetupNet(t *testing.T) MarketplaceNet {
+	t.Helper()
+	scriptBody := []byte("#!/bin/sh\necho ok\n")
+	sysGuardMF, _ := json.Marshal(map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "sys-guard",
+		"version":     "1.0.0",
+		"kind":        "guard",
+		"provides":    []any{"guard"},
+		"scopes":      []any{"global"},
+		"default":     true,
+		"required":    true,
+		"guard":       map[string]any{"barriers": []any{"engine_perimeter"}},
+	})
+	projReqMF, _ := json.Marshal(map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "proj-req",
+		"version":     "1.0.0",
+		"kind":        "guard",
+		"provides":    []any{"guard"},
+		"scopes":      []any{"project"},
+		"required":    true,
+		"guard":       map[string]any{"barriers": []any{"host_checkout_write"}},
+	})
+	extraAppMF, _ := json.Marshal(map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "extra-app",
+		"version":     "1.0.0",
+		"entrypoint":  "run.sh",
+		"files":       map[string]any{"run.sh": shaHex(scriptBody)},
+	})
+	idxBytes, _ := json.Marshal(map[string]any{
+		"schema":        1,
+		"required_apps": []any{"sys-guard", "proj-req"},
+		"default_apps":  []any{"sys-guard", "extra-app"},
+		"apps": map[string]any{
+			"sys-guard": map[string]any{
+				"version":         "1.0.0",
+				"default":         true,
+				"required":        true,
+				"manifest_url":    "apps/sys-guard/app.json",
+				"manifest_sha256": shaHex(sysGuardMF),
+			},
+			"proj-req": map[string]any{
+				"version":         "1.0.0",
+				"default":         false,
+				"required":        true,
+				"manifest_url":    "apps/proj-req/app.json",
+				"manifest_sha256": shaHex(projReqMF),
+			},
+			"extra-app": map[string]any{
+				"version":         "1.0.0",
+				"default":         true,
+				"required":        false,
+				"manifest_url":    "apps/extra-app/app.json",
+				"manifest_sha256": shaHex(extraAppMF),
+			},
+		},
+	})
+	urls := map[string][]byte{
+		"https://cdn.example.test/index.json":              idxBytes,
+		"https://cdn.example.test/apps/sys-guard/app.json": sysGuardMF,
+		"https://cdn.example.test/apps/proj-req/app.json":  projReqMF,
+		"https://cdn.example.test/apps/extra-app/app.json": extraAppMF,
+		"https://cdn.example.test/apps/extra-app/run.sh":   scriptBody,
+	}
+	return MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+}
+
+func TestSetupInstallsRequiredAppsAndAutoEnablesGlobalScope(t *testing.T) {
+	netCfg := makeRequiredAppsSetupNet(t)
+
+	// Even when opts.Apps explicitly requests another app, Setup must still install required_apps
+	// and auto-enable global-scoped required apps in $DELIVERY_GATE_HOME/config.json.
+	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	res, err := Setup(home, SetupOptions{Apps: []string{"extra-app"}, Net: netCfg})
+	if err != nil || !res.OK {
+		t.Fatalf("Setup(opts.Apps=[extra-app]) = (%#v, %v)", res, err)
+	}
+	for _, wantApp := range []string{"extra-app", "sys-guard", "proj-req"} {
+		if !slices.Contains(res.Apps, wantApp) {
+			t.Errorf("Setup result apps %v missing %q", res.Apps, wantApp)
+		}
+	}
+
+	hc, err := LoadHomeConfig(home)
+	if err != nil {
+		t.Fatalf("LoadHomeConfig: %v", err)
+	}
+	sgCfg, ok := hc.Apps["sys-guard"].(map[string]any)
+	if !ok || sgCfg["enabled"] != true {
+		t.Errorf("home config apps[sys-guard] = %#v, want enabled=true", hc.Apps["sys-guard"])
+	}
+	if _, hasProjReq := hc.Apps["proj-req"]; hasProjReq {
+		t.Errorf("project-only required app proj-req should not be enabled in home config: %#v", hc.Apps["proj-req"])
+	}
+	if _, hasExtra := hc.Apps["extra-app"]; hasExtra {
+		t.Errorf("non-global non-required extra-app should not be enabled in home config: %#v", hc.Apps["extra-app"])
+	}
+
+	// Default Setup (empty opts.Apps) deduplicates apps appearing in both required_apps and default_apps.
+	homeDefault := filepath.Join(t.TempDir(), "dg-home-default")
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDefault) })
+	resDef, err := Setup(homeDefault, SetupOptions{Net: netCfg})
+	if err != nil || !resDef.OK {
+		t.Fatalf("Setup(default) = (%#v, %v)", resDef, err)
+	}
+	if len(resDef.Apps) != 3 {
+		t.Errorf("Setup(default) apps = %v, want 3 deduplicated apps", resDef.Apps)
+	}
+	hcDef, err := LoadHomeConfig(homeDefault)
+	if err != nil {
+		t.Fatalf("LoadHomeConfig(default): %v", err)
+	}
+	if sgDef, ok := hcDef.Apps["sys-guard"].(map[string]any); !ok || sgDef["enabled"] != true {
+		t.Errorf("default Setup home config apps[sys-guard] = %#v, want enabled=true", hcDef.Apps["sys-guard"])
+	}
+}
+
+func TestSetupPreservesExplicitOwnerDisabledRequiredApp(t *testing.T) {
+	netCfg := makeRequiredAppsSetupNet(t)
+	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	if _, err := Setup(home, SetupOptions{Net: netCfg}); err != nil {
+		t.Fatalf("initial Setup: %v", err)
+	}
+	if _, _, err := SaveHomeConfig(home, map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"sys-guard": map[string]any{"enabled": false},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig(disable sys-guard): %v", err)
+	}
+
+	if _, err := Setup(home, SetupOptions{Net: netCfg}); err != nil {
+		t.Fatalf("re-run Setup: %v", err)
+	}
+	hc, err := LoadHomeConfig(home)
+	if err != nil {
+		t.Fatalf("LoadHomeConfig: %v", err)
+	}
+	sgCfg, ok := hc.Apps["sys-guard"].(map[string]any)
+	if !ok || sgCfg["enabled"] != false {
+		t.Fatalf("re-run Setup overwrote owner disable: apps[sys-guard] = %#v, want enabled=false", hc.Apps["sys-guard"])
+	}
 }

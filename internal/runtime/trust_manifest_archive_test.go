@@ -278,6 +278,46 @@ func TestValidateAppManifestGuardBarriers(t *testing.T) {
 	}
 }
 
+func TestValidateAppManifestDefaultAndRequiredFlags(t *testing.T) {
+	validCases := []struct {
+		name     string
+		manifest map[string]any
+	}{
+		{"both_true", map[string]any{"default": true, "required": true}},
+		{"both_false", map[string]any{"default": false, "required": false}},
+		{"default_only_true", map[string]any{"default": true}},
+		{"required_only_false", map[string]any{"required": false}},
+		{"both_omitted", map[string]any{"provides": []any{"guard"}}},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			if _, err := ValidateAppManifest(tc.manifest, tc.name); err != nil {
+				t.Fatalf("ValidateAppManifest rejected valid manifest %v: %v", tc.manifest, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name     string
+		manifest map[string]any
+	}{
+		{"default_string", map[string]any{"default": "true"}},
+		{"default_int", map[string]any{"default": 1}},
+		{"default_nil", map[string]any{"default": nil}},
+		{"default_list", map[string]any{"default": []any{true}}},
+		{"required_string", map[string]any{"required": "false"}},
+		{"required_int", map[string]any{"required": 0}},
+		{"required_nil", map[string]any{"required": nil}},
+		{"required_map", map[string]any{"required": map[string]any{"v": true}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			_, err := ValidateAppManifest(tc.manifest, tc.name)
+			assertTrustErr(t, err, "TRUST_ERROR")
+		})
+	}
+}
+
 func TestSafeExtractZipTarGzAndArchiveRejections(t *testing.T) {
 	tmp := t.TempDir()
 	t.Cleanup(func() { _ = ClearReadonlyTree(tmp) })
