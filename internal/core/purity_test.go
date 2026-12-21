@@ -237,6 +237,35 @@ func TestCoreNoHardcodedHarnessToolsOrMCPWrapper(t *testing.T) {
 	}
 }
 
+func TestCoreNoExtractedGateOrLifecycleSymbols(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbidden := []string{
+		circuitBreakerDetails,
+		
+o_review_label,
+		REVIEW_REQUIRED,
+		pprove_on_merge,
+		PostMergeSync,
+		VerifyReceipt,
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden extracted symbol "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core extracted gate/lifecycle violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
 func TestGoModHasZeroExternalDependencies(t *testing.T) {
 	goModPath := filepath.Join("..", "..", "go.mod")
 	data, err := os.ReadFile(goModPath)
