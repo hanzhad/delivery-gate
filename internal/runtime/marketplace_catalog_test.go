@@ -82,8 +82,27 @@ func TestLoadCatalogIndexAndReadDoc(t *testing.T) {
 	if err != nil || !strings.Contains(string(localDoc), "# Local One") {
 		t.Fatalf("ReadCatalogDoc local failed: doc=%q err=%v", string(localDoc), err)
 	}
-	if _, err := ReadCatalogDoc(home, "local", "../escape.md", netCfg); err == nil {
-		t.Fatalf("expected traversal rejection for local doc")
+	prefixedAppDoc, err := ReadCatalogDoc(home, "local", "apps/local-one/README.md", netCfg)
+	if err != nil || !strings.Contains(string(prefixedAppDoc), "# Local One") {
+		t.Fatalf("ReadCatalogDoc local apps/ prefix failed: doc=%q err=%v", string(prefixedAppDoc), err)
+	}
+
+	localPresetDir := filepath.Join(home, "presets", "local", "team-strict")
+	if err := os.MkdirAll(localPresetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localPresetDir, "AGENTS.md"), []byte("# Local Preset Guidance\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	presetDoc, err := ReadCatalogDoc(home, "local", "presets/team-strict/AGENTS.md", netCfg)
+	if err != nil || !strings.Contains(string(presetDoc), "# Local Preset Guidance") {
+		t.Fatalf("ReadCatalogDoc local presets/ prefix failed: doc=%q err=%v", string(presetDoc), err)
+	}
+
+	for _, bad := range []string{"../escape.md", "apps/../escape.md", "presets/../escape.md", "presets/team-strict/../../escape.md"} {
+		if _, err := ReadCatalogDoc(home, "local", bad, netCfg); err == nil {
+			t.Fatalf("expected traversal rejection for local doc %q", bad)
+		}
 	}
 }
 

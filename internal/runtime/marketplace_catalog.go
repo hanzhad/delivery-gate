@@ -49,7 +49,14 @@ func ReadCatalogDoc(homeDir, sourceName, relPath string, netCfg MarketplaceNet) 
 		return nil, mktFromTrust(err)
 	}
 	if name := strings.TrimSpace(sourceName); name == "local" {
-		root, tgt := resolveAbs(filepath.Join(homeDir, "apps")), filepath.Join(resolveAbs(filepath.Join(homeDir, "apps")), filepath.FromSlash(rel))
+		base, sub := filepath.Join(homeDir, "apps"), rel
+		if strings.HasPrefix(rel, "presets/") {
+			base, sub = filepath.Join(homeDir, "presets", "local"), strings.TrimPrefix(rel, "presets/")
+		} else {
+			sub = strings.TrimPrefix(rel, "apps/")
+		}
+		root := resolveAbs(base)
+		tgt := filepath.Join(root, filepath.FromSlash(sub))
 		if core.IsPathLink(tgt) || !strings.HasPrefix(resolveAbs(tgt), root+string(filepath.Separator)) {
 			return nil, mktErr("TAMPER_DETECTED", "untrusted path:"+rel, nil)
 		}

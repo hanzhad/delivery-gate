@@ -261,18 +261,26 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		srcs, err := runtime.ListSources(s.Env.HomeDir)
 		return M{"ok": true, "sources": slices.Clone(srcs)}, err
 	case "GET updates":
+		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+		lockPresets := mapOrNil(lock["presets"])
 		apps, _ := runtime.ListApps(s.Env.HomeDir)
 		presets, _ := runtime.ListPresets(s.Env.HomeDir)
 		appsOut, locOut, preOut := make([]M, 0, len(apps)), []M{}, make([]M, 0, len(presets))
 		for _, a := range apps {
-			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt}
+			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "github_url": githubURLFromSource(a.SourceURL, "apps", a.Name), "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt}
 			appsOut = append(appsOut, ent)
 			if a.Source == "local" {
 				locOut = append(locOut, ent)
 			}
 		}
 		for _, p := range presets {
-			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "path": p.Path, "installed_at": p.InstalledAt})
+			lEnt := mapOrNil(lockPresets[p.Ref])
+			srcURL := strF(lEnt, "source_url")
+			shortName := p.Ref
+			if _, after, ok := strings.Cut(p.Ref, "/"); ok {
+				shortName = after
+			}
+			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt})
 		}
 		resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut}
 		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
@@ -351,8 +359,11 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		if err != nil {
 			return nil, err
 		}
-		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
-		return M{"ok": true, "project": kp, "raw": raw, "resolved": core.ConfigToDict(cfg), "provenance": M{"presets": cfg.Presets, "guidance_presets": cfg.GuidancePresets, "roles": core.EffectiveRolesDict(cfg), "path_rules": len(cfg.PathRules), "overrides": len(cfg.Overrides)}}, err
+		cfg, cfgErr := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
+		if cfgErr != nil {
+			return M{"ok": true, "project": kp, "raw": raw, "resolved": nil, "provenance": nil, "config_error": cfgErr.Error()}, nil
+		}
+		return M{"ok": true, "project": kp, "raw": raw, "resolved": core.ConfigToDict(cfg), "provenance": M{"presets": cfg.Presets, "guidance_presets": cfg.GuidancePresets, "roles": core.EffectiveRolesDict(cfg), "path_rules": len(cfg.PathRules), "overrides": len(cfg.Overrides)}}, nil
 	case "POST config/validate", "PUT config":
 		write := route == "PUT config"
 		body, err := decodeBody(r, write)
@@ -373,7 +384,7 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		rawApps := mapOrNil(rawCfg["apps"])
 		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
 		if err != nil {
-			return nil, err
+			return M{"ok": true, "project": kp, "config_error": err.Error(), "roles": M{}, "presets": []M{}, "apps": []M{}, "rules": []string{}, "skills": []string{}, "env_status": []M{}}, nil
 		}
 		lockApps, lockPresets := mapOrNil(lock["apps"]), mapOrNil(lock["presets"])
 		presetsOut, presetApps := []M{}, map[string]bool{}
@@ -652,10 +663,15 @@ func (s *Server) handleGlobalGet() (any, error) {
 }
 func (s *Server) handleStoreCatalog() (any, error) {
 	srcSt, errs, appsOut, preOut, names := []M{}, []M{}, []M{}, []M{}, []string{"official"}
+	sourceURLByName := map[string]string{}
+	if offURL, err := runtime.ResolveOfficialIndexURL(s.Net.OfficialIndexURL, nil); err == nil {
+		sourceURLByName["official"] = offURL
+	}
 	extraNames := []string{}
 	for _, src := range func() []M { v, _ := runtime.ListSources(s.Env.HomeDir); return v }() {
 		if n := strF(src, "name"); n != "" && n != "official" {
 			extraNames = append(extraNames, n)
+			sourceURLByName[n] = strF(src, "url")
 		}
 	}
 	slices.Sort(extraNames)
@@ -667,11 +683,12 @@ func (s *Server) handleStoreCatalog() (any, error) {
 			continue
 		}
 		srcSt = append(srcSt, M{"source": src, "ok": true})
+		srcURL := sourceURLByName[src]
 		for k, v := range mapOrNil(idx["apps"]) {
-			appsOut = append(appsOut, M{"name": k, "source": src, "meta": v})
+			appsOut = append(appsOut, M{"name": k, "source": src, "github_url": githubURLFromSource(srcURL, "apps", k), "meta": v})
 		}
 		for k, v := range mapOrNil(idx["presets"]) {
-			preOut = append(preOut, M{"ref": src + "/" + k, "source": src, "meta": v})
+			preOut = append(preOut, M{"ref": src + "/" + k, "source": src, "github_url": githubURLFromSource(srcURL, "presets", k), "meta": v})
 		}
 	}
 	installedAppsList, _ := runtime.ListApps(s.Env.HomeDir)
