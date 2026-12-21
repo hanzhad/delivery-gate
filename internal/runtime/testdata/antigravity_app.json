@@ -46,6 +46,18 @@
       "root_session_id_keys": [
         "root_session_id"
       ],
+      "command_keys": [
+        "CommandLine",
+        "commandLine"
+      ],
+      "path_keys": [
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "SearchPath",
+        "SearchDirectory"
+      ],
       "tool_call": {
         "keys": [
           "toolCall"

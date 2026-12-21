@@ -498,3 +498,41 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 		}
 	}
 }
+
+func TestCoreGate0PurityCleanup(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbidden := []string{
+		"CurrentActor",
+		"GuardRules(",
+		"ExtractPRStrengthenDirectives",
+		"prManualRe",
+		"ParseUnifiedDiff",
+		"GlobOptionKeys",
+		"TargetFile",
+		"AbsolutePath",
+		"DirectoryPath",
+		"SearchPath",
+		"SearchDirectory",
+		"file_path",
+		"notebook_path",
+		"CommandLine",
+		"commandLine",
+		`u["project"]`,
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden Gate 0 symbol or IDE key "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core Gate 0 purity violations:\n%s", strings.Join(violations, "\n"))
+	}
+}

@@ -20,9 +20,11 @@ import (
 
 const guardStopStatusTimeout = 3 * time.Second
 
+var guardWritableRootsTimeout = 1500 * time.Millisecond
+
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string
-	execTools, sensitiveKeys, readOnlyTools, workspaceIDKeys           []string
+	execTools, sensitiveKeys, readOnlyTools, workspaceIDKeys, repoKeys []string
 	mcpWrappers                                                        []core.MCPWrapperSpec
 	payloadMapping, responseMapping                                    map[string]any
 }
@@ -123,6 +125,7 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		gm.mcpWrappers = appendMCPWrapperUnique(gm.mcpWrappers, spec)
 	}
 	gm.workspaceIDKeys = guardPayloadKeys(gm.payloadMapping, "workspace_id")
+	gm.repoKeys = guardPayloadKeys(gm.payloadMapping, "repo")
 	if rd, err := ResolveRulesDir(homeDir); err == nil && rd != "" {
 		addU(&gm.protectedPaths, []string{rd})
 	}
@@ -130,14 +133,9 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 }
 
 func extractWSID(pay, toolArgs, evalArgs map[string]any, keys []string) string {
-	for _, k := range append([]string{"workspace_id", "slot_id"}, keys...) {
+	for _, k := range append([]string{"workspace_id"}, keys...) {
 		if v := firstNonEmptyRT(strings.TrimSpace(strVal(pay[k])), strings.TrimSpace(strVal(evalArgs[k])), strings.TrimSpace(strVal(toolArgs[k]))); v != "" {
 			return v
-		}
-		if inner, ok := toolArgs["Arguments"].(map[string]any); ok {
-			if v := strings.TrimSpace(strVal(inner[k])); v != "" {
-				return v
-			}
 		}
 	}
 	return ""
@@ -193,12 +191,13 @@ func normalizeRepoSlug(raw string) string {
 	return owner + "/" + repo
 }
 
-func extractArgRepo(pay, toolArgs, evalArgs map[string]any) string {
+func extractArgRepo(pay, toolArgs, evalArgs map[string]any, keys []string) string {
+	repoKeys := append([]string{"repo"}, keys...)
 	checkMap := func(m map[string]any) string {
 		if m == nil {
 			return ""
 		}
-		for _, k := range []string{"repo", "project"} {
+		for _, k := range repoKeys {
 			if slug := normalizeRepoSlug(strVal(m[k])); slug != "" {
 				return slug
 			}
@@ -211,31 +210,7 @@ func extractArgRepo(pay, toolArgs, evalArgs map[string]any) string {
 	if slug := checkMap(toolArgs); slug != "" {
 		return slug
 	}
-	if inner, ok := toolArgs["Arguments"].(map[string]any); ok {
-		if slug := checkMap(inner); slug != "" {
-			return slug
-		}
-	}
-	return normalizeRepoSlug(strVal(pay["repo"]))
-}
-
-func crossRepoGuardApps(apps []core.AppBinding, targetRepo string) []core.AppBinding {
-	out := make([]core.AppBinding, len(apps))
-	for i, b := range apps {
-		out[i] = b
-		if !b.Enabled {
-			continue
-		}
-		_, hasRepos := b.Options["repos"]
-		if !hasRepos && !slices.Contains(b.Provides, "tracker") {
-			continue
-		}
-		opts := map[string]any{}
-		maps.Copy(opts, b.Options)
-		opts["repos"] = []string{targetRepo}
-		out[i].Options = opts
-	}
-	return out
+	return checkMap(pay)
 }
 
 func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
@@ -247,13 +222,45 @@ func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
 		if !b.Enabled || b.Options == nil {
 			continue
 		}
-		if w := strings.TrimSpace(strVal(b.Options["worktrees_dir"])); w != "" && !slices.Contains(roots, w) {
-			roots = append(roots, w)
-		}
 		for _, wr := range asStrSliceRT(b.Options["writable_roots"]) {
 			if s := strings.TrimSpace(wr); s != "" && !slices.Contains(roots, s) {
 				roots = append(roots, s)
 			}
+		}
+	}
+	return roots
+}
+
+type contextWritableRoots interface {
+	WritableRootsContext(ctx context.Context, projectRoot string) []string
+}
+
+func queryWorkspaceWritableRoots(ctx context.Context, ws core.WorkspacePort, projectRoot string, timeout time.Duration) []string {
+	if ws == nil {
+		return nil
+	}
+	tCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if cws, ok := ws.(contextWritableRoots); ok {
+		return cws.WritableRootsContext(tCtx, projectRoot)
+	}
+	return ws.WritableRoots(projectRoot)
+}
+
+func dynamicWritableRoots(ctx context.Context, cli CLIContext, cfg core.ProjectConfig, timeout time.Duration) []string {
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
+		DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
+	})
+	defer reg.Close()
+	ws, err := reg.Workspace()
+	if err != nil || ws == nil {
+		return nil
+	}
+	var roots []string
+	for _, wr := range queryWorkspaceWritableRoots(ctx, ws, cfg.ProjectRoot, timeout) {
+		if s := strings.TrimSpace(wr); s != "" && !slices.Contains(roots, s) {
+			roots = append(roots, s)
 		}
 	}
 	return roots
@@ -445,7 +452,11 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	if plan.HasUngatedPaths {
 		if fb := firstNonEmptyRT(plan.CwdRoot, prArg); fb != "" {
 			if fc, err := core.LoadConfig(fb, pOpts); err == nil {
-				tOpts.WritableRoots, tOpts.FallbackRoot = staticWritableRoots(&fc, cli.Env), fb
+				wrs := staticWritableRoots(&fc, cli.Env)
+				if len(wrs) == 0 {
+					wrs = dynamicWritableRoots(ctx, cli, fc, guardWritableRootsTimeout)
+				}
+				tOpts.WritableRoots, tOpts.FallbackRoot = wrs, fb
 				plan = core.ExtractGuardTargets(tn, ta, tOpts)
 			}
 		}
@@ -548,7 +559,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 							}
 						}
 					}
-					for _, wr := range ws.WritableRoots(cfg.ProjectRoot) {
+					for _, wr := range queryWorkspaceWritableRoots(ctx, ws, cfg.ProjectRoot, guardWritableRootsTimeout) {
 						if wr != "" && !slices.Contains(wrs, wr) {
 							wrs = append(wrs, wr)
 						}
@@ -556,15 +567,11 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				}
 			}
 			hostRepo := strings.TrimSpace(cfg.Repo)
-			targetRepo := firstNonEmptyRT(leaseRepo, extractArgRepo(pay, ta, evalArgs), hostRepo)
+			targetRepo := firstNonEmptyRT(leaseRepo, extractArgRepo(pay, ta, evalArgs, gm.repoKeys), hostRepo)
 			crossRepo := targetRepo != "" && !strings.EqualFold(targetRepo, hostRepo)
 
 			projApps := filterProjectGuardApps(cfg.Apps, globalEval.globalApps, globalEval.aliasMap)
-			if crossRepo {
-				projApps = crossRepoGuardApps(projApps, targetRepo)
-			}
 			guardReg := reg
-			var trackerOpts map[string]any
 			if crossRepo || len(globalEval.globalApps) > 0 {
 				guardReg = NewAppRegistry(AppRegistryOptions{
 					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: targetRepo,
@@ -572,15 +579,12 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 					Apps: projApps,
 				})
 			}
-			if crossRepo {
-				trackerOpts = map[string]any{"repos": []string{targetRepo}}
-			}
 			var tickets []map[string]any
 			if isMutCall && branch != "" && guardReg.NeedsTickets(unwrapped.ToolName, cmdSegs) {
 				if trs, err := guardReg.Trackers(); err == nil {
 					for _, tr := range trs {
-						if refs, err := tr.ExtractRefs(ctx, branch, trackerOpts); err == nil && len(refs) > 0 {
-							if tv, err := tr.GetTickets(ctx, refs, trackerOpts); err == nil {
+						if refs, err := tr.ExtractRefs(ctx, branch, nil); err == nil && len(refs) > 0 {
+							if tv, err := tr.GetTickets(ctx, refs, nil); err == nil {
 								tickets = append(tickets, tv.Tickets...)
 							}
 						}
@@ -782,7 +786,7 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		cancel()
 		if callErr != nil {
 			var he *AppHostError
-			if errors.As(callErr, &he) && (he.Code == "METHOD_NOT_FOUND" || (he.Code == "APP_ERROR" && strings.Contains(he.Message, "unknown:guard.stop"))) {
+			if errors.As(callErr, &he) && he.Code == "METHOD_NOT_FOUND" {
 				continue
 			}
 			warnings = append(warnings, fmt.Sprintf("warning: %s guard.stop unavailable (%v)", canon, callErr))

@@ -30,7 +30,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only true matches run_command directly",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "node -v"},
+			args: map[string]any{"command": "node -v"},
 			rules: []AskRule{{
 				Name: "no-node", Regex: nodeRe, Action: GuardActionDeny,
 				Reason: "use devcontainer", ExecOnly: true,
@@ -63,7 +63,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only true ignores write_file content containing npm",
 			tool: "write_file",
-			args: map[string]any{"Path": "notes.md", "Content": "npm install"},
+			args: map[string]any{"path": "notes.md", "Content": "npm install"},
 			rules: []AskRule{{
 				Name: "no-node", Regex: nodeRe, Action: GuardActionDeny,
 				Reason: "use devcontainer", ExecOnly: true,
@@ -73,7 +73,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only true ignores edit_file replacement containing npx",
 			tool: "edit_file",
-			args: map[string]any{"Path": "Makefile", "Replacement": "npx vitest"},
+			args: map[string]any{"path": "Makefile", "Replacement": "npx vitest"},
 			rules: []AskRule{{
 				Name: "no-node", Regex: nodeRe, Action: GuardActionDeny,
 				Reason: "use devcontainer", ExecOnly: true,
@@ -83,7 +83,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only true ignores read_file path containing npm",
 			tool: "read_file",
-			args: map[string]any{"Path": "npm/package.json"},
+			args: map[string]any{"path": "npm/package.json"},
 			rules: []AskRule{{
 				Name: "no-node", Regex: nodeRe, Action: GuardActionDeny,
 				Reason: "use devcontainer", ExecOnly: true,
@@ -93,7 +93,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only true ignores non-exec tool even with command key",
 			tool: "write_file",
-			args: map[string]any{"Path": "a.txt", "command": "npm test"},
+			args: map[string]any{"path": "a.txt", "command": "npm test"},
 			rules: []AskRule{{
 				Name: "no-node", Regex: nodeRe, Action: GuardActionDeny,
 				Reason: "use devcontainer", ExecOnly: true,
@@ -113,7 +113,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only false matches write_file string leaves",
 			tool: "write_file",
-			args: map[string]any{"Path": "notes.md", "Content": "npm install"},
+			args: map[string]any{"path": "notes.md", "Content": "npm install"},
 			rules: []AskRule{{
 				Name: "ask-npm", Regex: nodeRe, Action: GuardActionAsk,
 				Reason: "confirm npm", ExecOnly: false,
@@ -124,7 +124,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "exec_only false matches unwrapped command views when present",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "env npm test"},
+			args: map[string]any{"command": "env npm test"},
 			rules: []AskRule{{
 				Name: "ask-npm", Regex: nodeRe, Action: GuardActionAsk,
 				Reason: "confirm npm exec", ExecOnly: false,
@@ -167,7 +167,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "empty action defaults to ask",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "npm ci"},
+			args: map[string]any{"command": "npm ci"},
 			rules: []AskRule{{
 				Name: "default-ask", Regex: nodeRe, Reason: "confirm ci", ExecOnly: true,
 			}},
@@ -177,7 +177,7 @@ func TestEvaluatePreToolAskRulesExecOnlyMatrix(t *testing.T) {
 		{
 			name: "invalid allow or rewrite action in AskRule is ignored",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "npm ci"},
+			args: map[string]any{"command": "npm ci"},
 			rules: []AskRule{
 				{Name: "bad-allow", Regex: nodeRe, Action: GuardActionAllow, Reason: "bad"},
 				{Name: "bad-rw", Regex: nodeRe, Action: GuardActionRewrite, Reason: "bad"},
@@ -225,7 +225,7 @@ func TestEvaluatePreToolDeliveryGateCLIGlobalFlags(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.cmd, func(t *testing.T) {
-			dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": tc.cmd}, ctx, PreToolOptions{
+			dec := EvaluatePreTool("run_command", map[string]any{"command": tc.cmd}, ctx, PreToolOptions{
 				Barriers:      GuardBarriers{EnginePerimeter: true},
 				EnforceLayerB: &noLayerB,
 			})
@@ -280,7 +280,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 			name: "paths_and_exec allows prose mention in write_file Content",
 			tool: "write_file",
 			args: map[string]any{
-				"Path":    "docs/guide.md",
+				"path":    "docs/guide.md",
 				"Content": "Do not commit .env or server.key files to git.",
 			},
 			rules:      secretsRules,
@@ -290,7 +290,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 			name: "paths_and_exec allows prose mention in edit_file Target and Replacement",
 			tool: "edit_file",
 			args: map[string]any{
-				"Path":        "README.md",
+				"path":        "README.md",
 				"Target":      "Configure .env.prod and tls.pem before deploy.",
 				"Replacement": "Use vault instead of .env.prod and tls.pem.",
 			},
@@ -301,7 +301,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 			name: "paths_and_exec allows prose mention in Summary",
 			tool: "write_file",
 			args: map[string]any{
-				"Path":    "docs/notes.md",
+				"path":    "docs/notes.md",
 				"Summary": "Explain .env and client.pem rotation",
 				"Content": "Rotate secrets regularly.",
 			},
@@ -311,21 +311,21 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "paths_and_exec allows jq selector with .key",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": `jq -r '.items[].key' config.json`},
+			args: map[string]any{"command": `jq -r '.items[].key' config.json`},
 			rules:      secretsRules,
 			wantAction: GuardActionAllow,
 		},
 		{
 			name: "paths_and_exec allows jq top-level .key selector",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": `jq '.key' data.json`},
+			args: map[string]any{"command": `jq '.key' data.json`},
 			rules:      secretsRules,
 			wantAction: GuardActionAllow,
 		},
 		{
 			name:           "paths_and_exec denies direct dotenv path on read_file",
 			tool:           "read_file",
-			args:           map[string]any{"Path": ".env"},
+			args:           map[string]any{"path": ".env"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "dotenv access blocked",
@@ -333,7 +333,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name:           "paths_and_exec denies direct dotenv path on write_file",
 			tool:           "write_file",
-			args:           map[string]any{"Path": "config/.env.local", "Content": "FOO=bar"},
+			args:           map[string]any{"path": "config/.env.local", "Content": "FOO=bar"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "dotenv access blocked",
@@ -341,7 +341,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name:           "paths_and_exec denies direct pem path on read_file",
 			tool:           "read_file",
-			args:           map[string]any{"Path": "certs/server.pem"},
+			args:           map[string]any{"path": "certs/server.pem"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "key or pem access blocked",
@@ -349,7 +349,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name:           "paths_and_exec denies direct key path on edit_file",
 			tool:           "edit_file",
-			args:           map[string]any{"Path": "tls/private.key", "Target": "a", "Replacement": "b"},
+			args:           map[string]any{"path": "tls/private.key", "Target": "a", "Replacement": "b"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "key or pem access blocked",
@@ -357,7 +357,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name:           "paths_and_exec denies shell read of dotenv",
 			tool:           "run_command",
-			args:           map[string]any{"CommandLine": "cat .env"},
+			args:           map[string]any{"command": "cat .env"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "dotenv access blocked",
@@ -373,7 +373,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name:           "paths_and_exec denies shell redirection to dotenv",
 			tool:           "run_command",
-			args:           map[string]any{"CommandLine": "echo x > .env"},
+			args:           map[string]any{"command": "echo x > .env"},
 			rules:          secretsRules,
 			wantAction:     GuardActionDeny,
 			wantReasonPart: "dotenv access blocked",
@@ -389,7 +389,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "target exec denies shell redirection to secret",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "echo x > .env"},
+			args: map[string]any{"command": "echo x > .env"},
 			rules: []AskRule{{
 				Name:   "exec-dotenv",
 				Regex:  dotenvRe,
@@ -403,7 +403,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "target exec ignores non-exec file path",
 			tool: "read_file",
-			args: map[string]any{"Path": ".env"},
+			args: map[string]any{"path": ".env"},
 			rules: []AskRule{{
 				Name:   "exec-dotenv",
 				Regex:  dotenvRe,
@@ -416,7 +416,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "target all_args matches write_file Content",
 			tool: "write_file",
-			args: map[string]any{"Path": "docs/guide.md", "Content": "edit .env"},
+			args: map[string]any{"path": "docs/guide.md", "Content": "edit .env"},
 			rules: []AskRule{{
 				Name:   "all-dotenv",
 				Regex:  dotenvRe,
@@ -430,7 +430,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "target all_args denies shell redirection",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "echo x > .env"},
+			args: map[string]any{"command": "echo x > .env"},
 			rules: []AskRule{{
 				Name:   "all-dotenv",
 				Regex:  dotenvRe,
@@ -444,7 +444,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "legacy empty target with ExecOnly false matches write_file Content",
 			tool: "write_file",
-			args: map[string]any{"Path": "docs/guide.md", "Content": "edit .env"},
+			args: map[string]any{"path": "docs/guide.md", "Content": "edit .env"},
 			rules: []AskRule{{
 				Name:     "legacy-all",
 				Regex:    dotenvRe,
@@ -458,7 +458,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "legacy empty target with ExecOnly true denies shell redirection",
 			tool: "run_command",
-			args: map[string]any{"CommandLine": "echo x > .env"},
+			args: map[string]any{"command": "echo x > .env"},
 			rules: []AskRule{{
 				Name:     "legacy-exec",
 				Regex:    dotenvRe,
@@ -472,7 +472,7 @@ func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
 		{
 			name: "explicit target overrides ExecOnly true on file path",
 			tool: "read_file",
-			args: map[string]any{"Path": ".env"},
+			args: map[string]any{"path": ".env"},
 			rules: []AskRule{{
 				Name:     "explicit-target-wins",
 				Regex:    dotenvRe,

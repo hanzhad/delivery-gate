@@ -14,7 +14,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 	fg := makeForge(t)
 
 	_ = fg.ProtectedPathGlobs()
-	_ = fg.GuardRules()
 
 	snap, err := fg.FetchPRSnapshot(ctx, "acme/demo", 7)
 	if err != nil {
@@ -44,12 +43,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 	if err := fg.PostComment(ctx, "acme/demo", 7, "contract comment"); err != nil {
 		t.Fatalf("PostComment failed: %v", err)
 	}
-
-	actor, err := fg.CurrentActor(ctx)
-	if err != nil || actor == "" {
-		t.Fatalf("CurrentActor = (%q, %v), want non-empty actor", actor, err)
-	}
-
 
 	out, err := fg.SquashMerge(ctx, "acme/demo", 7, snap.HeadSHA)
 	if err != nil || !out.Merged || out.MergeCommitOID == "" {
@@ -95,7 +88,6 @@ func RunWorkspacePortContract(t *testing.T, makeWorkspace func(t *testing.T) cor
 	ctx := context.Background()
 	ws := makeWorkspace(t)
 
-	_ = ws.GuardRules()
 	_ = ws.WritableRoots("/repo")
 
 	sess := "sess-1"

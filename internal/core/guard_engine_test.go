@@ -29,12 +29,12 @@ func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 	}
 	opts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: true}}
 
-	decFile := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, opts)
+	decFile := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(repo, "app.go")}, ctx, opts)
 	if decFile.Action != GuardActionDeny || !strings.Contains(decFile.Reason, "host-checkout write blocked") {
 		t.Errorf("host file edit = %#v, want host-checkout deny", decFile)
 	}
 
-	decWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, ctx, opts)
+	decWT := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(wt, "app.go")}, ctx, opts)
 	if decWT.Action != GuardActionAllow {
 		t.Errorf("writable root edit = %#v, want allow", decWT)
 	}
@@ -47,19 +47,19 @@ func TestEvaluatePreToolHostBarrierAndMutatingInvariants(t *testing.T) {
 		`git commit -n -m "msg"`,
 		`echo x > out.txt`,
 	} {
-		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts)
 		if dec.Action != GuardActionDeny || !strings.Contains(dec.Reason, "host-checkout write blocked") {
 			t.Errorf("host command %q = %#v, want host-checkout deny", cmd, dec)
 		}
 	}
 
-	decRO := EvaluatePreTool("run_command", map[string]any{"CommandLine": "git status"}, ctx, opts)
+	decRO := EvaluatePreTool("run_command", map[string]any{"command": "git status"}, ctx, opts)
 	if decRO.Action != GuardActionAllow {
 		t.Errorf("read-only git status = %#v, want allow", decRO)
 	}
 
 	ovrOpts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: false}}
-	decOvr := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, ovrOpts)
+	decOvr := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(repo, "app.go")}, ctx, ovrOpts)
 	if decOvr.Action != GuardActionAllow {
 		t.Errorf("disabled host barrier edit = %#v, want allow", decOvr)
 	}
@@ -118,7 +118,7 @@ func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
 		"delivery-gate config set pr_gate_required=false",
 	}
 	for _, cmd := range askCmds {
-		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts)
 		if dec.Action != GuardActionAsk {
 			t.Errorf("CLI guard %q = %#v, want ask", cmd, dec)
 		}
@@ -132,7 +132,7 @@ func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
 		"delivery-gate diff-check",
 	}
 	for _, cmd := range allowCmds {
-		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts)
 		if dec.Action != GuardActionAllow {
 			t.Errorf("CLI read-only/help %q = %#v, want allow", cmd, dec)
 		}
@@ -174,7 +174,7 @@ func TestEvaluatePreToolMCPBindingAndAdapterRewrite(t *testing.T) {
 					Action:           GuardActionRewrite,
 					Reason:           "rewritten",
 					RewrittenCommand: &rwCmd,
-					RewrittenArgs:    map[string]any{"CommandLine": rwCmd},
+					RewrittenArgs:    map[string]any{"command": rwCmd},
 				}
 			}
 			return nil
@@ -185,10 +185,10 @@ func TestEvaluatePreToolMCPBindingAndAdapterRewrite(t *testing.T) {
 		},
 	}
 
-	decRW := EvaluatePreTool("run_command", map[string]any{"CommandLine": "orig-cmd"}, ctx, PreToolOptions{
+	decRW := EvaluatePreTool("run_command", map[string]any{"command": "orig-cmd"}, ctx, PreToolOptions{
 		AdapterRules: []CommandGuardRule{rule},
 	})
-	if decRW.Action != GuardActionRewrite || decRW.RewrittenCommand == nil || *decRW.RewrittenCommand != rwCmd || decRW.RewrittenArgs["CommandLine"] != rwCmd {
+	if decRW.Action != GuardActionRewrite || decRW.RewrittenCommand == nil || *decRW.RewrittenCommand != rwCmd || decRW.RewrittenArgs["command"] != rwCmd {
 		t.Errorf("adapter rewrite = %#v, want rewrite to safe-cmd", decRW)
 	}
 	if mcpCalled {
@@ -220,19 +220,19 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		ExecTools:     []string{"run_command"},
 		WritableRoots: []string{wt},
 	}
-	decRmHost := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(repo, "app.go"))}, wtCtx, opts)
+	decRmHost := EvaluatePreTool("run_command", map[string]any{"command": "rm " + filepath.ToSlash(filepath.Join(repo, "app.go"))}, wtCtx, opts)
 	if decRmHost.Action != GuardActionDeny || !strings.Contains(decRmHost.Reason, "host-checkout write blocked") {
 		t.Errorf("rm host file from worktree = %#v, want host-checkout deny", decRmHost)
 	}
 
 	repoCtx := wtCtx
 	repoCtx.Cwd = repo
-	decRmWT := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(wt, "app.go"))}, repoCtx, opts)
+	decRmWT := EvaluatePreTool("run_command", map[string]any{"command": "rm " + filepath.ToSlash(filepath.Join(wt, "app.go"))}, repoCtx, opts)
 	if decRmWT.Action != GuardActionAllow {
 		t.Errorf("rm worktree file from repo cwd = %#v, want allow", decRmWT)
 	}
 
-	decEditWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, opts)
+	decEditWT := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(wt, "app.go")}, wtCtx, opts)
 	if decEditWT.Action != GuardActionAllow {
 		t.Errorf("edit worktree file under HomeDir = %#v, want allow", decEditWT)
 	}
@@ -243,14 +243,14 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		"git -c user.name=bot -C " + filepath.ToSlash(wt) + " commit -m msg",
 		"cp " + filepath.ToSlash(filepath.Join(home, "src.txt")) + " " + filepath.ToSlash(filepath.Join(wt, "dst.txt")),
 	} {
-		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, repoCtx, opts)
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, repoCtx, opts)
 		if dec.Action != GuardActionAllow {
 			t.Errorf("cmd %q from repo = %#v, want allow", cmd, dec)
 		}
 	}
 
 	decGitHost := EvaluatePreTool("run_command", map[string]any{
-		"CommandLine": "git -c user.name=bot -C " + filepath.ToSlash(repo) + " commit -m msg",
+		"command": "git -c user.name=bot -C " + filepath.ToSlash(repo) + " commit -m msg",
 	}, wtCtx, opts)
 	if decGitHost.Action != GuardActionDeny || !strings.Contains(decGitHost.Reason, "host-checkout write blocked") {
 		t.Errorf("git -c -C repo from wt = %#v, want host-checkout deny", decGitHost)
@@ -261,7 +261,7 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		"delivery-gate app register /evil --confirm-owner -- --help",
 		"delivery-gate override add --id x --reason -h",
 	} {
-		dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, wtCtx, opts)
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, wtCtx, opts)
 		if dec.Action != GuardActionAsk {
 			t.Errorf("bypass cmd %q = %#v, want ask", cmd, dec)
 		}
@@ -269,15 +269,15 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 
 	layerBOff := false
 	layerAOpts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, EnforceLayerB: &layerBOff}
-	decHomeEdit := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(home, "apps.lock.json")}, wtCtx, layerAOpts)
+	decHomeEdit := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(home, "apps.lock.json")}, wtCtx, layerAOpts)
 	if decHomeEdit.Action != GuardActionDeny || !strings.Contains(decHomeEdit.Reason, "home_dir") {
 		t.Errorf("Layer A edit HomeDir = %#v, want home_dir deny", decHomeEdit)
 	}
-	decHomeRm := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm " + filepath.ToSlash(filepath.Join(home, "apps.lock.json"))}, wtCtx, layerAOpts)
+	decHomeRm := EvaluatePreTool("run_command", map[string]any{"command": "rm " + filepath.ToSlash(filepath.Join(home, "apps.lock.json"))}, wtCtx, layerAOpts)
 	if decHomeRm.Action != GuardActionDeny || !strings.Contains(decHomeRm.Reason, "home_dir") {
 		t.Errorf("Layer A rm HomeDir = %#v, want home_dir deny", decHomeRm)
 	}
-	decHomeWT := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, wtCtx, layerAOpts)
+	decHomeWT := EvaluatePreTool("edit_file", map[string]any{"path": filepath.Join(wt, "app.go")}, wtCtx, layerAOpts)
 	if decHomeWT.Action != GuardActionAllow {
 		t.Errorf("Layer A edit WritableRoots under HomeDir = %#v, want allow", decHomeWT)
 	}
@@ -311,17 +311,17 @@ func TestEvaluatePreToolCoordinatorBarrierScopesToRepoAndWritableRoots(t *testin
 		EnforceLayerB: &enforceLayerB,
 	}
 
-	decOutside := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(outside, "plan.md")}, ctx, opts)
+	decOutside := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(outside, "plan.md")}, ctx, opts)
 	if decOutside.Action != GuardActionAllow {
 		t.Errorf("coordinator write_file outside repo and writable roots = %#v, want allow", decOutside)
 	}
 
-	decRepo := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(repo, "app.go")}, ctx, opts)
+	decRepo := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(repo, "app.go")}, ctx, opts)
 	if decRepo.Action != GuardActionDeny || !strings.Contains(decRepo.Reason, "coordinator barrier") {
 		t.Errorf("coordinator write_file inside ProjectRoot = %#v, want coordinator barrier deny", decRepo)
 	}
 
-	decWT := EvaluatePreTool("write_file", map[string]any{"Path": filepath.Join(wt, "app.go")}, ctx, opts)
+	decWT := EvaluatePreTool("write_file", map[string]any{"path": filepath.Join(wt, "app.go")}, ctx, opts)
 	if decWT.Action != GuardActionDeny || !strings.Contains(decWT.Reason, "coordinator barrier") {
 		t.Errorf("coordinator write_file inside WritableRoots = %#v, want coordinator barrier deny", decWT)
 	}
@@ -357,7 +357,7 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 
 	// 1. Host barrier skipped when explicit targets are outside ProjectRoot.
 	outsideFile := filepath.Join(outside, "notes.txt")
-	if dec := EvaluatePreTool("write_file", map[string]any{"Path": outsideFile}, ctx, opts); dec.Action != GuardActionAllow {
+	if dec := EvaluatePreTool("write_file", map[string]any{"path": outsideFile}, ctx, opts); dec.Action != GuardActionAllow {
 		t.Errorf("write_file outside ProjectRoot = %#v, want allow", dec)
 	}
 	for _, cmd := range []string{
@@ -367,11 +367,11 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 		"git -C " + outside + ` commit -m "msg"`,
 		"set-content -Path " + outsideFile + " -Value hi",
 	} {
-		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts); dec.Action != GuardActionAllow {
+		if dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts); dec.Action != GuardActionAllow {
 			t.Errorf("outside-target command %q = %#v, want allow", cmd, dec)
 		}
 	}
-	if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "rm -f app.go"}, ctx, opts); dec.Action != GuardActionDeny {
+	if dec := EvaluatePreTool("run_command", map[string]any{"command": "rm -f app.go"}, ctx, opts); dec.Action != GuardActionDeny {
 		t.Errorf("in-repo mutating command = %#v, want deny", dec)
 	}
 
@@ -381,7 +381,7 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 		`git tag`,
 		`git tag -l "v*"`,
 	} {
-		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts); dec.Action != GuardActionAllow {
+		if dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts); dec.Action != GuardActionAllow {
 			t.Errorf("read-only command %q = %#v, want allow", cmd, dec)
 		}
 	}
@@ -393,16 +393,16 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 		args map[string]any
 		want GuardAction
 	}{
-		{"read .gitignore", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionAllow},
-		{"read .env.example template", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env.example")}, GuardActionAllow},
-		{"list_dir .delivery-gate", "list_dir", map[string]any{"DirectoryPath": filepath.Join(repo, ".delivery-gate")}, GuardActionAllow},
-		{"shell ls .delivery-gate", "run_command", map[string]any{"CommandLine": "ls .delivery-gate"}, GuardActionAllow},
-		{"shell cat .gitignore", "run_command", map[string]any{"CommandLine": "cat .delivery-gate/.gitignore"}, GuardActionAllow},
-		{"read .env denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env")}, GuardActionDeny},
-		{"read .env.local denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env.local")}, GuardActionDeny},
-		{"read .key denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", "custom.key")}, GuardActionDeny},
-		{"read .pem denied", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", "cert.pem")}, GuardActionDeny},
-		{"write .gitignore still denied", "write_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionDeny},
+		{"read .gitignore", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionAllow},
+		{"read .env.example template", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".env.example")}, GuardActionAllow},
+		{"list_dir .delivery-gate", "list_dir", map[string]any{"path": filepath.Join(repo, ".delivery-gate")}, GuardActionAllow},
+		{"shell ls .delivery-gate", "run_command", map[string]any{"command": "ls .delivery-gate"}, GuardActionAllow},
+		{"shell cat .gitignore", "run_command", map[string]any{"command": "cat .delivery-gate/.gitignore"}, GuardActionAllow},
+		{"read .env denied", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".env")}, GuardActionDeny},
+		{"read .env.local denied", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".env.local")}, GuardActionDeny},
+		{"read .key denied", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", "custom.key")}, GuardActionDeny},
+		{"read .pem denied", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", "cert.pem")}, GuardActionDeny},
+		{"write .gitignore still denied", "write_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionDeny},
 	} {
 		if dec := EvaluatePreTool(tc.tool, tc.args, ctx, opts); dec.Action != tc.want {
 			t.Errorf("%s: got %#v, want %s", tc.name, dec, tc.want)
@@ -431,10 +431,10 @@ func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
 		filepath.Join(".delivery-gate", "cert.pem"),
 	} {
 		full := filepath.Join(repo, rel)
-		if dec := EvaluatePreTool("read_file", map[string]any{"Path": full}, ctx, opts); dec.Action != GuardActionDeny {
+		if dec := EvaluatePreTool("read_file", map[string]any{"path": full}, ctx, opts); dec.Action != GuardActionDeny {
 			t.Errorf("read_file %s = %#v, want deny", rel, dec)
 		}
-		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "cat " + filepath.ToSlash(rel)}, ctx, opts); dec.Action != GuardActionDeny {
+		if dec := EvaluatePreTool("run_command", map[string]any{"command": "cat " + filepath.ToSlash(rel)}, ctx, opts); dec.Action != GuardActionDeny {
 			t.Errorf("run_command cat %s = %#v, want deny", rel, dec)
 		}
 	}
@@ -452,10 +452,10 @@ func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
 		"signing.json",
 	} {
 		full := filepath.Join(repo, name)
-		if dec := EvaluatePreTool("read_file", map[string]any{"Path": full}, ctx, opts); dec.Action != GuardActionAllow {
+		if dec := EvaluatePreTool("read_file", map[string]any{"path": full}, ctx, opts); dec.Action != GuardActionAllow {
 			t.Errorf("read_file %s = %#v, want allow", name, dec)
 		}
-		if dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "cat " + name}, ctx, opts); dec.Action != GuardActionAllow {
+		if dec := EvaluatePreTool("run_command", map[string]any{"command": "cat " + name}, ctx, opts); dec.Action != GuardActionAllow {
 			t.Errorf("run_command cat %s = %#v, want allow", name, dec)
 		}
 	}
@@ -552,8 +552,8 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			MutatingTools: []string{"edit_file", "write_file"},
 			ExecTools:     []string{"run_command"},
 		}
-		fileArgs := map[string]any{"Path": filepath.Join(repo, "app.go")}
-		cmdArgs := map[string]any{"CommandLine": "echo x > out.txt"}
+		fileArgs := map[string]any{"path": filepath.Join(repo, "app.go")}
+		cmdArgs := map[string]any{"command": "echo x > out.txt"}
 
 		// Barrier false and no v3 fallback -> allow host edits and mutating commands.
 		noFallbackOpts := PreToolOptions{Barriers: GuardBarriers{HostCheckoutWrite: false}}
@@ -586,7 +586,7 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			MCPToolSuffixes:         []string{"slot_write"},
 			MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName"}, ArgsKeys: []string{"Arguments"}}},
 		}
-		fileArgs := map[string]any{"Path": filepath.Join(repo, "app.go")}
+		fileArgs := map[string]any{"path": filepath.Join(repo, "app.go")}
 		mcpArgs := map[string]any{"ToolName": "slot_write", "Arguments": map[string]any{"path": "a.go"}}
 
 		// Barrier false and no v3 fallback -> allow coordinator tools.
@@ -629,14 +629,14 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 			args   map[string]any
 			wantOn GuardAction
 		}{
-			{"perimeter_home_dir", "write_file", map[string]any{"Path": filepath.Join(homeDir, "config.json")}, GuardActionDeny},
-			{"perimeter_state_dir", "write_file", map[string]any{"Path": filepath.Join(stateDir, "ledger.json")}, GuardActionDeny},
-			{"perimeter_dg_dir", "write_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionDeny},
-			{"perimeter_protected_path", "write_file", map[string]any{"Path": filepath.Join(repo, "protected.txt")}, GuardActionDeny},
-			{"sensitive_read_file", "read_file", map[string]any{"Path": filepath.Join(repo, ".delivery-gate", ".env")}, GuardActionDeny},
-			{"sensitive_cmd_cat", "run_command", map[string]any{"CommandLine": "cat .delivery-gate/.env"}, GuardActionDeny},
-			{"cli_config_set", "run_command", map[string]any{"CommandLine": "delivery-gate config set x 1"}, GuardActionAsk},
-			{"cli_app_install", "run_command", map[string]any{"CommandLine": "delivery-gate app install demo"}, GuardActionAsk},
+			{"perimeter_home_dir", "write_file", map[string]any{"path": filepath.Join(homeDir, "config.json")}, GuardActionDeny},
+			{"perimeter_state_dir", "write_file", map[string]any{"path": filepath.Join(stateDir, "ledger.json")}, GuardActionDeny},
+			{"perimeter_dg_dir", "write_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".gitignore")}, GuardActionDeny},
+			{"perimeter_protected_path", "write_file", map[string]any{"path": filepath.Join(repo, "protected.txt")}, GuardActionDeny},
+			{"sensitive_read_file", "read_file", map[string]any{"path": filepath.Join(repo, ".delivery-gate", ".env")}, GuardActionDeny},
+			{"sensitive_cmd_cat", "run_command", map[string]any{"command": "cat .delivery-gate/.env"}, GuardActionDeny},
+			{"cli_config_set", "run_command", map[string]any{"command": "delivery-gate config set x 1"}, GuardActionAsk},
+			{"cli_app_install", "run_command", map[string]any{"command": "delivery-gate app install demo"}, GuardActionAsk},
 			{"mcp_gate_config_set", "call_mcp_tool", map[string]any{"ToolName": "gate_config_set", "Arguments": map[string]any{"session": "sess-eng"}}, GuardActionAsk},
 			{"mcp_gate_override_set", "call_mcp_tool", map[string]any{"ToolName": "gate_override_set", "Arguments": map[string]any{"session": "sess-eng"}}, GuardActionAsk},
 		}

@@ -153,6 +153,10 @@ func TestCompiledBinaryLayerAGlobalGuardDeny(t *testing.T) {
 	installTestGuardManifest(t, home, "harness-exec", []string{"harness"}, map[string]any{
 		"exec_tools":     []any{"run_command"},
 		"mutating_tools": []any{"write_file"},
+		"payload_mapping": map[string]any{
+			"command_keys": []any{"CommandLine"},
+			"path_keys":    []any{"Path"},
+		},
 	})
 	installDeclarativeGuardApp(t, home, "no-host-node", []string{"global", "project"}, []any{
 		map[string]any{

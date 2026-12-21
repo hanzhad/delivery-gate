@@ -51,7 +51,7 @@ func TestCrossRepoGuardHelperProcess(t *testing.T) {
 		}
 	}
 
-	effectiveRepos := func(opts map[string]any) []string {
+	rawOptRepos := func(opts map[string]any) []string {
 		if opts != nil {
 			if rs := toStringSlice(opts["repos"]); len(rs) > 0 {
 				return rs
@@ -61,6 +61,16 @@ func TestCrossRepoGuardHelperProcess(t *testing.T) {
 			if rs := toStringSlice(initOpts["repos"]); len(rs) > 0 {
 				return rs
 			}
+		}
+		return nil
+	}
+	effectiveRepos := func(opts map[string]any) []string {
+		rs := rawOptRepos(opts)
+		if initRepo != "" && !slices.Contains(rs, initRepo) {
+			return []string{initRepo}
+		}
+		if len(rs) > 0 {
+			return rs
 		}
 		if initRepo != "" {
 			return []string{initRepo}
@@ -146,7 +156,7 @@ func TestCrossRepoGuardHelperProcess(t *testing.T) {
 			}
 			repos := effectiveRepos(opts)
 			trace.ContextRepo = strVal(ctxMap["repo"])
-			trace.OptionsRepos = repos
+			trace.OptionsRepos = rawOptRepos(opts)
 			if rawTkts, ok := ctxMap["tickets"].([]any); ok {
 				for _, rt := range rawTkts {
 					if tm, ok := rt.(map[string]any); ok {
@@ -433,6 +443,7 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 				},
 				"payload_mapping": map[string]any{
 					"workspace_id_keys": []string{"slot_id"},
+					"repo_keys":         []string{"project"},
 				},
 				"trigger_tools": []string{"write", "edit"},
 			})
@@ -516,8 +527,8 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 			if gotTrace.ContextRepo != tc.wantContextRepo {
 				t.Errorf("context_repo = %q, want %q", gotTrace.ContextRepo, tc.wantContextRepo)
 			}
-			if !slices.Equal(gotTrace.OptionsRepos, tc.wantOptionsRepos) {
-				t.Errorf("options_repos = %v, want %v", gotTrace.OptionsRepos, tc.wantOptionsRepos)
+			if !slices.Equal(gotTrace.OptionsRepos, tc.hostReposOpt) {
+				t.Errorf("options_repos = %v, want unmutated %v", gotTrace.OptionsRepos, tc.hostReposOpt)
 			}
 			if tc.needsTickets {
 				if !slices.Equal(gotTrace.ExtractRefsRepos, tc.wantOptionsRepos) {
