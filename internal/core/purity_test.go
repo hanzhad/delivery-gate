@@ -237,6 +237,34 @@ func TestCoreNoHardcodedHarnessToolsOrMCPWrapper(t *testing.T) {
 	}
 }
 
+func TestCoreNoV3GatePolicyOrFallback(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbiddenEverywhere := []string{
+		"GatePolicy",
+		"PRGateRequired",
+		"configBlocksSession",
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbiddenEverywhere {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden v3 symbol "+tok)
+			}
+		}
+		if rel != "config_validate.go" && strings.Contains(src, "pr_gate_required") {
+			violations = append(violations, "internal/core/"+rel+": forbidden v3 key pr_gate_required")
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core v4 purity violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
 func TestCoreNoExtractedGateOrLifecycleSymbols(t *testing.T) {
 	files := listCoreProdGoFiles(t)
 	forbidden := []string{
@@ -377,7 +405,6 @@ func TestPurityCanaryRejectsBannedImportsAndTokens(t *testing.T) {
 
 func TestCoreModelsAndPortsInventory(t *testing.T) {
 	wantStructs := map[string]bool{
-		"GatePolicy":           true,
 		"PresetRef":            true,
 		"HookSpec":             true,
 		"AppBinding":           true,
