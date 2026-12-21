@@ -1,16 +1,12 @@
 package runtime
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -22,9 +18,6 @@ type SysCLIOptions struct {
 	Env             map[string]string
 	CurrentVersion  string
 	Net             MarketplaceNet
-	GitDiff         func(cwd, revRange string) (string, error)
-	Forge           core.ForgePort
-	BranchValidator core.BranchValidator
 }
 
 type sysStrList []string
@@ -223,185 +216,5 @@ func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 		_, _ = fmt.Fprintf(stdout, "upgraded to %s (%d apps)\n", res.LatestVersion, len(res.UpgradedApps))
 	}
 	return 0
-}
-
-func sysRunGitDiff(cwd, revRange string) (string, error) {
-	argv := []string{"diff", "--unified=0"}
-	if strings.TrimSpace(revRange) != "" {
-		argv = append(argv, strings.TrimSpace(revRange))
-	} else {
-		argv = append(argv, "HEAD")
-	}
-	cmd := exec.Command("git", argv...)
-	cmd.Dir = cwd
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
-	if err := cmd.Run(); err != nil {
-		return "", mktErr("BLOCKED_INFRA", fmt.Sprintf("git diff failed: %s", strings.TrimSpace(errBuf.String())), err)
-	}
-	return outBuf.String(), nil
-}
-
-func sysClassifyBucket(p string, testGlobs, genGlobs, fixGlobs []string) string {
-	norm := strings.TrimPrefix(filepath.ToSlash(p), "./")
-	for _, g := range append(append([]string(nil), genGlobs...), fixGlobs...) {
-		if core.MatchGlob(norm, g) {
-			return "zero"
-		}
-	}
-	low := strings.ToLower(norm)
-	if strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".lock") || strings.HasSuffix(low, "go.sum") {
-		return "zero"
-	}
-	for _, g := range testGlobs {
-		if core.MatchGlob(norm, g) {
-			return "test"
-		}
-	}
-	base := filepath.Base(low)
-	if strings.HasSuffix(base, "_test.go") || strings.HasPrefix(base, "test_") || strings.Contains(low, "/tests/") || strings.HasPrefix(low, "tests/") {
-		return "test"
-	}
-	return "prod"
-}
-
-// RunDiffCheckCLI handles the `delivery-gate diff-check` subcommand.
-func RunDiffCheckCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) int {
-	fs := sysNewFlagSet("diff-check", stderr)
-	revRange := fs.String("range", "", "Git revision range")
-	cwd := fs.String("cwd", ".", "Working directory")
-	maxProdLines := fs.Int("max-prod-lines", 600, "Max production lines")
-	maxProdBytes := fs.Int("max-prod-bytes", 24576, "Max production bytes")
-	maxTestLines := fs.Int("max-test-lines", 1500, "Max test lines")
-	maxTestBytes := fs.Int("max-test-bytes", 61440, "Max test bytes")
-	maxZeroBytes := fs.Int("max-zero-bucket-bytes", 2097152, "Max zero-bucket bytes")
-	format := fs.String("format", "text", "Output format (text|json)")
-	jsonFlag := fs.Bool("json", false, "Emit JSON output")
-	var testGlobs, genGlobs, fixGlobs sysStrList
-	fs.Var(&testGlobs, "test-glob", "Additional test path glob")
-	fs.Var(&genGlobs, "generated-glob", "Additional generated path glob")
-	fs.Var(&fixGlobs, "fixture-glob", "Additional fixture path glob")
-	if ok, code := sysParseFlags(fs, args, stdout); !ok {
-		return code
-	}
-	asJSON := sysIsJSON(*format, *jsonFlag)
-	res, err := RunDiffCheck(DiffCheckOptions{
-		Cwd: *cwd, RevRange: *revRange, MaxProdLines: *maxProdLines, MaxProdBytes: *maxProdBytes,
-		MaxTestLines: *maxTestLines, MaxTestBytes: *maxTestBytes, MaxZeroBytes: *maxZeroBytes,
-		TestGlobs: testGlobs, GeneratedGlobs: genGlobs, FixtureGlobs: fixGlobs, GitDiff: opts.GitDiff,
-	})
-	if err != nil {
-		return sysEmitErr(stdout, stderr, asJSON, err)
-	}
-	if asJSON {
-		sysWriteJSON(stdout, res)
-	} else if res.OK {
-		_, _ = fmt.Fprintf(stdout, "OK: prod=%dL/%dB test=%dL/%dB zero=%dB\n", res.ProdLines, res.ProdBytes, res.TestLines, res.TestBytes, res.ZeroBytes)
-	} else {
-		_, _ = fmt.Fprintf(stdout, "%s: %s\n", res.Status, strings.Join(res.Breaches, "; "))
-	}
-	if !res.OK {
-		return 1
-	}
-	return 0
-}
-
-func sysReorderFlags(args []string, valFlags map[string]bool) []string {
-	var flags, pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i:]...)
-			break
-		}
-		if strings.HasPrefix(a, "-") && a != "-" {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") && valFlags[a] && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			pos = append(pos, a)
-		}
-	}
-	return append(flags, pos...)
-}
-
-// RunStagingCLI handles `delivery-gate staging init|check <branch>`.
-func RunStagingCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) int {
-	if len(args) < 1 {
-		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
-		return 2
-	}
-	action := args[0]
-	if action == "-h" || action == "--help" {
-		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
-		return 0
-	}
-	if action != "init" && action != "check" {
-		_, _ = fmt.Fprintf(stderr, "unknown staging action %q\n", action)
-		return 2
-	}
-	fs := sysNewFlagSet("staging "+action, stderr)
-	repo := fs.String("repo", "", "Repository slug")
-	projectRoot := fs.String("project-root", "", "Project root directory")
-	format := fs.String("format", "text", "Output format (text|json)")
-	jsonFlag := fs.Bool("json", false, "Emit JSON output")
-	valFlags := map[string]bool{"--repo": true, "-repo": true, "--project-root": true, "-project-root": true, "--format": true, "-format": true}
-	if ok, code := sysParseFlags(fs, sysReorderFlags(args[1:], valFlags), stdout); !ok {
-		return code
-	}
-	if fs.NArg() < 1 {
-		_, _ = fmt.Fprintln(stderr, "usage: delivery-gate staging <init|check> <branch> [flags]")
-		return 2
-	}
-	branch := fs.Arg(0)
-	asJSON := sysIsJSON(*format, *jsonFlag)
-	rtEnv := ResolveRuntimeEnv(opts.Env)
-	cfg, err := sysLoadProjectConfig(*projectRoot, *repo, rtEnv)
-	if err != nil {
-		return sysEmitErr(stdout, stderr, asJSON, err)
-	}
-	st := core.NewStateStore(rtEnv.StateDir)
-	rp := firstNonEmptyRT(*repo, cfg.Repo)
-	forge := opts.Forge
-	if forge == nil && cfg.ProjectRoot != "" {
-		reg := NewAppRegistry(AppRegistryOptions{
-			HomeDir:       rtEnv.HomeDir,
-			ProjectRoot:   cfg.ProjectRoot,
-			Repo:          rp,
-			DefaultBranch: cfg.DefaultBranch,
-			StateDir:      rtEnv.StateDir,
-			Apps:          cfg.Apps,
-		})
-		defer reg.Close()
-		fg, ferr := reg.Forge()
-		if ferr != nil {
-			return sysEmitErr(stdout, stderr, asJSON, ferr)
-		}
-		forge = fg
-	}
-	if action == "init" {
-		if forge == nil {
-			return sysEmitErr(stdout, stderr, asJSON, mktErr("BLOCKED_INFRA", "no forge configured", nil))
-		}
-		rec, err := core.InitStaging(context.Background(), rp, branch, cfg, forge, st, nil, opts.BranchValidator)
-		if err != nil {
-			return sysEmitErr(stdout, stderr, asJSON, err)
-		}
-		if asJSON {
-			sysWriteJSON(stdout, map[string]any{"ok": true, "staging": rec})
-		} else {
-			_, _ = fmt.Fprintf(stdout, "0|OK|0|%s\n", rec.StagingBranch)
-		}
-		return 0
-	}
-	v := core.CheckStaging(context.Background(), rp, branch, cfg, st, forge, opts.BranchValidator)
-	if asJSON {
-		sysWriteJSON(stdout, v)
-	} else {
-		_, _ = fmt.Fprintln(stdout, core.FormatVerdict(v))
-	}
-	return v.ExitCode
 }
 

@@ -16,11 +16,9 @@ type GateEvalOptions struct {
 	Trackers        []TrackerPort
 	Reviewers       []ReviewerPort
 	Workspace       WorkspacePort
-	StagingBase     *string
 	SessionID       *string
 	WorkspaceID     string
 	TaskID          *string
-	BranchValidator BranchValidator
 	ReadOnly        bool
 	Now             *time.Time
 	ActionResolver  HookActionResolver
@@ -269,30 +267,8 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			return makeVerdict(5, "CIRCUIT_BREAKER", fmt.Sprintf("pr=%d", cb.PR), map[string]any{"circuit_breaker": *cb})
 		}
 	}
-	rollup, sliceCount := false, 0
-	if opts.StagingBase == nil {
-		if pr.BaseRef != cfg.DefaultBranch {
-			return makeVerdict(3, "FIX_CONTRACT", "base!=default", nil)
-		}
-		if opts.State != nil {
-			stRec, err := opts.State.ReadStaging(pr.Repo, pr.HeadRef)
-			if err != nil {
-				return makeVerdict(1, "ERROR", err.Error(), nil)
-			}
-			rollup, sliceCount = isRollupPR(pr, stRec, cfg.DefaultBranch)
-		}
-	} else {
-		if pr.BaseRef != *opts.StagingBase {
-			return makeVerdict(3, "FIX_CONTRACT", "base!=staging", nil)
-		}
-		if opts.State == nil {
-			return makeVerdict(3, "FIX_CONTRACT", "no state", nil)
-		}
-		if _, errMsg, err := checkStagingRegistered(ctx, opts.State, opts.Forge, pr.Repo, *opts.StagingBase, cfg.DefaultBranch, opts.BranchValidator); err != nil {
-			return makeVerdict(1, "ERROR", err.Error(), nil)
-		} else if errMsg != "" {
-			return makeVerdict(3, "FIX_CONTRACT", errMsg, nil)
-		}
+	if pr.BaseRef != cfg.DefaultBranch {
+		return makeVerdict(3, "FIX_CONTRACT", "base!=default", nil)
 	}
 	if pr.FilesStatus != FilesStatusOK {
 		return makeVerdict(1, "ERROR", "files="+string(pr.FilesStatus), nil)
@@ -329,7 +305,7 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			}
 		}
 	}
-	cm := mergeDetails(meta, map[string]any{"is_rollup": rollup, "weakening_overrides": wk, "override_id": nil, "override_session_sha256": nil})
+	cm := mergeDetails(meta, map[string]any{"weakening_overrides": wk, "override_id": nil, "override_session_sha256": nil})
 	if len(wk) > 0 {
 		cm["override_id"] = wk[0]["id"]
 		cm["override_session_sha256"] = wk[0]["session_sha256"]
@@ -369,22 +345,12 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 	var cbRV *ReviewerVerdict
 	var ownRVs, rnmRVs []ReviewerVerdict
 	ctx1 := ReviewEvalContext{
-		Repo: pr.Repo, PRNumber: pr.Number, HeadSHA: pr.HeadSHA, IsRollup: rollup,
+		Repo: pr.Repo, PRNumber: pr.Number, HeadSHA: pr.HeadSHA,
 		Config: eff, BaseSHA: pr.BaseSHA, ActiveApps: activeApps, Tickets: tickets, ActiveRoles: activeRoles,
 	}
 	for _, rev := range revs {
 		if rev.EvaluatesOnFindings() {
 			continue
-		}
-		if rollup && !rev.RunLast() {
-			if mk := rev.FormatRollupBypassMarker(pr.HeadSHA, sliceCount); mk != nil {
-				if !opts.ReadOnly && opts.Forge != nil && !slices.ContainsFunc(pr.Comments, func(c CommentRecord) bool { return strings.Contains(c.Body, *mk) }) {
-					if err := opts.Forge.PostComment(ctx, pr.Repo, pr.Number, *mk); err != nil {
-						return makeVerdict(1, "ERROR", err.Error(), cm)
-					}
-				}
-				continue
-			}
 		}
 		rv, err := rev.Evaluate(ctx, pr, ctx1)
 		if err != nil {

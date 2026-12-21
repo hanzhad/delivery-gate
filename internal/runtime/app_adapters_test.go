@@ -295,9 +295,6 @@ func TestSubprocessTrackerReviewerAndSorting(t *testing.T) {
 	if err != nil || verdict.Status != core.ReviewerStatusFindings || !verdict.ReceiptEligible || verdict.Details["cb_ok"] != true {
 		t.Fatalf("Evaluate = (%+v, %v)", verdict, err)
 	}
-	if marker := revs[0].FormatRollupBypassMarker("222", 2); marker == nil || *marker != "<!-- bypass -->" {
-		t.Fatalf("FormatRollupBypassMarker = %v", marker)
-	}
 }
 
 func TestSubprocessHookActionResolverAndCallbacks(t *testing.T) {

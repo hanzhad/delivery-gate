@@ -438,7 +438,7 @@ func (s *MCPServer) handleReadOrMerge(ctx context.Context, name string, a map[st
 	if !ok {
 		return mcpErr("ERROR", "missing pr")
 	}
-	rp, sbPtr, wid := firstNonEmpty(strings.TrimSpace(strArg(a, "repo")), cfg.Repo), optStrArg(a, "staging_base"), strArg(a, "workspace_id")
+	rp, wid := firstNonEmpty(strings.TrimSpace(strArg(a, "repo")), cfg.Repo), strArg(a, "workspace_id")
 	if name == "pr_gate_status" {
 		snap, err := fg.FetchPRSnapshot(ctx, rp, prNum)
 		if err != nil {
@@ -446,7 +446,7 @@ func (s *MCPServer) handleReadOrMerge(ctx context.Context, name string, a map[st
 		}
 		v := DecidePRGate(ctx, snap, cfg, GateEvalOptions{
 			Forge: fg, State: s.st, Trackers: trs, Reviewers: rvs, Workspace: ws,
-			StagingBase: sbPtr, SessionID: sessPtr, WorkspaceID: wid, ReadOnly: true, ActionResolver: ar, Now: s.now,
+			SessionID: sessPtr, WorkspaceID: wid, ReadOnly: true, ActionResolver: ar, Now: s.now,
 		})
 		return map[string]any{
 			"ok": v.ExitCode == 0, "exit_code": v.ExitCode, "status": v.Status,
@@ -486,7 +486,7 @@ func (s *MCPServer) handleReadOrMerge(ctx context.Context, name string, a map[st
 	v := MergePR(ctx, rp, prNum, cfg, MergePROptions{
 		GateEvalOptions: GateEvalOptions{
 			Forge: fg, State: s.st, Trackers: trs, Reviewers: rvs, Workspace: ws,
-			StagingBase: sbPtr, SessionID: sessPtr, WorkspaceID: wid, ActionResolver: ar, ConfirmOwner: confirmOwner, Now: s.now,
+			SessionID: sessPtr, WorkspaceID: wid, ActionResolver: ar, ConfirmOwner: confirmOwner, Now: s.now,
 		},
 		ExpectedHeadSHA: &headToUse,
 	})

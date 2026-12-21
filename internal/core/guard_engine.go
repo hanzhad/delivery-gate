@@ -12,24 +12,11 @@ import (
 	"time"
 )
 
-// SessionLeaseEvent records a workspace lifecycle event for stop-hook evaluation.
-type SessionLeaseEvent struct{ WorkspaceID, Action, StopStatus string }
-
-// StopRetryKey scopes stop-hook retry counts by workspace and head commit.
-type StopRetryKey struct{ WorkspaceID, HeadSHA string }
-
-// StopOptions configures EvaluateStop retry enforcement.
-type StopOptions struct {
-	RetryCounts map[StopRetryKey]int
-	HeadSHA     string
-	MaxRetries  int
-}
-
 // GuardContext provides session, workspace, tool, and policy context for guard evaluation.
 type GuardContext struct {
 	SessionID, RootSessionID, ProjectRoot, StateDir, Cwd, HomeDir, WorkspaceRuleHint, WorkspaceID, Branch, TaskID string
 	IsCoordinator, IsWindows                                                                                      bool
-	StagingBranches, ProtectedPaths, MCPToolSuffixes, MutatingTools, CoordinatorBlockedTools                      []string
+	ProtectedPaths, MCPToolSuffixes, MutatingTools, CoordinatorBlockedTools                      []string
 	ExecTools, CLIModuleAliases, WritableRoots, ProtectedEnvVars, SensitiveKeys, ReadOnlyTools                    []string
 	MCPWrappers                                                                                                   []MCPWrapperSpec
 	ResolveHeadBranch                                                                                             func(dir string) string
@@ -74,7 +61,6 @@ type PreToolOptions struct {
 
 var (
 	guardActionRank       = map[GuardAction]int{GuardActionAllow: 0, GuardActionRewrite: 1, GuardActionAsk: 2, GuardActionDeny: 3}
-	guardTerminalStatuses = wordSet("CIRCUIT_BREAKER PR_TOO_LARGE SLICE_TOO_LARGE BLOCKED_INFRA NEEDS_OWNER READY_NO_MERGE MERGED")
 	guardEnvTemplates     = wordSet(".env.example .env.sample .env.template")
 	guardAppAskVerbs      = wordSet("register remove install update")
 	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --staging-base --range --config --head --base --title --body")
@@ -282,7 +268,7 @@ func hostDenyReason(ctx GuardContext) string {
 	return "host-checkout write blocked: use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
 }
 func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
-	if len(cmdToks) < 2 || (guardCmdBase(cmdToks[0]) != "delivery-gate" && guardCmdBase(cmdToks[0]) != "pr-gate") {
+	if len(cmdToks) < 2 || guardCmdBase(cmdToks[0]) != "delivery-gate" {
 		return nil
 	}
 	var pos []string
@@ -474,61 +460,6 @@ func segWriteTargets(cmdToks []string) []string {
 		return out[min(1, len(out)):]
 	}
 	return out
-}
-func checkStagingPush(cmdToks []string, ctx GuardContext) *GuardDecision {
-	if len(cmdToks) == 0 || guardCmdBase(cmdToks[0]) != "git" {
-		return nil
-	}
-	sub, sargs := parseGitSubcommand(cmdToks)
-	st := toSet(ctx.StagingBranches, false)
-	if sub != "push" || len(st) == 0 {
-		return nil
-	}
-	var pos, dsts []string
-	skipNext, hasTags := false, false
-	for _, x := range sargs {
-		if skipNext {
-			skipNext = false
-		} else if x == "--all" || x == "--mirror" {
-			return denyDecision(x)
-		} else if x == "--tags" {
-			hasTags = true
-		} else if x == "--repo" || x == "--receive-pack" || x == "--exec" || x == "-o" || x == "--push-option" {
-			skipNext = true
-		} else if !strings.HasPrefix(x, "-") {
-			pos = append(pos, x)
-		}
-	}
-	for _, r := range pos[min(1, len(pos)):] {
-		dst := r
-		if idx := strings.LastIndexByte(r, ':'); idx >= 0 {
-			dst = r[idx+1:]
-		}
-		dst = strings.TrimPrefix(strings.TrimLeft(dst, "+"), "refs/heads/")
-		if dst == "" || strings.ContainsAny(dst, "*?[") || st[dst] {
-			return denyDecision(fmt.Sprintf("push staging '%s'", firstNonEmpty(dst, ":")))
-		}
-		dsts = append(dsts, dst)
-	}
-	if (hasTags && len(dsts) == 0) || (len(dsts) > 0 && !slices.Contains(dsts, "HEAD")) {
-		return nil
-	}
-	br := strings.TrimSpace(ctx.Branch)
-	if br == "HEAD" {
-		br = ""
-	}
-	if ctx.ResolveHeadBranch != nil && guardBaseDir(ctx) != "" {
-		if r := strings.TrimSpace(ctx.ResolveHeadBranch(guardBaseDir(ctx))); r != "" && r != "HEAD" {
-			br = r
-		}
-	}
-	if st[br] {
-		return denyDecision(fmt.Sprintf("push staging '%s'", br))
-	}
-	if br == "" {
-		return &GuardDecision{Action: GuardActionAsk, Reason: "unverified push"}
-	}
-	return nil
 }
 func shouldRunMCPMatcher(toolName, ts string, ctx GuardContext, hasSeg bool) bool {
 	rn := strings.TrimSpace(toolName)
@@ -724,9 +655,6 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		if len(redirs) > 0 {
 			writeArgs, dec = append(writeArgs, redirs...), pickDecision(dec, hostBarrier(c, redirs))
 		}
-		if enforceLayerB {
-			dec = pickDecision(dec, checkStagingPush(cmdToks, c))
-		}
 		if enginePerimeter {
 			dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, enforceLayerB, c, dgAction))
 		}
@@ -776,42 +704,3 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	return dec
 }
 
-// EvaluateStop blocks session exit when active workspace leases remain open within retry limits.
-func EvaluateStop(_ string, events []SessionLeaseEvent, opts StopOptions) GuardDecision {
-	maxRetries := opts.MaxRetries
-	if maxRetries <= 0 {
-		maxRetries = 3
-	}
-	var openOrder, pending []string
-	seenOrder, openSet := map[string]bool{}, map[string]bool{}
-	for _, ev := range events {
-		wid, act, st := strings.TrimSpace(ev.WorkspaceID), strings.ToLower(strings.TrimSpace(ev.Action)), strings.ToUpper(strings.TrimSpace(ev.StopStatus))
-		if wid != "" && (act == "acquire" || act == "resume") && !guardTerminalStatuses[st] {
-			if !seenOrder[wid] {
-				seenOrder[wid], openOrder = true, append(openOrder, wid)
-			}
-			openSet[wid] = true
-		} else if wid != "" && (act == "acquire" || act == "resume" || act == "release" || act == "park" || guardTerminalStatuses[st]) {
-			delete(openSet, wid)
-		}
-	}
-	for _, wid := range openOrder {
-		key := StopRetryKey{WorkspaceID: wid, HeadSHA: opts.HeadSHA}
-		if cnt := opts.RetryCounts[key]; openSet[wid] && cnt < maxRetries {
-			if opts.RetryCounts != nil {
-				opts.RetryCounts[key] = cnt + 1
-			}
-			pending = append(pending, fmt.Sprintf("'%s' (%d/%d)", wid, cnt+1, maxRetries))
-		}
-	}
-	if len(pending) == 1 {
-		return *denyDecision("open lease " + pending[0])
-	}
-	if len(pending) > 1 {
-		return *denyDecision("open leases " + strings.Join(pending, ", "))
-	}
-	if len(openSet) > 0 {
-		return GuardDecision{Action: GuardActionAllow, Reason: "retry limit reached"}
-	}
-	return GuardDecision{Action: GuardActionAllow, Reason: "no open leases"}
-}

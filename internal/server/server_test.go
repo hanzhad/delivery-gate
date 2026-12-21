@@ -140,9 +140,6 @@ func newTestServer(t *testing.T, env runtime.RuntimeEnv, netCfg runtime.Marketpl
 		HarnessSync: func(_ context.Context, _ string, _ runtime.HarnessSyncRequest) (map[string]any, error) {
 			return map[string]any{"written": []string{}, "pruned": []string{}}, nil
 		},
-		GitDiff: func(_, _ string) (string, error) {
-			return "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+package a\n", nil
-		},
 		CoreReleaseURL: "https://releases.example/latest",
 	})
 	if err != nil {
@@ -338,8 +335,8 @@ func TestProjectEndpointsAndZeroSecretLeak(t *testing.T) {
 		t.Fatalf("POST rules-sync failed: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doJSONReq(t, h, http.MethodGet, "/api/v1/projects/"+slug+"/diff-check", "", nil, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"prod_lines":1`) {
-		t.Fatalf("GET diff-check failed: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET diff-check should be removed (404), got: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

@@ -290,7 +290,7 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 	if opts.Now != nil {
 		ts = opts.Now.UTC()
 	}
-	sb, sid := strings.TrimSpace(derefStr(opts.StagingBase)), strings.TrimSpace(derefStr(opts.SessionID))
+	sid := strings.TrimSpace(derefStr(opts.SessionID))
 	if opts.ConfirmOwner && sid == "" {
 		return makeVerdict(1, "ERROR", "confirm_owner requires session", nil)
 	}
@@ -325,7 +325,7 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 
 	var pr PRSnapshot
 	mv, done := func() (GateVerdict, bool) {
-		_, unlock, err := opts.State.MergeLock(ctx, repo, firstNonEmpty(sb, cfg.DefaultBranch))
+		_, unlock, err := opts.State.MergeLock(ctx, repo, cfg.DefaultBranch)
 		if err != nil {
 			return makeVerdict(1, "ERROR", err.Error(), nil), true
 		}
@@ -372,9 +372,6 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 		if !out.Merged {
 			return makeVerdict(1, "ERROR", firstNonEmpty(derefStr(out.Error), "merge failed"), nil), true
 		}
-		if sb != "" && out.MergeCommitOID == "" {
-			return makeVerdict(1, "ERROR", firstNonEmpty(derefStr(out.Error), "merge succeeded without merge_commit_oid; staging ledger not updated"), nil), true
-		}
 		var oidPtr *string
 		if out.MergeCommitOID != "" {
 			oid := out.MergeCommitOID
@@ -382,21 +379,6 @@ func MergePR(ctx context.Context, repo string, prNumber int, cfg ProjectConfig, 
 		}
 		if err := auditReceipt(ctx, opts.Forge, opts.State, pr, ReceiptStatusMerged, v, ts, oidPtr); err != nil {
 			return makeVerdict(1, "ERROR", err.Error(), nil), true
-		}
-		if sb != "" && out.MergeCommitOID != "" {
-			stRec, err := opts.State.ReadStaging(pr.Repo, sb)
-			if err != nil {
-				return makeVerdict(1, "ERROR", err.Error(), nil), true
-			}
-			if stRec != nil {
-				stRec.LatestVerifiedTip = out.MergeCommitOID
-				if !slices.Contains(stRec.VerifiedCommits, out.MergeCommitOID) {
-					stRec.VerifiedCommits = append(stRec.VerifiedCommits, out.MergeCommitOID)
-				}
-				if _, err := opts.State.SaveStaging(*stRec); err != nil {
-					return makeVerdict(1, "ERROR", err.Error(), nil), true
-				}
-			}
 		}
 		return makeVerdict(0, "MERGED", fmt.Sprintf("merged #%d", pr.Number), mergeDetails(v.Details, map[string]any{"merge_commit_oid": out.MergeCommitOID})), false
 	}()

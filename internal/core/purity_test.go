@@ -265,6 +265,33 @@ func TestCoreNoExtractedGateOrLifecycleSymbols(t *testing.T) {
 	}
 }
 
+func TestCoreNoExtractedS10Symbols(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbidden := []string{
+		"checkStagingPush",
+		"EvaluateStop",
+		"StagingRecord",
+		"FormatRollupBypassMarker",
+		`"pr-gate"`,
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden extracted S10 symbol "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core extracted S10 violations:\n%s", strings.Join(violations, "\n"))
+	}
+}
+
 func TestGoModHasZeroExternalDependencies(t *testing.T) {
 	goModPath := filepath.Join("..", "..", "go.mod")
 	data, err := os.ReadFile(goModPath)
@@ -373,7 +400,6 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 		"GateReceipt":          true,
 		"GateEvalRecord":       true,
 		"OwnerOverrideRecord":  true,
-		"StagingRecord":        true,
 		"CircuitBreakerRecord": true,
 		"WorkspaceLease":       true,
 		"ExecResult":           true,

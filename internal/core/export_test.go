@@ -3,13 +3,11 @@ package core
 // NewTestForgeFake returns a configured in-memory ForgePort fake for contract verification.
 func NewTestForgeFake() ForgePort {
 	return &stubLifecycleForge{
-		stubStagingForge: stubStagingForge{
+		stubEvalForge: stubEvalForge{
 			stubForge: stubForge{
 				protectedGlobs: []string{".github/workflows/**"},
 				actor:          "agent-bot",
 			},
-			openPRs:        []PRSnapshot{{Repo: "acme/demo", Number: 7, HeadRef: "feat/x", State: "OPEN", HeadSHA: "deadbeef", FilesStatus: "ok"}},
-			remoteBranchID: "cafebabe",
 		},
 		snapshots:    []PRSnapshot{{Repo: "acme/demo", Number: 7, State: "OPEN", HeadSHA: "deadbeef", FilesStatus: "ok"}},
 		mergeOut:     MergeOutcome{Merged: true, MergeCommitOID: "feedface"},

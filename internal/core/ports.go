@@ -39,9 +39,7 @@ type WorkspacePort interface {
 type ForgePort interface {
 	ProtectedPathGlobs() []string
 	FetchPRSnapshot(ctx context.Context, repo string, prNumber int) (PRSnapshot, error)
-	FindOpenPRsByHead(ctx context.Context, repo, headRef string) ([]PRSnapshot, error)
 	CompareCommits(ctx context.Context, repo, baseOID, headOID string) ([]ChangedFile, error)
-	EnsureRemoteBranch(ctx context.Context, repo, branch, fromRef string) (string, error)
 	CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error)
 	AssignPR(ctx context.Context, repo string, prNumber int, assignees []string) error
 	PostComment(ctx context.Context, repo string, prNumber int, body string) error
@@ -70,5 +68,4 @@ type ReviewerPort interface {
 	CountsTowardBreaker() bool
 	Evaluate(ctx context.Context, pr PRSnapshot, evalCtx ReviewEvalContext) (ReviewerVerdict, error)
 	Health(ctx context.Context, config ProjectConfig) (map[string]any, error)
-	FormatRollupBypassMarker(headSHA string, sliceCount int) *string
 }

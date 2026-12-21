@@ -456,7 +456,7 @@ func runOverrideSub(cli CLIContext, args []string) (map[string]any, string, erro
 
 func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
 	if len(args) == 0 {
-		return nil, "", errors.New("app requires action: install|update|remove|register|list|source")
+		return nil, "", errors.New("app requires action: install|update|remove|register|list|run|source")
 	}
 	switch args[0] {
 	case "source":
@@ -570,6 +570,76 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 			lines = append(lines, "skipped local: "+strings.Join(res.SkippedLocal, ", "))
 		}
 		return pay, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps updated"), nil
+	case "run":
+		pf, err := parseSubFlags("app run", args[1:], "project-root", "stdin-json")
+		if err != nil || len(pf.pos) < 2 {
+			return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
+		}
+		appName, actionName := strings.TrimSpace(pf.arg(0)), strings.TrimSpace(pf.arg(1))
+		if appName == "" || actionName == "" {
+			return nil, "", errors.New("app run requires <app> and <action>")
+		}
+		projectRoot := resolveRootArg(pf.s("project-root"), cli.Cwd)
+		var repo, defBranch string
+		var cfgApps []core.AppBinding
+		appOpts := map[string]any{}
+		if cfg, cErr := core.LoadConfig(projectRoot, cli.parseOpts()); cErr == nil {
+			repo, defBranch, cfgApps = cfg.Repo, cfg.DefaultBranch, cfg.Apps
+			for _, b := range cfg.Apps {
+				if b.Enabled && (b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+					for k, v := range b.Options {
+						appOpts[k] = v
+					}
+					break
+				}
+			}
+		}
+		var stdinParams map[string]any
+		if pf.b("stdin-json") {
+			stdinParams, err = readStdinJSON(cli.Stdin)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		reg := NewAppRegistry(AppRegistryOptions{
+			HomeDir:       cli.Env.HomeDir,
+			ProjectRoot:   projectRoot,
+			Repo:          repo,
+			DefaultBranch: defBranch,
+			StateDir:      cli.Env.StateDir,
+			Apps:          cfgApps,
+		})
+		defer reg.Close()
+		canon := reg.resolveCanon(appName)
+		reqParams := map[string]any{
+			"action":  actionName,
+			"options": appOpts,
+			"event": map[string]any{
+				"project_root":   projectRoot,
+				"cwd":            cli.Cwd,
+				"repo":           repo,
+				"default_branch": defBranch,
+				"state_dir":      cli.Env.StateDir,
+				"options":        appOpts,
+			},
+		}
+		if len(stdinParams) > 0 {
+			reqParams["params"] = stdinParams
+		}
+		if len(pf.pos) > 2 {
+			reqParams["args"] = pf.pos[2:]
+		}
+		res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{})
+		if err != nil {
+			return nil, "", err
+		}
+		pay := map[string]any{"ok": true, "app": canon, "action": actionName, "result": res}
+		if rm, ok := res.(map[string]any); ok {
+			if okVal, hasOK := rm["ok"].(bool); hasOK && !okVal {
+				pay["ok"] = false
+			}
+		}
+		return pay, fmt.Sprintf("%s:%s ok", canon, actionName), nil
 	case "list":
 		if _, err := parseSubFlags("app list", args[1:], "project-root", ""); err != nil {
 			return nil, "", err

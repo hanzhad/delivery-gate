@@ -148,15 +148,7 @@ func TestRunGuardStopFastPathAndRetries(t *testing.T) {
 		t.Errorf("guard stop fast = %v, want allow", m)
 	}
 
-	// Active lease event denies stop until max_retries is reached.
-	evPay := `{"session_id":"s2","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_retries":1,"events":[{"workspace_id":"ws-1","action":"acquire"}]}`
-	cli, out, _ = newTestCLI(t, homeDir, unconfDir, evPay)
-	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
-		t.Fatalf("guard stop active rc=%d out=%s", rc, out.String())
-	}
-	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
-		t.Errorf("guard stop active = %v, want deny", m)
-	}
+
 }
 
 func TestRunMCPCLIModeSeparationAndJSONRPC(t *testing.T) {
@@ -195,34 +187,76 @@ func TestRunMCPCLIModeSeparationAndJSONRPC(t *testing.T) {
 	}
 }
 
-func TestRunGuardStagingPushBlockedAndWorktreeWritableRoot(t *testing.T) {
+func TestRunGuardWorktreeWritableRootFromWorkspaceApp(t *testing.T) {
 	homeDir := t.TempDir()
 	projRoot := t.TempDir()
 	installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+	installTestApp(t, homeDir, "ws-app", []string{"workspace"}, "", "")
 	installTestGuardApp(t, homeDir, "harness-app", []string{"secret_tok"})
 	writeTestProjectConfig(t, projRoot, "owner/repo", map[string]any{
 		"fg": map[string]any{"app": "fg-app", "enabled": true},
+		"ws": map[string]any{"app": "ws-app", "enabled": true, "options": map[string]any{"writable_roots": []any{".worktrees"}}},
 	})
 
-	// Finding 4: git push origin main is blocked because StagingBranches includes default_branch.
-	pushPay := `{"tool_name":"run_command","args":{"CommandLine":"git push origin main"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
-	cli, out, _ := newTestCLI(t, homeDir, projRoot, pushPay)
-	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
-		t.Fatalf("guard check push rc=%d out=%s", rc, out.String())
-	}
-	if m := decodeCLIJSON(t, out); m["action"] != "deny" {
-		t.Errorf("git push origin main = %v, want deny", m)
-	}
-
-	// Finding 3: worktree path under <StateDir>/worktrees/ resolves back to projRoot via WritableRoots.
-	wtPath := filepath.Join(homeDir, "state", "worktrees", "ws-1", "main.go")
+	wtPath := filepath.Join(projRoot, ".worktrees", "ws-1", "main.go")
 	wtPay := `{"tool_name":"edit_file","args":{"Path":"` + filepath.ToSlash(wtPath) + `"},"cwd":"` + filepath.ToSlash(projRoot) + `"}`
-	cli, out, _ = newTestCLI(t, homeDir, projRoot, wtPay)
+	cli, out, _ := newTestCLI(t, homeDir, projRoot, wtPay)
 	if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
 		t.Fatalf("guard check worktree rc=%d out=%s", rc, out.String())
 	}
 	if m := decodeCLIJSON(t, out); m["action"] != "allow" {
 		t.Errorf("worktree edit = %v, want allow inside writable root", m)
+	}
+}
+
+func TestRunGuardStopWarnsOnAppFailureAndEvaluatesDistinctBindings(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	// Case 1: Broken/crashing stop guard emits warning in allow reason instead of "clean".
+	badRepo := t.TempDir()
+	installTestApp(t, homeDir, "broken-stop-guard", []string{"guard"}, "", "")
+	writeTestProjectConfig(t, badRepo, "owner/bad-stop", map[string]any{
+		"broken": map[string]any{"app": "broken-stop-guard", "enabled": true},
+	})
+	cli, out, _ := newTestCLI(t, homeDir, badRepo, `{"session_id":"s-bad","cwd":"`+filepath.ToSlash(badRepo)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop broken app rc=%d out=%s", rc, out.String())
+	}
+	badRes := decodeCLIJSON(t, out)
+	if badRes["action"] != "allow" || !strings.Contains(strVal(badRes["reason"]), "warning:") {
+		t.Errorf("guard stop broken app = %v, want allow with warning reason", badRes)
+	}
+
+	// Case 2: Global binding with stop_action=allow and project binding of the same app with stop_action=deny must return deny.
+	sameAppRepo := t.TempDir()
+	installS10HelperApp(t, homeDir, "shared-stop-app", []string{"guard"})
+	if _, _, err := SaveHomeConfig(homeDir, map[string]any{
+		"version": 3,
+		"apps": map[string]any{
+			"global-stop": map[string]any{
+				"app":     "shared-stop-app",
+				"enabled": true,
+				"options": map[string]any{"stop_action": "allow", "stop_reason": "global-ok"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+	writeTestProjectConfig(t, sameAppRepo, "owner/shared-stop", map[string]any{
+		"proj-stop": map[string]any{
+			"app":     "shared-stop-app",
+			"enabled": true,
+			"options": map[string]any{"stop_action": "deny", "stop_reason": "project-denied"},
+		},
+	})
+	cli, out, _ = newTestCLI(t, homeDir, sameAppRepo, `{"session_id":"s-both","cwd":"`+filepath.ToSlash(sameAppRepo)+`"}`)
+	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
+		t.Fatalf("guard stop global+project rc=%d out=%s", rc, out.String())
+	}
+	bothRes := decodeCLIJSON(t, out)
+	if bothRes["action"] != "deny" || !strings.Contains(strVal(bothRes["reason"]), "project-denied") {
+		t.Errorf("guard stop global allow + project deny = %v, want deny with project-denied", bothRes)
 	}
 }
 
@@ -329,9 +363,14 @@ func TestRunGuardPayloadMappingNestedToolCallAndArgs(t *testing.T) {
 		t.Errorf("nested cross-repo edit = %v, want deny", m)
 	}
 
-	// guard stop --stdin-json extracts aliased session_id/root_session_id keys.
-	stopPay := `{"conversation_id":"child-s","root_conversation_id":"root-s","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","max_retries":1,"events":[{"workspace_id":"ws-9","action":"acquire"}]}`
-	cli, out, _ = newTestCLI(t, homeDir, repoA, stopPay)
+	// guard stop --stdin-json extracts aliased session_id/root_session_id keys and dispatches guard.stop RPC.
+	stopRepo := t.TempDir()
+	installS10HelperApp(t, homeDir, "s10-alias-stop", []string{"guard"})
+	writeTestProjectConfig(t, stopRepo, "owner/stop-alias", map[string]any{
+		"sg": map[string]any{"app": "s10-alias-stop", "enabled": true, "options": map[string]any{"stop_action": "deny", "stop_reason": "alias-stop"}},
+	})
+	stopPay := `{"conversation_id":"child-s","root_conversation_id":"root-s","cwd":"` + filepath.ToSlash(stopRepo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, stopRepo, stopPay)
 	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
 		t.Fatalf("guard stop alias rc=%d out=%s", rc, out.String())
 	}
@@ -421,8 +460,13 @@ func TestRunGuardPayloadMappingObjectFormMCPWrapperAndResponseMapping(t *testing
 	if m := decodeCLIJSON(t, out); m["action"] != "allow" || m["decision"] != "pass" {
 		t.Errorf("stop flat allow = %v, want action=allow decision=pass", m)
 	}
-	evPay := `{"session_id":"s-flat-2","head_sha":"cccccccccccccccccccccccccccccccccccccccc","max_retries":1,"events":[{"workspace_id":"ws-2","action":"acquire"}]}`
-	cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), evPay)
+	flatStopRepo := t.TempDir()
+	installS10HelperApp(t, homeDir, "s10-flat-stop", []string{"guard"})
+	writeTestProjectConfig(t, flatStopRepo, "owner/flat-stop", map[string]any{
+		"sg": map[string]any{"app": "s10-flat-stop", "enabled": true, "options": map[string]any{"stop_action": "deny", "stop_reason": "flat-stop"}},
+	})
+	evPay := `{"session_id":"s-flat-2","cwd":"` + filepath.ToSlash(flatStopRepo) + `"}`
+	cli, out, _ = newTestCLI(t, homeDir, flatStopRepo, evPay)
 	if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
 		t.Fatalf("guard stop flat deny rc=%d out=%s", rc, out.String())
 	}
@@ -556,6 +600,11 @@ func TestRunGuardAntigravityGoldenNestedResponseMappingAndBOM(t *testing.T) {
 	}
 
 	// Nested stop.deny maps deny -> continue and stop.allow maps allow -> allow, including with UTF-8 BOM.
+	agStopRepo := t.TempDir()
+	installS10HelperApp(t, homeDir, "s10-ag-stop", []string{"guard"})
+	writeTestProjectConfig(t, agStopRepo, "owner/ag-stop", map[string]any{
+		"sg": map[string]any{"app": "s10-ag-stop", "enabled": true, "options": map[string]any{"stop_action": "deny", "stop_reason": "ag-stop"}},
+	})
 	for _, tc := range []struct {
 		name   string
 		prefix string
@@ -563,8 +612,8 @@ func TestRunGuardAntigravityGoldenNestedResponseMappingAndBOM(t *testing.T) {
 		{name: "plain", prefix: ""},
 		{name: "utf8-bom", prefix: bom},
 	} {
-		stopDenyPay := `{"conversationId":"s-ag-deny-` + tc.name + `","head_sha":"cccccccccccccccccccccccccccccccccccccccc","max_retries":1,"events":[{"workspace_id":"ws-2","action":"acquire"}]}`
-		cli, out, _ = newTestCLI(t, homeDir, t.TempDir(), tc.prefix+stopDenyPay)
+		stopDenyPay := `{"conversationId":"s-ag-deny-` + tc.name + `","cwd":"` + filepath.ToSlash(agStopRepo) + `"}`
+		cli, out, _ = newTestCLI(t, homeDir, agStopRepo, tc.prefix+stopDenyPay)
 		if rc := RunGuardCLI(context.Background(), cli, []string{"stop", "--stdin-json"}); rc != 0 {
 			t.Fatalf("guard stop deny (%s) rc=%d out=%s", tc.name, rc, out.String())
 		}

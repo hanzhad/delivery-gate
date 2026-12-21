@@ -201,10 +201,6 @@ func TestUnwrapCommandAndMutatingClassification(t *testing.T) {
 		t.Errorf("unwrap cmd /c = %v, want [git status]", got)
 	}
 
-	uPyAlias := UnwrapCommand(TokenizeShell(`python3 -m delivery_gate.cli status`, true), []string{"delivery_gate.cli"}, "")
-	if got := tokenValues(uPyAlias.Tokens); !reflect.DeepEqual(got, []string{"pr-gate", "status"}) {
-		t.Errorf("unwrap python -m alias = %v, want [pr-gate status]", got)
-	}
 
 	uPyInline := UnwrapCommand(TokenizeShell(`python3 -c "print(1)"`, true), nil, "")
 	if got := tokenValues(uPyInline.Tokens); !reflect.DeepEqual(got, []string{"python3", "-c", "print(1)"}) {

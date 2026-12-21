@@ -24,14 +24,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 		t.Errorf("FetchPRSnapshot returned incomplete snapshot: %+v", snap)
 	}
 
-	prs, err := fg.FindOpenPRsByHead(ctx, "acme/demo", "feat/x")
-	if err != nil {
-		t.Fatalf("FindOpenPRsByHead failed: %v", err)
-	}
-	if len(prs) == 0 {
-		t.Errorf("FindOpenPRsByHead returned empty slice")
-	}
-
 	files, err := fg.CompareCommits(ctx, "acme/demo", "111", "222")
 	if err != nil {
 		t.Fatalf("CompareCommits failed: %v", err)
@@ -40,10 +32,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 		t.Errorf("CompareCommits returned invalid files: %+v", files)
 	}
 
-	oid, err := fg.EnsureRemoteBranch(ctx, "acme/demo", "staging/plan-1", "main")
-	if err != nil || oid == "" {
-		t.Fatalf("EnsureRemoteBranch = (%q, %v), want non-empty oid", oid, err)
-	}
 
 	prNum, err := fg.CreatePR(ctx, "acme/demo", "feat/x", "main", "feat: contract", "Refs #1")
 	if err != nil || prNum <= 0 {
@@ -180,7 +168,6 @@ func RunReviewerPortContract(t *testing.T, makeReviewer func(t *testing.T) core.
 	_ = rev.Priority()
 	_ = rev.RunLast()
 	_ = rev.CountsTowardBreaker()
-	_ = rev.FormatRollupBypassMarker("222", 2)
 
 	health, err := rev.Health(ctx, core.ProjectConfig{Repo: "acme/demo"})
 	if err != nil || health == nil {

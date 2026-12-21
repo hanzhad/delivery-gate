@@ -165,14 +165,8 @@ func (a *SubprocessForgeAdapter) ProtectedPathGlobs() []string {
 func (a *SubprocessForgeAdapter) FetchPRSnapshot(ctx context.Context, repo string, pr int) (core.PRSnapshot, error) {
 	return callDecode[core.PRSnapshot](ctx, a.proc, "forge.fetch_pr_snapshot", kv{"repo": repo, "pr_number": pr})
 }
-func (a *SubprocessForgeAdapter) FindOpenPRsByHead(ctx context.Context, repo, headRef string) ([]core.PRSnapshot, error) {
-	return callDecode[[]core.PRSnapshot](ctx, a.proc, "forge.find_open_prs_by_head", kv{"repo": repo, "head_ref": headRef}, "prs")
-}
 func (a *SubprocessForgeAdapter) CompareCommits(ctx context.Context, repo, baseOID, headOID string) ([]core.ChangedFile, error) {
 	return callDecode[[]core.ChangedFile](ctx, a.proc, "forge.compare_commits", kv{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "files")
-}
-func (a *SubprocessForgeAdapter) EnsureRemoteBranch(ctx context.Context, repo, branch, fromRef string) (string, error) {
-	return callStr(ctx, a.proc, "forge.ensure_remote_branch", kv{"repo": repo, "branch": branch, "from_ref": fromRef}, "oid", "sha")
 }
 func (a *SubprocessForgeAdapter) CreatePR(ctx context.Context, repo, head, base, title, body string) (int, error) {
 	res, err := a.proc.Call(ctx, "forge.create_pr", kv{"repo": repo, "head": head, "base": base, "title": title, "body": body}, CallOptions{})
@@ -317,7 +311,7 @@ func (a *SubprocessReviewerAdapter) Evaluate(ctx context.Context, pr core.PRSnap
 	maps.Copy(om, a.options)
 	ctxP := kv{
 		"repo": evalCtx.Repo, "pr_number": evalCtx.PRNumber, "head_sha": evalCtx.HeadSHA, "base_sha": firstNonEmptyRT(evalCtx.BaseSHA, pr.BaseSHA),
-		"is_rollup": evalCtx.IsRollup, "finding_commits": evalCtx.FindingCommits, "active_apps": evalCtx.ActiveApps,
+		"finding_commits": evalCtx.FindingCommits, "active_apps": evalCtx.ActiveApps,
 		"tickets": evalCtx.Tickets, "active_roles": evalCtx.ActiveRoles, "options": om,
 	}
 	var co CallOptions
@@ -337,13 +331,6 @@ func (a *SubprocessReviewerAdapter) Evaluate(ctx context.Context, pr core.PRSnap
 }
 func (a *SubprocessReviewerAdapter) Health(ctx context.Context, cfg core.ProjectConfig) (kv, error) {
 	return callDecode[kv](ctx, a.proc, "reviewer.health", healthPayload(cfg, a.options))
-}
-func (a *SubprocessReviewerAdapter) FormatRollupBypassMarker(headSHA string, sliceCount int) *string {
-	s, err := callStr(context.Background(), a.proc, "reviewer.format_rollup_bypass_marker", kv{"head_sha": headSHA, "slice_count": sliceCount}, "marker")
-	if err != nil || s == "" {
-		return nil
-	}
-	return &s
 }
 func synthesizePRDiff(pr *core.PRSnapshot) *string {
 	if pr == nil {

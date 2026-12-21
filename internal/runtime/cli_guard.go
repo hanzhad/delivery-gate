@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -240,7 +239,7 @@ func crossRepoGuardApps(apps []core.AppBinding, targetRepo string) []core.AppBin
 }
 
 func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
-	roots := []string{filepath.Join(env.StateDir, "worktrees")}
+	var roots []string
 	if cfg == nil {
 		return roots
 	}
@@ -260,28 +259,6 @@ func staticWritableRoots(cfg *core.ProjectConfig, env RuntimeEnv) []string {
 	return roots
 }
 
-func loadStagingBranches(stateDir, repo, defBranch string) []string {
-	var out []string
-	if b := strings.TrimSpace(defBranch); b != "" {
-		out = append(out, b)
-	}
-	matches, _ := filepath.Glob(filepath.Join(stateDir, "receipts", "staging-*.json"))
-	sort.Strings(matches)
-	for _, p := range matches {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var rec map[string]any
-		if json.Unmarshal(b, &rec) == nil {
-			rp, sb := strings.TrimSpace(strVal(rec["repo"])), strings.TrimSpace(strVal(rec["staging_branch"]))
-			if sb != "" && (repo == "" || rp == repo) && !slices.Contains(out, sb) {
-				out = append(out, sb)
-			}
-		}
-	}
-	return out
-}
 
 func readJSONPayload(r io.Reader) (map[string]any, error) {
 	b, err := io.ReadAll(r)
@@ -353,7 +330,7 @@ func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[
 	cwd, prArg := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"]))
 	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
 		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers,
-		CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: goruntime.GOOS == "windows",
+		IsWindows: goruntime.GOOS == "windows",
 	})
 	var po, cwdRoot any
 	txt, mode := "none", "layer_a_only"
@@ -466,7 +443,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "missing tool_name"}, "deny"
 	}
 	cwd, prArg, isWin, pOpts := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"])), goruntime.GOOS == "windows", cli.parseOpts()
-	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, IsWindows: isWin}
+	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers, IsWindows: isWin}
 	plan := core.ExtractGuardTargets(tn, ta, tOpts)
 	if plan.HasUngatedPaths {
 		if fb := firstNonEmptyRT(plan.CwdRoot, prArg); fb != "" {
@@ -539,7 +516,6 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		adapterRules := append([]core.CommandGuardRule(nil), globalEval.adapterRules...)
 		askRules := append([]core.AskRule(nil), globalEval.askRules...)
 		barriers := globalEval.barriers
-		var stgBranches []string
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
 			reg := NewAppRegistry(AppRegistryOptions{
@@ -571,7 +547,6 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			hostRepo := strings.TrimSpace(cfg.Repo)
 			targetRepo := firstNonEmptyRT(leaseRepo, extractArgRepo(pay, ta, evalArgs), hostRepo)
 			crossRepo := targetRepo != "" && !strings.EqualFold(targetRepo, hostRepo)
-			stgBranches = loadStagingBranches(cli.Env.StateDir, targetRepo, cfg.DefaultBranch)
 
 			projApps := filterProjectGuardApps(cfg.Apps, globalEval.globalApps, globalEval.aliasMap)
 			if crossRepo {
@@ -634,10 +609,10 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			SessionID: sid, RootSessionID: rsid, IsCoordinator: isCoord, IsWindows: isWin,
 			ProjectRoot: rt, StateDir: cli.Env.StateDir, Cwd: cwd, HomeDir: cli.Env.HomeDir,
 			WorkspaceID: wsID, Branch: branch, TaskID: strVal(pay["task_id"]),
-			StagingBranches: stgBranches, ProtectedPaths: gm.protectedPaths, MCPToolSuffixes: gm.mcpToolSuffixes,
+			ProtectedPaths: gm.protectedPaths, MCPToolSuffixes: gm.mcpToolSuffixes,
 			MutatingTools: gm.mutatingTools, CoordinatorBlockedTools: gm.coordinatorBlocked,
 			ExecTools: gm.execTools, ReadOnlyTools: gm.readOnlyTools, SensitiveKeys: gm.sensitiveKeys,
-			MCPWrappers: gm.mcpWrappers, CLIModuleAliases: []string{"core.cli", "runtime.cli"}, WritableRoots: wrs,
+			MCPWrappers: gm.mcpWrappers, WritableRoots: wrs,
 			ProtectedEnvVars: []string{"DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"},
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
@@ -668,73 +643,166 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	return res, string(finalDec.Action)
 }
 
+func loadStopAppsFromRawProjectConfig(rt, homeDir string, lockData map[string]any) (string, string, []core.AppBinding) {
+	raw, err := core.ReadConfigJSON(filepath.Join(rt, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		return "", "", nil
+	}
+	repo := strings.TrimSpace(strVal(raw["repo"]))
+	defBranch := strings.TrimSpace(strVal(raw["default_branch"]))
+	appsMap, _ := raw["apps"].(map[string]any)
+	if len(appsMap) == 0 {
+		return repo, defBranch, nil
+	}
+	ids := make([]string, 0, len(appsMap))
+	for id := range appsMap {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var out []core.AppBinding
+	for _, id := range ids {
+		entry, ok := appsMap[id].(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, hasEn := entry["enabled"].(bool); hasEn && !en {
+			continue
+		}
+		appName := firstNonEmptyRT(strings.TrimSpace(strVal(entry["app"])), id)
+		mf, mErr := LoadVerifiedAppManifest(homeDir, appName, lockData)
+		if mErr != nil {
+			continue
+		}
+		opts, _ := entry["options"].(map[string]any)
+		out = append(out, core.AppBinding{
+			ID:       id,
+			App:      appName,
+			Enabled:  true,
+			Provides: toStringSlice(mf["provides"]),
+			Options:  opts,
+		})
+	}
+	return repo, defBranch, out
+}
+
 func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
 	sid, rsid, _, _, _ := extractGuardPayload(pay, gm.payloadMapping, gm.mcpWrappers)
-	eff, sha, maxRetries := firstNonEmptyRT(rsid, sid), strings.TrimSpace(strVal(pay["head_sha"])), 3
-	if v, ok := pay["max_retries"].(float64); ok && int(v) > 0 {
-		maxRetries = int(v)
-	}
-	var events []core.SessionLeaseEvent
-	if rawEvs, hasEvs := pay["events"].([]any); hasEvs {
-		for _, item := range rawEvs {
-			if m, ok := item.(map[string]any); ok {
-				events = append(events, core.SessionLeaseEvent{WorkspaceID: strVal(m["workspace_id"]), Action: firstNonEmptyRT(strVal(m["action"]), "acquire"), StopStatus: strVal(m["stop_status"])})
-			}
+	eff := firstNonEmptyRT(rsid, sid)
+	cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
+
+	lockData, lockErr := ReadAppsLock(cli.Env.HomeDir)
+	var cfg *core.ProjectConfig
+	var rawProjApps []core.AppBinding
+	var projectRoot, repo, defBranch string
+	if rt := core.FindTargetRoot(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, ""); rt != "" {
+		projectRoot = rt
+		if loaded, err := core.LoadConfig(rt, cli.parseOpts()); err == nil {
+			cfg = &loaded
+			projectRoot, repo, defBranch = loaded.ProjectRoot, loaded.Repo, loaded.DefaultBranch
+		} else if lockErr == nil {
+			repo, defBranch, rawProjApps = loadStopAppsFromRawProjectConfig(rt, cli.Env.HomeDir, lockData)
 		}
-	} else {
-		cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
-		if rt := core.FindTargetRoot(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, ""); rt != "" {
-			if cfg, err := core.LoadConfig(rt, cli.parseOpts()); err == nil && slices.ContainsFunc(cfg.Apps, func(b core.AppBinding) bool { return b.Enabled && slices.Contains(b.Provides, "workspace") }) {
-				reg := NewAppRegistry(AppRegistryOptions{
-					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo,
-					DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: cfg.Apps,
-				})
-				defer reg.Close()
-				if ws, err := reg.Workspace(); err == nil && ws != nil {
-					tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
-					leases, lErr := ws.Status(tCtx, cfg.ProjectRoot, nil)
-					cancel()
-					if lErr != nil {
-						ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
-						return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: workspace status unavailable (%v)", lErr)}, ds
-					}
-					effHash := ""
-					if eff != "" {
-						effHash = core.HashSessionID(eff)
-					}
-					for _, ls := range leases {
-						if ls.State != core.LeaseStateParked && ls.State != core.LeaseStateReleased && (eff == "" || ls.Holder == eff || strings.EqualFold(ls.SessionSHA256, effHash)) {
-							events = append(events, core.SessionLeaseEvent{WorkspaceID: ls.WorkspaceID, Action: "acquire"})
-						}
-					}
-				}
+	}
+
+	var stopApps []core.AppBinding
+	seenKey := map[string]bool{}
+	addStopApps := func(apps []core.AppBinding) {
+		for _, b := range apps {
+			if !b.Enabled {
+				continue
+			}
+			if !slices.Contains(b.Provides, "workspace") && !slices.Contains(b.Provides, "guard") {
+				continue
+			}
+			optsRaw, _ := json.Marshal(b.Options)
+			k := b.App + "|" + string(optsRaw)
+			if seenKey[k] {
+				continue
+			}
+			seenKey[k] = true
+			stopApps = append(stopApps, b)
+		}
+	}
+	if _, gCfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil); err == nil {
+		addStopApps(gCfg.Apps)
+	}
+	if cfg != nil {
+		addStopApps(cfg.Apps)
+	} else if len(rawProjApps) > 0 {
+		addStopApps(rawProjApps)
+	}
+
+	if len(stopApps) == 0 {
+		ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
+		return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": "no active stop guards"}, ds
+	}
+
+	if lockErr != nil {
+		ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
+		return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: apps lock unavailable (%v)", lockErr)}, ds
+	}
+
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir: cli.Env.HomeDir, ProjectRoot: projectRoot, Repo: repo,
+		DefaultBranch: defBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: stopApps,
+	})
+	defer reg.Close()
+
+	am := reg.aliasMap(lockData)
+	appsMap, _ := lockData["apps"].(map[string]any)
+	actionRank := map[core.GuardAction]int{core.GuardActionAllow: 0, core.GuardActionRewrite: 1, core.GuardActionAsk: 2, core.GuardActionDeny: 3}
+	finalDec := core.GuardDecision{Action: core.GuardActionAllow, Reason: "clean"}
+	var warnings []string
+
+	for _, b := range stopApps {
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, mErr := reg.loadManifest(canon, lockData)
+		if mErr != nil {
+			warnings = append(warnings, fmt.Sprintf("warning: %s manifest unavailable (%v)", canon, mErr))
+			continue
+		}
+		lockEnt, _ := appsMap[canon].(map[string]any)
+		if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
+			continue
+		}
+		optsCopy := map[string]any{}
+		maps.Copy(optsCopy, b.Options)
+		reqParams := map[string]any{
+			"session_id":      eff,
+			"root_session_id": rsid,
+			"payload":         maps.Clone(pay),
+			"options":         optsCopy,
+			"context": map[string]any{
+				"project_root": projectRoot,
+				"repo":         repo,
+				"state_dir":    cli.Env.StateDir,
+				"cwd":          cwd,
+				"session_id":   eff,
+			},
+		}
+		tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
+		res, callErr := reg.Host().Call(tCtx, canon, b.Options, "guard.stop", reqParams, CallOptions{Timeout: guardStopStatusTimeout})
+		cancel()
+		if callErr != nil {
+			var he *AppHostError
+			if errors.As(callErr, &he) && (he.Code == "METHOD_NOT_FOUND" || (he.Code == "APP_ERROR" && strings.Contains(he.Message, "unknown:guard.stop"))) {
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("warning: %s guard.stop unavailable (%v)", canon, callErr))
+			continue
+		}
+		if d := parseGuardDecision(res); d != nil {
+			if actionRank[d.Action] > actionRank[finalDec.Action] {
+				finalDec = *d
 			}
 		}
 	}
 
-	retryPath := filepath.Join(cli.Env.StateDir, "stop-retries", ProjectSlug(firstNonEmptyRT(eff, "anon"), "")+".json")
-	counts := map[core.StopRetryKey]int{}
-	if b, err := os.ReadFile(retryPath); err == nil {
-		var saved struct {
-			Counts map[string]int `json:"counts"`
-		}
-		if json.Unmarshal(b, &saved) == nil {
-			for _, ev := range events {
-				counts[core.StopRetryKey{WorkspaceID: ev.WorkspaceID, HeadSHA: sha}] = saved.Counts[ev.WorkspaceID+"|"+sha]
-			}
-		}
+	if finalDec.Action == core.GuardActionAllow && len(warnings) > 0 {
+		finalDec.Reason = strings.Join(warnings, "; ")
 	}
-	d := core.EvaluateStop(eff, events, core.StopOptions{RetryCounts: counts, HeadSHA: sha, MaxRetries: maxRetries})
-	if len(events) > 0 && len(counts) > 0 {
-		outCounts := map[string]int{}
-		for k, v := range counts {
-			outCounts[k.WorkspaceID+"|"+k.HeadSHA] = v
-		}
-		_ = os.MkdirAll(filepath.Dir(retryPath), 0o700)
-		_, _ = atomicWriteJSON(retryPath, map[string]any{"schema": 1, "counts": outCounts}, 0o600)
-	}
-	ds := mapGuardDecision(d.Action, "stop", gm.responseMapping)
-	return map[string]any{"ok": true, "action": string(d.Action), "decision": ds, "reason": d.Reason}, ds
+	ds := mapGuardDecision(finalDec.Action, "stop", gm.responseMapping)
+	return map[string]any{"ok": true, "action": string(finalDec.Action), "decision": ds, "reason": finalDec.Reason}, ds
 }
 
 func loadRegisteredMCPTools(homeDir string) ([]core.AdapterMCPTool, error) {

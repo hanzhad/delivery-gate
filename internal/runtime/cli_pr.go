@@ -186,8 +186,8 @@ func RunPRGateCLI(c *CLIContext, args []string) int {
 	if err != nil {
 		return emitVerdict(cli, format, core.GateVerdict{ExitCode: 1, Status: "ERROR", Reason: err.Error()})
 	}
-	pf, err := parseSubFlags("pr-gate", rem,
-		"pr staging-base expected-head-sha session workspace-id project-root repo",
+	pf, err := parseSubFlags("pr", rem,
+		"pr expected-head-sha session workspace-id project-root repo",
 		"merge watch confirm-owner")
 	if err != nil {
 		return emitVerdict(cli, format, core.GateVerdict{ExitCode: 1, Status: "ERROR", Reason: err.Error()})
@@ -222,7 +222,6 @@ func RunPRGateCLI(c *CLIContext, args []string) int {
 		Trackers:       trackers,
 		Reviewers:      reviewers,
 		Workspace:      ws,
-		StagingBase:    optStrPtr(pf.s("staging-base")),
 		SessionID:      optStrPtr(pf.s("session")),
 		WorkspaceID:    pf.s("workspace-id"),
 		Now:            cli.Now,

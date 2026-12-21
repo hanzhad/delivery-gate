@@ -48,7 +48,7 @@ class TestCiWorkflow(unittest.TestCase):
             "python scripts/scan.py --tree .",
             "python scripts/scan.py --history",
             "python -m compileall -q scripts tests",
-            "shellcheck bin/pr-gate bin/delivery-gate install.sh",
+            "shellcheck bin/delivery-gate install.sh",
             "python -m unittest discover -s tests -v",
             "go vet ./...",
             "go test -race ./...",
@@ -57,6 +57,7 @@ class TestCiWorkflow(unittest.TestCase):
         for snippet in expected_snippets:
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, self.linux_job)
+        self.assertNotIn("bin/pr-gate", self.workflow)
         self.assertNotIn("tests/test_core_purity.py", self.linux_job)
         self.assertNotIn("core runtime", self.linux_job)
         self.assertNotRegex(self.linux_job, r"(?m)^\s*go test \./\.\.\.\s*$")

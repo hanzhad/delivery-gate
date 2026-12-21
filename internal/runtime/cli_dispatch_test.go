@@ -41,7 +41,7 @@ func TestRunCLIVersionHelpUnknownAndSubcommandDispatch(t *testing.T) {
 	// --help and empty args.
 	for _, argv := range [][]string{{}, {"--help"}, {"-h"}} {
 		c, out, _ = newCtx("")
-		if code := RunCLI(c, argv); code != 0 || !strings.Contains(out.String(), "diff-check") || !strings.Contains(out.String(), "guard") {
+		if code := RunCLI(c, argv); code != 0 || !strings.Contains(out.String(), "app") || !strings.Contains(out.String(), "guard") {
 			t.Fatalf("help %v = (code=%d, out=%q)", argv, code, out.String())
 		}
 	}
@@ -76,10 +76,6 @@ func TestRunCLIVersionHelpUnknownAndSubcommandDispatch(t *testing.T) {
 	}
 
 	// Staging --help.
-	c, _, _ = newCtx("")
-	if code := RunCLI(c, []string{"staging", "init", "--help"}); code != 0 {
-		t.Errorf("staging init --help = %d, want 0", code)
-	}
 
 	// pr create routes to RunOpenPRCLI (not RunPRGateCLI's "PR required").
 	c, out, errBuf = newCtx("")
