@@ -3,7 +3,9 @@ package sdk
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 )
 
 const (
@@ -43,7 +45,7 @@ type (
 	TrackerValidation         struct { Valid bool `json:"valid"`; Status string `json:"status,omitempty"`; Reason string `json:"reason,omitempty"`; Tickets []map[string]any `json:"tickets,omitempty"` }
 	ReviewerVerdict           struct { Status string `json:"status"`; Reason string `json:"reason,omitempty"`; Details map[string]any `json:"details,omitempty"`; ReceiptEligible bool `json:"receipt_eligible"` }
 	MergeOutcome              struct { Merged bool `json:"merged"`; MergeCommitOID *string `json:"merge_commit_oid,omitempty"`; Reason string `json:"reason,omitempty"` }
-	HookOutcome               struct { Decision string `json:"decision"`; Reason string `json:"reason,omitempty"`; Verdict map[string]any `json:"verdict,omitempty"` }
+	HookOutcome               struct { Decision string `json:"decision"`; Reason string `json:"reason,omitempty"`; Verdict map[string]any `json:"verdict,omitempty"`; Extra map[string]any `json:"-"` }
 	GuardDecision             struct { Action string `json:"action"`; Reason string `json:"reason,omitempty"`; RewrittenCommand *string `json:"rewritten_command,omitempty"`; RewrittenArgs map[string]any `json:"rewritten_args,omitempty"` }
 	GuardResult               struct { Decision *GuardDecision `json:"decision,omitempty"`; Metadata map[string]any `json:"metadata,omitempty"`; Warnings []string `json:"warnings,omitempty"` }
 	SessionTranscriptRequest  struct { SessionID string `json:"session_id,omitempty"`; InputPath string `json:"input_path,omitempty"`; OutputPath string `json:"output_path,omitempty"`; OutputFilename string `json:"output_filename,omitempty"`; NoWrite bool `json:"no_write,omitempty"`; ExcludeAssistant bool `json:"exclude_assistant,omitempty"`; MaxAssistantTurnChars int `json:"max_assistant_turn_chars,omitempty"`; MaxOutputBytes int `json:"max_output_bytes,omitempty"`; Options map[string]any `json:"options,omitempty"` }
@@ -83,4 +85,22 @@ type (
 	DiffCheckReviewer        interface { DiffCheck(context.Context, map[string]any) (any, error) }
 	StopGuard                interface { Stop(context.Context, map[string]any) (GuardResult, error) }
 	ProjectCloneWorkspace    interface { ProjectClone(context.Context, map[string]any) (any, error) }
+	Initializer              interface { Initialize(context.Context, map[string]any) error }
 )
+
+func (h HookOutcome) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(h.Extra)+3)
+	maps.Copy(out, h.Extra)
+	if h.Decision != "" {
+		out["decision"] = h.Decision
+	} else if _, exists := out["decision"]; !exists {
+		out["decision"] = ""
+	}
+	if h.Reason != "" {
+		out["reason"] = h.Reason
+	}
+	if len(h.Verdict) > 0 {
+		out["verdict"] = h.Verdict
+	}
+	return json.Marshal(out)
+}
