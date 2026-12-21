@@ -356,11 +356,30 @@ func TestZoneA1ExportsAndLayoutContract(t *testing.T) {
 	wantExports := []string{
 		"AppShell", "Drawer", "Button", "Card", "Badge", "Tabs",
 		"DisclosureCard", "Skeleton", "EmptyState", "Modal", "Snackbar",
-		"CodeWell", "MarkdownView",
+		"CodeWell", "MarkdownView", "FileViewer",
 	}
 	for _, sym := range wantExports {
 		if !exported[sym] {
 			t.Errorf("web/dist/kit.js missing exported primitive %q", sym)
+		}
+	}
+
+	kitSrc := string(kitJS)
+	if strings.Contains(kitSrc, "dg-rail-brand") {
+		t.Errorf("web/dist/kit.js must remove .dg-rail-brand from AppShell")
+	}
+	if fvIdx := strings.Index(kitSrc, "export function FileViewer("); fvIdx >= 0 {
+		fvBlock := kitSrc[fvIdx:]
+		for _, want := range []string{"dg-fv", "dg-fv-bar", "dg-fv-body", "JsonView"} {
+			if !strings.Contains(fvBlock, want) {
+				t.Errorf("web/dist/kit.js FileViewer missing %q", want)
+			}
+		}
+		if !regexp.MustCompile(`label\s*:\s*"Copy"`).MatchString(fvBlock) || !regexp.MustCompile(`variant\s*:\s*"ghost"`).MatchString(fvBlock) {
+			t.Errorf("web/dist/kit.js FileViewer must render a ghost Copy button")
+		}
+		if !regexp.MustCompile(`bare\s*:\s*true`).MatchString(fvBlock) {
+			t.Errorf("web/dist/kit.js FileViewer must pass bare: true to JsonView")
 		}
 	}
 
@@ -376,7 +395,7 @@ func TestZoneA1ExportsAndLayoutContract(t *testing.T) {
 	for _, m := range reIconKey.FindAllStringSubmatch(iconsSrc, -1) {
 		iconSet[m[1]] = true
 	}
-	for _, name := range []string{"shield", "close", "chevron-right", "copy", "check", "sun", "moon", "alert-triangle"} {
+	for _, name := range []string{"shield", "close", "chevron-right", "copy", "check", "sun", "moon", "alert-triangle", "folder", "folder-open", "file"} {
 		if !iconSet[name] {
 			t.Errorf("web/dist/icons.js missing required vector icon %q", name)
 		}
@@ -387,10 +406,14 @@ func TestZoneA1ExportsAndLayoutContract(t *testing.T) {
 		t.Fatalf("read web/dist/kit.css: %v", err)
 	}
 	css := string(kitCSS)
+	if strings.Contains(css, ".dg-rail-brand") {
+		t.Errorf("web/dist/kit.css must remove .dg-rail-brand rules")
+	}
 	for _, want := range []string{
 		".dg-rail", ".dg-drawer", ".dg-scrim", ".dg-btn--primary",
 		".dg-btn--secondary", ".dg-btn--tonal", ".dg-btn--ghost", ".dg-btn--icon",
 		".dg-card", ".dg-disclosure", "tabular-nums",
+		".dg-fv", ".dg-fv-bar", ".dg-fv-body", ".dg-fv-pre",
 	} {
 		if !strings.Contains(css, want) {
 			t.Errorf("web/dist/kit.css missing required selector/property %q", want)
