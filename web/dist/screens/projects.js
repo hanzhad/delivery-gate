@@ -96,13 +96,17 @@ function envStrip(list) {
 }
 
 function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
+  let cancelled = false;
+  const loadingBody = Skeleton({ lines: 3 });
+  const isActive = () => !cancelled && loadingBody.isConnected;
   ctx.openModal({
     title: `Add apps to ${title}`,
     subtitle: "Loading installed apps...",
-    body: Skeleton({ lines: 3 }),
-    footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost")],
+    body: loadingBody,
+    footer: [U.btn("Cancel", () => { cancelled = true; ctx.closeModal(); }, null, "ghost")],
   });
   ctx.api("/api/v1/global").then((g) => {
+    if (!isActive()) return;
     const seen = new Set();
     const list = (Array.isArray(g?.installed_apps) ? g.installed_apps : []).filter((a) => {
       const n = String(a?.name || "");
@@ -192,6 +196,7 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
       footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost"), submitBtn],
     });
   }).catch((x) => {
+    if (!isActive()) return;
     ctx.openModal({
       title: `Add apps to ${title}`,
       subtitle: "Failed to load installed apps.",
