@@ -329,7 +329,7 @@ func runGuardResolveRoot(cli CLIContext, pay map[string]any, gm guardMeta) (map[
 	_, _, _, tn, ta := extractGuardPayload(pay, gm.payloadMapping, gm.mcpWrappers)
 	cwd, prArg := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"]))
 	plan := core.ExtractGuardTargets(tn, ta, core.GuardTargetOptions{
-		Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers,
+		Cwd: cwd, ProjectRoot: prArg, HomeDir: cli.Env.HomeDir, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers,
 		IsWindows: goruntime.GOOS == "windows",
 	})
 	var po, cwdRoot any
@@ -440,7 +440,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "missing tool_name"}, "deny"
 	}
 	cwd, prArg, isWin, pOpts := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd), strings.TrimSpace(strVal(pay["project_root"])), goruntime.GOOS == "windows", cli.parseOpts()
-	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers, IsWindows: isWin}
+	tOpts := core.GuardTargetOptions{Cwd: cwd, ProjectRoot: prArg, HomeDir: cli.Env.HomeDir, MCPToolSuffixes: gm.mcpToolSuffixes, MCPWrappers: gm.mcpWrappers, IsWindows: isWin}
 	plan := core.ExtractGuardTargets(tn, ta, tOpts)
 	if plan.HasUngatedPaths {
 		if fb := firstNonEmptyRT(plan.CwdRoot, prArg); fb != "" {
@@ -454,7 +454,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	roots := plan.TargetRoots
 	if len(roots) == 0 {
 		if (!plan.HasExplicitPaths || slices.Contains(gm.mcpToolSuffixes, unwrapped.ToolName)) && prArg != "" {
-			if found := core.FindTargetRoot(prArg, cwd, tOpts.WritableRoots, tOpts.FallbackRoot); found != "" {
+			if found := core.FindTargetRootWithHome(prArg, cwd, tOpts.WritableRoots, tOpts.FallbackRoot, cli.Env.HomeDir); found != "" {
 				roots = []string{found}
 			}
 		}
@@ -691,7 +691,7 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 	var cfg *core.ProjectConfig
 	var rawProjApps []core.AppBinding
 	var projectRoot, repo, defBranch string
-	if rt := core.FindTargetRoot(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, ""); rt != "" {
+	if rt := core.FindTargetRootWithHome(firstNonEmptyRT(strings.TrimSpace(strVal(pay["project_root"])), cwd), cwd, nil, "", cli.Env.HomeDir); rt != "" {
 		projectRoot = rt
 		if loaded, err := core.LoadConfig(rt, cli.parseOpts()); err == nil {
 			cfg = &loaded

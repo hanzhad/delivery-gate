@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 )
 
 func isPathLink(path string) bool {
@@ -24,8 +26,61 @@ func checkConfigSymlinks(root, code string) (string, error) {
 	return cfgPath, nil
 }
 
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+func resolveExcludedHomeDir(homeDir string) string {
+	if trimmed := strings.TrimSpace(homeDir); trimmed != "" {
+		return filepath.Clean(expandUserHome(trimmed))
+	}
+	if envHome := strings.TrimSpace(os.Getenv("DELIVERY_GATE_HOME")); envHome != "" {
+		return filepath.Clean(expandUserHome(envHome))
+	}
+	if userHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(userHome) != "" {
+		return filepath.Clean(filepath.Join(userHome, ".delivery-gate"))
+	}
+	return ""
+}
+
+func pathCompareKeys(p string) []string {
+	c := strings.TrimSpace(p)
+	if c == "" {
+		return nil
+	}
+	c = filepath.Clean(expandUserHome(c))
+	if abs, err := filepath.Abs(c); err == nil {
+		c = abs
+	}
+	k0 := guardRootKey(c)
+	if rr, err := filepath.EvalSymlinks(c); err == nil && rr != "" {
+		k1 := guardRootKey(rr)
+		if k1 != k0 {
+			return []string{k0, k1}
+		}
+	}
+	return []string{k0}
+}
+
+func isExcludedHomeDGDir(dgDir, homeDir string) bool {
+	effHome := resolveExcludedHomeDir(homeDir)
+	if effHome == "" {
+		return false
+	}
+	homeKeys := pathCompareKeys(effHome)
+	for _, dk := range pathCompareKeys(dgDir) {
+		if slices.Contains(homeKeys, dk) {
+			return true
+		}
+	}
+	return false
+}
+
 // FindProjectRoot walks upward from start to locate a directory with .delivery-gate/config.json.
 func FindProjectRoot(start string) (string, bool) {
+	return FindProjectRootExcluding(start, "")
+}
+
+// FindProjectRootExcluding walks upward from start to locate a project root while skipping homeDir.
+func FindProjectRootExcluding(start, homeDir string) (string, bool) {
 	if start == "" {
 		return "", false
 	}
@@ -35,11 +90,13 @@ func FindProjectRoot(start string) (string, bool) {
 	}
 	for {
 		dgDir := filepath.Join(dir, ".delivery-gate")
-		if isPathLink(dgDir) {
-			return dir, true
-		}
-		if _, err := os.Stat(filepath.Join(dgDir, "config.json")); err == nil {
-			return dir, true
+		if !isExcludedHomeDGDir(dgDir, homeDir) {
+			if isPathLink(dgDir) {
+				return dir, true
+			}
+			if _, err := os.Stat(filepath.Join(dgDir, "config.json")); err == nil {
+				return dir, true
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -58,6 +115,7 @@ func ReadConfigJSON(path, code string) (map[string]any, error) {
 	if err != nil {
 		return nil, NewConfigError(code, fmt.Sprintf("bad JSON: %v", err))
 	}
+	rawBytes = bytes.TrimPrefix(rawBytes, utf8BOM)
 	var decoded any
 	if err := json.Unmarshal(rawBytes, &decoded); err != nil {
 		return nil, NewConfigError(code, fmt.Sprintf("bad JSON: %v", err))

@@ -34,7 +34,7 @@ type GuardTargetPlan struct {
 
 // GuardTargetOptions configures ExtractGuardTargets resolution.
 type GuardTargetOptions struct {
-	Cwd, ProjectRoot, FallbackRoot                   string
+	Cwd, ProjectRoot, FallbackRoot, HomeDir          string
 	MCPToolSuffixes, CLIModuleAliases, WritableRoots []string
 	MCPWrappers                                      []MCPWrapperSpec
 	IsWindows                                        bool
@@ -138,10 +138,10 @@ func hasParentTraversal(p string) bool {
 	return slices.Contains(strings.Split(strings.ReplaceAll(p, `\`, "/"), "/"), "..")
 }
 
-func walkUpProjectRoot(cand string) string {
+func walkUpProjectRoot(cand, homeDir string) string {
 	for c := cand; c != ""; {
 		if _, err := os.Stat(c); err == nil {
-			if root, ok := FindProjectRoot(c); ok {
+			if root, ok := FindProjectRootExcluding(c, homeDir); ok {
 				return root
 			}
 			return ""
@@ -157,20 +157,25 @@ func walkUpProjectRoot(cand string) string {
 
 // FindTargetRoot resolves the governing delivery-gate repository root for path.
 func FindTargetRoot(path string, cwd string, writableRoots []string, fallbackRoot string) string {
+	return FindTargetRootWithHome(path, cwd, writableRoots, fallbackRoot, "")
+}
+
+// FindTargetRootWithHome resolves the governing repository root for path while excluding homeDir.
+func FindTargetRootWithHome(path string, cwd string, writableRoots []string, fallbackRoot, homeDir string) string {
 	np := normAbsPath(path, cwd)
 	if np == "" {
 		return ""
 	}
-	if hit := walkUpProjectRoot(np); hit != "" {
+	if hit := walkUpProjectRoot(np, homeDir); hit != "" {
 		return hit
 	}
 	if rp, err := filepath.EvalSymlinks(np); err == nil && rp != np {
-		if hit := walkUpProjectRoot(rp); hit != "" {
+		if hit := walkUpProjectRoot(rp, homeDir); hit != "" {
 			return hit
 		}
 	}
 	if len(writableRoots) > 0 && fallbackRoot != "" && !hasParentTraversal(np) {
-		if vfb := FindTargetRoot(fallbackRoot, "", nil, ""); vfb != "" {
+		if vfb := FindTargetRootWithHome(fallbackRoot, "", nil, "", homeDir); vfb != "" {
 			nk := guardRootKey(np)
 			for _, wr := range writableRoots {
 				if wn := normAbsPath(wr, cwd); wn != "" && isPathInside(nk, guardRootKey(wn)) {
@@ -497,11 +502,11 @@ func ExtractGuardTargets(toolName string, args any, opts GuardTargetOptions) Gua
 	baseDir := firstNonEmpty(opts.Cwd, opts.ProjectRoot)
 	cwdRoot := ""
 	if opts.Cwd != "" {
-		cwdRoot = FindTargetRoot(opts.Cwd, "", nil, "")
+		cwdRoot = FindTargetRootWithHome(opts.Cwd, "", nil, "", opts.HomeDir)
 	}
 	fb := cwdRoot
 	if opts.Cwd == "" && opts.FallbackRoot != "" {
-		fb = FindTargetRoot(opts.FallbackRoot, "", nil, "")
+		fb = FindTargetRootWithHome(opts.FallbackRoot, "", nil, "", opts.HomeDir)
 	}
 	var explicitPaths []string
 	for _, raw := range extractMapPaths(unwrapped.Args) {
@@ -555,7 +560,7 @@ func ExtractGuardTargets(toolName string, args any, opts GuardTargetOptions) Gua
 			continue
 		}
 		seenPaths[pk] = true
-		rt := FindTargetRoot(p, baseDir, opts.WritableRoots, fb)
+		rt := FindTargetRootWithHome(p, baseDir, opts.WritableRoots, fb, opts.HomeDir)
 		resolvedPaths = append(resolvedPaths, p)
 		pathRoots = append(pathRoots, PathRootEntry{Path: p, Root: rt})
 		if rt != "" {

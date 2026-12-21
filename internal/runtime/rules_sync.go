@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -304,6 +305,7 @@ func loadHomeConfigRaw(homeDir string) (map[string]any, error) {
 	if err != nil {
 		return nil, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)
 	}
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	var raw map[string]any
 	if err := json.Unmarshal(b, &raw); err != nil || raw == nil {
 		return nil, trustErr("CONFIG_ERROR", fmt.Sprintf("bad config.json:%v", err), err)

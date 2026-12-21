@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -255,5 +257,27 @@ func TestConfigV4AcceptsMinimalProjectAndScopedHostBarrierOverride(t *testing.T)
 		if b.App == "host-barrier" && !b.Enabled {
 			t.Errorf("non-matching session should keep host-barrier enabled, got Enabled=false")
 		}
+	}
+}
+
+func TestLoadConfigStripsUTF8BOM(t *testing.T) {
+	projRoot := t.TempDir()
+	dgDir := filepath.Join(projRoot, ".delivery-gate")
+	if err := os.MkdirAll(dgDir, 0o755); err != nil {
+		t.Fatalf("mkdir .delivery-gate: %v", err)
+	}
+	payload := append(
+		[]byte{0xEF, 0xBB, 0xBF},
+		[]byte(`{"version":4,"kind":"repo","repo":"acme/demo","default_branch":"main","apps":{"github":{}}}`)...,
+	)
+	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), payload, 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	cfg, err := LoadConfig(projRoot, ParseOptions{AppManifestLoader: v4TestManifestLoader})
+	if err != nil {
+		t.Fatalf("LoadConfig failed on UTF-8 BOM config.json: %v", err)
+	}
+	if cfg.Version != 4 || cfg.Repo != "acme/demo" {
+		t.Errorf("LoadConfig BOM result = (version=%d, repo=%q), want (4, %q)", cfg.Version, cfg.Repo, "acme/demo")
 	}
 }
