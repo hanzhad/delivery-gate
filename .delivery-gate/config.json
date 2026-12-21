@@ -1,0 +1,19 @@
+{
+  "version": 4,
+  "kind": "repo",
+  "repo": "hanzhad/delivery-gate",
+  "default_branch": "main",
+  "presets": [
+    {
+      "app": "delivery-gate-personal-presets",
+      "name": "preset-strict"
+    }
+  ],
+  "apps": {
+    "ci": {
+      "options": {
+        "require_lint": true
+      }
+    }
+  }
+}

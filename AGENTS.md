@@ -81,10 +81,10 @@ go vet ./...
 go test -race ./...
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q scripts tests
-shellcheck bin/pr-gate bin/delivery-gate install.sh
+shellcheck bin/delivery-gate install.sh
 python3 scripts/scan.py --tree .
 python3 scripts/scan.py --history
-./bin/delivery-gate diff-check
+./bin/delivery-gate app run diff-budget run
 ```
 
 ## Commits & Prose
