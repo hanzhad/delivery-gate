@@ -126,7 +126,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 		{
 			file: "screens/store.js",
 			wants: []string{
-				"/api/v1/store/catalog", "/api/v1/store/readme",
+				"/api/v1/store/catalog", "EntityInspector", "U.splitWorkbench",
 				"/api/v1/store/install", "/api/v1/store/register", "/api/v1/store/remove",
 				"Official", "My Repos (Private)", "Local",
 				"Register local", "Install", "Uninstall", "Skeleton", "EmptyState",
