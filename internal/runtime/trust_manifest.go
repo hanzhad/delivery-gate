@@ -20,7 +20,8 @@ var (
 	trustHookKeys      = rtSet("stage when mode action id app timeout_sec enabled options")
 	trustMigKeys        = rtSet("legacy_role gate_keys gate_key_aliases flag_disables")
 	trustAskRuleActions = rtSet("ask deny")
-	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only tools")
+	trustAskRuleTargets = rtSet("all_args paths_and_exec exec")
+	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
 	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
 
@@ -307,6 +308,12 @@ func validateManifestGuard(raw any, l string) error {
 			}
 			if eo, ok := r["exec_only"]; ok && !isBoolVal(eo) {
 				return trustErr("TRUST_ERROR", l+"bad guard.ask_rules.exec_only", nil)
+			}
+			if tgt, ok := r["target"]; ok {
+				ts, ok := tgt.(string)
+				if !ok || !trustAskRuleTargets[ts] {
+					return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad guard.ask_rules.target:%v", l, tgt), nil)
+				}
 			}
 			if rsn, ok := r["reason"]; ok {
 				if _, ok := rsn.(string); !ok {

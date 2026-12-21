@@ -94,6 +94,42 @@ func TestValidateMCPInputSchemaAndAppManifest(t *testing.T) {
 	}
 }
 
+func TestValidateAppManifestAskRuleTarget(t *testing.T) {
+	for _, validTarget := range []string{"all_args", "paths_and_exec", "exec"} {
+		mf := map[string]any{
+			"guard": map[string]any{
+				"ask_rules": []any{
+					map[string]any{
+						"action":  "deny",
+						"pattern": `\.env`,
+						"reason":  "secret file",
+						"target":  validTarget,
+					},
+				},
+			},
+		}
+		if _, err := ValidateAppManifest(mf, "ok-target"); err != nil {
+			t.Fatalf("ValidateAppManifest rejected valid ask_rules target %q: %v", validTarget, err)
+		}
+	}
+
+	for _, badTarget := range []any{"invalid_target", "", 123, true} {
+		mf := map[string]any{
+			"guard": map[string]any{
+				"ask_rules": []any{
+					map[string]any{
+						"action":  "deny",
+						"pattern": `\.env`,
+						"target":  badTarget,
+					},
+				},
+			},
+		}
+		_, err := ValidateAppManifest(mf, "bad-target")
+		assertTrustErr(t, err, "TRUST_ERROR")
+	}
+}
+
 func TestSafeExtractZipTarGzAndArchiveRejections(t *testing.T) {
 	tmp := t.TempDir()
 	t.Cleanup(func() { _ = ClearReadonlyTree(tmp) })

@@ -447,6 +447,14 @@ func (r *AppRegistry) CollectDeclarativeAskRules() ([]core.AskRule, error) {
 			if act != core.GuardActionAsk && act != core.GuardActionDeny {
 				return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%s:bad ask_rules[%d] action:%s", canon, idx, act), nil)
 			}
+			var target core.AskRuleTarget
+			if rawTgt, hasTgt := rm["target"]; hasTgt {
+				ts, ok := rawTgt.(string)
+				if !ok || !trustAskRuleTargets[ts] {
+					return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%s:bad ask_rules[%d] target:%v", canon, idx, rawTgt), nil)
+				}
+				target = core.AskRuleTarget(ts)
+			}
 			execOnly, _ := rm["exec_only"].(bool)
 			out = append(out, core.AskRule{
 				Name:     fmt.Sprintf("%s:ask_rule[%d]", canon, idx),
@@ -454,6 +462,7 @@ func (r *AppRegistry) CollectDeclarativeAskRules() ([]core.AskRule, error) {
 				Action:   act,
 				Reason:   strings.TrimSpace(strVal(rm["reason"])),
 				ExecOnly: execOnly,
+				Target:   target,
 				Tools:    toStringSlice(rm["tools"]),
 			})
 		}

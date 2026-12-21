@@ -237,3 +237,266 @@ func TestEvaluatePreToolDeliveryGateCLIGlobalFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestEvaluatePreToolAskRulesTargetAndRedirsMatrix(t *testing.T) {
+	dotenvRe := regexp.MustCompile(`(?i)(?:^|[\s'"(=/:\\])\.env(?:\.[A-Za-z0-9._-]+)?(?:[\s'",;)]|$)`)
+	keyRe := regexp.MustCompile(`(?i)(?:^|[\s'"(=/:\\])(?:[^\s'"(=/:\\[\]{}|$]*[A-Za-z0-9_-])[.](?:pem|key)(?:[\s'",;)]|$)`)
+	noLayerB := false
+
+	baseCtx := GuardContext{
+		SessionID:     "sess-1",
+		ExecTools:     []string{"run_command", "Bash", "Shell"},
+		MutatingTools: []string{"write_file", "edit_file"},
+		ReadOnlyTools: []string{"read_file"},
+	}
+
+	secretsRules := []AskRule{
+		{
+			Name:   "deny-dotenv",
+			Regex:  dotenvRe,
+			Action: GuardActionDeny,
+			Reason: "dotenv access blocked",
+			Target: AskRuleTargetPathsAndExec,
+		},
+		{
+			Name:   "deny-key-pem",
+			Regex:  keyRe,
+			Action: GuardActionDeny,
+			Reason: "key or pem access blocked",
+			Target: AskRuleTargetPathsAndExec,
+		},
+	}
+
+	cases := []struct {
+		name           string
+		tool           string
+		args           map[string]any
+		rules          []AskRule
+		wantAction     GuardAction
+		wantReasonPart string
+	}{
+		{
+			name: "paths_and_exec allows prose mention in write_file Content",
+			tool: "write_file",
+			args: map[string]any{
+				"Path":    "docs/guide.md",
+				"Content": "Do not commit .env or server.key files to git.",
+			},
+			rules:      secretsRules,
+			wantAction: GuardActionAllow,
+		},
+		{
+			name: "paths_and_exec allows prose mention in edit_file Target and Replacement",
+			tool: "edit_file",
+			args: map[string]any{
+				"Path":        "README.md",
+				"Target":      "Configure .env.prod and tls.pem before deploy.",
+				"Replacement": "Use vault instead of .env.prod and tls.pem.",
+			},
+			rules:      secretsRules,
+			wantAction: GuardActionAllow,
+		},
+		{
+			name: "paths_and_exec allows prose mention in Summary",
+			tool: "write_file",
+			args: map[string]any{
+				"Path":    "docs/notes.md",
+				"Summary": "Explain .env and client.pem rotation",
+				"Content": "Rotate secrets regularly.",
+			},
+			rules:      secretsRules,
+			wantAction: GuardActionAllow,
+		},
+		{
+			name: "paths_and_exec allows jq selector with .key",
+			tool: "run_command",
+			args: map[string]any{"CommandLine": `jq -r '.items[].key' config.json`},
+			rules:      secretsRules,
+			wantAction: GuardActionAllow,
+		},
+		{
+			name: "paths_and_exec allows jq top-level .key selector",
+			tool: "run_command",
+			args: map[string]any{"CommandLine": `jq '.key' data.json`},
+			rules:      secretsRules,
+			wantAction: GuardActionAllow,
+		},
+		{
+			name:           "paths_and_exec denies direct dotenv path on read_file",
+			tool:           "read_file",
+			args:           map[string]any{"Path": ".env"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "dotenv access blocked",
+		},
+		{
+			name:           "paths_and_exec denies direct dotenv path on write_file",
+			tool:           "write_file",
+			args:           map[string]any{"Path": "config/.env.local", "Content": "FOO=bar"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "dotenv access blocked",
+		},
+		{
+			name:           "paths_and_exec denies direct pem path on read_file",
+			tool:           "read_file",
+			args:           map[string]any{"Path": "certs/server.pem"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "key or pem access blocked",
+		},
+		{
+			name:           "paths_and_exec denies direct key path on edit_file",
+			tool:           "edit_file",
+			args:           map[string]any{"Path": "tls/private.key", "Target": "a", "Replacement": "b"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "key or pem access blocked",
+		},
+		{
+			name:           "paths_and_exec denies shell read of dotenv",
+			tool:           "run_command",
+			args:           map[string]any{"CommandLine": "cat .env"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "dotenv access blocked",
+		},
+		{
+			name:           "paths_and_exec denies shell read of pem",
+			tool:           "Bash",
+			args:           map[string]any{"command": "head -n 5 certs/tls.pem"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "key or pem access blocked",
+		},
+		{
+			name:           "paths_and_exec denies shell redirection to dotenv",
+			tool:           "run_command",
+			args:           map[string]any{"CommandLine": "echo x > .env"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "dotenv access blocked",
+		},
+		{
+			name:           "paths_and_exec denies shell append redirection to key file",
+			tool:           "Bash",
+			args:           map[string]any{"command": "echo secret >> certs/server.key"},
+			rules:          secretsRules,
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "key or pem access blocked",
+		},
+		{
+			name: "target exec denies shell redirection to secret",
+			tool: "run_command",
+			args: map[string]any{"CommandLine": "echo x > .env"},
+			rules: []AskRule{{
+				Name:   "exec-dotenv",
+				Regex:  dotenvRe,
+				Action: GuardActionDeny,
+				Reason: "exec dotenv blocked",
+				Target: AskRuleTargetExec,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "exec dotenv blocked",
+		},
+		{
+			name: "target exec ignores non-exec file path",
+			tool: "read_file",
+			args: map[string]any{"Path": ".env"},
+			rules: []AskRule{{
+				Name:   "exec-dotenv",
+				Regex:  dotenvRe,
+				Action: GuardActionDeny,
+				Reason: "exec dotenv blocked",
+				Target: AskRuleTargetExec,
+			}},
+			wantAction: GuardActionAllow,
+		},
+		{
+			name: "target all_args matches write_file Content",
+			tool: "write_file",
+			args: map[string]any{"Path": "docs/guide.md", "Content": "edit .env"},
+			rules: []AskRule{{
+				Name:   "all-dotenv",
+				Regex:  dotenvRe,
+				Action: GuardActionDeny,
+				Reason: "all_args dotenv blocked",
+				Target: AskRuleTargetAllArgs,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "all_args dotenv blocked",
+		},
+		{
+			name: "target all_args denies shell redirection",
+			tool: "run_command",
+			args: map[string]any{"CommandLine": "echo x > .env"},
+			rules: []AskRule{{
+				Name:   "all-dotenv",
+				Regex:  dotenvRe,
+				Action: GuardActionDeny,
+				Reason: "all_args redir blocked",
+				Target: AskRuleTargetAllArgs,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "all_args redir blocked",
+		},
+		{
+			name: "legacy empty target with ExecOnly false matches write_file Content",
+			tool: "write_file",
+			args: map[string]any{"Path": "docs/guide.md", "Content": "edit .env"},
+			rules: []AskRule{{
+				Name:     "legacy-all",
+				Regex:    dotenvRe,
+				Action:   GuardActionDeny,
+				Reason:   "legacy all blocked",
+				ExecOnly: false,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "legacy all blocked",
+		},
+		{
+			name: "legacy empty target with ExecOnly true denies shell redirection",
+			tool: "run_command",
+			args: map[string]any{"CommandLine": "echo x > .env"},
+			rules: []AskRule{{
+				Name:     "legacy-exec",
+				Regex:    dotenvRe,
+				Action:   GuardActionDeny,
+				Reason:   "legacy exec redir blocked",
+				ExecOnly: true,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "legacy exec redir blocked",
+		},
+		{
+			name: "explicit target overrides ExecOnly true on file path",
+			tool: "read_file",
+			args: map[string]any{"Path": ".env"},
+			rules: []AskRule{{
+				Name:     "explicit-target-wins",
+				Regex:    dotenvRe,
+				Action:   GuardActionDeny,
+				Reason:   "explicit target wins",
+				ExecOnly: true,
+				Target:   AskRuleTargetPathsAndExec,
+			}},
+			wantAction:     GuardActionDeny,
+			wantReasonPart: "explicit target wins",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := EvaluatePreTool(tc.tool, tc.args, baseCtx, PreToolOptions{
+				AskRules:      tc.rules,
+				EnforceLayerB: &noLayerB,
+			})
+			if dec.Action != tc.wantAction {
+				t.Fatalf("EvaluatePreTool(%q) = %#v, want action %q", tc.tool, dec, tc.wantAction)
+			}
+			if tc.wantReasonPart != "" && !strings.Contains(dec.Reason, tc.wantReasonPart) {
+				t.Fatalf("reason = %q, want substring %q", dec.Reason, tc.wantReasonPart)
+			}
+		})
+	}
+}

@@ -492,3 +492,74 @@ func TestAppRegistryCollectGuardRulesWorkspaceCommitLogCallback(t *testing.T) {
 		t.Fatalf("guard decision = %+v, want allow with commit subject", dec)
 	}
 }
+
+func TestAppRegistryCollectDeclarativeAskRulesTarget(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	lockApps := map[string]any{}
+	installLockedTestApp(t, home, "target-guard", map[string]any{
+		"name": "target-guard", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{
+			"ask_rules": []any{
+				map[string]any{"pattern": `\.env`, "action": "deny", "reason": "no dotenv", "target": "paths_and_exec"},
+				map[string]any{"pattern": `\bssh\b`, "action": "ask", "reason": "confirm ssh", "target": "exec"},
+				map[string]any{"pattern": `secret`, "action": "deny", "reason": "no secret", "target": "all_args"},
+				map[string]any{"pattern": `\bnpm\b`, "action": "deny", "reason": "no npm", "exec_only": true},
+			},
+		},
+	}, lockApps)
+	installLockedTestApp(t, home, "bad-target-guard", map[string]any{
+		"name": "bad-target-guard", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"guard": map[string]any{
+			"ask_rules": []any{
+				map[string]any{"pattern": `\.env`, "action": "deny", "target": "bogus"},
+			},
+		},
+	}, lockApps)
+	writeTestLockfile(t, home, lockApps)
+
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir: home,
+		Apps: []core.AppBinding{
+			{ID: "target-guard", App: "target-guard", Enabled: true, Provides: []string{"guard"}},
+		},
+	})
+	defer reg.Close()
+
+	rules, err := reg.CollectDeclarativeAskRules()
+	if err != nil {
+		t.Fatalf("CollectDeclarativeAskRules failed: %v", err)
+	}
+	if len(rules) != 4 {
+		t.Fatalf("len(rules) = %d, want 4", len(rules))
+	}
+	wantTargets := []core.AskRuleTarget{
+		core.AskRuleTargetPathsAndExec,
+		core.AskRuleTargetExec,
+		core.AskRuleTargetAllArgs,
+		"",
+	}
+	for i, want := range wantTargets {
+		if rules[i].Target != want {
+			t.Fatalf("rules[%d].Target = %q, want %q", i, rules[i].Target, want)
+		}
+	}
+	if !rules[3].ExecOnly {
+		t.Fatalf("rules[3].ExecOnly = false, want true")
+	}
+
+	badReg := NewAppRegistry(AppRegistryOptions{
+		HomeDir: home,
+		Apps: []core.AppBinding{
+			{ID: "bad-target-guard", App: "bad-target-guard", Enabled: true, Provides: []string{"guard"}},
+		},
+	})
+	defer badReg.Close()
+	_, badErr := badReg.CollectDeclarativeAskRules()
+	var te *TrustError
+	if !errors.As(badErr, &te) || te.Code != "TRUST_ERROR" {
+		t.Fatalf("expected TRUST_ERROR for invalid target, got %v", badErr)
+	}
+}
