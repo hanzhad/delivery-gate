@@ -226,6 +226,7 @@ func TestEvaluatePreToolDeliveryGateCLIGlobalFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.cmd, func(t *testing.T) {
 			dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": tc.cmd}, ctx, PreToolOptions{
+				Barriers:      GuardBarriers{EnginePerimeter: true},
 				EnforceLayerB: &noLayerB,
 			})
 			if dec.Action != tc.wantAction {

@@ -240,7 +240,7 @@ func TestCheckDeliveryGateCLIGlobalFlags(t *testing.T) {
 		t.Run(tc.id, func(t *testing.T) {
 			dec := EvaluatePreTool("Bash", map[string]any{"command": tc.cmd}, GuardContext{
 				ExecTools: []string{"Bash"},
-			}, PreToolOptions{})
+			}, PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}})
 			if dec.Action != tc.wantAction {
 				t.Fatalf("EvaluatePreTool(%q) = %q (%s), want %q", tc.cmd, dec.Action, dec.Reason, tc.wantAction)
 			}

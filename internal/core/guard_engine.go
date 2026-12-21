@@ -55,10 +55,18 @@ type AskRule struct {
 	Tools    []string
 }
 
-// PreToolOptions configures EvaluatePreTool rules, config loading, and Layer B enforcement.
+// GuardBarriers activates pure declarative guard barriers enabled by external guard apps.
+type GuardBarriers struct {
+	HostCheckoutWrite   bool
+	CoordinatorMutating bool
+	EnginePerimeter     bool
+}
+
+// PreToolOptions configures EvaluatePreTool rules, config loading, declarative barriers, and Layer B enforcement.
 type PreToolOptions struct {
 	AdapterRules       []CommandGuardRule
 	AskRules           []AskRule
+	Barriers           GuardBarriers
 	ConfigLoader       func(root string) (*ProjectConfig, error)
 	EnforceLayerB      *bool
 	DeliveryGateAction GuardAction
@@ -642,6 +650,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		return *denyDecision("forbidden argument: " + hit)
 	}
 	enforceLayerB, dgAction := opts.EnforceLayerB == nil || *opts.EnforceLayerB, GuardAction(firstNonEmpty(string(opts.DeliveryGateAction), string(GuardActionAsk)))
+	enginePerimeter := opts.Barriers.EnginePerimeter
 	mt, cbt, isMCP, cfgLoaded := toSet(ctx.MutatingTools, false), toSet(ctx.CoordinatorBlockedTools, false), toSet(ctx.MCPToolSuffixes, false)[ts], false
 	var cfgVal *ProjectConfig
 	getCfg := func() *ProjectConfig {
@@ -653,6 +662,9 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	hostBarrier := func(c GuardContext, targets []string) *GuardDecision {
 		if enforceLayerB && !isMCP && c.ProjectRoot != "" && inHostCheckout(targets, c) {
+			if opts.Barriers.HostCheckoutWrite {
+				return denyDecision(hostDenyReason(c))
+			}
 			if g := getCfg(); g != nil && configBlocksSession(c, g) {
 				return denyDecision(hostDenyReason(c))
 			}
@@ -661,7 +673,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	dec, rwa := GuardDecision{Action: GuardActionAllow}, map[string]any{}
 	if enforceLayerB {
-		if ts == "gate_config_set" || ts == "gate_override_set" {
+		if enginePerimeter && (ts == "gate_config_set" || ts == "gate_override_set") {
 			dec = GuardDecision{Action: GuardActionAsk, Reason: ts}
 		}
 		dec = mergeDecision(dec, bindDeliveryGateMCP(ts, uArgs, ctx), rwa)
@@ -692,14 +704,18 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 				seenRedirs[r], allRedirs = true, append(allRedirs, r)
 			}
 		}
-		dec = pickDecision(dec, checkDeliveryGateCLI(cmdToks))
+		if enginePerimeter {
+			dec = pickDecision(dec, checkDeliveryGateCLI(cmdToks))
+		}
 		cmdOnly := make([]ShellToken, len(cmdToks))
 		for i, v := range cmdToks {
 			cmdOnly[i] = ShellToken{Value: v, Quoted: true}
 		}
 		cmdMut := IsMutatingCommand(cmdOnly, c.IsWindows)
 		allArgs := append(append([]string(nil), cmdToks[min(1, len(cmdToks)):]...), redirs...)
-		dec = pickDecision(dec, checkSensitivePaths(allArgs, c))
+		if enginePerimeter {
+			dec = pickDecision(dec, checkSensitivePaths(allArgs, c))
+		}
 		var writeArgs []string
 		if cmdMut {
 			wt := segWriteTargets(cmdToks)
@@ -711,7 +727,9 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		if enforceLayerB {
 			dec = pickDecision(dec, checkStagingPush(cmdToks, c))
 		}
-		dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, enforceLayerB, c, dgAction))
+		if enginePerimeter {
+			dec = pickDecision(dec, checkPerimeter(writeArgs, len(writeArgs) > 0, enforceLayerB, c, dgAction))
+		}
 		if jn != "|" && len(un.Tokens) > 0 && guardDirChangeCmds[guardCmdBase(un.Tokens[0].Value)] {
 			_, nd := extractSegmentTargets(sp, un.Tokens, un.Dir, &stack, guardBaseDir(c), false, jn, c.IsWindows)
 			return nd
@@ -725,7 +743,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			cdir = c2
 		}
 	}
-	if len(ps) > 0 {
+	if enginePerimeter && len(ps) > 0 {
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
@@ -741,8 +759,12 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			dec = mergeDecision(dec, rule.MCPMatcher(ts, uArgs), rwa)
 		}
 	}
-	if enforceLayerB && ctx.IsCoordinator && (cbt[ts] || (mt[ts] && inRepoOrWritableRoots(ps, ctx))) && configBlocksSession(ctx, getCfg()) {
-		dec = pickDecision(dec, denyDecision("coordinator barrier"))
+	if enforceLayerB && ctx.IsCoordinator && (cbt[ts] || (mt[ts] && inRepoOrWritableRoots(ps, ctx))) {
+		if opts.Barriers.CoordinatorMutating {
+			dec = pickDecision(dec, denyDecision("coordinator barrier"))
+		} else if g := getCfg(); g != nil && configBlocksSession(ctx, g) {
+			dec = pickDecision(dec, denyDecision("coordinator barrier"))
+		}
 	}
 	if enforceLayerB && !isMCP && mt[ts] {
 		dec = pickDecision(dec, hostBarrier(ctx, ps))

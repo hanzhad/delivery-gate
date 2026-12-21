@@ -24,6 +24,7 @@ var (
 	trustAskRuleTargets = rtSet("all_args paths_and_exec exec")
 	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
 	trustMCPWrapperKeys = rtSet("tool name_keys args_keys")
+	trustGuardBarriers  = rtSet("host_checkout_write coordinator_mutating_tools engine_perimeter")
 	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
 
@@ -293,6 +294,16 @@ func validateManifestGuard(raw any, l string) error {
 	}
 	if v, ok := gd["needs_tickets"]; ok && !isBoolVal(v) {
 		return trustErr("TRUST_ERROR", l+"bad guard.needs_tickets", nil)
+	}
+	if v, ok := gd["barriers"]; ok {
+		if err := checkNonEmptyStrList(v, l+"bad guard.barriers"); err != nil {
+			return err
+		}
+		for _, item := range v.([]any) {
+			if !trustGuardBarriers[strings.TrimSpace(strVal(item))] {
+				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad guard.barriers:%v", l, item), nil)
+			}
+		}
 	}
 	if v, ok := gd["ask_rules"]; ok {
 		rs, ok := v.([]any)

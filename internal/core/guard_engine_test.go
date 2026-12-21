@@ -109,7 +109,7 @@ func TestEvaluatePreToolCoordinatorSensitiveKeysAndCLIGuard(t *testing.T) {
 		SensitiveKeys:           []string{"lease_token"},
 		MCPWrappers:             []MCPWrapperSpec{{Tool: "call_mcp_tool", NameKeys: []string{"ToolName", "tool_name", "name"}, ArgsKeys: []string{"Arguments", "arguments"}}},
 	}
-	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
 
 	for _, tool := range []string{"slot_write", "write", "edit", "put"} {
 		dec := EvaluatePreTool("call_mcp_tool", map[string]any{
@@ -276,7 +276,7 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 		t.Fatalf("mkdir wt: %v", err)
 	}
 
-	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
 
 	wtCtx := GuardContext{
 		SessionID:     "sess-1",
@@ -343,7 +343,7 @@ func TestEvaluatePreToolCrossDirHostBarrierAndHomeDirWritableRoot(t *testing.T) 
 	}
 
 	layerBOff := false
-	layerAOpts := PreToolOptions{EnforceLayerB: &layerBOff}
+	layerAOpts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, EnforceLayerB: &layerBOff}
 	decHomeEdit := EvaluatePreTool("edit_file", map[string]any{"Path": filepath.Join(home, "apps.lock.json")}, wtCtx, layerAOpts)
 	if decHomeEdit.Action != GuardActionDeny || !strings.Contains(decHomeEdit.Reason, "home_dir") {
 		t.Errorf("Layer A edit HomeDir = %#v, want home_dir deny", decHomeEdit)
@@ -428,7 +428,7 @@ func TestEvaluatePreToolP4FalsePositives(t *testing.T) {
 		ExecTools:     []string{"run_command"},
 		ReadOnlyTools: []string{"read_file", "list_dir"},
 	}
-	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, true)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, true)}
 
 	// 1. Host barrier skipped when explicit targets are outside ProjectRoot.
 	outsideFile := filepath.Join(outside, "notes.txt")
@@ -498,7 +498,7 @@ func TestCoreSensitivePathsRestrictToDeliveryGate(t *testing.T) {
 		ExecTools:     []string{"run_command"},
 		ReadOnlyTools: []string{"read_file", "list_dir"},
 	}
-	opts := PreToolOptions{ConfigLoader: guardTestConfigLoader(repo, false)}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}, ConfigLoader: guardTestConfigLoader(repo, false)}
 
 	for _, rel := range []string{
 		filepath.Join(".delivery-gate", ".env"),
