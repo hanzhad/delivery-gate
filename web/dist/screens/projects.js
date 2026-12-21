@@ -95,6 +95,112 @@ function envStrip(list) {
     U.div("dg-disclosure-body", body));
 }
 
+function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
+  ctx.openModal({
+    title: `Add apps to ${title}`,
+    subtitle: "Loading installed apps...",
+    body: Skeleton({ lines: 3 }),
+    footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost")],
+  });
+  ctx.api("/api/v1/global").then((g) => {
+    const seen = new Set();
+    const list = (Array.isArray(g?.installed_apps) ? g.installed_apps : []).filter((a) => {
+      const n = String(a?.name || "");
+      if (!n || seen.has(n)) return false;
+      seen.add(n);
+      return true;
+    }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    if (!list.length) {
+      ctx.openModal({
+        title: `Add apps to ${title}`,
+        subtitle: "No installed apps available.",
+        body: EmptyState({ icon: "layers", title: "No installed apps" }),
+        footer: [
+          U.btn("Close", () => ctx.closeModal(), null, "ghost"),
+          U.btn("Open Store", () => { ctx.closeModal(); ctx.navigate("#/store"); }, "external-link", "tonal"),
+        ],
+      });
+      return;
+    }
+    const present = new Set((ins?.apps || []).map((a) => String(a.name || "").toLowerCase()));
+    const selected = new Set();
+    const submitBtn = Button({
+      label: "Add",
+      variant: "primary",
+      icon: "plus",
+      disabled: true,
+      onClick: async () => {
+        const chosen = list.filter((a) => selected.has(a.name));
+        if (!chosen.length) return;
+        ctx.closeModal();
+        const results = await Promise.allSettled(chosen.map(async (a) => {
+          await ctx.api(`${p}/apps/add`, {
+            method: "POST",
+            body: { name: a.name, kind: "app", confirm_owner: true },
+          });
+          return a.name;
+        }));
+        const ok = [];
+        const failed = [];
+        results.forEach((r, i) => {
+          if (r.status === "fulfilled") ok.push(chosen[i].name);
+          else failed.push(`${chosen[i].name}: ${r.reason?.message || String(r.reason || "failed")}`);
+        });
+        if (failed.length && ok.length) {
+          ctx.toast(`Added ${ok.length} (${ok.join(", ")}); failed ${failed.length}: ${failed.join("; ")}`);
+        } else if (failed.length) {
+          ctx.toast(`Failed to add apps: ${failed.join("; ")}`);
+        } else {
+          ctx.toast(`Added ${ok.join(", ")} to ${title}.`);
+        }
+        if (ok.length && onAdded) onAdded();
+      },
+    });
+    const syncSubmit = () => {
+      const n = selected.size;
+      const lbl = n === 0 ? "Add" : n === 1 ? "Add 1 app" : `Add ${n} apps`;
+      submitBtn.disabled = n === 0;
+      U.set(submitBtn, Icon("plus", { size: 16 }), lbl);
+    };
+    const checklist = U.div("dg-proj-pick", list.map((a) => {
+      const added = present.has(String(a.name || "").toLowerCase());
+      const sub = a.description || (a.version ? `v${a.version}` : a.source || a.kind || "");
+      const cb = U.el("input", {
+        type: "checkbox",
+        className: "dg-proj-pick-cb",
+        disabled: added,
+        checked: added,
+        onChange: (ev) => {
+          if (ev.target.checked) selected.add(a.name);
+          else selected.delete(a.name);
+          syncSubmit();
+        },
+      });
+      return U.el("label", { className: `dg-proj-pick-row${added ? " dg-proj-pick-row--added" : ""}` },
+        cb,
+        U.div("dg-proj-pick-meta",
+          U.el("span", { className: "dg-proj-pick-name" }, a.name),
+          sub ? U.el("span", { className: "dg-proj-pick-sub" }, sub) : null,
+        ),
+        added ? U.bdg("Added", "primary", "check-circle") : null,
+      );
+    }));
+    ctx.openModal({
+      title: `Add apps to ${title}`,
+      subtitle: "Select one or more installed apps. Sends confirm_owner: true.",
+      body: checklist,
+      footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost"), submitBtn],
+    });
+  }).catch((x) => {
+    ctx.openModal({
+      title: `Add apps to ${title}`,
+      subtitle: "Failed to load installed apps.",
+      body: U.Err(x.message),
+      footer: [U.btn("Close", () => ctx.closeModal(), null, "ghost")],
+    });
+  });
+}
+
 function detail(ctx, slug, initialItem, header, main) {
   let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, err = "", wb = null, configBannerDismissed = false;
   const e = U.enc(slug), p = `/api/v1/projects/${e}`, title = U.projName(slug);
@@ -125,6 +231,7 @@ function detail(ctx, slug, initialItem, header, main) {
     const isItem = curKey && curKey !== "__config__";
     const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
+      U.btn("Add apps", () => openAddAppsModal(ctx, { title, p, ins, onAdded: () => { cache.ins.delete(slug); cache.cfg.delete(slug); reload(); } }), "plus", "tonal"),
       U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
   };
 
