@@ -314,9 +314,32 @@ export function openEntityModal(ctx, initialItem, options = {}) {
     });
   };
 
+  const buildFooter = (ent) => {
+    const extraFooter = typeof opts.renderFooter === "function" ? opts.renderFooter(ent, { close: closeModal }) : [];
+    return [
+      ...(Array.isArray(extraFooter) ? extraFooter : [extraFooter]).filter(Boolean),
+      U.btn("Close", closeModal, null, "ghost"),
+    ];
+  };
+
+  const syncModalChrome = (ent) => {
+    const panel = host.closest ? host.closest(".dg-modal") : null;
+    if (!panel) return;
+    const titleText = ent.name;
+    const subText = ent.entityType === "preset" ? "Preset details" : "Details";
+    panel.setAttribute("aria-label", titleText || "Inspector");
+    const headTitle = panel.querySelector(".dg-overlay-head .dg-card-title");
+    if (headTitle) headTitle.textContent = titleText;
+    const headSub = panel.querySelector(".dg-overlay-head .dg-card-sub");
+    if (headSub) headSub.textContent = subText;
+    const foot = panel.querySelector(".dg-overlay-foot");
+    if (foot) U.set(foot, buildFooter(ent));
+  };
+
   const renderCurrent = () => {
     const ent = current();
     const myReq = ++reqSeq;
+    syncModalChrome(ent);
     renderCrumbs();
     renderMeta(ent);
     const items = [
@@ -361,16 +384,10 @@ export function openEntityModal(ctx, initialItem, options = {}) {
   U.set(host, crumbHost, metaHost, tabsHost, contentHost);
   renderCurrent();
 
-  const extraFooter = typeof opts.renderFooter === "function" ? opts.renderFooter(current(), { close: closeModal }) : [];
-  const footerNodes = [
-    ...(Array.isArray(extraFooter) ? extraFooter : [extraFooter]).filter(Boolean),
-    U.btn("Close", closeModal, null, "ghost"),
-  ];
-
   ctx.openModal({
     title: current().name,
     subtitle: current().entityType === "preset" ? "Preset details" : "Details",
     body: host,
-    footer: footerNodes,
+    footer: buildFooter(current()),
   });
 }
