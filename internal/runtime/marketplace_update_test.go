@@ -171,7 +171,7 @@ func setupUpdateTestEnv(t *testing.T) (home, stateDir, projDir string, netCfg Ma
 	if err := os.WriteFile(filepath.Join(projDir, ".delivery-gate", "config.json"), []byte(`{"version":4,"repo":"o/r","default_branch":"main","presets":[{"app":"priv","name":"team"}]}`), 0o600); err != nil {
 		t.Fatalf("write project config: %v", err)
 	}
-	if err := writeKnownProjectsMap(stateDir, map[string]KnownProject{
+	if _, err := writeKnownProjectsMap(stateDir, map[string]KnownProject{
 		projDir: {ProjectRoot: projDir, Repo: "o/r", ProjectSlug: "o-r", UpdatedAt: "2026-01-01T00:00:00Z"},
 	}); err != nil {
 		t.Fatalf("writeKnownProjectsMap: %v", err)
