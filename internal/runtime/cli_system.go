@@ -15,9 +15,9 @@ import (
 
 // SysCLIOptions configures environment, network, git, and adapter dependencies for system CLI handlers.
 type SysCLIOptions struct {
-	Env             map[string]string
-	CurrentVersion  string
-	Net             MarketplaceNet
+	Env            map[string]string
+	CurrentVersion string
+	Net            MarketplaceNet
 }
 
 type sysStrList []string
@@ -145,7 +145,16 @@ func RunSetupCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) in
 		return sysEmitErr(stdout, stderr, asJSON, err)
 	}
 	if asJSON {
-		sysWriteJSON(stdout, map[string]any{"ok": res.OK, "apps": res.Apps, "presets": res.Presets})
+		activated := res.ActivatedGlobalPresets
+		if activated == nil {
+			activated = []string{}
+		}
+		sysWriteJSON(stdout, map[string]any{
+			"ok":                       res.OK,
+			"apps":                     res.Apps,
+			"presets":                  res.Presets,
+			"activated_global_presets": activated,
+		})
 	} else {
 		_, _ = fmt.Fprintf(stdout, "ok: %d apps, %d presets\n", len(res.Apps), len(res.Presets))
 	}
@@ -216,4 +225,3 @@ func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 	}
 	return 0
 }
-
