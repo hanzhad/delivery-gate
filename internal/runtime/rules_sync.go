@@ -399,6 +399,28 @@ func acquireGlobalConfigLock(ctx context.Context, homeDir string) (func(), error
 	}
 }
 
+func withHomeConfigLock(ctx context.Context, homeDir string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hd := expandHomePath(strings.TrimSpace(homeDir))
+	if hd == "" {
+		return trustErr("INVALID_ARGS", "home directory must not be empty", nil)
+	}
+	if err := firstErr(trustNoSym(hd), os.MkdirAll(hd, 0o700)); err != nil {
+		return err
+	}
+	if err := AssertTrustedPath(hd, hd, true, nil); err != nil {
+		return err
+	}
+	unlock, err := acquireGlobalConfigLock(ctx, hd)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
 // UpdateGlobalAppOptionList locks $DELIVERY_GATE_HOME/.config.json.lock and appends deduplicated option values.
 func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) error {
 	if ctx == nil {
@@ -428,114 +450,104 @@ func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) 
 		addVals = append(addVals, trimmed)
 	}
 
-	if err := firstErr(trustNoSym(homeDir), os.MkdirAll(homeDir, 0o700)); err != nil {
-		return err
-	}
-	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
-		return err
-	}
-	unlock, err := acquireGlobalConfigLock(ctx, homeDir)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	rawHC, err := loadHomeConfigRaw(homeDir)
-	if err != nil {
-		return err
-	}
-	lockData, _ := ReadAppsLock(homeDir)
-	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
-	canon := metaReg.resolveCanon(app)
-	defer metaReg.Close()
-
-	_, gCfg, err := ResolveGlobalConfig(homeDir, lockData)
-	if err != nil {
-		return err
-	}
-
-	appsMap, _ := rawHC["apps"].(map[string]any)
-	if appsMap == nil {
-		appsMap = map[string]any{}
-	} else {
-		appsMap = maps.Clone(appsMap)
-	}
-
-	bindingID := ""
-	ids := make([]string, 0, len(appsMap))
-	for id := range appsMap {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		ent, ok := appsMap[id].(map[string]any)
-		if !ok {
-			continue
+	return withHomeConfigLock(ctx, homeDir, func() error {
+		rawHC, err := loadHomeConfigRaw(homeDir)
+		if err != nil {
+			return err
 		}
-		entApp := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
-		if id == canon || metaReg.resolveCanon(entApp) == canon {
-			bindingID = id
-			break
+		lockData, _ := ReadAppsLock(homeDir)
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
+		canon := metaReg.resolveCanon(app)
+		defer metaReg.Close()
+
+		_, gCfg, err := ResolveGlobalConfig(homeDir, lockData)
+		if err != nil {
+			return err
 		}
-	}
-	if bindingID == "" {
-		for _, b := range gCfg.Apps {
-			if b.ID == canon || metaReg.resolveCanon(b.App) == canon {
-				bindingID = b.ID
+
+		appsMap, _ := rawHC["apps"].(map[string]any)
+		if appsMap == nil {
+			appsMap = map[string]any{}
+		} else {
+			appsMap = maps.Clone(appsMap)
+		}
+
+		bindingID := ""
+		ids := make([]string, 0, len(appsMap))
+		for id := range appsMap {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			ent, ok := appsMap[id].(map[string]any)
+			if !ok {
+				continue
+			}
+			entApp := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
+			if id == canon || metaReg.resolveCanon(entApp) == canon {
+				bindingID = id
 				break
 			}
 		}
-	}
-	if bindingID == "" {
-		bindingID = canon
-	}
-
-	var merged []string
-	appendUnique := func(items []string) {
-		for _, item := range items {
-			v := strings.TrimSpace(item)
-			if v != "" && !slices.Contains(merged, v) {
-				merged = append(merged, v)
+		if bindingID == "" {
+			for _, b := range gCfg.Apps {
+				if b.ID == canon || metaReg.resolveCanon(b.App) == canon {
+					bindingID = b.ID
+					break
+				}
 			}
 		}
-	}
-	for _, b := range gCfg.Apps {
-		if b.ID == bindingID || metaReg.resolveCanon(b.App) == canon {
-			if b.Options != nil {
-				appendUnique(asStrSliceRT(b.Options[optKey]))
+		if bindingID == "" {
+			bindingID = canon
+		}
+
+		var merged []string
+		appendUnique := func(items []string) {
+			for _, item := range items {
+				v := strings.TrimSpace(item)
+				if v != "" && !slices.Contains(merged, v) {
+					merged = append(merged, v)
+				}
 			}
 		}
-	}
-	var ent map[string]any
-	if existing, ok := appsMap[bindingID].(map[string]any); ok {
-		ent = maps.Clone(existing)
-	} else {
-		ent = map[string]any{"app": canon, "enabled": true}
-	}
-	var opts map[string]any
-	if existingOpts, ok := ent["options"].(map[string]any); ok {
-		opts = maps.Clone(existingOpts)
-		appendUnique(asStrSliceRT(opts[optKey]))
-	} else {
-		opts = map[string]any{}
-	}
-	appendUnique(addVals)
-	opts[optKey] = merged
-	ent["options"] = opts
-	appsMap[bindingID] = ent
+		for _, b := range gCfg.Apps {
+			if b.ID == bindingID || metaReg.resolveCanon(b.App) == canon {
+				if b.Options != nil {
+					appendUnique(asStrSliceRT(b.Options[optKey]))
+				}
+			}
+		}
+		var ent map[string]any
+		if existing, ok := appsMap[bindingID].(map[string]any); ok {
+			ent = maps.Clone(existing)
+		} else {
+			ent = map[string]any{"app": canon, "enabled": true}
+		}
+		var opts map[string]any
+		if existingOpts, ok := ent["options"].(map[string]any); ok {
+			opts = maps.Clone(existingOpts)
+			appendUnique(asStrSliceRT(opts[optKey]))
+		} else {
+			opts = map[string]any{}
+		}
+		appendUnique(addVals)
+		opts[optKey] = merged
+		ent["options"] = opts
+		appsMap[bindingID] = ent
 
-	out := maps.Clone(rawHC)
-	if out == nil {
-		out = map[string]any{}
-	}
-	if v, ok := asIntStrict(out["version"]); !ok || v == 0 {
-		out["version"] = core.ConfigVersion
-	}
-	out["apps"] = appsMap
-	if _, _, err := SaveHomeConfig(homeDir, out); err != nil {
-		return err
-	}
-	return nil
+		out := maps.Clone(rawHC)
+		if out == nil {
+			out = map[string]any{}
+		}
+		if v, ok := asIntStrict(out["version"]); !ok || v == 0 {
+			out["version"] = core.ConfigVersion
+		}
+		out["apps"] = appsMap
+		if _, _, err := SaveHomeConfig(homeDir, out); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // ResolveGlobalConfig loads $DELIVERY_GATE_HOME/config.json and resolves its global v3 bindings.

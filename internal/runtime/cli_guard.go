@@ -1088,7 +1088,12 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 			return cfg, err
 		},
 		GlobalConfigSaver: func(raw map[string]any) (core.ProjectConfig, error) {
-			_, cfg, err := SaveHomeConfig(cli.Env.HomeDir, raw)
+			var cfg core.ProjectConfig
+			err := withHomeConfigLock(ctx, cli.Env.HomeDir, func() error {
+				var sErr error
+				_, cfg, sErr = SaveHomeConfig(cli.Env.HomeDir, raw)
+				return sErr
+			})
 			if err != nil {
 				return core.ProjectConfig{}, err
 			}
