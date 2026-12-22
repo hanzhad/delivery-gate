@@ -86,6 +86,19 @@ class TestScanHistoryDefault(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
         self.assertIn("email", proc.stdout)
 
+    def test_history_allows_dependabot_signed_off_by_email(self) -> None:
+        (self.repo / "dependabot.txt").write_text("bump dependency\n", encoding="utf-8")
+        _git(self.repo, "add", "dependabot.txt")
+        _git(
+            self.repo,
+            "commit",
+            "-m",
+            "chore(deps): bump action\n\nSigned-off-by: dependabot[bot] <support@github.com>",
+        )
+        proc = self._run_scan("--history")
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("findings: 0", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

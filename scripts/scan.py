@@ -22,7 +22,7 @@ SYNTHETIC_TEST_OWNERS = {
     "acme", "other", "external", "org", "o", "example", "owner", "old", "test",
 }
 GENERIC_HOME_NAMES = {"node", "user", "runner"}
-ALLOWED_EMAILS = {"noreply@github.com", "noreply@anthropic.com", "git@github.com"}
+ALLOWED_EMAILS = {"noreply@github.com", "noreply@anthropic.com", "git@github.com", "support@github.com"}
 ALLOWED_EMAIL_DOMAINS = {
     "users.noreply.github.com",
     "example.com",
