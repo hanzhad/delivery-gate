@@ -1,0 +1,170 @@
+// Zone A1: Shared 2-column catalog layout for Store and Installed screens.
+import { Icon } from "./icons.js";
+import { EmptyState } from "./kit.js";
+import { semverBump } from "./semver.js";
+import { normalizeTags, partitionTags, tagClass } from "./tag-palette.js";
+
+export const CATALOG_CATEGORIES = [
+  { id: "all", label: "All", icon: "layers" },
+  { id: "apps", label: "Apps", icon: "box" },
+  { id: "skills", label: "Skills", icon: "book-open" },
+  { id: "presets", label: "Presets", icon: "layers" },
+  { id: "projects", label: "Projects", icon: "folder" },
+  { id: "harnesses", label: "Harnesses", icon: "sliders" },
+];
+
+export function itemCategory(item) {
+  const entityType = String(item?.entityType || "").toLowerCase();
+  const presetType = String(item?.preset_type || item?.presetType || item?.meta?.preset_type || "").toLowerCase();
+  const folder = String(item?.folder || item?.meta?.folder || "").trim();
+  if (entityType === "preset") return presetType === "project" || folder ? "projects" : "presets";
+  const kind = String(item?.kind || "").toLowerCase();
+  const provides = (Array.isArray(item?.provides) ? item.provides : []).map((p) => String(p || "").toLowerCase());
+  if (kind === "skill" || provides.includes("skill")) return "skills";
+  if (kind === "harness" || provides.includes("harness")) return "harnesses";
+  return "apps";
+}
+
+export function buildFolderTree(items) {
+  const root = { name: "", path: "", count: 0, children: new Map() };
+  for (const it of Array.isArray(items) ? items : []) {
+    if (itemCategory(it) !== "projects") continue;
+    const raw = String(it?.folder || it?.meta?.folder || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!raw) continue;
+    let node = root, cur = "";
+    for (const seg of raw.split("/").filter(Boolean)) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      if (!node.children.has(seg)) node.children.set(seg, { name: seg, path: cur, count: 0, children: new Map() });
+      node = node.children.get(seg);
+      node.count += 1;
+    }
+  }
+  const toArray = (n) => Array.from(n.children.values())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((c) => ({ name: c.name, path: c.path, count: c.count, children: toArray(c) }));
+  return toArray(root);
+}
+
+export function isEngineIncompatible(minEngineVersion, currentEngineVersion) {
+  const minVer = String(minEngineVersion || "").trim();
+  const curVer = String(currentEngineVersion || "").trim();
+  return Boolean(minVer && curVer) && semverBump(curVer, minVer) !== "none";
+}
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "className") node.className = v;
+      else if (k === "onClick" || k === "onInput") node.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (v === true) node.setAttribute(k, "");
+      else node.setAttribute(k, String(v));
+    }
+  }
+  for (const ch of children.flat(2)) {
+    if (ch === null || ch === undefined || ch === false) continue;
+    node.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
+  }
+  return node;
+}
+
+function renderFolders(nodes, activeFolder, onFolder) {
+  return nodes.map((n) => {
+    const active = activeFolder === n.path;
+    const cls = active ? "dg-catalog-folder-btn dg-catalog-folder-btn--active" : "dg-catalog-folder-btn";
+    const btn = el("button", { type: "button", className: cls, "aria-pressed": active ? "true" : "false", onClick: () => onFolder(active ? "" : n.path) },
+      Icon("folder", { size: 13 }), el("span", { className: "dg-tree-label" }, n.name), el("span", { className: "dg-catalog-count" }, String(n.count)));
+    const kids = n.children.length ? el("div", { className: "dg-tree-children" }, renderFolders(n.children, activeFolder, onFolder)) : null;
+    return el("div", { className: "dg-catalog-folder-node" }, btn, kids);
+  });
+}
+
+function tagChip(tag, activeTag, count, onTag) {
+  const active = activeTag === tag;
+  const cls = ["dg-tag", tagClass(tag), active ? "dg-tag--active" : ""].filter(Boolean).join(" ");
+  return el("button", { type: "button", className: cls, "aria-pressed": active ? "true" : "false", onClick: () => onTag(active ? "" : tag) },
+    count !== null ? `${tag} (${count})` : tag);
+}
+
+export function CatalogView({
+  items = [], category = "all", folder = "", tag = "", query = "",
+  engineVersion = "", showCompat = false, onCategory = () => {}, onFolder = () => {},
+  onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null,
+  emptyTitle = "No matches", searchPlaceholder = "Search catalog",
+} = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const counts = { all: list.length, apps: 0, skills: 0, presets: 0, projects: 0, harnesses: 0 };
+  for (const it of list) counts[itemCategory(it)] = (counts[itemCategory(it)] || 0) + 1;
+
+  const folderTree = buildFolderTree(list);
+  const { popular, more } = partitionTags(list, 5);
+  const activeCat = String(category || "all").toLowerCase();
+  const activeFolder = String(folder || "").trim().replace(/^\/+|\/+$/g, "");
+  const activeTag = String(tag || "").trim().toLowerCase();
+  const qLower = String(query || "").trim().toLowerCase();
+
+  const filtered = list.filter((it) => {
+    if (activeCat !== "all" && itemCategory(it) !== activeCat) return false;
+    if (activeFolder) {
+      const f = String(it?.folder || it?.meta?.folder || "").trim().replace(/^\/+|\/+$/g, "");
+      if (f !== activeFolder && !f.startsWith(`${activeFolder}/`)) return false;
+    }
+    if (activeTag && !normalizeTags(it?.tags, it?.provides).includes(activeTag)) return false;
+    if (qLower && !`${it?.name || ""} ${it?.description || ""} ${(it?.tags || []).join(" ")}`.toLowerCase().includes(qLower)) return false;
+    return true;
+  });
+
+  const navBtns = CATALOG_CATEGORIES.map((cat) => {
+    const active = activeCat === cat.id;
+    const cls = active ? "dg-catalog-nav-btn dg-catalog-nav-btn--active" : "dg-catalog-nav-btn";
+    const btn = el("button", { type: "button", className: cls, "aria-current": active ? "true" : "false", onClick: () => onCategory(cat.id) },
+      Icon(cat.icon, { size: 15 }), el("span", { className: "dg-tree-label" }, cat.label), el("span", { className: "dg-catalog-count" }, String(counts[cat.id] || 0)));
+    if (cat.id === "projects" && folderTree.length > 0) {
+      return el("div", { className: "dg-catalog-nav-group" }, btn, el("div", { className: "dg-catalog-folder-tree" }, renderFolders(folderTree, activeFolder, onFolder)));
+    }
+    return btn;
+  });
+
+  const tagSection = (popular.length > 0 || more.length > 0)
+    ? el("div", { className: "dg-catalog-tags" },
+        el("div", { className: "dg-grp-h" }, "Tags"),
+        popular.length > 0 ? el("div", { className: "dg-tag-list" }, popular.map((e) => tagChip(e.tag, activeTag, e.count, onTag))) : null,
+        more.length > 0 ? el("details", { className: "dg-tag-more", open: more.some((e) => e.tag === activeTag) },
+          el("summary", { className: "dg-tag-more-summary" }, `+ More (${more.length})`),
+          el("div", { className: "dg-tag-list" }, more.map((e) => tagChip(e.tag, activeTag, e.count, onTag)))) : null)
+    : null;
+
+  const sidebar = el("aside", { className: "dg-catalog-side", "aria-label": "Catalog filters" },
+    el("nav", { className: "dg-catalog-nav", "aria-label": "Categories" }, navBtns), tagSection);
+
+  const search = el("input", { className: "dg-i", type: "search", value: query || "", placeholder: searchPlaceholder, "aria-label": searchPlaceholder, onInput: (e) => onQuery(e.target.value) });
+
+  const cards = filtered.map((it) => {
+    const provides = Array.isArray(it?.provides) ? it.provides : [];
+    const visibleTags = normalizeTags(it?.tags, provides);
+    const minVer = String(it?.minEngineVersion || it?.min_engine_version || it?.meta?.min_engine_version || "").trim();
+    const incompatible = showCompat && isEngineIncompatible(minVer, engineVersion);
+    const srcLabel = String(it?.source || "official");
+    const metaText = it?.version ? `v${String(it.version).replace(/^v/i, "")} - ${srcLabel}` : srcLabel;
+
+    return el("article", { className: "dg-catalog-card" },
+      el("div", { className: "dg-catalog-card-head" },
+        el("div", { className: "dg-ii" }, Icon(it?.icon || "layers", { size: 16 })),
+        el("div", { className: "dg-it" }, el("div", { className: "dg-in", title: it?.name || "" }, it?.name || ""), el("div", { className: "dg-im" }, metaText)),
+        it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null),
+      it?.description ? el("div", { className: "dg-catalog-card-desc" }, it.description) : null,
+      visibleTags.length > 0 ? el("div", { className: "dg-tag-list" }, visibleTags.map((t) => tagChip(t, activeTag, null, onTag))) : null,
+      incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,
+      provides.length > 0 ? el("details", { className: "dg-card-tech" },
+        el("summary", { className: "dg-card-tech-summary" }, "Technical details"),
+        el("div", { className: "dg-card-tech-body" }, `provides: ${provides.join(", ")}`)) : null,
+      el("div", { className: "dg-catalog-card-foot" },
+        el("button", { type: "button", className: "dg-btn dg-btn--ghost", onClick: () => onSelect(it) }, "Details"),
+        incompatible ? el("a", { className: "dg-btn dg-btn--tonal dg-ext", href: "#/upgrade" }, "Upgrade")
+          : (renderActions ? renderActions(it, { incompatible, minEngineVersion: minVer }) : null)));
+  });
+
+  const gridBody = cards.length > 0 ? el("div", { className: "dg-catalog-grid" }, cards) : EmptyState({ icon: "search", title: emptyTitle });
+  return el("div", { className: "dg-catalog" }, sidebar, el("div", { className: "dg-catalog-main" }, el("div", { className: "dg-catalog-search" }, search), gridBody));
+}

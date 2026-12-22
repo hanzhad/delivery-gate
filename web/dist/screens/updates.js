@@ -2,6 +2,7 @@ import { Icon } from "../icons.js";
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
 import { SourceSwitcher, matchesSource } from "../source-switcher.js";
+import { CatalogView } from "../catalog-view.js";
 import { U } from "../app.js";
 
 let updatesCache = null;
@@ -16,7 +17,7 @@ export function renderUpdates({ ctx, route, header, main }) {
       ? `app:${initName}`
       : "";
   let l = !updatesCache, s = false, d = updatesCache, err = "", loadSeq = 0;
-  let sourceFilter = "all", globalOnly = false;
+  let sourceFilter = "all", globalOnly = false, category = "all", folder = "", tag = "", query = "";
 
   const keyOf = (isPre, nm) => (isPre ? `preset:${nm}` : `app:${nm}`);
   const urlForKey = (key) => (key.startsWith("preset:")
@@ -159,20 +160,66 @@ export function renderUpdates({ ctx, route, header, main }) {
       });
       renderRight(selKey);
       body = wb.root;
-    } else if (tab === "local") {
-      body = U.crd("Local apps", loc.length
-        ? U.div("dg-scroll-list", U.div("dg-l", loc.map((a) => U.div("dg-rb",
-            U.row(U.bdg("Source changed", "secondary", "alert-triangle"), U.el("strong", {}, a.name)),
-            U.row(
-              U.btn("Inspect", () => pick(a), "eye", "ghost"),
-              U.btn("Re-register", () => ctx.ownerPost(`Re-register ${a.name}`, "Refresh.", "/api/v1/store/register", { name: a.name, path: a.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal"),
-            )))))
-        : EmptyState({ icon: "layers", title: "No local apps" }), { subtitle: `${loc.length} local` });
     } else {
-      body = U.crd(tabTitle, U.div("dg-scroll-list", U.listState(l, s, items, {
-        icon: U.ti(isPreTab ? "preset" : "layers"),
-        title: isPreTab ? "No presets" : "No apps",
-      }, (it) => U.itemRow(U.ti(itemKind(it)), itemName(it), it.version || "0.0.0", [[it.source || "official", it.source === "local" ? "secondary" : "primary"]], () => pick(it)))), { subtitle: `${items.length} installed`, actions: tabAct });
+      const catalogItems = [
+        ...apps.map((a) => ({
+          raw: a,
+          isPre: false,
+          isLocal: a.source === "local",
+          name: a.name || "Unknown app",
+          source: a.source || "official",
+          entityType: "app",
+          kind: a.kind || "layers",
+          icon: U.ti(a.kind || "layers"),
+          provides: [a.kind || "layers"],
+          tags: Array.isArray(a.tags) ? a.tags : [],
+          version: a.version || "0.0.0",
+          description: a.description || "",
+          installed: true,
+        })),
+        ...pre.map((p) => ({
+          raw: p,
+          isPre: true,
+          isLocal: false,
+          name: p.ref || "Unknown preset",
+          source: p.source || "official",
+          entityType: "preset",
+          kind: "preset",
+          icon: U.ti(p.preset_type === "project" || p.folder ? "folder" : "preset"),
+          provides: ["preset"],
+          tags: Array.isArray(p.tags) ? p.tags : [],
+          preset_type: p.preset_type || "",
+          folder: p.folder || "",
+          version: p.version || "0.0.0",
+          description: p.description || "",
+          installed: true,
+        })),
+      ];
+      body = U.div("dg-scroll-list dg-scroll-list--full", CatalogView({
+        items: catalogItems,
+        category,
+        folder,
+        tag,
+        query,
+        showCompat: false,
+        onCategory: (next) => { category = next; folder = ""; draw(); },
+        onFolder: (next) => { folder = next; category = next ? "projects" : category; draw(); },
+        onTag: (next) => { tag = next; draw(); },
+        onQuery: (next) => { query = next; draw(); },
+        onSelect: (it) => {
+          tab = it.isPre ? "presets" : it.isLocal ? "local" : "apps";
+          selKey = keyOf(it.isPre, it.name);
+          history.replaceState(null, "", urlForKey(selKey));
+          draw();
+        },
+        renderActions: (it) => (it.isLocal
+          ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${it.name}`, "Refresh.", "/api/v1/store/register", { name: it.name, path: it.raw.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
+          : it.isPre
+            ? U.btn("Update preset", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/presets", { ref: it.name, source: it.source }, "Updated.", refresh), "refresh", "tonal")
+            : U.btn("Update app", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/apps", { name: it.name }, "Updated.", refresh), "refresh", "tonal")),
+        emptyTitle: "No matches",
+        searchPlaceholder: "Search installed",
+      }));
     }
 
     const globalToggle = U.el("button", {

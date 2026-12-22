@@ -1,6 +1,7 @@
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
 import { SourceSwitcher, matchesSource } from "../source-switcher.js";
+import { CatalogView } from "../catalog-view.js";
 import { U } from "../app.js";
 
 let catCache = null;
@@ -198,10 +199,14 @@ function allCatalogItems(cat) {
       source: a.source,
       entityType: "app",
       kind: a.kind || a.meta?.provides?.[0] || "layers",
+      icon: U.ti(a.kind || a.meta?.provides?.[0] || "layers"),
       provides: Array.isArray(a.meta?.provides) ? a.meta.provides : [a.kind || "layers"],
-      version: a.version || "",
+      tags: Array.isArray(a.meta?.tags) ? a.meta.tags : [],
+      minEngineVersion: a.meta?.min_engine_version || "",
+      version: a.version || a.meta?.version || "",
       description: a.meta?.description || "",
       githubUrl: a.github_url || "",
+      installed: isInstalled(cat, "app", a.name),
       meta: a.meta || null,
     })),
     ...(cat?.presets || []).map((p) => ({
@@ -209,31 +214,59 @@ function allCatalogItems(cat) {
       source: p.source,
       entityType: "preset",
       kind: "preset",
+      icon: U.ti(p.meta?.preset_type === "project" || p.meta?.folder ? "folder" : "preset"),
       provides: ["preset"],
-      version: p.version || "",
+      tags: Array.isArray(p.meta?.tags) ? p.meta.tags : [],
+      preset_type: p.meta?.preset_type || "",
+      folder: p.meta?.folder || "",
+      minEngineVersion: p.meta?.min_engine_version || "",
+      version: p.version || p.meta?.version || "",
       description: p.meta?.description || "",
       githubUrl: p.github_url || "",
+      installed: isInstalled(cat, "preset", p.ref),
       meta: p.meta || null,
     })),
   ].sort((a, b) => String(a.source).localeCompare(String(b.source)) || String(a.name).localeCompare(String(b.name)));
 }
 
 function catalog(ctx, header, main) {
-  let l = !catCache, s = false, tab = "all", q = "", tf = "all", cat = catCache, err = "", loadSeq = 0;
+  let l = !catCache, tab = "all", category = "all", folder = "", tag = "", q = "", cat = catCache, err = "", loadSeq = 0;
   const th = U.div(""), results = U.div("dg-scroll-list dg-scroll-list--full");
-  const drawRes=() => {
-    const all = allCatalogItems(cat);
+  const drawRes = () => {
     const inTab = (x) => matchesSource(x, tab);
-    const items = all.filter((it) => inTab(it.source) && (tf === "all" || it.kind === tf) && (!q || it.name.toLowerCase().includes(q.toLowerCase())));
-    U.set(th, SourceSwitcher({ value: tab, ariaLabel: "Sources", onChange: (id) => { tab = id; U.resetScroll(); drawRes(); } }));
+    const items = allCatalogItems(cat).filter((it) => inTab(it.source));
+    U.set(th, SourceSwitcher({ value: tab, ariaLabel: "Sources", onChange: (id) => { tab = id; folder = ""; tag = ""; U.resetScroll(); drawRes(); } }));
+    const view = l
+      ? Skeleton({ lines: 5 })
+      : CatalogView({
+          items,
+          category,
+          folder,
+          tag,
+          query: q,
+          engineVersion: cat?.engine_version || "",
+          showCompat: true,
+          onCategory: (next) => { category = next; folder = ""; U.resetScroll(); drawRes(); },
+          onFolder: (next) => { folder = next; category = next ? "projects" : category; U.resetScroll(); drawRes(); },
+          onTag: (next) => { tag = next; U.resetScroll(); drawRes(); },
+          onQuery: (next) => { q = next; drawRes(); },
+          onSelect: (it) => ctx.navigate(`#/store/${U.enc(it.source)}/${U.enc(it.entityType)}/${U.enc(it.name)}`),
+          renderActions: (it, { incompatible }) => {
+            if (it.installed || it.entityType === "preset" || incompatible) return null;
+            return Button({
+              label: "Install",
+              variant: "tonal",
+              icon: "plus",
+              onClick: () => ctx.ownerPost(`Install ${it.name}`, `From ${it.source}.`, "/api/v1/store/install", { name: it.name, source: it.source }, "Installed.", () => load(true)),
+            });
+          },
+          emptyTitle: "No matches",
+          searchPlaceholder: "Search store",
+        });
     results.replaceChildren(...U.nodes(
       err ? U.Err(err) : false,
       ...(cat?.errors || []).filter((e) => inTab(e.source)).map((e) => U.Err(`${e.source}: ${e.error}`)),
-      U.listState(l, s, items, { icon: "search", title: "No matches" }, (it) => {
-        const badges = [[it.kind, "neutral"], [it.source, it.source === "official" ? "primary" : "secondary"]];
-        if (isInstalled(cat, it.entityType, it.name)) badges.unshift(["Installed", "primary"]);
-        return U.itemRow(U.ti(it.kind), it.name, it.description || it.version || it.kind, badges, () => ctx.navigate(`#/store/${U.enc(it.source)}/${U.enc(it.entityType)}/${U.enc(it.name)}`));
-      }),
+      view,
     ));
   };
   const load = async (force = false) => {
@@ -260,14 +293,7 @@ function catalog(ctx, header, main) {
     drawRes();
   };
   U.set(header, U.h1("Store"), U.row(Button({ label: "Sources", variant: "tonal", icon: "sliders", onClick: () => openSources(ctx, () => load(true)) }), Button({ label: "Register local", variant: "primary", icon: "plus", onClick: () => openReg(ctx, () => load(true)) })));
-  main.replaceChildren(
-    U.div("dg-tb", th, U.row(
-      U.fld("dg-sq", "Search", U.el("input", { id:"dg-sq", className: "dg-i", type: "search", value: q, onInput: (e) => { q = e.target.value; U.resetScroll(); drawRes(); } })),
-      U.fld("dg-st", "Type", U.el("select", { id: "dg-st", className: "dg-i", value: tf, onChange: (e) => { tf = e.target.value; U.resetScroll(); drawRes(); } },
-        ["all", "skill", "guard", "preset", "reviewer", "forge", "tracker", "workspace", "hooks", "harness"].map((v) => U.el("option", { value: v }, v === "all" ? "All" : v)))),
-    )),
-    results,
-  );
+  main.replaceChildren(U.div("dg-tb", th), results);
   load();
 }
 
