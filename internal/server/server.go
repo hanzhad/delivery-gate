@@ -291,7 +291,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			if _, after, ok := strings.Cut(p.Ref, "/"); ok {
 				shortName = after
 			}
-			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt, "used_in_global": presetGlobalUsed[p.Ref]})
+			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt, "used_in_global": presetGlobalUsed[p.Ref], "preset_type": p.PresetType, "folder": p.Folder})
 		}
 		resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut}
 		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
@@ -977,7 +977,7 @@ func (s *Server) handleStoreCatalog() (any, error) {
 		}
 		return strings.Compare(strF(a, "ref"), strF(b, "ref"))
 	})
-	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut, "installed_apps": installedApps, "installed_presets": installedPresets}, nil
+	return M{"ok": true, "engine_version": s.Version, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut, "installed_apps": installedApps, "installed_presets": installedPresets}, nil
 }
 
 func (s *Server) appUsageIndex(lock M, homeCfgIn *runtime.HomeConfig, gCfgIn *core.ProjectConfig) (map[string]bool, map[string][]M) {
