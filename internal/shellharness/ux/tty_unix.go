@@ -23,5 +23,7 @@ func isTerminalFile(f *os.File) bool {
 		ioctlGetTermios,
 		uintptr(unsafe.Pointer(&termios)),
 	)
-	return errno == 0
+	// A PTY slave whose master closed returns EIO on TCGETS/TIOCGETA on Linux;
+	// treat it as a terminal so interactive mode handles immediate EOF cleanly.
+	return errno == 0 || errno == syscall.EIO
 }
