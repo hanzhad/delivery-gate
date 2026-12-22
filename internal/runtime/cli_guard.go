@@ -400,6 +400,129 @@ func filterProjectGuardApps(apps []core.AppBinding, globalApps map[string]bool, 
 	return out
 }
 
+// ShellGuardRequest configures an in-process Layer A global guard evaluation for a shell/PATH invocation.
+type ShellGuardRequest struct {
+	Argv, NormalizedCmd []string
+	Cwd                 string
+	Env                 RuntimeEnv
+	Timeout             time.Duration
+}
+
+// ShellGuardResult holds the global guard verdict, matched apps, raw metadata, and any infrastructure failure.
+type ShellGuardResult struct {
+	Action      core.GuardAction
+	Reason      string
+	MatchedApps []string
+	RawAppMeta  map[string]map[string]any
+	InfraError  error
+}
+
+// EvaluateShellGuard evaluates a direct shell/PATH command strictly against Layer A global guards.
+func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	budget := req.Timeout
+	if budget <= 0 {
+		budget = DefaultGuardEvalBudget
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	env := req.Env
+	if env.HomeDir == "" || env.StateDir == "" {
+		def := ResolveRuntimeEnv(nil)
+		env.HomeDir, env.StateDir = firstNonEmptyRT(env.HomeDir, def.HomeDir), firstNonEmptyRT(env.StateDir, def.StateDir)
+	}
+	failClosed := func(prefix string, err error) ShellGuardResult {
+		return ShellGuardResult{Action: core.GuardActionDeny, Reason: prefix + ": " + err.Error(), InfraError: err}
+	}
+	aliasMap := map[string]string{}
+	if lk, lkErr := ReadAppsLock(env.HomeDir); lkErr == nil {
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
+		aliasMap = metaReg.aliasMap(lk)
+		metaReg.Close()
+	}
+	_, globalCfg, err := ResolveGlobalConfig(env.HomeDir, nil)
+	if err != nil {
+		return failClosed("global config failed to load", err)
+	}
+	globalApps, guardApps := map[string]bool{}, []core.AppBinding(nil)
+	for _, b := range globalCfg.Apps {
+		if b.Enabled && slices.Contains(b.Provides, "guard") {
+			if canon := canonicalGuardApp(b.App, aliasMap); canon != "" && !globalApps[canon] {
+				globalApps[canon], guardApps = true, append(guardApps, b)
+			}
+		}
+	}
+	if len(guardApps) == 0 {
+		return ShellGuardResult{Action: core.GuardActionAllow}
+	}
+	argvCopy := append([]string(nil), req.Argv...)
+	var cmdSegs [][]string
+	if len(argvCopy) > 0 {
+		cmdSegs = append(cmdSegs, argvCopy)
+	}
+	if len(req.NormalizedCmd) > 0 && !slices.Equal(req.NormalizedCmd, req.Argv) {
+		cmdSegs = append(cmdSegs, append([]string(nil), req.NormalizedCmd...))
+	}
+	evalArgs := map[string]any{"argv": argvCopy}
+	payload := GuardEvalPayload{ToolName: "shell_exec", CommandSegments: cmdSegs, Tokens: argvCopy, Args: evalArgs, Context: map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}}
+	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir, GlobalEnvApps: globalApps, GuardOnly: true, GuardBudget: budget, Apps: guardApps})
+	defer reg.Close()
+	barriers, err := reg.CollectDeclarativeBarriers()
+	if err != nil {
+		return failClosed("global guard barriers failed", err)
+	}
+	askRules, err := reg.CollectDeclarativeAskRules()
+	if err != nil {
+		return failClosed("global guard ask rules failed", err)
+	}
+	outcomes, err := reg.collectGuardOutcomes(evalCtx, payload)
+	if err != nil {
+		return failClosed("global guard eval failed", err)
+	}
+	var matchedApps []string
+	addMatched := func(app string) {
+		if app != "" && !slices.Contains(matchedApps, app) {
+			matchedApps = append(matchedApps, app)
+		}
+	}
+	rawAppMeta, adapterRules := map[string]map[string]any{}, make([]core.CommandGuardRule, 0, len(outcomes))
+	for _, o := range outcomes {
+		dec := o.Decision
+		if dec != nil && (dec.Action == core.GuardActionAsk || dec.Action == core.GuardActionDeny) {
+			addMatched(o.App)
+			if len(o.RawDecision) > 0 {
+				rawAppMeta[o.App] = maps.Clone(o.RawDecision)
+			}
+		}
+		rule := core.CommandGuardRule{Name: o.App + ":guard"}
+		if o.NeedCmd {
+			rule.Matcher = func(_ string, _ map[string]any) *core.GuardDecision { return cloneGuardDecision(dec) }
+		}
+		if o.NeedMCP {
+			rule.MCPMatcher = func(_ string, _ map[string]any) *core.GuardDecision { return cloneGuardDecision(dec) }
+		}
+		adapterRules = append(adapterRules, rule)
+	}
+	enforceB := false
+	gCtx := core.GuardContext{Cwd: req.Cwd, HomeDir: env.HomeDir, StateDir: env.StateDir, ExecTools: []string{"shell_exec"}}
+	for _, ar := range askRules {
+		if ad := core.EvaluatePreTool("shell_exec", evalArgs, gCtx, core.PreToolOptions{AskRules: []core.AskRule{ar}, EnforceLayerB: &enforceB}); ad.Action == core.GuardActionAsk || ad.Action == core.GuardActionDeny {
+			appName := ar.Name
+			if idx := strings.Index(appName, ":ask_rule["); idx > 0 {
+				appName = appName[:idx]
+			}
+			addMatched(appName)
+		}
+	}
+	finalDec := core.EvaluatePreTool("shell_exec", evalArgs, gCtx, core.PreToolOptions{AdapterRules: adapterRules, AskRules: askRules, Barriers: barriers, EnforceLayerB: &enforceB})
+	if len(rawAppMeta) == 0 {
+		rawAppMeta = nil
+	}
+	return ShellGuardResult{Action: finalDec.Action, Reason: finalDec.Reason, MatchedApps: matchedApps, RawAppMeta: rawAppMeta}
+}
+
 func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
 	out := globalGuardEval{globalApps: map[string]bool{}, aliasMap: map[string]string{}}
 	if lk, err := ReadAppsLock(cli.Env.HomeDir); err == nil {
@@ -898,7 +1021,12 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 			return cfg, err
 		},
 		GlobalConfigSaver: func(raw map[string]any) (core.ProjectConfig, error) {
-			_, cfg, err := SaveHomeConfig(cli.Env.HomeDir, raw)
+			var cfg core.ProjectConfig
+			err := withHomeConfigLock(ctx, cli.Env.HomeDir, func() error {
+				var sErr error
+				_, cfg, sErr = SaveHomeConfig(cli.Env.HomeDir, raw)
+				return sErr
+			})
 			if err != nil {
 				return core.ProjectConfig{}, err
 			}

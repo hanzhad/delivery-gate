@@ -544,8 +544,16 @@ func (r *AppRegistry) CollectDeclarativeAskRules() ([]core.AskRule, error) {
 	return out, nil
 }
 
-// CollectGuardRules evaluates matching guard apps concurrently under a shared budget in deterministic order.
-func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPayload) ([]core.CommandGuardRule, error) {
+type guardAppOutcome struct {
+	App         string
+	Decision    *core.GuardDecision
+	RawDecision map[string]any
+	NeedCmd     bool
+	NeedMCP     bool
+}
+
+// collectGuardOutcomes evaluates matching guard apps concurrently under a shared budget and preserves raw metadata.
+func (r *AppRegistry) collectGuardOutcomes(ctx context.Context, payload GuardEvalPayload) ([]guardAppOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -598,6 +606,7 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 
 	type outcome struct {
 		dec *core.GuardDecision
+		raw map[string]any
 		err error
 	}
 	outcomes := make([]outcome, len(targets))
@@ -642,6 +651,9 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 			}
 			dec := parseGuardDecision(res)
 			outcomes[idx].dec = dec
+			if rm, ok := res.(map[string]any); ok {
+				outcomes[idx].raw = maps.Clone(rm)
+			}
 			if dec != nil && dec.Action == core.GuardActionDeny {
 				denied.Store(true)
 				cancel()
@@ -650,19 +662,41 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 	}
 	wg.Wait()
 
-	rules := make([]core.CommandGuardRule, 0, len(targets))
+	out := make([]guardAppOutcome, 0, len(targets))
 	for i, tgt := range targets {
 		if outcomes[i].err != nil {
 			return nil, outcomes[i].err
 		}
-		dec := outcomes[i].dec
-		rule := core.CommandGuardRule{Name: tgt.canonApp + ":guard"}
-		if tgt.needCmd {
+		out = append(out, guardAppOutcome{
+			App:         tgt.canonApp,
+			Decision:    outcomes[i].dec,
+			RawDecision: outcomes[i].raw,
+			NeedCmd:     tgt.needCmd,
+			NeedMCP:     tgt.needMCP,
+		})
+	}
+	return out, nil
+}
+
+// CollectGuardRules evaluates matching guard apps concurrently under a shared budget in deterministic order.
+func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPayload) ([]core.CommandGuardRule, error) {
+	outcomes, err := r.collectGuardOutcomes(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(outcomes) == 0 {
+		return nil, nil
+	}
+	rules := make([]core.CommandGuardRule, 0, len(outcomes))
+	for _, o := range outcomes {
+		dec := o.Decision
+		rule := core.CommandGuardRule{Name: o.App + ":guard"}
+		if o.NeedCmd {
 			rule.Matcher = func(_ string, _ map[string]any) *core.GuardDecision {
 				return cloneGuardDecision(dec)
 			}
 		}
-		if tgt.needMCP {
+		if o.NeedMCP {
 			rule.MCPMatcher = func(_ string, _ map[string]any) *core.GuardDecision {
 				return cloneGuardDecision(dec)
 			}
