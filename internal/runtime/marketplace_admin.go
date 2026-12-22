@@ -56,6 +56,7 @@ type DoctorResult struct {
 // UpgradeOptions configures Upgrade behavior.
 type UpgradeOptions struct {
 	CurrentVersion, CoreReleaseURL string
+	DesktopBinPath                 string
 	CheckOnly                      bool
 	Net                            MarketplaceNet
 	ReplaceFn                      func(oldPath, newPath string) error
@@ -115,6 +116,58 @@ func uniqueOldPath(dp string) string {
 	}
 }
 
+func replaceFileWindowsSafe(srcPath, dstPath string, replaceFn func(oldPath, newPath string) error) error {
+	if replaceFn == nil {
+		replaceFn = os.Rename
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(srcPath)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(dstPath), fmt.Sprintf(".tmp-%d-%s", os.Getpid(), filepath.Base(dstPath)))
+	if err := os.WriteFile(tmp, b, 0o700); err != nil {
+		return err
+	}
+	_ = ClearReadonly(dstPath)
+	if err := replaceFn(tmp, dstPath); err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			old := dstPath + ".old"
+			if pathExists(old) {
+				_ = ClearReadonly(old)
+				_ = os.Remove(old)
+			}
+			rotated := false
+			if !pathExists(old) {
+				if rerr := replaceFn(dstPath, old); rerr == nil {
+					rotated = true
+				}
+			}
+			if !rotated {
+				if rerr := replaceFn(dstPath, uniqueOldPath(dstPath)); rerr != nil {
+					_ = ClearReadonly(tmp)
+					_ = os.Remove(tmp)
+					return rerr
+				}
+			}
+			if rerr := replaceFn(tmp, dstPath); rerr != nil {
+				_ = ClearReadonly(tmp)
+				_ = os.Remove(tmp)
+				return rerr
+			}
+		} else {
+			_ = ClearReadonly(tmp)
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	ext := strings.ToLower(filepath.Ext(dstPath))
+	_ = SetReadonly(dstPath, ext == ".exe" || ext == ".sh" || ext == "")
+	return nil
+}
+
 // ReplaceTreeWindowsSafe atomically replaces files in dstDir from srcDir, rotating locked files to *.old on permission errors.
 func ReplaceTreeWindowsSafe(srcDir, dstDir string, replaceFn func(oldPath, newPath string) error) error {
 	if replaceFn == nil {
@@ -132,53 +185,7 @@ func ReplaceTreeWindowsSafe(srcDir, dstDir string, replaceFn func(oldPath, newPa
 		if err != nil {
 			return err
 		}
-		dp := filepath.Join(dstDir, rel)
-		if err := os.MkdirAll(filepath.Dir(dp), 0o700); err != nil {
-			return err
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		tmp := filepath.Join(filepath.Dir(dp), fmt.Sprintf(".tmp-%d-%s", os.Getpid(), filepath.Base(dp)))
-		if err := os.WriteFile(tmp, b, 0o700); err != nil {
-			return err
-		}
-		_ = ClearReadonly(dp)
-		if err := replaceFn(tmp, dp); err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				old := dp + ".old"
-				if pathExists(old) {
-					_ = ClearReadonly(old)
-					_ = os.Remove(old)
-				}
-				rotated := false
-				if !pathExists(old) {
-					if rerr := replaceFn(dp, old); rerr == nil {
-						rotated = true
-					}
-				}
-				if !rotated {
-					if rerr := replaceFn(dp, uniqueOldPath(dp)); rerr != nil {
-						_ = ClearReadonly(tmp)
-						_ = os.Remove(tmp)
-						return rerr
-					}
-				}
-				if rerr := replaceFn(tmp, dp); rerr != nil {
-					_ = ClearReadonly(tmp)
-					_ = os.Remove(tmp)
-					return rerr
-				}
-			} else {
-				_ = ClearReadonly(tmp)
-				_ = os.Remove(tmp)
-				return err
-			}
-		}
-		ext := strings.ToLower(filepath.Ext(dp))
-		_ = SetReadonly(dp, ext == ".exe" || ext == ".sh" || ext == "")
-		return nil
+		return replaceFileWindowsSafe(p, filepath.Join(dstDir, rel), replaceFn)
 	})
 }
 
@@ -670,6 +677,125 @@ func Doctor(homeDir string) DoctorResult {
 	return DoctorResult{OK: ok, Checks: checks, Actions: actions}
 }
 
+const (
+	desktopReleaseAsset = "delivery-gate-desktop-windows-amd64.zip"
+	desktopBinaryName   = "delivery-gate-desktop.exe"
+)
+
+func selectCLIReleaseAsset(assets map[string]map[string]any, plat string) string {
+	plat = strings.ToLower(strings.TrimSpace(plat))
+	if plat == "" {
+		return ""
+	}
+	prefix := "delivery-gate-" + plat
+	for _, nm := range slices.Sorted(maps.Keys(assets)) {
+		low := strings.ToLower(nm)
+		if low == prefix+".zip" || low == prefix+".tar.gz" || low == prefix+".tgz" {
+			return nm
+		}
+	}
+	return ""
+}
+
+func resolveDesktopBinPath(override string) string {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return trimmed
+	}
+	if goruntime.GOOS != "windows" {
+		return ""
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if strings.EqualFold(filepath.Base(exe), desktopBinaryName) {
+			return exe
+		}
+		sibling := filepath.Join(filepath.Dir(exe), desktopBinaryName)
+		if st, err := os.Stat(sibling); err == nil && st.Mode().IsRegular() {
+			return sibling
+		}
+	}
+	if userHome, err := os.UserHomeDir(); err == nil && userHome != "" {
+		localBin := filepath.Join(userHome, ".local", "bin", desktopBinaryName)
+		if st, err := os.Stat(localBin); err == nil && st.Mode().IsRegular() {
+			return localBin
+		}
+	}
+	return ""
+}
+
+func findExtractedFile(dir, targetName string) (string, bool) {
+	direct := filepath.Join(dir, targetName)
+	if st, err := os.Stat(direct); err == nil && st.Mode().IsRegular() {
+		return direct, true
+	}
+	var found string
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() {
+			return nil
+		}
+		if strings.EqualFold(d.Name(), targetName) {
+			found = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, found != ""
+}
+
+func stageInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string]map[string]any, sumName string, sumBytes []byte, opts UpgradeOptions) (string, error) {
+	if desktopPath == "" {
+		return "", nil
+	}
+	st, err := os.Stat(desktopPath)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", nil
+	}
+	desktopAsset, ok := assets[desktopReleaseAsset]
+	if !ok {
+		return "", nil
+	}
+	exp := ""
+	if sumName != "" && !strings.HasSuffix(sumName, ".sha256") {
+		exp = parseChecksum(string(sumBytes), desktopReleaseAsset)
+	}
+	if exp == "" {
+		for _, cand := range []string{desktopReleaseAsset + ".sha256", "SHA256SUMS.txt", "SHA256SUMS", "checksums.txt"} {
+			if cand == sumName {
+				continue
+			}
+			if sumAsset, exists := assets[cand]; exists {
+				rawSums, err := mktHTTPGet(strVal(sumAsset["browser_download_url"]), opts.Net, 30*time.Second)
+				if err != nil {
+					return "", err
+				}
+				exp = parseChecksum(string(rawSums), desktopReleaseAsset)
+				if exp != "" {
+					break
+				}
+			}
+		}
+	}
+	ab, err := mktHTTPGet(strVal(desktopAsset["browser_download_url"]), opts.Net, 30*time.Second)
+	if err != nil {
+		return "", err
+	}
+	if _, err := verifyDataSHA256(ab, exp, desktopReleaseAsset); err != nil {
+		return "", err
+	}
+	arc := filepath.Join(tmpDir, desktopReleaseAsset)
+	stg := filepath.Join(tmpDir, "desktop-stg")
+	if err := os.WriteFile(arc, ab, 0o600); err != nil {
+		return "", err
+	}
+	if _, err := SafeExtractArchive(arc, stg); err != nil {
+		return "", mktFromTrust(err)
+	}
+	extracted, found := findExtractedFile(stg, desktopBinaryName)
+	if !found {
+		return "", mktErr("TAMPER_DETECTED", "missing desktop binary in archive", nil)
+	}
+	return extracted, nil
+}
+
 // Upgrade checks for or installs a verified core release archive and updates non-local installed apps.
 func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	relURL, err := ResolveCoreReleaseURL(opts.CoreReleaseURL, nil)
@@ -699,19 +825,15 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 		for _, item := range rawAssets {
 			if m, ok := item.(map[string]any); ok {
 				if nm := strVal(m["name"]); nm != "" {
+					if _, err := trustID(nm, "asset", "TAMPER_DETECTED"); err != nil {
+						return UpgradeResult{}, mktFromTrust(err)
+					}
 					assets[nm] = m
 				}
 			}
 		}
 	}
-	aname := ""
-	for _, nm := range slices.Sorted(maps.Keys(assets)) {
-		low := strings.ToLower(nm)
-		if strings.Contains(nm, plat) && (strings.HasSuffix(low, ".zip") || strings.HasSuffix(low, ".tar.gz") || strings.HasSuffix(low, ".tgz")) {
-			aname = nm
-			break
-		}
-	}
+	aname := selectCLIReleaseAsset(assets, plat)
 	if aname == "" {
 		return UpgradeResult{}, mktErr("BLOCKED_INFRA", "no archive:"+plat, nil)
 	}
@@ -752,8 +874,18 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if _, err := SafeExtractArchive(arc, stg); err != nil {
 		return UpgradeResult{}, mktFromTrust(err)
 	}
+	desktopTarget := resolveDesktopBinPath(opts.DesktopBinPath)
+	stagedDesktop, err := stageInstalledDesktopBinary(desktopTarget, tmp, assets, sname, sBytes, opts)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
 	if err := ReplaceTreeWindowsSafe(stg, binDir, opts.ReplaceFn); err != nil {
 		return UpgradeResult{}, err
+	}
+	if stagedDesktop != "" {
+		if err := replaceFileWindowsSafe(stagedDesktop, desktopTarget, opts.ReplaceFn); err != nil {
+			return UpgradeResult{}, err
+		}
 	}
 	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{Net: opts.Net})
 	if err != nil {
