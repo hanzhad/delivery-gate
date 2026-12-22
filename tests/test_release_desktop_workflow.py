@@ -72,6 +72,26 @@ class ReleaseDesktopWorkflowTests(unittest.TestCase):
             "build job must archive delivery-gate-desktop.exe into release-assets/delivery-gate-desktop-windows-amd64.zip",
         )
 
+    def test_build_job_passes_wails_desktop_production_build_tags(self) -> None:
+        build_job = self.jobs["build"]
+        upload_step = _extract_step_block(build_job, "Upload release artifacts")
+        build_steps = build_job.replace(upload_step, "") if upload_step else build_job
+
+        desktop_build = re.search(
+            r"[^\n]*go build[^\n]*delivery-gate-desktop\.exe[^\n]*",
+            build_steps,
+        )
+        self.assertIsNotNone(
+            desktop_build,
+            "build job must contain a go build command for delivery-gate-desktop.exe",
+        )
+        assert desktop_build is not None
+        self.assertRegex(
+            desktop_build.group(0),
+            r"""-tags(?:=|\s+)(?:["'])?desktop,production(?:["'])?(?=\s|$)""",
+            "desktop go build command must pass -tags desktop,production for Wails v2",
+        )
+
     def test_build_job_includes_desktop_zip_in_sha256sums_generation(self) -> None:
         build_job = self.jobs["build"]
         sha_match = re.search(r"(?s)sha256sum\b.*?>\s*SHA256SUMS\.txt", build_job)
