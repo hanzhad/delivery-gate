@@ -18,7 +18,8 @@ import (
 type SysCLIOptions struct {
 	Env            map[string]string
 	CurrentVersion string
-	Net            MarketplaceNet
+	Net              MarketplaceNet
+	OnBinaryUpgraded func(homeDir string) error
 }
 
 type sysStrList []string
@@ -270,8 +271,9 @@ func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 		CoreReleaseURL: *releaseURL,
 		CheckOnly:      *checkOnly,
 		BinaryOnly:     *binaryOnly,
-		StateDir:       rtEnv.StateDir,
-		Net:            netCfg,
+		StateDir:         rtEnv.StateDir,
+		Net:              netCfg,
+		OnBinaryUpgraded: opts.OnBinaryUpgraded,
 	})
 	if err != nil {
 		return sysEmitErr(stdout, stderr, asJSON, err)
