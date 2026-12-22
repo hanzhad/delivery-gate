@@ -23,6 +23,7 @@ Commands:
   harness       Inspect harness status or invoke session capabilities
   setup         Initialize home directory, default apps, and presets
   doctor        Verify home trust, lockfile, apps, presets, and binary
+  update        Update presets, install preset apps, update apps, and sync rules
   upgrade       Check for or install a verified core release
   guard         Evaluate pre-tool or stop-hook guard checks
   mcp           Run the delivery-gate MCP server over stdio
@@ -147,6 +148,8 @@ dispatch:
 		return RunSetupCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "doctor":
 		return RunDoctorCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
+	case "update":
+		return RunUpdateCLI(context.Background(), &nc, sysArgs)
 	case "upgrade":
 		return RunUpgradeCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "guard":

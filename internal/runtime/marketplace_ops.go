@@ -28,15 +28,17 @@ type InstalledAppInfo struct {
 
 // UpdateAppsOptions configures UpdateApps behavior.
 type UpdateAppsOptions struct {
-	Name string
-	Net  MarketplaceNet
+	Name           string
+	CurrentVersion string
+	Net            MarketplaceNet
 }
 
-// UpdateAppsResult summarizes updated, unchanged, and skipped local apps.
+// UpdateAppsResult summarizes updated, unchanged, skipped local, and incompatible apps.
 type UpdateAppsResult struct {
-	Updated      []map[string]any
-	Unchanged    []string
-	SkippedLocal []string
+	Updated             []map[string]any
+	Unchanged           []string
+	SkippedLocal        []string
+	SkippedIncompatible []IncompatibleApp
 }
 
 // RegisterLocalApp snapshots and locks a validated local app directory into homeDir.
@@ -353,16 +355,28 @@ func UpdateApps(homeDir string, opts UpdateAppsOptions) (UpdateAppsResult, error
 			srcOpt = srcKey
 			so = srcByName[srcKey]
 		}
-		if hasCur && (srcKey == "official" || so != nil) {
-			idx, ok := idxCache[srcKey]
+		var idx map[string]any
+		idxLoaded := false
+		if srcKey == "official" || so != nil {
+			var ok bool
+			idx, ok = idxCache[srcKey]
 			if !ok {
 				if loaded, lerr := loadSourceIndex(so, opts.Net); lerr == nil {
 					idx, idxCache[srcKey] = loaded, loaded
 					ok = true
 				}
 			}
-			if ok {
-				if _, im, found := lookupIndexApp(idx, nm); found {
+			idxLoaded = ok
+		}
+		if idxLoaded {
+			if _, im, found := lookupIndexApp(idx, nm); found {
+				if opts.CurrentVersion != "" {
+					if compat, info := checkCatalogAppCompat(nm, srcKey, im, opts.CurrentVersion); !compat {
+						res.SkippedIncompatible = append(res.SkippedIncompatible, info)
+						continue
+					}
+				}
+				if hasCur {
 					catVer := strVal(im["version"])
 					catSHA := strings.ToLower(strings.TrimSpace(strVal(im["manifest_sha256"])))
 					curFiles, _ := cur["files"].(map[string]any)

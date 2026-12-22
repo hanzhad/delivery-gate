@@ -281,6 +281,12 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 			pos = append(pos, strings.ToLower(t))
 		}
 	}
+	if len(pos) == 0 {
+		return nil
+	}
+	if pos[0] == "update" {
+		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate update requires owner confirmation"}
+	}
 	if len(pos) < 2 {
 		return nil
 	}
