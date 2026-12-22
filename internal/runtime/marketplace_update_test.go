@@ -43,11 +43,13 @@ func setupUpdateTestEnv(t *testing.T) (home, stateDir, projDir string, netCfg Ma
 	offV1 := []byte("#!/bin/sh\necho off-v1\n")
 	offMfV1, _ := json.Marshal(map[string]any{
 		"schema": 1, "api_version": 1, "name": "off-app", "version": "1.0.0",
+		"provides": []any{"forge"},
 		"entrypoint": "run.sh", "files": map[string]any{"run.sh": shaHex(offV1)},
 	})
 	offV2 := []byte("#!/bin/sh\necho off-v2\n")
 	offMfV2, _ := json.Marshal(map[string]any{
 		"schema": 1, "api_version": 1, "name": "off-app", "version": "2.0.0",
+		"provides": []any{"forge"},
 		"entrypoint": "run.sh", "files": map[string]any{"run.sh": shaHex(offV2)},
 	})
 
@@ -168,7 +170,7 @@ func setupUpdateTestEnv(t *testing.T) (home, stateDir, projDir string, netCfg Ma
 	}); err != nil {
 		t.Fatalf("SaveHomeConfig: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(projDir, ".delivery-gate", "config.json"), []byte(`{"version":4,"repo":"o/r","default_branch":"main","presets":[{"app":"priv","name":"team"}]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(projDir, ".delivery-gate", "config.json"), []byte(`{"version":4,"repo":"o/r","default_branch":"main","presets":[{"app":"priv","name":"team"}],"apps":{"off-app":{"enabled":true}}}`), 0o600); err != nil {
 		t.Fatalf("write project config: %v", err)
 	}
 	if _, err := writeKnownProjectsMap(stateDir, map[string]KnownProject{
