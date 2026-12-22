@@ -76,12 +76,16 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/windows-amd64/delivery-gate.exe ./cmd/delivery-gate
           (cd dist/windows-amd64 && zip -q -9 ../../release-assets/delivery-gate-windows-amd64.zip delivery-gate.exe)
 
+          (cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H windowsgui ${LDFLAGS}" -o ../dist/windows-amd64/delivery-gate-desktop.exe .)
+          (cd dist/windows-amd64 && zip -q -9 ../../release-assets/delivery-gate-desktop-windows-amd64.zip delivery-gate-desktop.exe)
+
           (
             cd release-assets
             sha256sum \
               delivery-gate-linux-amd64.tar.gz \
               delivery-gate-darwin-arm64.tar.gz \
               delivery-gate-windows-amd64.zip \
+              delivery-gate-desktop-windows-amd64.zip \
               > SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -94,6 +98,7 @@ jobs:
             release-assets/delivery-gate-linux-amd64.tar.gz
             release-assets/delivery-gate-darwin-arm64.tar.gz
             release-assets/delivery-gate-windows-amd64.zip
+            release-assets/delivery-gate-desktop-windows-amd64.zip
             release-assets/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -158,6 +163,22 @@ jobs:
             throw "SHA256 mismatch: expected $expectedHash, got $actualHash"
           }
 
+          $desktopZipPath = Join-Path (Get-Location) "release-assets/delivery-gate-desktop-windows-amd64.zip"
+          $desktopSumLine = Select-String -Path "release-assets/SHA256SUMS.txt" -Pattern "delivery-gate-desktop-windows-amd64\.zip$" | Select-Object -First 1
+          if (-not $desktopSumLine) {
+            throw "Missing delivery-gate-desktop-windows-amd64.zip entry in SHA256SUMS.txt"
+          }
+          $expectedDesktopHash = ($desktopSumLine.Line.Trim() -split "\s+")[0].ToLowerInvariant()
+          $actualDesktopHash = (Get-FileHash -Path $desktopZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualDesktopHash -ne $expectedDesktopHash) {
+            throw "Desktop SHA256 mismatch: expected $expectedDesktopHash, got $actualDesktopHash"
+          }
+          Expand-Archive -Path $desktopZipPath -DestinationPath "smoke-desktop" -Force
+          $desktopExePath = Join-Path "smoke-desktop" "delivery-gate-desktop.exe"
+          if (-not (Test-Path -Path $desktopExePath -PathType Leaf) -or (Get-Item $desktopExePath).Length -le 0) {
+            throw "Missing or empty delivery-gate-desktop.exe in delivery-gate-desktop-windows-amd64.zip"
+          }
+
           Expand-Archive -Path $zipPath -DestinationPath "smoke" -Force
           $env:DELIVERY_GATE_HOME = Join-Path $env:RUNNER_TEMP "dg-smoke-home"
           New-Item -ItemType Directory -Force -Path $env:DELIVERY_GATE_HOME | Out-Null
@@ -219,6 +240,7 @@ jobs:
             release-assets/delivery-gate-linux-amd64.tar.gz
             release-assets/delivery-gate-darwin-arm64.tar.gz
             release-assets/delivery-gate-windows-amd64.zip
+            release-assets/delivery-gate-desktop-windows-amd64.zip
             release-assets/SHA256SUMS.txt
             install.ps1
             install.sh
