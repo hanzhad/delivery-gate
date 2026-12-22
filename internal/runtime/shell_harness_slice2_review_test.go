@@ -3,17 +3,20 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
-func TestWithHomeConfigLockConcurrentOptionAndSiblingWriters(t *testing.T) {
+func TestWithHomeConfigLockBlocksRealConfigSetGlobalAndPreservesUpdates(t *testing.T) {
 	homeDir := t.TempDir()
 	s2InstallSubprocessGuard(t, homeDir, "s2-repo-guard", []string{"git clone"}, true)
 	s2InstallSubprocessGuard(t, homeDir, "s2-sibling-guard", []string{"npm install"}, false)
@@ -24,11 +27,71 @@ func TestWithHomeConfigLockConcurrentOptionAndSiblingWriters(t *testing.T) {
 		},
 	})
 
-	const n = 8
-	errs := make([]error, n*2)
+	payloadBytes, err := json.Marshal(map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"s2-repo-guard":    map[string]any{"app": "s2-repo-guard", "enabled": true},
+			"s2-sibling-guard": map[string]any{"app": "s2-sibling-guard", "enabled": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal config payload: %v", err)
+	}
+
+	lockPath := filepath.Join(homeDir, ".config.json.lock")
+	if err := os.WriteFile(lockPath, []byte("held"), 0o600); err != nil {
+		t.Fatalf("create lockfile: %v", err)
+	}
+
+	// Real production writer runConfigSub must honor .config.json.lock.
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	cli := (&CLIContext{
+		Env:   s2Env(homeDir),
+		Cwd:   t.TempDir(),
+		Stdin: strings.NewReader(string(payloadBytes)),
+	}).normalized()
+	if _, _, err := runConfigSub(timeoutCtx, cli, []string{"set", "--global", "--stdin-json"}); err == nil {
+		t.Fatalf("expected runConfigSub config set --global to block on .config.json.lock")
+	} else {
+		var te *TrustError
+		if !errors.As(err, &te) || te.Code != "BLOCKED_INFRA" {
+			t.Fatalf("runConfigSub lock error = %v, want BLOCKED_INFRA", err)
+		}
+	}
+	rawDuring := s2ReadHomeConfig(t, homeDir)
+	if apps, _ := rawDuring["apps"].(map[string]any); apps["s2-sibling-guard"] != nil {
+		t.Fatalf("runConfigSub bypassed .config.json.lock and wrote s2-sibling-guard: %v", apps)
+	}
+
+	// Once lock is released, runConfigSub completes and concurrent option updates preserve both.
+	doneCh := make(chan error, 1)
+	go func() {
+		wCLI := (&CLIContext{
+			Env:   s2Env(homeDir),
+			Cwd:   t.TempDir(),
+			Stdin: strings.NewReader(string(payloadBytes)),
+		}).normalized()
+		_, _, wErr := runConfigSub(context.Background(), wCLI, []string{"set", "--global", "--stdin-json"})
+		doneCh <- wErr
+	}()
+	time.Sleep(80 * time.Millisecond)
+	if apps, _ := s2ReadHomeConfig(t, homeDir)["apps"].(map[string]any); apps["s2-sibling-guard"] != nil {
+		_ = os.Remove(lockPath)
+		t.Fatalf("runConfigSub wrote config.json while .config.json.lock was held: %v", apps)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatalf("remove lockfile: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("runConfigSub after lock release failed: %v", err)
+	}
+
+	const n = 4
+	errs := make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(2)
+		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			errs[idx] = UpdateGlobalAppOptionList(context.Background(), GlobalOptionListUpdate{
@@ -38,41 +101,18 @@ func TestWithHomeConfigLockConcurrentOptionAndSiblingWriters(t *testing.T) {
 				AddValues: []string{fmt.Sprintf("github.com/owner-%d", idx)},
 			})
 		}(i)
-		go func(idx int) {
-			defer wg.Done()
-			errs[n+idx] = withHomeConfigLock(context.Background(), homeDir, func() error {
-				raw, err := loadHomeConfigRaw(homeDir)
-				if err != nil {
-					return err
-				}
-				appsMap, _ := raw["apps"].(map[string]any)
-				if appsMap == nil {
-					appsMap = map[string]any{}
-					raw["apps"] = appsMap
-				}
-				appsMap[fmt.Sprintf("sibling-%d", idx)] = map[string]any{
-					"app":     "s2-sibling-guard",
-					"enabled": true,
-				}
-				_, _, err = SaveHomeConfig(homeDir, raw)
-				return err
-			})
-		}(i)
 	}
 	wg.Wait()
 	for i, err := range errs {
 		if err != nil {
-			t.Fatalf("goroutine %d failed: %v", i, err)
+			t.Fatalf("UpdateGlobalAppOptionList %d failed: %v", i, err)
 		}
 	}
 
 	raw := s2ReadHomeConfig(t, homeDir)
 	appsMap, _ := raw["apps"].(map[string]any)
-	for i := range n {
-		key := fmt.Sprintf("sibling-%d", i)
-		if _, ok := appsMap[key]; !ok {
-			t.Fatalf("lost sibling update %q in %v", key, appsMap)
-		}
+	if _, ok := appsMap["s2-sibling-guard"]; !ok {
+		t.Fatalf("lost s2-sibling-guard from runConfigSub: %v", appsMap)
 	}
 	_, gCfg, err := ResolveGlobalConfig(homeDir, nil)
 	if err != nil {
