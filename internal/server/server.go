@@ -50,6 +50,7 @@ type Options struct {
 type Server struct {
 	Options
 	handler http.Handler
+	cache   *serverCache
 }
 
 // New creates a Control Plane Server with security middleware and all v1 routes.
@@ -68,7 +69,7 @@ func New(opts Options) (*Server, error) {
 		_, _ = rand.Read(b[:])
 		opts.Token = hex.EncodeToString(b[:])
 	}
-	s := &Server{Options: opts}
+	s := &Server{Options: opts, cache: newServerCache()}
 	mux, fsSrv := http.NewServeMux(), http.FileServerFS(s.StaticFS)
 	mux.HandleFunc("/api/v1/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		if res, err := s.dispatchAPI(r); err != nil {
@@ -93,6 +94,10 @@ func New(opts Options) (*Server, error) {
 		w.Header().Set("Content-Security-Policy", StrictCSP)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(r.URL.Path, "/api/") && slices.Contains(strings.Split(r.URL.Path, "/"), "..") {
+			writeJSON(w, 400, M{"ok": false, "code": "INVALID_ARGS", "error": "path traversal is forbidden"})
+			return
+		}
 		if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
 			sfs, orig := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))), strings.TrimSpace(r.Header.Get("Origin"))
 			badOrig := orig != ""
@@ -220,7 +225,7 @@ func strSl(v any) []string {
 }
 func (s *Server) parseOpts(lock M) core.ParseOptions {
 	return core.ParseOptions{
-		AppManifestLoader: func(a string) (M, error) { return runtime.LoadVerifiedAppManifest(s.Env.HomeDir, a, lock) },
+		AppManifestLoader: func(a string) (M, error) { return s.loadVerifiedManifest(a, lock) },
 		PresetLoader: func(prov, name string) (M, error) {
 			if p, err := runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil); err != nil {
 				return nil, err
@@ -257,9 +262,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	case "GET store/catalog":
 		return s.handleStoreCatalog()
 	case "GET store/readme":
-		src, rel := strings.TrimSpace(r.URL.Query().Get("source")), strings.TrimSpace(r.URL.Query().Get("path"))
-		b, err := runtime.ReadCatalogDoc(s.Env.HomeDir, src, rel, s.Net)
-		return M{"ok": true, "source": src, "path": rel, "content": string(b)}, err
+		return s.handleStoreReadme(r)
 	case "GET store/sources":
 		srcs, err := runtime.ListSources(s.Env.HomeDir)
 		return M{"ok": true, "sources": slices.Clone(srcs)}, err
@@ -348,6 +351,8 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet {
 		switch parts[1] {
+		case "docs":
+			return s.handleAppDocs(parts[0])
 		case "files":
 			return s.handleAppFiles(r, parts[0])
 		case "usage":
@@ -715,7 +720,7 @@ func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, l
 
 func (s *Server) handleGlobalGet() (any, error) {
 	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-	homeCfg, cfg, cfgErr := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
+	homeCfg, cfg, cfgErr := s.resolveGlobalConfig(lock)
 	skills, guards, harnesses, appsOut := []string{}, []M{}, []M{}, []M{}
 	guardByApp, appByName := map[string]M{}, map[string]M{}
 	lockApps := mapOrNil(lock["apps"])
@@ -724,9 +729,9 @@ func (s *Server) handleGlobalGet() (any, error) {
 			return
 		}
 		appDir := filepath.Join(s.Env.HomeDir, "apps", name)
-		ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
-		sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
-		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+		hasRM := hasNonEmptyRegularFile(filepath.Join(appDir, "README.md"))
+		hasAG := hasNonEmptyRegularFile(filepath.Join(appDir, "AGENTS.md"))
+		hasSK := hasNonEmptyRegularFile(filepath.Join(appDir, "SKILL.md"))
 		lockEnt := mapOrNil(lockApps[name])
 		src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
 		allow, pfxs := strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
@@ -738,8 +743,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 			"name": name, "provides": provs, "version": strF(mf, "version"),
 			"description": strF(mf, "description"), "source": src, "source_url": srcURL,
 			"github_url": githubURLFromSource(srcURL, "apps", name),
-			"readme":     string(rm), "agents_md": string(ag), "skill_md": string(sk),
-			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+			"has_readme": hasRM, "has_agents_md": hasAG, "has_skill_md": hasSK,
 			"env_allowlist": allow, "env_prefixes": pfxs, "missing_env_keys": missingKeys,
 		}
 	}
@@ -747,7 +751,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 		if lock == nil {
 			continue
 		}
-		mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
+		mf, err := s.loadVerifiedManifest(b.App, lock)
 		if err != nil {
 			continue
 		}
@@ -765,7 +769,7 @@ func (s *Server) handleGlobalGet() (any, error) {
 		}
 	}
 	for name := range lockApps {
-		mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock)
+		mf, err := s.loadVerifiedManifest(name, lock)
 		if err != nil {
 			continue
 		}
@@ -781,11 +785,11 @@ func (s *Server) handleGlobalGet() (any, error) {
 			addAppMeta(name, mf, provs)
 		}
 	}
-	globalUsed, projUsed := s.appUsageIndex(lock)
+	globalUsed, projUsed := s.appUsageIndex(lock, &homeCfg, &cfg)
 	installedList, _ := runtime.ListApps(s.Env.HomeDir)
 	installedOut := make([]M, 0, len(installedList))
 	for _, a := range installedList {
-		mf, _ := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, a.Name, lock)
+		mf, _ := s.loadVerifiedManifest(a.Name, lock)
 		provs := strSl(mf["provides"])
 		if len(provs) == 0 && a.Kind != "" {
 			provs = []string{a.Kind}
@@ -898,9 +902,11 @@ func (s *Server) handleStoreCatalog() (any, error) {
 		srcSt = append(srcSt, M{"source": src, "ok": true})
 		srcURL := sourceURLByName[src]
 		for k, v := range mapOrNil(idx["apps"]) {
+			s.recordCatalogSHA(src, "apps", k, v)
 			appsOut = append(appsOut, M{"name": k, "source": src, "github_url": githubURLFromSource(srcURL, "apps", k), "meta": v})
 		}
 		for k, v := range mapOrNil(idx["presets"]) {
+			s.recordCatalogSHA(src, "presets", k, v)
 			preOut = append(preOut, M{"ref": src + "/" + k, "source": src, "github_url": githubURLFromSource(srcURL, "presets", k), "meta": v})
 		}
 	}
@@ -937,9 +943,26 @@ func (s *Server) handleStoreCatalog() (any, error) {
 	return M{"ok": true, "sources": srcSt, "errors": errs, "apps": appsOut, "presets": preOut, "installed_apps": installedApps, "installed_presets": installedPresets}, nil
 }
 
-func (s *Server) appUsageIndex(lock M) (map[string]bool, map[string][]M) {
+func (s *Server) appUsageIndex(lock M, homeCfgIn *runtime.HomeConfig, gCfgIn *core.ProjectConfig) (map[string]bool, map[string][]M) {
+	known, _ := runtime.LoadKnownProjects(s.Env.StateDir)
+	stamps := s.usageStamps(known)
+	c := s.ensureCache()
+	c.mu.Lock()
+	if c.usage != nil && equalStamps(c.usage.stamps, stamps) {
+		gu, pu := cloneBoolMap(c.usage.globalUsed), cloneProjUsage(c.usage.projUsed)
+		c.mu.Unlock()
+		return gu, pu
+	}
+	c.mu.Unlock()
+
+	var homeCfg runtime.HomeConfig
+	var gCfg core.ProjectConfig
+	if homeCfgIn != nil && gCfgIn != nil {
+		homeCfg, gCfg = *homeCfgIn, *gCfgIn
+	} else {
+		homeCfg, gCfg, _ = s.resolveGlobalConfig(lock)
+	}
 	globalUsed := map[string]bool{}
-	homeCfg, gCfg, _ := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
 	for _, b := range gCfg.Apps {
 		globalUsed[b.App] = true
 	}
@@ -949,7 +972,6 @@ func (s *Server) appUsageIndex(lock M) (map[string]bool, map[string][]M) {
 		}
 	}
 	projUsed := map[string][]M{}
-	known, _ := runtime.LoadKnownProjects(s.Env.StateDir)
 	for _, kp := range known {
 		rawCfg, _ := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
 		rawApps := mapOrNil(rawCfg["apps"])
@@ -979,6 +1001,13 @@ func (s *Server) appUsageIndex(lock M) (map[string]bool, map[string][]M) {
 			return strings.Compare(strF(a, "project_slug"), strF(b, "project_slug"))
 		})
 	}
+	c.mu.Lock()
+	c.usage = &usageCacheEntry{
+		stamps:     stamps,
+		globalUsed: cloneBoolMap(globalUsed),
+		projUsed:   cloneProjUsage(projUsed),
+	}
+	c.mu.Unlock()
 	return globalUsed, projUsed
 }
 
@@ -990,7 +1019,7 @@ func (s *Server) handleAppUsage(name string) (any, error) {
 	_, inLock := mapOrNil(lock["apps"])[name]
 	fi, statErr := os.Stat(filepath.Join(s.Env.HomeDir, "apps", name))
 	installed := inLock || (statErr == nil && fi.IsDir())
-	globalUsed, projUsed := s.appUsageIndex(lock)
+	globalUsed, projUsed := s.appUsageIndex(lock, nil, nil)
 	projects := projUsed[name]
 	if projects == nil {
 		projects = []M{}
