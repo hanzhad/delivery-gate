@@ -1,5 +1,6 @@
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { openEntityModal } from "../entity-modal.js";
 import { SourceSwitcher, matchesSource } from "../source-switcher.js";
 import { CatalogView } from "../catalog-view.js";
 import { U } from "../app.js";
@@ -251,7 +252,20 @@ function catalog(ctx, header, main) {
           onFolder: (next) => { folder = next; category = next ? "projects" : category; U.resetScroll(); drawRes(); },
           onTag: (next) => { tag = next; U.resetScroll(); drawRes(); },
           onQuery: (next) => { q = next; drawRes(); },
-          onSelect: (it) => ctx.navigate(`#/store/${U.enc(it.source)}/${U.enc(it.entityType)}/${U.enc(it.name)}`),
+          onSelect: (it) => openEntityModal(ctx, it, {
+            installedPresets: Array.isArray(cat?.installed_presets) ? cat.installed_presets : [],
+            renderFooter: (ent, { close }) => (!ent.installed && ent.entityType !== "preset"
+              ? [Button({
+                  label: "Install",
+                  variant: "tonal",
+                  icon: "plus",
+                  onClick: () => {
+                    close();
+                    ctx.ownerPost(`Install ${ent.name}`, `From ${ent.source}.`, "/api/v1/store/install", { name: ent.name, source: ent.source }, "Installed.", () => load(true));
+                  },
+                })]
+              : []),
+          }),
           renderActions: (it, { incompatible }) => {
             if (it.installed || it.entityType === "preset" || incompatible) return null;
             return Button({

@@ -90,7 +90,7 @@ function tagChip(tag, activeTag, count, onTag) {
 export function CatalogView({
   items = [], category = "all", folder = "", tag = "", query = "",
   engineVersion = "", showCompat = false, onCategory = () => {}, onFolder = () => {},
-  onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null,
+  onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null, renderGlobalToggle = null,
   emptyTitle = "No matches", searchPlaceholder = "Search catalog", showSearch = true,
 } = {}) {
   const list = Array.isArray(items) ? items : [];
@@ -148,11 +148,17 @@ export function CatalogView({
     const srcLabel = String(it?.source || "official");
     const metaText = it?.version ? `v${String(it.version).replace(/^v/i, "")} - ${srcLabel}` : srcLabel;
 
-    return el("article", { className: "dg-catalog-card" },
+    const toggleNode = renderGlobalToggle ? renderGlobalToggle(it) : null;
+    const onCardClick = (ev) => {
+      if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("button,a,summary,details,[role=\"switch\"]")) return;
+      onSelect(it);
+    };
+
+    return el("article", { className: "dg-catalog-card dg-catalog-card--clickable", onClick: onCardClick },
       el("div", { className: "dg-catalog-card-head" },
         el("div", { className: "dg-ii" }, Icon(it?.icon || "layers", { size: 16 })),
         el("div", { className: "dg-it" }, el("div", { className: "dg-in", title: it?.name || "" }, it?.name || ""), el("div", { className: "dg-im" }, metaText)),
-        it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null),
+        toggleNode || (it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null)),
       it?.description ? el("div", { className: "dg-catalog-card-desc" }, it.description) : null,
       visibleTags.length > 0 ? el("div", { className: "dg-tag-list" }, visibleTags.map((t) => tagChip(t, activeTag, null, onTag))) : null,
       incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,

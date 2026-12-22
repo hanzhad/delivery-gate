@@ -1,6 +1,7 @@
 import { Icon } from "../icons.js";
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { openEntityModal } from "../entity-modal.js";
 import { SourceSwitcher, matchesSource } from "../source-switcher.js";
 import { CatalogView } from "../catalog-view.js";
 import { U } from "../app.js";
@@ -161,6 +162,36 @@ export function renderUpdates({ ctx, route, header, main }) {
       renderRight(selKey);
       body = wb.root;
     } else {
+      const toggleGlobal = async (it, nextEnabled) => {
+        try {
+          const isPreset = it.entityType === "preset" || Boolean(it.isPre);
+          if (isPreset) {
+            const g = await ctx.api("/api/v1/global");
+            const base = (g && (g.config || g.raw)) || {};
+            const cur = Array.isArray(base.presets) ? base.presets.slice() : [];
+            const nextPresets = nextEnabled
+              ? (cur.includes(it.name) ? cur : [...cur, it.name])
+              : cur.filter((x) => x !== it.name);
+            const cfg = Object.assign({}, base, { presets: nextPresets });
+            await ctx.api("/api/v1/global/config", { method: "PUT", body: { config: cfg, confirm_owner: true } });
+          } else {
+            await ctx.api(`/api/v1/global/apps/${U.enc(it.name)}/toggle`, {
+              method: "POST",
+              body: { enabled: Boolean(nextEnabled), confirm_owner: true },
+            });
+          }
+          if (it.raw) it.raw.used_in_global = Boolean(nextEnabled);
+          it.globalEnabled = Boolean(nextEnabled);
+          updatesCache = null;
+          ctx.toast(`${it.name} ${nextEnabled ? "enabled" : "disabled"} globally.`);
+          renderCatalog();
+          return true;
+        } catch (e) {
+          ctx.toast(e.message);
+          return false;
+        }
+      };
+
       const mapApp = (a) => ({
         raw: a,
         isPre: false,
@@ -174,7 +205,9 @@ export function renderUpdates({ ctx, route, header, main }) {
         tags: Array.isArray(a.tags) ? a.tags : [],
         version: a.version || "0.0.0",
         description: a.description || "",
+        githubUrl: a.github_url || "",
         installed: true,
+        globalEnabled: Boolean(a.used_in_global),
       });
       const mapPreset = (p) => ({
         raw: p,
@@ -191,7 +224,9 @@ export function renderUpdates({ ctx, route, header, main }) {
         folder: p.folder || "",
         version: p.version || "0.0.0",
         description: p.description || "",
+        githubUrl: p.github_url || "",
         installed: true,
+        globalEnabled: Boolean(p.used_in_global),
       });
       const catalogItems = tab === "presets"
         ? pre.map(mapPreset)
@@ -211,12 +246,26 @@ export function renderUpdates({ ctx, route, header, main }) {
           onCategory: (next) => { category = next; folder = ""; renderCatalog(); },
           onFolder: (next) => { folder = next; category = next ? "projects" : category; renderCatalog(); },
           onTag: (next) => { tag = next; renderCatalog(); },
-          onSelect: (it) => {
-            tab = it.isPre ? "presets" : it.isLocal ? "local" : "apps";
-            selKey = keyOf(it.isPre, it.name);
-            history.replaceState(null, "", urlForKey(selKey));
-            draw();
-          },
+          onSelect: (it) => openEntityModal(ctx, it, {
+            installedPresets: (d?.presets || []).map((p) => p.ref),
+            onToggleGlobal: (ent, next) => toggleGlobal(
+              catalogItems.find((x) => x.name === ent.name) || ent,
+              next,
+            ),
+            renderFooter: (ent, { close }) => [
+              U.btn("Open in Store", () => {
+                close();
+                ctx.navigate(`#/store/${U.enc(ent.source)}/${ent.entityType === "preset" ? "preset" : "app"}/${U.enc(ent.name)}`);
+              }, "external-link", "ghost"),
+            ],
+          }),
+          renderGlobalToggle: (it) => U.div("dg-card-global-toggle",
+            U.el("span", { className: "dg-im" }, "Global"),
+            U.toggleSwitch({
+              checked: Boolean(it.globalEnabled),
+              label: `Toggle ${it.name} global`,
+              onToggle: (next) => toggleGlobal(it, next),
+            })),
           renderActions: (it) => (it.isLocal
             ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${it.name}`, "Refresh.", "/api/v1/store/register", { name: it.name, path: it.raw.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
             : it.isPre
