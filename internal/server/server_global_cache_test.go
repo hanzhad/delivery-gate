@@ -482,3 +482,103 @@ func TestStoreReadmeCacheInstalledAndRemote(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreReadmeOfflineSkipsNonOfficialHTTPGet(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	calls := 0
+	netCfg := runtime.MarketplaceNet{
+		Offline: true,
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			calls++
+			return []byte("# Should Not Fetch"), nil
+		},
+	}
+	srv := newTestServer(t, env, netCfg)
+	h := srv.Handler()
+
+	addRec := doJSONReq(t, h, http.MethodPost, "/api/v1/store/sources/add", srv.Token(), map[string]any{
+		"confirm_owner": true,
+		"name":          "private-src",
+		"url":           "https://github.com/acme/private-apps",
+	}, nil)
+	if addRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/store/sources/add failed: %d %s", addRec.Code, addRec.Body.String())
+	}
+
+	rec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/readme?source=private-src&path=apps/demo-remote/README.md", "", nil, nil)
+	if rec.Code == http.StatusOK {
+		t.Fatalf("expected offline non-official readme fetch to fail, got 200: %s", rec.Body.String())
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 HTTPGet calls when Offline=true, got %d", calls)
+	}
+}
+
+func TestStoreReadmeCatalogSHAScopedToReadmePath(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+
+	const (
+		readmeSHA  = "deadbeef1234"
+		agentsBody = "# Scoped App AGENTS\n\nAgent instructions.\n"
+		readmeBody = "# Scoped App README\n\nReadme overview.\n"
+	)
+	indexJSON := `{"schema":1,"apps":{"scoped-app":{"version":"1.0.0","readme_sha256":"` + readmeSHA + `"}}}`
+
+	netCfg := runtime.MarketplaceNet{
+		OfficialIndexURL: "https://raw.githubusercontent.com/hanzhad/delivery-gate-apps/main/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			switch {
+			case strings.Contains(rawURL, "index.json"):
+				return []byte(indexJSON), nil
+			case strings.Contains(rawURL, "apps/scoped-app/AGENTS.md"):
+				return []byte(agentsBody), nil
+			case strings.Contains(rawURL, "apps/scoped-app/README.md"):
+				return []byte(readmeBody), nil
+			default:
+				return nil, errors.New("unexpected network call: " + rawURL)
+			}
+		},
+	}
+	srv := newTestServer(t, env, netCfg)
+	h := srv.Handler()
+
+	// Warm catalogSHAs with readme_sha256 for scoped-app.
+	catRec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/catalog", "", nil, nil)
+	if catRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/store/catalog failed: %d %s", catRec.Code, catRec.Body.String())
+	}
+
+	// Fetch AGENTS.md without sha256; it must not poison the README.md cache entry.
+	agentsRec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/readme?source=official&path=apps/scoped-app/AGENTS.md", "", nil, nil)
+	if agentsRec.Code != http.StatusOK {
+		t.Fatalf("GET AGENTS.md failed: %d %s", agentsRec.Code, agentsRec.Body.String())
+	}
+	var agentsResp struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(agentsRec.Body.Bytes(), &agentsResp); err != nil {
+		t.Fatalf("unmarshal AGENTS.md response: %v", err)
+	}
+	if !strings.Contains(agentsResp.Content, "Scoped App AGENTS") {
+		t.Fatalf("AGENTS.md content = %q, want substring %q", agentsResp.Content, "Scoped App AGENTS")
+	}
+
+	// Subsequent README.md request must return README.md content, not AGENTS.md.
+	readmeRec := doJSONReq(t, h, http.MethodGet, "/api/v1/store/readme?source=official&path=apps/scoped-app/README.md", "", nil, nil)
+	if readmeRec.Code != http.StatusOK {
+		t.Fatalf("GET README.md failed: %d %s", readmeRec.Code, readmeRec.Body.String())
+	}
+	var readmeResp struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(readmeRec.Body.Bytes(), &readmeResp); err != nil {
+		t.Fatalf("unmarshal README.md response: %v", err)
+	}
+	if !strings.Contains(readmeResp.Content, "Scoped App README") {
+		t.Fatalf("README.md content = %q, want substring %q", readmeResp.Content, "Scoped App README")
+	}
+	if strings.Contains(readmeResp.Content, "Scoped App AGENTS") {
+		t.Fatalf("README.md response unexpectedly returned AGENTS.md content: %q", readmeResp.Content)
+	}
+}

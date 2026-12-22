@@ -448,37 +448,39 @@ func (s *Server) handleStoreReadme(r *http.Request) (any, error) {
 			}
 		}
 	}
-	cacheSHA := strings.ToLower(shaParam)
-	if cacheSHA == "" && cacheName != "" {
-		cacheSHA = s.lookupCatalogSHA(cacheSrc, cacheKind, cacheName)
-	}
-	var memKey, diskPath string
-	if cacheName != "" && cacheSHA != "" {
-		memKey = cacheSrc + "/" + cacheName + "/" + cacheSHA
-		if s.Env.StateDir != "" {
-			diskPath = filepath.Join(s.Env.StateDir, "cache", "readme", cacheSrc, cacheName, cacheSHA+".md")
+	var cacheSHA, memKey, diskPath string
+	if cacheName != "" && rel == cacheKind+"/"+cacheName+"/README.md" {
+		cacheSHA = strings.ToLower(shaParam)
+		if cacheSHA == "" {
+			cacheSHA = s.lookupCatalogSHA(cacheSrc, cacheKind, cacheName)
 		}
-		c := s.ensureCache()
-		c.mu.Lock()
-		cached, hit := c.readmeMem[memKey]
-		c.mu.Unlock()
-		if hit {
-			return M{"ok": true, "source": src, "path": rel, "content": string(cached)}, nil
-		}
-		if diskPath != "" {
-			if st, statErr := os.Lstat(diskPath); statErr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() && st.Size() <= maxDocReadBytes {
-				if data, readErr := os.ReadFile(diskPath); readErr == nil {
-					c.mu.Lock()
-					c.readmeMem[memKey] = slices.Clone(data)
-					c.mu.Unlock()
-					return M{"ok": true, "source": src, "path": rel, "content": string(data)}, nil
+		if cacheSHA != "" {
+			memKey = cacheSrc + "/" + cacheName + "/" + cacheSHA
+			if s.Env.StateDir != "" {
+				diskPath = filepath.Join(s.Env.StateDir, "cache", "readme", cacheSrc, cacheName, cacheSHA+".md")
+			}
+			c := s.ensureCache()
+			c.mu.Lock()
+			cached, hit := c.readmeMem[memKey]
+			c.mu.Unlock()
+			if hit {
+				return M{"ok": true, "source": src, "path": rel, "content": string(cached)}, nil
+			}
+			if diskPath != "" {
+				if st, statErr := os.Lstat(diskPath); statErr == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() && st.Size() <= maxDocReadBytes {
+					if data, readErr := os.ReadFile(diskPath); readErr == nil {
+						c.mu.Lock()
+						c.readmeMem[memKey] = slices.Clone(data)
+						c.mu.Unlock()
+						return M{"ok": true, "source": src, "path": rel, "content": string(data)}, nil
+					}
 				}
 			}
 		}
 	}
 	var data []byte
 	var fetchErr error
-	if cacheSrc != "official" && s.Net.HTTPGet != nil {
+	if !s.Net.Offline && cacheSrc != "official" && s.Net.HTTPGet != nil {
 		if rawURL := rawGitHubDocURL(s.sourceURLForName(cacheSrc), rel); rawURL != "" {
 			data, fetchErr = s.Net.HTTPGet(rawURL, 15*time.Second)
 		} else {
