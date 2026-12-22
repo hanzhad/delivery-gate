@@ -1,9 +1,12 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -389,6 +392,285 @@ func BuildAppEnv(homeDir, projectRoot string, environ map[string]string, opts Sc
 		}
 	}
 	return scrubbed, nil
+}
+
+// EnvKeyStatus reports whether a manifest-declared env key is present and which layer provides it.
+type EnvKeyStatus struct {
+	App     string `json:"app"`
+	Key     string `json:"key"`
+	Present bool   `json:"present"`
+	Source  string `json:"source"`
+}
+
+var envFileKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func parseEnvLineKey(line string) (string, bool) {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return "", false
+	}
+	if strings.HasPrefix(s, "export ") {
+		s = strings.TrimLeftFunc(s[7:], unicode.IsSpace)
+	}
+	k, _, ok := strings.Cut(s, "=")
+	if k = strings.TrimSpace(k); !ok || k == "" || hasWhitespaceOrNull(k) {
+		return "", false
+	}
+	return k, true
+}
+
+func formatEnvValue(v string) string {
+	if v == "" || (strings.TrimSpace(v) == v && !strings.ContainsAny(v, " \t#\"'$\\")) {
+		return v
+	}
+	if !strings.ContainsAny(v, `"\`) {
+		return `"` + v + `"`
+	}
+	if !strings.ContainsRune(v, '\'') {
+		return `'` + v + `'`
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`).Replace(v) + `"`
+}
+
+func verifyEnvFilePath(envPath string, checkGrandparent bool) (bool, error) {
+	cleanPath := filepath.Clean(envPath)
+	dir := filepath.Dir(cleanPath)
+	if checkGrandparent && core.IsPathLink(filepath.Dir(dir)) {
+		return false, trustErr("TAMPER_DETECTED", "symlink env root:"+filepath.Dir(dir), nil)
+	}
+	if di, err := os.Lstat(dir); os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, trustErr("CONFIG_ERROR", "stat env dir:"+dir, err)
+	} else if di.Mode()&os.ModeSymlink != 0 || core.IsPathLink(dir) {
+		return false, trustErr("TAMPER_DETECTED", "symlink env dir:"+dir, nil)
+	} else if !di.IsDir() {
+		return false, trustErr("CONFIG_ERROR", "env dir is not a directory:"+dir, nil)
+	}
+	if st, err := os.Lstat(cleanPath); os.IsNotExist(err) {
+		return false, nil
+	} else if err != nil {
+		return false, trustErr("CONFIG_ERROR", "stat .env:"+cleanPath, err)
+	} else if st.Mode()&os.ModeSymlink != 0 || core.IsPathLink(cleanPath) {
+		return false, trustErr("TAMPER_DETECTED", "symlink .env:"+cleanPath, nil)
+	} else if !st.Mode().IsRegular() {
+		return false, trustErr("CONFIG_ERROR", ".env must be a regular file:"+cleanPath, nil)
+	}
+	return true, nil
+}
+
+func ensureEnvGitignore(dgDir string) error {
+	giPath := filepath.Join(dgDir, ".gitignore")
+	var existing []byte
+	if st, err := os.Lstat(giPath); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || core.IsPathLink(giPath) {
+			return trustErr("TAMPER_DETECTED", "symlink .gitignore:"+giPath, nil)
+		}
+		if existing, err = os.ReadFile(giPath); err != nil {
+			return err
+		}
+		for _, line := range strings.Split(strings.ReplaceAll(string(existing), "\r\n", "\n"), "\n") {
+			if strings.TrimSpace(line) == ".env" {
+				return nil
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+		existing = append(existing, '\n')
+	}
+	return os.WriteFile(giPath, append(existing, []byte(".env\n")...), 0o644)
+}
+
+func validateEnvMutationKey(k string) error {
+	if !envFileKeyRe.MatchString(k) {
+		return core.NewConfigError("INVALID_ARGS", fmt.Sprintf("invalid env key: %q", k))
+	}
+	if isProtectedEnvKey(strings.ToUpper(k)) {
+		return core.NewConfigError("CONFIG_ERROR", fmt.Sprintf("protected env key: %s", k))
+	}
+	return nil
+}
+
+// ListEnvFileKeys returns whether envPath exists and its sorted key names without returning values.
+func ListEnvFileKeys(envPath string) (bool, []string, error) {
+	exists, err := verifyEnvFilePath(envPath, false)
+	if err != nil || !exists {
+		return false, []string{}, err
+	}
+	rawBytes, err := os.ReadFile(filepath.Clean(envPath))
+	if err != nil {
+		return false, nil, trustErr("CONFIG_ERROR", "read .env:"+envPath, err)
+	}
+	seen, keys := map[string]bool{}, []string{}
+	for _, line := range strings.Split(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n") {
+		if k, ok := parseEnvLineKey(line); ok && !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	return true, keys, nil
+}
+
+// UpdateEnvFile atomically updates envPath with mode 0600, preserving comments and untouched keys.
+func UpdateEnvFile(envPath string, setMap map[string]string, unsetKeys []string, ensureGitignore bool) ([]string, error) {
+	for k, v := range setMap {
+		if err := validateEnvMutationKey(k); err != nil {
+			return nil, err
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return nil, core.NewConfigError("INVALID_ARGS", fmt.Sprintf("value for key %s must not contain newlines or NUL", k))
+		}
+	}
+	unsetSet := map[string]bool{}
+	for _, k := range unsetKeys {
+		if err := validateEnvMutationKey(k); err != nil {
+			return nil, err
+		}
+		unsetSet[k] = true
+	}
+	cleanPath, dir := filepath.Clean(envPath), filepath.Dir(filepath.Clean(envPath))
+	exists, err := verifyEnvFilePath(cleanPath, ensureGitignore)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	var existingLines []string
+	if exists {
+		if rawBytes, rErr := os.ReadFile(cleanPath); rErr != nil {
+			return nil, rErr
+		} else if len(rawBytes) > 0 {
+			existingLines = strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\n"), "\n")
+		}
+	}
+	outLines, emitted, keySet := make([]string, 0, len(existingLines)+len(setMap)), map[string]bool{}, map[string]bool{}
+	for _, line := range existingLines {
+		k, isKey := parseEnvLineKey(line)
+		if !isKey {
+			outLines = append(outLines, line)
+		} else if val, ok := setMap[k]; ok {
+			if !emitted[k] {
+				outLines, emitted[k], keySet[k] = append(outLines, k+"="+formatEnvValue(val)), true, true
+			}
+		} else if !unsetSet[k] {
+			outLines, keySet[k] = append(outLines, line), true
+		}
+	}
+	newKeys := []string{}
+	for k := range setMap {
+		if !emitted[k] {
+			newKeys = append(newKeys, k)
+		}
+	}
+	slices.Sort(newKeys)
+	for _, k := range newKeys {
+		outLines, keySet[k] = append(outLines, k+"="+formatEnvValue(setMap[k])), true
+	}
+	if ensureGitignore {
+		if err := ensureEnvGitignore(dir); err != nil {
+			return nil, err
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".env.tmp-*")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmp.Name()
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write([]byte(strings.Join(outLines, "\n") + "\n"))
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cErr := tmp.Close(); err == nil {
+		err = cErr
+	}
+	if err == nil {
+		err = os.Rename(tmpPath, cleanPath)
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	sortedKeys := make([]string, 0, len(keySet))
+	for k := range keySet {
+		sortedKeys = append(sortedKeys, k)
+	}
+	slices.Sort(sortedKeys)
+	return sortedKeys, nil
+}
+
+func inspectAppEnv(fileEnv map[string]string, fileSource, appName string, envAllowlist, envPrefixes []string, environ map[string]string) ([]EnvKeyStatus, []string, error) {
+	if _, err := validateEnvNames(envAllowlist, "env_allowlist"); err != nil {
+		return nil, nil, err
+	}
+	prefixNames, err := validateEnvNames(envPrefixes, "env_prefixes")
+	if err != nil {
+		return nil, nil, err
+	}
+	if environ == nil {
+		environ = currentOSEnvMap()
+	}
+	fileUp, osUp := map[string]string{}, map[string]string{}
+	for k := range fileEnv {
+		fileUp[strings.ToUpper(k)] = k
+	}
+	for k := range environ {
+		osUp[strings.ToUpper(k)] = k
+	}
+	statuses, missing, seen := []EnvKeyStatus{}, []string{}, map[string]bool{}
+	for _, rawKey := range envAllowlist {
+		k := strings.TrimSpace(rawKey)
+		if ku := strings.ToUpper(k); ku == "" || seen[ku] {
+			continue
+		} else if seen[ku] = true; fileUp[ku] != "" {
+			statuses = append(statuses, EnvKeyStatus{App: appName, Key: k, Present: true, Source: fileSource})
+		} else if osUp[ku] != "" {
+			statuses = append(statuses, EnvKeyStatus{App: appName, Key: k, Present: true, Source: "os"})
+		} else {
+			statuses, missing = append(statuses, EnvKeyStatus{App: appName, Key: k, Present: false, Source: "missing"}), append(missing, k)
+		}
+	}
+	for _, layer := range []struct {
+		m   map[string]string
+		src string
+	}{{fileUp, fileSource}, {osUp, "os"}} {
+		for ku, orig := range layer.m {
+			if !seen[ku] && hasAnyPrefix(ku, prefixNames) {
+				seen[ku] = true
+				statuses = append(statuses, EnvKeyStatus{App: appName, Key: orig, Present: true, Source: layer.src})
+			}
+		}
+	}
+	slices.SortFunc(statuses, func(a, b EnvKeyStatus) int { return strings.Compare(a.Key, b.Key) })
+	return statuses, missing, nil
+}
+
+// InspectGlobalAppEnv reports presence and source (global, os, or missing) for an app's manifest env keys.
+func InspectGlobalAppEnv(homeDir, appName string, envAllowlist, envPrefixes []string, environ map[string]string) ([]EnvKeyStatus, []string, error) {
+	globalEnv, err := LoadGlobalEnv(homeDir, envAllowlist, envPrefixes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return inspectAppEnv(globalEnv, "global", appName, envAllowlist, envPrefixes, environ)
+}
+
+// InspectProjectAppEnv reports presence and source (project, os, or missing) for an app's manifest env keys.
+func InspectProjectAppEnv(projectRoot, appName string, envAllowlist, envPrefixes []string, environ map[string]string) ([]EnvKeyStatus, []string, error) {
+	if strings.TrimSpace(projectRoot) != "" {
+		if _, err := verifyEnvFilePath(filepath.Join(filepath.Clean(projectRoot), ".delivery-gate", ".env"), true); err != nil {
+			return nil, nil, err
+		}
+	}
+	repoEnv, err := LoadRepoEnv(projectRoot, envAllowlist, envPrefixes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return inspectAppEnv(repoEnv, "project", appName, envAllowlist, envPrefixes, environ)
 }
 
 // EnvMapToSlice converts an environment map into a sorted slice of KEY=VALUE strings.

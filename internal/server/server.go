@@ -248,6 +248,10 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		return M{"ok": true, "projects": slices.Clone(projs)}, err
 	case "GET global":
 		return s.handleGlobalGet()
+	case "GET global/env":
+		return s.handleGlobalEnvGet()
+	case "PUT global/env":
+		return s.handleGlobalEnvPut(r)
 	case "POST global/rules-sync":
 		return syncG()
 	case "GET store/catalog":
@@ -391,11 +395,16 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		}
 		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
 	case "GET inspector":
+		envExists, envKeys, envErr := runtime.ListEnvFileKeys(filepath.Join(kp.ProjectRoot, ".delivery-gate", ".env"))
+		envFile := M{"exists": envExists, "keys": envKeys}
+		if envErr != nil {
+			envFile["error"] = envErr.Error()
+		}
 		rawCfg, _ := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
 		rawApps := mapOrNil(rawCfg["apps"])
 		cfg, err := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock))
 		if err != nil {
-			return M{"ok": true, "project": kp, "config_error": err.Error(), "roles": M{}, "presets": []M{}, "apps": []M{}, "rules": []string{}, "skills": []string{}, "env_status": []M{}}, nil
+			return M{"ok": true, "project": kp, "config_error": err.Error(), "roles": M{}, "presets": []M{}, "apps": []M{}, "rules": []string{}, "skills": []string{}, "env_status": []runtime.EnvKeyStatus{}, "env_file": envFile}, nil
 		}
 		lockApps, lockPresets := mapOrNil(lock["apps"]), mapOrNil(lock["presets"])
 		presetsOut, presetApps := []M{}, map[string]bool{}
@@ -420,7 +429,7 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			presetsOut = append(presetsOut, pEnt)
 		}
 		slices.SortFunc(presetsOut, func(a, b M) int { return strings.Compare(strF(a, "ref"), strF(b, "ref")) })
-		appsOut, rulesOut, skillsOut, envSt, seen := []M{}, []string{}, []string{}, []M{}, map[string]bool{}
+		appsOut, rulesOut, skillsOut, envSt, seen := []M{}, []string{}, []string{}, []runtime.EnvKeyStatus{}, map[string]bool{}
 		for _, b := range cfg.Apps {
 			if seen[b.App] {
 				continue
@@ -431,17 +440,12 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
 			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
 			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+			statuses, missingKeys, _ := runtime.InspectProjectAppEnv(kp.ProjectRoot, b.App, allow, pfxs, nil)
+			if missingKeys == nil {
+				missingKeys = []string{}
+			}
 			if b.Enabled {
-				loaded, _ := runtime.LoadRepoEnv(kp.ProjectRoot, allow, pfxs)
-				for k := range loaded {
-					if !slices.Contains(allow, k) {
-						allow = append(allow, k)
-					}
-				}
-				for _, k := range allow {
-					_, ok := loaded[k]
-					envSt = append(envSt, M{"app": b.App, "key": k, "present": ok})
-				}
+				envSt = append(envSt, statuses...)
 				if len(ag) > 0 {
 					rulesOut = append(rulesOut, b.App)
 				}
@@ -465,10 +469,11 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 				"name": b.App, "provides": provs, "version": strF(mf, "version"),
 				"description": strF(mf, "description"), "source": src, "source_url": srcURL,
 				"github_url": githubURLFromSource(srcURL, "apps", b.App),
-				"enabled": b.Enabled, "overridden": overridden, "origin": origin,
+				"enabled":    b.Enabled, "overridden": overridden, "origin": origin,
 				"config": core.AppBindingToDict(b),
 				"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
 				"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+				"env_allowlist": allow, "env_prefixes": pfxs, "missing_env_keys": missingKeys,
 			}
 			if rawMap := mapOrNil(rawEntry); len(rawMap) > 0 {
 				ent["raw_config"] = rawMap
@@ -481,13 +486,8 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		slices.SortFunc(appsOut, func(a, b M) int { return strings.Compare(strF(a, "name"), strF(b, "name")) })
 		slices.Sort(rulesOut)
 		slices.Sort(skillsOut)
-		slices.SortFunc(envSt, func(a, b M) int {
-			if c := strings.Compare(strF(a, "app"), strF(b, "app")); c != 0 {
-				return c
-			}
-			return strings.Compare(strF(a, "key"), strF(b, "key"))
-		})
-		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "presets": presetsOut, "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt}, nil
+		sortEnvKeyStatuses(envSt)
+		return M{"ok": true, "project": kp, "roles": core.EffectiveRolesDict(cfg), "presets": presetsOut, "apps": appsOut, "rules": rulesOut, "skills": skillsOut, "env_status": envSt, "env_file": envFile}, nil
 	case "POST apps/add":
 		body, err := decodeBody(r, true)
 		if err != nil {
@@ -548,8 +548,10 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		}
 		cfg, err = core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
 		return M{"ok": true, "resolved": core.ConfigToDict(cfg)}, err
+	case "GET env":
+		return s.handleProjectEnvGet(kp, lock)
 	case "PUT env":
-		return s.handleProjectDotenvPut(r, kp)
+		return s.handleProjectEnvPut(r, kp, lock)
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
 	}
@@ -621,7 +623,13 @@ func (s *Server) handleGlobalAppToggle(r *http.Request, name string) (any, error
 	if err != nil {
 		return nil, err
 	}
-	return M{"ok": true, "app": name, "enabled": enabled, "config": saved}, nil
+	_, _ = runtime.SyncGlobalRules(r.Context(), runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+	missingKeys, warnings := []string{}, []string{}
+	if enabled {
+		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+		missingKeys, warnings = s.toggleEnvWarnings(name, "", lock, true)
+	}
+	return M{"ok": true, "app": name, "enabled": enabled, "config": saved, "missing_env_keys": missingKeys, "warnings": warnings}, nil
 }
 
 func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, lock M, name string) (any, error) {
@@ -659,7 +667,11 @@ func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, l
 	if err != nil {
 		return nil, err
 	}
-	return M{"ok": true, "app": name, "enabled": enabled, "resolved": core.ConfigToDict(cfg)}, nil
+	missingKeys, warnings := []string{}, []string{}
+	if enabled {
+		missingKeys, warnings = s.toggleEnvWarnings(name, kp.ProjectRoot, lock, false)
+	}
+	return M{"ok": true, "app": name, "enabled": enabled, "resolved": core.ConfigToDict(cfg), "missing_env_keys": missingKeys, "warnings": warnings}, nil
 }
 
 func (s *Server) handleGlobalGet() (any, error) {
@@ -678,12 +690,18 @@ func (s *Server) handleGlobalGet() (any, error) {
 		rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
 		lockEnt := mapOrNil(lockApps[name])
 		src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
+		allow, pfxs := strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
+		_, missingKeys, _ := runtime.InspectGlobalAppEnv(s.Env.HomeDir, name, allow, pfxs, nil)
+		if missingKeys == nil {
+			missingKeys = []string{}
+		}
 		appByName[name] = M{
 			"name": name, "provides": provs, "version": strF(mf, "version"),
 			"description": strF(mf, "description"), "source": src, "source_url": srcURL,
 			"github_url": githubURLFromSource(srcURL, "apps", name),
-			"readme": string(rm), "agents_md": string(ag), "skill_md": string(sk),
+			"readme":     string(rm), "agents_md": string(ag), "skill_md": string(sk),
 			"has_agents_md": len(ag) > 0, "has_skill_md": len(sk) > 0,
+			"env_allowlist": allow, "env_prefixes": pfxs, "missing_env_keys": missingKeys,
 		}
 	}
 	for _, b := range cfg.Apps {
@@ -747,8 +765,8 @@ func (s *Server) handleGlobalGet() (any, error) {
 		}
 		installedOut = append(installedOut, M{
 			"name": a.Name, "version": a.Version, "source": a.Source, "kind": kind,
-			"description": strF(mf, "description"),
-			"github_url": githubURLFromSource(a.SourceURL, "apps", a.Name),
+			"description":    strF(mf, "description"),
+			"github_url":     githubURLFromSource(a.SourceURL, "apps", a.Name),
 			"used_in_global": globalUsed[a.Name], "used_in_projects": usedSlugs,
 		})
 	}
@@ -768,10 +786,27 @@ func (s *Server) handleGlobalGet() (any, error) {
 	}
 	slices.Sort(guardNames)
 	for _, name := range guardNames {
-		guards = append(guards, guardByApp[name])
+		g := guardByApp[name]
+		if am := appByName[name]; am != nil {
+			g["env_allowlist"], g["env_prefixes"], g["missing_env_keys"] = am["env_allowlist"], am["env_prefixes"], am["missing_env_keys"]
+		}
+		guards = append(guards, g)
 	}
 	slices.SortFunc(harnesses, func(a, b M) int { return strings.Compare(strF(a, "app"), strF(b, "app")) })
-	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "installed_apps": installedOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir)}
+	envFile := M{"exists": false, "keys": []string{}}
+	if vErr := runtime.VerifyHomeEnv(s.Env.HomeDir); vErr != nil {
+		envFile["error"] = vErr.Error()
+	} else if ex, ks, lErr := runtime.ListEnvFileKeys(filepath.Join(s.Env.HomeDir, ".env")); lErr != nil {
+		envFile["error"] = lErr.Error()
+	} else {
+		envFile["exists"] = ex
+		envFile["keys"] = ks
+	}
+	envStatus, _ := s.collectAppEnvStatus(cfg, lock, "", true)
+	if envStatus == nil {
+		envStatus = []runtime.EnvKeyStatus{}
+	}
+	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "installed_apps": installedOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir), "env_status": envStatus, "env_file": envFile}
 	if cfgErr != nil {
 		resp["config_error"] = cfgErr.Error()
 	}

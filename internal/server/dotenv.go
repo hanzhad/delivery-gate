@@ -1,15 +1,12 @@
 package server
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 	"github.com/hanzhad/delivery-gate/internal/runtime"
@@ -17,23 +14,22 @@ import (
 
 var dotenvKeyRe = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 
-func (s *Server) handleProjectDotenvPut(r *http.Request, kp runtime.KnownProject) (any, error) {
+func (s *Server) handleProjectEnvPut(r *http.Request, kp runtime.KnownProject, lock M) (any, error) {
 	body, err := decodeBody(r, true)
 	if err != nil {
 		return nil, err
 	}
-	setMap, unsetSet, err := parseDotenvMutationBody(body)
+	setMap, unsetKeys, err := parseDotenvMutationBody(body)
 	if err != nil {
 		return nil, err
 	}
-	keys, err := updateProjectDotenv(kp.ProjectRoot, setMap, unsetSet)
-	if err != nil {
+	if _, err := runtime.UpdateEnvFile(filepath.Join(kp.ProjectRoot, ".delivery-gate", ".env"), setMap, unsetKeys, true); err != nil {
 		return nil, err
 	}
-	return M{"ok": true, "keys": keys}, nil
+	return s.handleProjectEnvGet(kp, lock)
 }
 
-func parseDotenvMutationBody(body M) (map[string]string, map[string]bool, error) {
+func parseDotenvMutationBody(body M) (map[string]string, []string, error) {
 	setMap := map[string]string{}
 	if rawSet, hasSet := body["set"]; hasSet && rawSet != nil {
 		m, ok := rawSet.(map[string]any)
@@ -48,14 +44,14 @@ func parseDotenvMutationBody(body M) (map[string]string, map[string]bool, error)
 			if !ok {
 				return nil, nil, core.NewConfigError("INVALID_ARGS", fmt.Sprintf("value for key %s must be a string", k))
 			}
-			if strings.ContainsAny(val, "\r\n") {
-				return nil, nil, core.NewConfigError("INVALID_ARGS", fmt.Sprintf("value for key %s must not contain newlines", k))
+			if strings.ContainsAny(val, "\r\n\x00") {
+				return nil, nil, core.NewConfigError("INVALID_ARGS", fmt.Sprintf("value for key %s must not contain newlines or NUL", k))
 			}
 			setMap[k] = val
 		}
 	}
 
-	unsetSet := map[string]bool{}
+	unsetKeys := []string{}
 	if rawUnset, hasUnset := body["unset"]; hasUnset && rawUnset != nil {
 		arr, ok := rawUnset.([]any)
 		if !ok {
@@ -66,180 +62,106 @@ func parseDotenvMutationBody(body M) (map[string]string, map[string]bool, error)
 			if !ok || !dotenvKeyRe.MatchString(k) {
 				return nil, nil, core.NewConfigError("INVALID_ARGS", fmt.Sprintf("invalid unset key: %v", item))
 			}
-			unsetSet[k] = true
+			unsetKeys = append(unsetKeys, k)
 		}
 	}
 
-	return setMap, unsetSet, nil
+	return setMap, unsetKeys, nil
 }
 
-func updateProjectDotenv(projectRoot string, setMap map[string]string, unsetSet map[string]bool) ([]string, error) {
-	cleanRoot := filepath.Clean(projectRoot)
-	rootInfo, err := os.Lstat(cleanRoot)
+func (s *Server) handleGlobalEnvGet() (any, error) {
+	if err := runtime.VerifyHomeEnv(s.Env.HomeDir); err != nil {
+		return nil, err
+	}
+	exists, keys, err := runtime.ListEnvFileKeys(filepath.Join(s.Env.HomeDir, ".env"))
 	if err != nil {
 		return nil, err
 	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		return nil, core.NewConfigError("INVALID_ARGS", "project root symlink is forbidden")
-	}
-
-	dgDir := filepath.Join(cleanRoot, ".delivery-gate")
-	dgInfo, err := os.Lstat(dgDir)
-	if err == nil {
-		if dgInfo.Mode()&os.ModeSymlink != 0 || !dgInfo.IsDir() {
-			return nil, core.NewConfigError("INVALID_ARGS", "symlinks are forbidden for .delivery-gate")
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if mkErr := os.MkdirAll(dgDir, 0o755); mkErr != nil {
-			return nil, mkErr
-		}
-	} else {
-		return nil, err
-	}
-
-	envPath := filepath.Join(dgDir, ".env")
-	var existingLines []string
-	envInfo, err := os.Lstat(envPath)
-	if err == nil {
-		if envInfo.Mode()&os.ModeSymlink != 0 || !envInfo.Mode().IsRegular() {
-			return nil, core.NewConfigError("INVALID_ARGS", "symlinks are forbidden for dotenv file")
-		}
-		rawBytes, readErr := os.ReadFile(envPath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		if len(rawBytes) > 0 {
-			text := strings.ReplaceAll(string(rawBytes), "\r\n", "\n")
-			text = strings.TrimSuffix(text, "\n")
-			existingLines = strings.Split(text, "\n")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-
-	outLines := make([]string, 0, len(existingLines)+len(setMap))
-	emitted := map[string]bool{}
-	keySet := map[string]bool{}
-
-	for _, line := range existingLines {
-		k, isKey := parseDotenvLineKey(line)
-		if !isKey {
-			outLines = append(outLines, line)
-			continue
-		}
-		if val, ok := setMap[k]; ok {
-			if !emitted[k] {
-				outLines = append(outLines, k+"="+formatDotenvValue(val))
-				emitted[k] = true
-				keySet[k] = true
-			}
-			continue
-		}
-		if unsetSet[k] {
-			continue
-		}
-		outLines = append(outLines, line)
-		keySet[k] = true
-	}
-
-	newKeys := make([]string, 0, len(setMap))
-	for k := range setMap {
-		if !emitted[k] {
-			newKeys = append(newKeys, k)
-		}
-	}
-	slices.Sort(newKeys)
-	for _, k := range newKeys {
-		outLines = append(outLines, k+"="+formatDotenvValue(setMap[k]))
-		keySet[k] = true
-	}
-
-	var buf strings.Builder
-	for _, line := range outLines {
-		buf.WriteString(line)
-		buf.WriteByte('\n')
-	}
-
-	if err := writeFileAtomic0600(dgDir, envPath, []byte(buf.String())); err != nil {
-		return nil, err
-	}
-
-	sortedKeys := make([]string, 0, len(keySet))
-	for k := range keySet {
-		sortedKeys = append(sortedKeys, k)
-	}
-	slices.Sort(sortedKeys)
-	return sortedKeys, nil
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	_, cfg, _ := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
+	appKeys, err := s.collectAppEnvStatus(cfg, lock, "", true)
+	return M{"ok": true, "scope": "global", "exists": exists, "keys": keys, "app_keys": appKeys}, err
 }
 
-func parseDotenvLineKey(line string) (string, bool) {
-	s := strings.TrimSpace(line)
-	if s == "" || strings.HasPrefix(s, "#") {
-		return "", false
-	}
-	if strings.HasPrefix(s, "export ") {
-		s = strings.TrimLeftFunc(s[7:], unicode.IsSpace)
-	}
-	k, _, ok := strings.Cut(s, "=")
-	if !ok {
-		return "", false
-	}
-	k = strings.TrimSpace(k)
-	if k == "" {
-		return "", false
-	}
-	return k, true
-}
-
-func formatDotenvValue(v string) string {
-	if v == "" {
-		return ""
-	}
-	needsQuote := strings.TrimSpace(v) != v || strings.ContainsAny(v, " \t#\"'$\\")
-	if !needsQuote {
-		return v
-	}
-	if !strings.ContainsRune(v, '"') && !strings.ContainsRune(v, '\\') {
-		return `"` + v + `"`
-	}
-	if !strings.ContainsRune(v, '\'') {
-		return `'` + v + `'`
-	}
-	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`).Replace(v)
-	return `"` + escaped + `"`
-}
-
-func writeFileAtomic0600(dir, targetPath string, data []byte) error {
-	tmp, err := os.CreateTemp(dir, ".env.tmp-*")
+func (s *Server) handleGlobalEnvPut(r *http.Request) (any, error) {
+	body, err := decodeBody(r, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	setMap, unsetKeys, err := parseDotenvMutationBody(body)
+	if err != nil {
+		return nil, err
+	}
+	if err := runtime.VerifyHomeEnv(s.Env.HomeDir); err != nil {
+		return nil, err
+	}
+	if _, err := runtime.UpdateEnvFile(filepath.Join(s.Env.HomeDir, ".env"), setMap, unsetKeys, false); err != nil {
+		return nil, err
+	}
+	return s.handleGlobalEnvGet()
+}
 
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
+func (s *Server) handleProjectEnvGet(kp runtime.KnownProject, lock M) (any, error) {
+	exists, keys, err := runtime.ListEnvFileKeys(filepath.Join(kp.ProjectRoot, ".delivery-gate", ".env"))
+	if err != nil {
+		return nil, err
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+	appKeys := []runtime.EnvKeyStatus{}
+	if cfg, cfgErr := core.LoadConfig(kp.ProjectRoot, s.parseOpts(lock)); cfgErr == nil {
+		if appKeys, err = s.collectAppEnvStatus(cfg, lock, kp.ProjectRoot, false); err != nil {
+			return nil, err
+		}
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	return M{"ok": true, "scope": "project", "exists": exists, "keys": keys, "app_keys": appKeys}, nil
+}
+
+func (s *Server) collectAppEnvStatus(cfg core.ProjectConfig, lock M, projectRoot string, isGlobal bool) ([]runtime.EnvKeyStatus, error) {
+	appKeys, seen := []runtime.EnvKeyStatus{}, map[string]bool{}
+	for _, b := range cfg.Apps {
+		if !b.Enabled || seen[b.App] {
+			continue
+		}
+		seen[b.App] = true
+		mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
+		if mErr != nil {
+			continue
+		}
+		var st []runtime.EnvKeyStatus
+		var err error
+		if isGlobal {
+			st, _, err = runtime.InspectGlobalAppEnv(s.Env.HomeDir, b.App, strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"]), nil)
+		} else {
+			st, _, err = runtime.InspectProjectAppEnv(projectRoot, b.App, strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"]), nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		appKeys = append(appKeys, st...)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	sortEnvKeyStatuses(appKeys)
+	return appKeys, nil
+}
+
+func (s *Server) toggleEnvWarnings(name, projectRoot string, lock M, isGlobal bool) ([]string, []string) {
+	if mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, name, lock); err == nil {
+		var missing []string
+		if isGlobal {
+			_, missing, err = runtime.InspectGlobalAppEnv(s.Env.HomeDir, name, strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"]), nil)
+		} else {
+			_, missing, err = runtime.InspectProjectAppEnv(projectRoot, name, strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"]), nil)
+		}
+		if err == nil && len(missing) > 0 {
+			return missing, []string{fmt.Sprintf("app %s is missing required env keys: %s", name, strings.Join(missing, ", "))}
+		}
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return []string{}, []string{}
+}
+
+func sortEnvKeyStatuses(items []runtime.EnvKeyStatus) {
+	slices.SortFunc(items, func(a, b runtime.EnvKeyStatus) int {
+		if c := strings.Compare(a.App, b.App); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Key, b.Key)
+	})
 }
