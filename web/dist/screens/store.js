@@ -1,5 +1,6 @@
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { SourceSwitcher, matchesSource } from "../source-switcher.js";
 import { U } from "../app.js";
 
 let catCache = null;
@@ -218,13 +219,13 @@ function allCatalogItems(cat) {
 }
 
 function catalog(ctx, header, main) {
-  let l = !catCache, s = false, tab = "official", q = "", tf = "all", cat = catCache, err = "", loadSeq = 0;
+  let l = !catCache, s = false, tab = "all", q = "", tf = "all", cat = catCache, err = "", loadSeq = 0;
   const th = U.div(""), results = U.div("dg-scroll-list dg-scroll-list--full");
   const drawRes=() => {
     const all = allCatalogItems(cat);
-    const inTab = (x) => (tab === "official" ? x === "official" : tab === "local" ? x === "local" : x !== "official" && x !== "local");
+    const inTab = (x) => matchesSource(x, tab);
     const items = all.filter((it) => inTab(it.source) && (tf === "all" || it.kind === tf) && (!q || it.name.toLowerCase().includes(q.toLowerCase())));
-    U.set(th, U.tabs("Sources", tab, [["official", "Official"], ["private", "My Repos (Private)"], ["local", "Local"]], (id) => { tab = id; drawRes(); }));
+    U.set(th, SourceSwitcher({ value: tab, ariaLabel: "Sources", onChange: (id) => { tab = id; U.resetScroll(); drawRes(); } }));
     results.replaceChildren(...U.nodes(
       err ? U.Err(err) : false,
       ...(cat?.errors || []).filter((e) => inTab(e.source)).map((e) => U.Err(`${e.source}: ${e.error}`)),

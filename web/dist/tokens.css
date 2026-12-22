@@ -19,6 +19,12 @@
   --on-error: #FFFFFF;
   --error-container: #FFDAD6;
   --on-error-container: #93000A;
+  --bump-patch-bg: #DCFCE7;
+  --bump-patch-fg: #14532D;
+  --bump-minor-bg: #DBEAFE;
+  --bump-minor-fg: #1E3A8A;
+  --bump-major-bg: #FFEDD5;
+  --bump-major-fg: #9A3412;
   --background: #F8F9FB;
   --on-background: #191C1E;
   --surface: #F8F9FB;
@@ -91,6 +97,12 @@
   --on-error: #690005;
   --error-container: #93000A;
   --on-error-container: #FFDAD6;
+  --bump-patch-bg: #14532D;
+  --bump-patch-fg: #BBF7D0;
+  --bump-minor-bg: #1E3A8A;
+  --bump-minor-fg: #BFDBFE;
+  --bump-major-bg: #7C2D12;
+  --bump-major-fg: #FED7AA;
   --background: #101415;
   --on-background: #E0E3E5;
   --surface: #101415;

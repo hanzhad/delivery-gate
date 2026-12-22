@@ -270,12 +270,15 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		return s.handlePresetInspect(r)
 	case "GET updates":
 		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+		homeCfg, gCfg, _ := s.resolveGlobalConfig(lock)
+		globalUsed, _ := s.appUsageIndex(lock, &homeCfg, &gCfg)
+		presetGlobalUsed, _ := s.presetUsageIndex(lock)
 		lockPresets := mapOrNil(lock["presets"])
 		apps, _ := runtime.ListApps(s.Env.HomeDir)
 		presets, _ := runtime.ListPresets(s.Env.HomeDir)
 		appsOut, locOut, preOut := make([]M, 0, len(apps)), []M{}, make([]M, 0, len(presets))
 		for _, a := range apps {
-			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "github_url": githubURLFromSource(a.SourceURL, "apps", a.Name), "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt}
+			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "github_url": githubURLFromSource(a.SourceURL, "apps", a.Name), "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt, "used_in_global": globalUsed[a.Name]}
 			appsOut = append(appsOut, ent)
 			if a.Source == "local" {
 				locOut = append(locOut, ent)
@@ -288,7 +291,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			if _, after, ok := strings.Cut(p.Ref, "/"); ok {
 				shortName = after
 			}
-			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt})
+			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt, "used_in_global": presetGlobalUsed[p.Ref]})
 		}
 		resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut}
 		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
@@ -297,7 +300,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
 		}
 		return resp, nil
-	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
+	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
 		b, err := decodeBody(r, true)
 		if err != nil {
 			return nil, err
@@ -326,6 +329,40 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		case "POST store/sources/remove":
 			removed, err := runtime.RemoveSource(s.Env.HomeDir, strF(b, "name"))
 			return M{"ok": true, "removed": removed}, err
+		case "POST updates/all":
+			preRes, err := runtime.UpdatePresets(s.Env.HomeDir, runtime.UpdatePresetsOptions{Net: s.Net})
+			if err != nil {
+				return nil, err
+			}
+			appRes, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{CurrentVersion: s.Version, Net: s.Net})
+			if err != nil {
+				return nil, err
+			}
+			_, _ = syncG()
+			if preRes == nil {
+				preRes = []runtime.InstalledPresetInfo{}
+			}
+			if appRes.Updated == nil {
+				appRes.Updated = []map[string]any{}
+			}
+			if appRes.Unchanged == nil {
+				appRes.Unchanged = []string{}
+			}
+			if appRes.SkippedLocal == nil {
+				appRes.SkippedLocal = []string{}
+			}
+			if appRes.SkippedIncompatible == nil {
+				appRes.SkippedIncompatible = []runtime.IncompatibleApp{}
+			}
+			return M{
+				"ok":                   true,
+				"updated_presets":      preRes,
+				"installed_apps":       []string{},
+				"updated_apps":         appRes.Updated,
+				"unchanged_apps":       appRes.Unchanged,
+				"skipped_local":        appRes.SkippedLocal,
+				"skipped_incompatible": appRes.SkippedIncompatible,
+			}, nil
 		case "POST updates/apps":
 			res, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{Name: strF(b, "name"), Net: s.Net})
 			if err == nil {

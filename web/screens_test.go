@@ -37,10 +37,13 @@ func TestWave2ZoneBLintsAndAntiSlop(t *testing.T) {
 		"app.css",
 		"app.js",
 		"entity-inspector.js",
+		"source-switcher.js",
+		"semver.js",
 		"screens/projects.js",
 		"screens/global.js",
 		"screens/store.js",
 		"screens/updates.js",
+		"screens/upgrade.js",
 	}
 	distFS := web.DistFS()
 	for _, rel := range required {
@@ -99,8 +102,8 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			file: "app.js",
 			wants: []string{
 				"AppShell", "Modal", "Snackbar", "Button", "Icon",
-				"Projects", "Global", "Store", "Updates",
-				"#/projects", "#/global", "#/store", "#/updates",
+				"Projects", "Global", "Store", "Installed", "Upgrade",
+				"#/projects", "#/global", "#/store", "#/updates", "#/upgrade",
 				"/api/v1/health", "X-DG-Token", "confirm_owner",
 				"scrollTo(0, 0)", "data-theme",
 			},
@@ -128,15 +131,15 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			wants: []string{
 				"/api/v1/store/catalog", "EntityInspector", "U.splitWorkbench",
 				"/api/v1/store/install", "/api/v1/store/register", "/api/v1/store/remove",
-				"Official", "My Repos (Private)", "Local",
+				"SourceSwitcher", "matchesSource",
 				"Register local", "Install", "Uninstall", "Skeleton", "EmptyState",
 			},
 		},
 		{
 			file: "screens/updates.js",
 			wants: []string{
-				"/api/v1/updates", "/api/v1/updates/apps", "/api/v1/updates/presets", "/api/v1/updates/upgrade",
-				"EntityInspector", "U.splitWorkbench", "Source changed", "Re-register", "Upgrade", "Skeleton", "EmptyState",
+				"/api/v1/updates", "/api/v1/updates/all", "/api/v1/updates/apps", "/api/v1/updates/presets",
+				"EntityInspector", "U.splitWorkbench", "Source changed", "Re-register", "Update", "Global", "Skeleton", "EmptyState",
 			},
 		},
 	}
@@ -241,8 +244,9 @@ func TestServerServesEmbeddedWave2WithStrictCSP(t *testing.T) {
 		{path: "/kit.css", wantType: "text/css", wantBody: `.dg-rail`},
 		{path: "/screens/projects.js", wantType: "javascript", wantBody: `Connect project`},
 		{path: "/screens/global.js", wantType: "javascript", wantBody: `Global Skills`},
-		{path: "/screens/store.js", wantType: "javascript", wantBody: `My Repos (Private)`},
+		{path: "/screens/store.js", wantType: "javascript", wantBody: `SourceSwitcher`},
 		{path: "/screens/updates.js", wantType: "javascript", wantBody: `Re-register`},
+		{path: "/screens/upgrade.js", wantType: "javascript", wantBody: `renderUpgrade`},
 	}
 	for _, tc := range routes {
 		t.Run(tc.path, func(t *testing.T) {

@@ -4,6 +4,7 @@ import { renderProjects } from "./screens/projects.js";
 import { renderGlobal } from "./screens/global.js";
 import { renderStore } from "./screens/store.js";
 import { renderUpdates } from "./screens/updates.js";
+import { renderUpgrade } from "./screens/upgrade.js";
 import { renderPreset } from "./screens/preset.js";
 
 const TI={skill:"file-text",guard:"lock",preset:"layers",reviewer:"eye",forge:"shield",tracker:"activity",workspace:"terminal",hooks:"sliders",hook:"sliders",harness:"check-circle"};
@@ -611,7 +612,7 @@ async function api(p,{method="GET",body}={}){
 }
 
 const navTo=(h)=>(location.hash===h?(resetScroll(),mount()):(location.hash=h));
-const NAV=[["global","Global","shield","#/global"],["projects","Projects","layers","#/projects"],["store","Store","search","#/store"],["updates","Updates","refresh","#/updates"]].map(([id,label,icon,href])=>({id,label,icon,href}));
+const NAV=[["global","Global","shield","#/global"],["projects","Projects","layers","#/projects"],["store","Store","search","#/store"],["updates","Installed","refresh","#/updates"],["upgrade","Upgrade","arrow-up-circle","#/upgrade"]].map(([id,label,icon,href])=>({id,label,icon,href}));
 
 function ov(){
   const r=document.getElementById("dg-ov");if(!r)return;set(r);
@@ -636,7 +637,7 @@ function mount(){
   const parts=pathPart.split("/").filter(Boolean).map(decodeURIComponent);
   const query=new URLSearchParams(queryPart);
   const route={section:parts[0]||"global",parts,query},header=div("dg-rb"),main=div("dg-stack");
-  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates,preset:renderPreset};
+  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates,upgrade: renderUpgrade,preset:renderPreset};
   const active=views[route.section]?route.section:"global";
   const navActive=active==="preset"?(NAV.some((n)=>n.id===query.get("from"))?query.get("from"):"global"):active;
   views[active]({ctx,route,header,main});

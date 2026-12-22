@@ -35,7 +35,7 @@ func TestUpdatesScreenWorkbenchAndEntityInspectorContract(t *testing.T) {
 		`"Update preset"`,
 		`"Update apps"`,
 		`"Update presets"`,
-		`"Upgrade"`,
+		`"/api/v1/updates/all"`,
 		`"Open in Store"`,
 		"Source changed",
 	}
