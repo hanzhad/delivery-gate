@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -133,7 +132,7 @@ func replaceFileWindowsSafe(srcPath, dstPath string, replaceFn func(oldPath, new
 	}
 	_ = ClearReadonly(dstPath)
 	if err := replaceFn(tmp, dstPath); err != nil {
-		if errors.Is(err, os.ErrPermission) {
+		if isFileLockError(err) {
 			old := dstPath + ".old"
 			if pathExists(old) {
 				_ = ClearReadonly(old)

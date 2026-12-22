@@ -379,7 +379,128 @@ func cleanupStaleInstalledBackups(dst string) {
 	}
 }
 
+func uniqueBackupDirPath(dst string) string {
+	base := fmt.Sprintf("%s.old.%d", dst, time.Now().UTC().UnixNano())
+	if !pathExists(base) {
+		return base
+	}
+	for seq := 1; ; seq++ {
+		cand := fmt.Sprintf("%s.%d", base, seq)
+		if !pathExists(cand) {
+			return cand
+		}
+	}
+}
+
+func copyFileWithMode(src, dst string) error {
+	st, bErr := os.Lstat(src)
+	b, rErr := os.ReadFile(src)
+	if err := errors.Join(bErr, rErr, os.MkdirAll(filepath.Dir(dst), 0o700)); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, st.Mode().Perm()|0o600)
+}
+
+func swapInstalledDirInPlace(stg, dst, backup string, renameFn func(oldpath, newpath string) error) error {
+	if err := os.MkdirAll(backup, 0o700); err != nil {
+		applyReadonlyTree(dst)
+		return err
+	}
+	var moved []string
+	var dstDirs []string
+	restoreMoved := func() {
+		for i := len(moved) - 1; i >= 0; i-- {
+			rel := moved[i]
+			srcFile := filepath.Join(backup, rel)
+			dstFile := filepath.Join(dst, rel)
+			_ = os.MkdirAll(filepath.Dir(dstFile), 0o700)
+			if err := renameFn(srcFile, dstFile); err != nil {
+				_ = copyFileWithMode(srcFile, dstFile)
+			}
+		}
+		_ = ClearReadonlyTree(backup)
+		_ = os.RemoveAll(backup)
+		applyReadonlyTree(dst)
+	}
+	walkDstErr := filepath.WalkDir(dst, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if p == dst {
+			return nil
+		}
+		if d.IsDir() {
+			dstDirs = append(dstDirs, p)
+			return nil
+		}
+		rel, err := filepath.Rel(dst, p)
+		if err != nil {
+			return err
+		}
+		bakPath := filepath.Join(backup, rel)
+		if err := os.MkdirAll(filepath.Dir(bakPath), 0o700); err != nil {
+			return err
+		}
+		if err := renameFn(p, bakPath); err != nil {
+			return err
+		}
+		moved = append(moved, rel)
+		return nil
+	})
+	if walkDstErr != nil {
+		restoreMoved()
+		return walkDstErr
+	}
+	var installed []string
+	walkStgErr := filepath.WalkDir(stg, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(stg, p)
+		if err != nil {
+			return err
+		}
+		dstFile := filepath.Join(dst, rel)
+		if err := os.MkdirAll(filepath.Dir(dstFile), 0o700); err != nil {
+			return err
+		}
+		if err := renameFn(p, dstFile); err != nil {
+			if cerr := copyFileWithMode(p, dstFile); cerr != nil {
+				return cerr
+			}
+		}
+		installed = append(installed, rel)
+		return nil
+	})
+	if walkStgErr != nil {
+		for i := len(installed) - 1; i >= 0; i-- {
+			fp := filepath.Join(dst, installed[i])
+			_ = ClearReadonly(fp)
+			_ = os.Remove(fp)
+		}
+		restoreMoved()
+		return walkStgErr
+	}
+	for i := len(dstDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dstDirs[i])
+	}
+	applyReadonlyTree(dst)
+	_ = ClearReadonlyTree(backup)
+	_ = os.RemoveAll(backup)
+	return nil
+}
+
 func swapInstalledDir(stg, dst string) error {
+	return swapInstalledDirWithRename(stg, dst, os.Rename)
+}
+
+func swapInstalledDirWithRename(stg, dst string, renameFn func(oldpath, newpath string) error) error {
+	if renameFn == nil {
+		renameFn = os.Rename
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
@@ -390,13 +511,16 @@ func swapInstalledDir(stg, dst string) error {
 	var backup string
 	if _, err := os.Stat(dst); err == nil {
 		_ = ClearReadonlyTree(dst)
-		backup = fmt.Sprintf("%s.old.%d", dst, time.Now().UTC().UnixNano())
-		if err := os.Rename(dst, backup); err != nil {
+		backup = uniqueBackupDirPath(dst)
+		if err := renameFn(dst, backup); err != nil {
+			if isFileLockError(err) {
+				return swapInstalledDirInPlace(stg, dst, backup, renameFn)
+			}
 			applyReadonlyTree(dst)
 			return err
 		}
 	}
-	swapErr := os.Rename(stg, dst)
+	swapErr := renameFn(stg, dst)
 	if swapErr != nil {
 		_ = os.RemoveAll(dst)
 		swapErr = copyTree(stg, dst)
@@ -405,7 +529,7 @@ func swapInstalledDir(stg, dst string) error {
 		_ = ClearReadonlyTree(dst)
 		_ = os.RemoveAll(dst)
 		if backup != "" {
-			_ = os.Rename(backup, dst)
+			_ = renameFn(backup, dst)
 			applyReadonlyTree(dst)
 		}
 		return swapErr
