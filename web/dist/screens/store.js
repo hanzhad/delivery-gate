@@ -257,7 +257,7 @@ function catalog(ctx, header, main) {
             renderFooter: (ent, { close }) => (!ent.installed && ent.entityType !== "preset"
               ? [Button({
                   label: "Install",
-                  variant: "primary",
+                  variant: "tonal",
                   icon: "plus",
                   onClick: () => {
                     close();
