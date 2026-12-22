@@ -58,7 +58,7 @@ export function renderUpgrade({ ctx, header, main }) {
       ? U.crd("Core binary", U.stk(
         U.div("dg-rb",
           U.row(Icon("arrow-up-circle", { size: 18 }), U.el("strong", {}, `Current version: ${curVer}`)),
-          bumpBadge(bump) || U.bdg("Up to date", "primary", "check-circle"),
+          bumpBadge(bump) || U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary", up.update_available ? "arrow-up-circle" : "check-circle"),
         ),
         U.div("dg-rb",
           U.sub(up.update_available
@@ -71,7 +71,7 @@ export function renderUpgrade({ ctx, header, main }) {
       : EmptyState({
         icon: "arrow-up-circle",
         title: "No upgrade data",
-        subtitle: "Run Check again to inspect the latest core release.",
+        description: "Run Check again to inspect the latest core release.",
       });
 
     U.set(main, d?.upgrade_error ? U.Err(d.upgrade_error) : null, body);
