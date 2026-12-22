@@ -1,6 +1,7 @@
 import { Icon } from "../icons.js";
 import { Button, CodeWell, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { EnvManager, openMissingEnvModal } from "../env-manager.js";
 import { U } from "../app.js";
 
 const cache = { ins: new Map(), cfg: new Map() };
@@ -26,8 +27,13 @@ function list(ctx, header, main) {
 function appBadges(a) {
   const on = a.enabled !== false;
   const st = on ? ["Enabled", "primary", "Enabled in this project"] : ["Disabled", "neutral", "Disabled in this project"];
-  if (a.overridden) return [st, ["Overridden", "secondary", "Overridden in project config"]];
-  return [st, a.origin === "preset" ? ["Preset", "neutral", "Inherited from preset"] : ["Project", "neutral", "Configured in project"]];
+  const badges = [st];
+  if (a.overridden) badges.push(["Overridden", "secondary", "Overridden in project config"]);
+  else badges.push(a.origin === "preset" ? ["Preset", "neutral", "Inherited from preset"] : ["Project", "neutral", "Configured in project"]);
+  if (Array.isArray(a.missing_env_keys) && a.missing_env_keys.length > 0) {
+    badges.push([`${a.missing_env_keys.length} missing env`, "error", `Missing .env keys: ${a.missing_env_keys.join(", ")}`]);
+  }
+  return badges;
 }
 
 function groupProjectItems(ins, onToggleApp) {
@@ -81,16 +87,26 @@ function dedupEnv(list) {
   return Array.from(m.values());
 }
 
-function envStrip(ctx, slug, list, onSaved) {
+function envStrip(ctx, slug, list, onSaved, { envFile, prefillKeys } = {}) {
   const env = dedupEnv(list).map((k) => ({ ...k, tone: k.present ? "primary" : "secondary" }));
   const setCount = env.filter((k) => k.present).length;
   const meta = env.length ? `${setCount}/${env.length} set (presence only)` : "None";
-  const body = U.envEditor(ctx, {
-    saveUrl: `/api/v1/projects/${U.enc(slug)}/env`,
-    envStatus: env,
-    onSaved,
-  });
-  return U.el("details", { className: "dg-disclosure" },
+  const body = EnvManager
+    ? EnvManager(ctx, {
+        saveUrl: `/api/v1/projects/${U.enc(slug)}/env`,
+        scope: "project",
+        envStatus: list,
+        envFile,
+        prefillKeys,
+        onSaved,
+      })
+    : U.envEditor(ctx, {
+        saveUrl: `/api/v1/projects/${U.enc(slug)}/env`,
+        envStatus: env,
+        onSaved,
+      });
+  const open = Array.isArray(prefillKeys) && prefillKeys.length > 0;
+  return U.el("details", { className: "dg-disclosure", open },
     U.el("summary", { className: "dg-disclosure-trigger" },
       U.el("span", { className: "dg-disclosure-label" }, ".env keys"),
       U.el("span", { className: "dg-disclosure-val" }, meta)),
@@ -212,7 +228,7 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
 }
 
 function detail(ctx, slug, initialItem, header, main) {
-  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, err = "", wb = null, configBannerDismissed = false;
+  let curKey = initialItem || "__config__", ins = cache.ins.get(slug) || null, cfgData = cache.cfg.get(slug) || null, err = "", wb = null, configBannerDismissed = false, pendingEnvKeys = [];
   const e = U.enc(slug), p = `/api/v1/projects/${e}`, title = U.projName(slug);
 
   const keyToName = (k) => String(k || "").replace(/^(?:preset|app):/, "");
@@ -276,7 +292,7 @@ function detail(ctx, slug, initialItem, header, main) {
       wb.setRight(
         cfgErr ? U.Err(cfgErr) : null,
         editor,
-        envStrip(ctx, slug, ins?.env_status, () => { cache.ins.delete(slug); reload(); }));
+        envStrip(ctx, slug, ins?.env_status, () => { pendingEnvKeys = []; cache.ins.delete(slug); reload(); }, { envFile: ins?.env_file, prefillKeys: pendingEnvKeys }));
       return;
     }
     const item = resolveItem(curKey);
@@ -309,6 +325,9 @@ function detail(ctx, slug, initialItem, header, main) {
       [item.enabled !== false ? "Enabled" : "Disabled", item.enabled !== false ? "primary" : "neutral"],
     ];
     if (item.overridden) badges.push(["Overridden", "secondary"]);
+    if (Array.isArray(item.missing_env_keys) && item.missing_env_keys.length > 0) {
+      badges.push([`${item.missing_env_keys.length} missing env`, "error"]);
+    }
     const entity = {
       id: curKey,
       name: item.name,
@@ -337,7 +356,7 @@ function detail(ctx, slug, initialItem, header, main) {
 
   const toggleProjectApp = async (name, nextEnabled) => {
     try {
-      await ctx.api(`${p}/apps/${U.enc(name)}/toggle`, {
+      const res = await ctx.api(`${p}/apps/${U.enc(name)}/toggle`, {
         method: "POST",
         body: { enabled: Boolean(nextEnabled), confirm_owner: true },
       });
@@ -345,6 +364,19 @@ function detail(ctx, slug, initialItem, header, main) {
       cache.ins.delete(slug);
       cache.cfg.delete(slug);
       reload();
+      if (nextEnabled && Array.isArray(res?.missing_env_keys) && res.missing_env_keys.length > 0) {
+        openMissingEnvModal(ctx, {
+          appName: name,
+          missingKeys: res.missing_env_keys,
+          scopeLabel: "project .env",
+          onConfigure: (keys) => {
+            pendingEnvKeys = keys;
+            curKey = "__config__";
+            if (wb) wb.select("__config__");
+            else drawRight();
+          },
+        });
+      }
     } catch (x) {
       ctx.toast(x.message);
     }

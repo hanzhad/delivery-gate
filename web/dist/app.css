@@ -93,5 +93,9 @@
 .dg-env-key-in{flex:0 1 180px;min-width:120px;font-family:var(--font-mono)}
 .dg-env-add{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-low);min-width:0}
 .dg-env-add-label{font:600 12px var(--font-body);color:var(--on-surface-variant)}
+.dg-env-row--highlight{background:var(--error-container);color:var(--on-error-container)}
+.dg-env-apps{font:500 11.5px var(--font-mono);color:var(--on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}
+.dg-env-missing-list{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dg-env-missing-item{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-low);min-width:0}
 @media(max-width:900px){.dg-main:has(.dg-scroll-list),.dg-main:has(.dg-split),.dg-main:has(.dg-cfg){overflow:visible}.dg-split{grid-template-columns:minmax(0,1fr);flex:none;align-items:start}.dg-side-col{height:auto;overflow:visible}.dg-split-main{height:auto;overflow:visible;order:-1;padding-right:0}.dg-split-main>.dg-card:last-child,.dg-split-main>.dg-stack:last-child{flex:none;overflow-y:visible}.dg-side-list{max-height:320px}.dg-ide{grid-template-columns:minmax(0,1fr);overflow:visible}.dg-ide-tree{max-height:220px;height:auto}.dg-ide-pane{height:auto;overflow:visible}.dg-cfg,.dg-cfg-body,.dg-cfg-scroll{overflow:visible;flex:none}}
 @media(max-width:720px){.dg-tb{flex-wrap:wrap}.dg-ib{padding:12px 14px;gap:10px}.dg-scroll-list{max-height:none;overflow-y:visible}.dg-cc{max-width:160px}}

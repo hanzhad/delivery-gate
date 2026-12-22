@@ -1,6 +1,7 @@
 import { Icon } from "../icons.js";
 import { Button, DisclosureCard, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { EnvManager, openMissingEnvModal } from "../env-manager.js";
 import { U } from "../app.js";
 
 let glCache = null;
@@ -25,14 +26,22 @@ function healthBtn(ctx, data) {
 }
 
 
-async function toggleGlobalApp(ctx, name, nextEnabled, onDone) {
+async function toggleGlobalApp(ctx, name, nextEnabled, onDone, onConfigureEnv) {
   try {
-    await ctx.api(`/api/v1/global/apps/${U.enc(name)}/toggle`, {
+    const res = await ctx.api(`/api/v1/global/apps/${U.enc(name)}/toggle`, {
       method: "POST",
       body: { enabled: Boolean(nextEnabled), confirm_owner: true },
     });
     ctx.toast(`${name} ${nextEnabled ? "enabled" : "disabled"}.`);
     if (onDone) onDone();
+    if (nextEnabled && Array.isArray(res?.missing_env_keys) && res.missing_env_keys.length > 0) {
+      openMissingEnvModal(ctx, {
+        appName: name,
+        missingKeys: res.missing_env_keys,
+        scopeLabel: "global .env",
+        onConfigure: onConfigureEnv,
+      });
+    }
   } catch (e) {
     ctx.toast(e.message);
   }
@@ -98,7 +107,7 @@ function confirmDisableGuard(ctx, data, name, onDone) {
   });
 }
 
-function systemProtectionBanner(ctx, data, onToggled) {
+function systemProtectionBanner(ctx, data, onToggled, onConfigureEnv) {
   const sysGuards = (data?.guards || []).filter((g) => Boolean(g.is_system));
   if (!sysGuards.length) return null;
   const g = sysGuards[0];
@@ -115,9 +124,9 @@ function systemProtectionBanner(ctx, data, onToggled) {
       U.toggleSwitch({
         checked: on,
         label: `Toggle System Protection (${g.app})`,
-        onToggle: (next) => (next ? toggleGlobalApp(ctx, g.app, true, onToggled) : confirmDisableGuard(ctx, data, g.app, onToggled)),
+        onToggle: (next) => (next ? toggleGlobalApp(ctx, g.app, true, onToggled, onConfigureEnv) : confirmDisableGuard(ctx, data, g.app, onToggled)),
       }),
-      U.btn(on ? "Disable" : "Re-enable", () => (on ? confirmDisableGuard(ctx, data, g.app, onToggled) : toggleGlobalApp(ctx, g.app, true, onToggled)), on ? "alert-triangle" : "shield", "tonal"),
+      U.btn(on ? "Disable" : "Re-enable", () => (on ? confirmDisableGuard(ctx, data, g.app, onToggled) : toggleGlobalApp(ctx, g.app, true, onToggled, onConfigureEnv)), on ? "alert-triangle" : "shield", "tonal"),
     ));
 }
 
@@ -144,12 +153,15 @@ function collectGlobalGroups(data, onToggleGuard) {
     const on = g.enabled !== false;
     const status = on ? "Enabled" : "Disabled";
     const execCount = rules.filter((x) => x?.exec_only).length;
+    const missingEnv = Array.isArray(g.missing_env_keys) ? g.missing_env_keys : [];
+    const badges = [[status, on ? "primary" : "neutral"], [`Layer ${g.layer || "A+B"}`, "secondary"]];
+    if (missingEnv.length > 0) badges.push([`${missingEnv.length} missing env`, "error", `Missing .env keys: ${missingEnv.join(", ")}`]);
     return {
       key: g.app,
       icon: U.ti("guard"),
       title: g.app,
       subtitle: byName.get(g.app)?.description || `${rules.length} ask, ${execCount} exec_only`,
-      badges: [[status, on ? "primary" : "neutral"], [`Layer ${g.layer || "A+B"}`, "secondary"]],
+      badges,
       trailing: onToggleGuard ? U.toggleSwitch({
         checked: on,
         label: `Toggle ${g.app}`,
@@ -171,6 +183,8 @@ function collectGlobalGroups(data, onToggleGuard) {
     if (a.used_in_global) badges.push(["Global", "primary"]);
     const pc = Array.isArray(a.used_in_projects) ? a.used_in_projects.length : 0;
     if (pc > 0) badges.push([pc === 1 ? "1 project" : `${pc} projects`, "secondary"]);
+    const missingEnv = Array.isArray(byName.get(a.name)?.missing_env_keys) ? byName.get(a.name).missing_env_keys : [];
+    if (missingEnv.length > 0) badges.push([`${missingEnv.length} missing env`, "error", `Missing .env keys: ${missingEnv.join(", ")}`]);
     if (!badges.length) badges.push(["Unused", "neutral"]);
     return {
       key: a.name,
@@ -228,6 +242,8 @@ function buildEntity(data, nm, item, onOpenConfig) {
     badges.push([`${rules.length} ask`, "secondary"]);
     badges.push([`${execCount} exec_only`, "primary"]);
   }
+  const missingEnv = Array.isArray(item.missing_env_keys) ? item.missing_env_keys : [];
+  if (missingEnv.length > 0) badges.push([`${missingEnv.length} missing env`, "error"]);
   const settings = g
     ? { app: nm, enabled: g.enabled !== false, layer: g.layer || "A+B", ask_rules: g.ask_rules || [], triggers: g.triggers || [] }
     : item.harness
@@ -262,6 +278,8 @@ export function renderGlobal({ ctx, route, header, main }) {
   let curKey = route.parts[1] === "item" && route.parts[2] ? route.parts[2] : "__config__";
   let data = glCache;
   let loadSeq = 0;
+  let pendingEnvKeys = [];
+  let activeWb = null;
 
   const drawHeader = () => {
     U.set(header, U.h1("Global"), U.row(
@@ -283,9 +301,15 @@ export function renderGlobal({ ctx, route, header, main }) {
     load();
   };
 
+  const openConfigureEnv = (keys) => {
+    pendingEnvKeys = Array.isArray(keys) ? keys : [];
+    curKey = "__config__";
+    if (activeWb) activeWb.select("__config__");
+  };
+
   const mountWorkbench = () => {
     drawHeader();
-    const { groups, total } = collectGlobalGroups(data, (name, next) => (next ? toggleGlobalApp(ctx, name, true, onToggled) : confirmDisableGuard(ctx, data, name, onToggled)));
+    const { groups, total } = collectGlobalGroups(data, (name, next) => (next ? toggleGlobalApp(ctx, name, true, onToggled, openConfigureEnv) : confirmDisableGuard(ctx, data, name, onToggled)));
     let wb = null;
 
     const renderRight = (key) => {
@@ -301,7 +325,28 @@ export function renderGlobal({ ctx, route, header, main }) {
             load();
           },
         });
-        wb.setRight(data?.config_error ? U.Err(data.config_error) : null, editor);
+        const envStatus = data?.env_status || [];
+        const envFile = data?.env_file || null;
+        const setCount = new Set(envStatus.filter((x) => x?.present).map((x) => x.key)).size;
+        const totalKeys = new Set([...envStatus.map((x) => x.key), ...(envFile?.keys || [])].filter(Boolean)).size;
+        const envMeta = totalKeys ? `${setCount}/${totalKeys} set (presence only)` : "None";
+        const envPanel = U.el("details", { className: "dg-disclosure", open: pendingEnvKeys.length > 0 },
+          U.el("summary", { className: "dg-disclosure-trigger" },
+            U.el("span", { className: "dg-disclosure-label" }, "Global .env"),
+            U.el("span", { className: "dg-disclosure-val" }, envMeta)),
+          U.div("dg-disclosure-body", EnvManager(ctx, {
+            saveUrl: "/api/v1/global/env",
+            scope: "global",
+            envStatus,
+            envFile,
+            prefillKeys: pendingEnvKeys,
+            onSaved: () => {
+              pendingEnvKeys = [];
+              glCache = null;
+              load();
+            },
+          })));
+        wb.setRight(data?.config_error ? U.Err(data.config_error) : null, editor, envPanel);
         return;
       }
 
@@ -315,7 +360,7 @@ export function renderGlobal({ ctx, route, header, main }) {
       const openConfig = () => wb.select("__config__");
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
-        item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled)), guardOn ? "alert-triangle" : "shield", "tonal") : null,
+        item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled, openConfigureEnv)), guardOn ? "alert-triangle" : "shield", "tonal") : null,
         isInstalledApp ? U.btn("Add / Remove", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "plus", "tonal") : null,
         isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
           glCache = null;
@@ -354,8 +399,9 @@ export function renderGlobal({ ctx, route, header, main }) {
       },
     });
 
+    activeWb = wb;
     renderRight(curKey);
-    const sysBanner = systemProtectionBanner(ctx, data, onToggled);
+    const sysBanner = systemProtectionBanner(ctx, data, onToggled, openConfigureEnv);
     U.set(main, sysBanner, wb.root);
   };
 
