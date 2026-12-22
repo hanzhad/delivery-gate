@@ -322,18 +322,29 @@ export function openEntityModal(ctx, initialItem, options = {}) {
     ];
   };
 
+  const modalState = {
+    title: current().name,
+    subtitle: current().entityType === "preset" ? "Preset details" : "Details",
+    body: host,
+    footer: [],
+  };
+
   const syncModalChrome = (ent) => {
-    const panel = host.closest ? host.closest(".dg-modal") : null;
-    if (!panel) return;
     const titleText = ent.name;
     const subText = ent.entityType === "preset" ? "Preset details" : "Details";
+    const nextFooter = buildFooter(ent);
+    modalState.title = titleText;
+    modalState.subtitle = subText;
+    modalState.footer = nextFooter;
+    const panel = host.closest ? host.closest(".dg-modal") : null;
+    if (!panel) return;
     panel.setAttribute("aria-label", titleText || "Inspector");
     const headTitle = panel.querySelector(".dg-overlay-head .dg-card-title");
     if (headTitle) headTitle.textContent = titleText;
     const headSub = panel.querySelector(".dg-overlay-head .dg-card-sub");
     if (headSub) headSub.textContent = subText;
     const foot = panel.querySelector(".dg-overlay-foot");
-    if (foot) U.set(foot, buildFooter(ent));
+    if (foot) U.set(foot, nextFooter);
   };
 
   const renderCurrent = () => {
@@ -384,10 +395,5 @@ export function openEntityModal(ctx, initialItem, options = {}) {
   U.set(host, crumbHost, metaHost, tabsHost, contentHost);
   renderCurrent();
 
-  ctx.openModal({
-    title: current().name,
-    subtitle: current().entityType === "preset" ? "Preset details" : "Details",
-    body: host,
-    footer: buildFooter(current()),
-  });
+  ctx.openModal(modalState);
 }
