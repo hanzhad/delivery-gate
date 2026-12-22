@@ -451,11 +451,36 @@ func TestGlobalReturnsMetadataForGuardsAndHarnesses(t *testing.T) {
 		if desc, _ := got["description"].(string); desc != w.desc {
 			t.Errorf("%s description = %q, want %q", w.name, desc, w.desc)
 		}
-		if rm, _ := got["readme"].(string); !strings.Contains(rm, w.readmeSub) {
-			t.Errorf("%s readme = %q, want substring %q", w.name, rm, w.readmeSub)
+		for _, omitted := range []string{"readme", "agents_md", "skill_md"} {
+			if _, exists := got[omitted]; exists {
+				t.Errorf("%s must omit %q from GET /api/v1/global apps[]", w.name, omitted)
+			}
 		}
-		if ag, _ := got["agents_md"].(string); !strings.Contains(ag, w.agentsSub) {
-			t.Errorf("%s agents_md = %q, want substring %q", w.name, ag, w.agentsSub)
+		if hr, ok := got["has_readme"].(bool); !ok || !hr {
+			t.Errorf("%s has_readme = %#v, want true", w.name, got["has_readme"])
+		}
+		if ha, ok := got["has_agents_md"].(bool); !ok || !ha {
+			t.Errorf("%s has_agents_md = %#v, want true", w.name, got["has_agents_md"])
+		}
+		if hs, ok := got["has_skill_md"].(bool); !ok || hs {
+			t.Errorf("%s has_skill_md = %#v, want false", w.name, got["has_skill_md"])
+		}
+
+		docRec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/apps/"+w.name+"/docs", "", nil, nil)
+		if docRec.Code != http.StatusOK {
+			t.Errorf("GET /api/v1/apps/%s/docs failed: %d %s", w.name, docRec.Code, docRec.Body.String())
+			continue
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(docRec.Body.Bytes(), &doc); err != nil {
+			t.Errorf("unmarshal /api/v1/apps/%s/docs: %v", w.name, err)
+			continue
+		}
+		if rm, _ := doc["readme"].(string); !strings.Contains(rm, w.readmeSub) {
+			t.Errorf("%s docs readme = %q, want substring %q", w.name, rm, w.readmeSub)
+		}
+		if ag, _ := doc["agents_md"].(string); !strings.Contains(ag, w.agentsSub) {
+			t.Errorf("%s docs agents_md = %q, want substring %q", w.name, ag, w.agentsSub)
 		}
 	}
 }
