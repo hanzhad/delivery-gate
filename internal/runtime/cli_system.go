@@ -244,6 +244,7 @@ func RunUpdateCLI(ctx context.Context, c *CLIContext, args []string) int {
 func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) int {
 	fs := sysNewFlagSet("upgrade", stderr)
 	checkOnly := fs.Bool("check", false, "Check for updates without modifying files")
+	binaryOnly := fs.Bool("binary-only", false, "Replace only the core binary without running post-upgrade update")
 	offline := fs.Bool("offline", false, "Run without network access")
 	releaseURL := fs.String("release-url", "", "Override core release URL")
 	format := fs.String("format", "text", "Output format (text|json)")
@@ -259,6 +260,8 @@ func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 		CurrentVersion: opts.CurrentVersion,
 		CoreReleaseURL: *releaseURL,
 		CheckOnly:      *checkOnly,
+		BinaryOnly:     *binaryOnly,
+		StateDir:       rtEnv.StateDir,
 		Net:            netCfg,
 	})
 	if err != nil {
@@ -267,12 +270,29 @@ func RunUpgradeCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) 
 	if asJSON {
 		sysWriteJSON(stdout, map[string]any{
 			"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion,
-			"update_available": res.UpdateAvailable, "platform": res.Platform, "upgraded_apps": res.UpgradedApps,
+			"update_available": res.UpdateAvailable, "platform": res.Platform,
+			"upgraded_apps": res.UpgradedApps, "binary_only": res.BinaryOnly,
+			"auto_upgrade_apps": res.AutoUpgradeApps, "blocking_apps": res.BlockingApps,
+			"advice": res.Advice,
 		})
 	} else if *checkOnly {
 		_, _ = fmt.Fprintf(stdout, "current=%s latest=%s update_available=%t\n", res.CurrentVersion, res.LatestVersion, res.UpdateAvailable)
+		for _, nm := range res.AutoUpgradeApps {
+			_, _ = fmt.Fprintf(stdout, "auto-upgrade: %s\n", nm)
+		}
+		for _, inc := range res.BlockingApps {
+			_, _ = fmt.Fprintf(stdout, "blocking: %s (%s)\n", inc.Name, inc.Reason)
+		}
+		if res.Advice != "" {
+			_, _ = fmt.Fprintln(stdout, res.Advice)
+		}
+	} else if *binaryOnly {
+		_, _ = fmt.Fprintf(stdout, "upgraded binary to %s (binary-only)\n", res.LatestVersion)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "upgraded to %s (%d apps)\n", res.LatestVersion, len(res.UpgradedApps))
+	}
+	if !res.OK {
+		return 1
 	}
 	return 0
 }
