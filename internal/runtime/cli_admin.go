@@ -483,6 +483,182 @@ func runOverrideSub(cli CLIContext, args []string) (map[string]any, string, erro
 	return nil, "", fmt.Errorf("unknown override action %q", args[0])
 }
 
+// AppActionRequest configures an in-process action.run call against an installed app.
+type AppActionRequest struct {
+	HomeDir    string
+	App        string
+	Action     string
+	Args       []string
+	Params     map[string]any
+	Cwd        string
+	Env        RuntimeEnv
+	Timeout    time.Duration
+	GlobalOnly bool
+}
+
+// AppActionResult holds the canonical app name, action name, OK flag, and decoded RPC result.
+type AppActionResult struct {
+	OK     bool
+	App    string
+	Action string
+	Result any
+}
+
+// RunInstalledAppAction executes action.run on an installed app, skipping project config resolution when GlobalOnly is set.
+func RunInstalledAppAction(ctx context.Context, req AppActionRequest) (AppActionResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	appName := strings.TrimSpace(req.App)
+	actionName := strings.TrimSpace(req.Action)
+	if appName == "" || actionName == "" {
+		return AppActionResult{}, errors.New("app run requires <app> and <action>")
+	}
+	env := req.Env
+	if strings.TrimSpace(req.HomeDir) != "" {
+		env.HomeDir = strings.TrimSpace(req.HomeDir)
+	}
+	if env.HomeDir == "" || env.StateDir == "" {
+		def := ResolveRuntimeEnv(nil)
+		if env.HomeDir == "" {
+			env.HomeDir = def.HomeDir
+		}
+		if env.StateDir == "" {
+			env.StateDir = def.StateDir
+		}
+	}
+	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
+	canon := metaReg.resolveCanon(appName)
+	metaReg.Close()
+
+	var projectRoot, repo, defBranch string
+	var cfgApps []core.AppBinding
+	appOpts := map[string]any{}
+	if !req.GlobalOnly {
+		projectRoot = resolveRootArg("", req.Cwd)
+		cli := CLIContext{Env: env, Cwd: req.Cwd}.normalized()
+		if cfg, cErr := core.LoadConfig(projectRoot, cli.parseOpts()); cErr == nil {
+			repo, defBranch, cfgApps = cfg.Repo, cfg.DefaultBranch, cfg.Apps
+			for _, b := range cfg.Apps {
+				if b.Enabled && (b.App == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+					for k, v := range b.Options {
+						appOpts[k] = v
+					}
+					break
+				}
+			}
+		} else if raw, rErr := core.ReadConfigJSON(filepath.Join(projectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR"); rErr == nil {
+			repo = strings.TrimSpace(strVal(raw["repo"]))
+			defBranch = strings.TrimSpace(strVal(raw["default_branch"]))
+			if appsMap, ok := raw["apps"].(map[string]any); ok {
+				for id, rawEnt := range appsMap {
+					ent, ok := rawEnt.(map[string]any)
+					if !ok {
+						continue
+					}
+					if en, hasEn := ent["enabled"].(bool); hasEn && !en {
+						continue
+					}
+					ea := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
+					if ea == canon || id == canon || ea == appName || id == appName {
+						if opts, ok := ent["options"].(map[string]any); ok {
+							for k, v := range opts {
+								appOpts[k] = v
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	globalEnvApps := map[string]bool{}
+	if _, gCfg, gErr := ResolveGlobalConfig(env.HomeDir, nil); gErr == nil {
+		gReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
+		for _, b := range gCfg.Apps {
+			if !b.Enabled {
+				continue
+			}
+			bc := gReg.resolveCanon(b.App)
+			if bc != "" {
+				globalEnvApps[bc] = true
+			}
+			if (bc == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+				globalWins := req.GlobalOnly || slices.Contains(b.Provides, "guard") || len(appOpts) == 0
+				for k, v := range b.Options {
+					if globalWins {
+						appOpts[k] = v
+					} else if _, exists := appOpts[k]; !exists {
+						appOpts[k] = v
+					}
+				}
+			}
+		}
+		gReg.Close()
+	}
+
+	clampTimeout := func(sec int) time.Duration {
+		if sec < 1 {
+			sec = 1
+		} else if sec > 600 {
+			sec = 600
+		}
+		return time.Duration(sec) * time.Second
+	}
+	timeout := DefaultAppTimeout
+	if mf, mErr := LoadVerifiedAppManifest(env.HomeDir, canon, nil); mErr == nil {
+		if sec, ok := asIntStrict(mf["action_timeout_sec"]); ok && sec > 0 {
+			timeout = clampTimeout(sec)
+		}
+	}
+	if req.Timeout > 0 {
+		timeout = req.Timeout
+	}
+
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:       env.HomeDir,
+		ProjectRoot:   projectRoot,
+		Repo:          repo,
+		DefaultBranch: defBranch,
+		StateDir:      env.StateDir,
+		Timeout:       timeout,
+		GlobalEnvApps: globalEnvApps,
+		Apps:          cfgApps,
+	})
+	defer reg.Close()
+
+	reqParams := map[string]any{
+		"action":  actionName,
+		"options": appOpts,
+		"event": map[string]any{
+			"project_root":   projectRoot,
+			"cwd":            req.Cwd,
+			"repo":           repo,
+			"default_branch": defBranch,
+			"state_dir":      env.StateDir,
+			"options":        appOpts,
+		},
+	}
+	if len(req.Params) > 0 {
+		reqParams["params"] = req.Params
+	}
+	if len(req.Args) > 0 {
+		reqParams["args"] = req.Args
+	}
+	res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{Timeout: timeout})
+	if err != nil {
+		return AppActionResult{}, err
+	}
+	okFlag := true
+	if rm, ok := res.(map[string]any); ok {
+		if okVal, hasOK := rm["ok"].(bool); hasOK && !okVal {
+			okFlag = false
+		}
+	}
+	return AppActionResult{OK: okFlag, App: canon, Action: actionName, Result: res}, nil
+}
+
 func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("app requires action: install|update|remove|register|list|run|source")

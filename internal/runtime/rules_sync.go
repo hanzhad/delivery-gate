@@ -361,6 +361,183 @@ func parseGlobalWithLock(homeDir string, hc HomeConfig, lockData map[string]any)
 	return cfg, err
 }
 
+const (
+	globalConfigLockFile    = ".config.json.lock"
+	globalConfigLockTimeout = 5 * time.Second
+	globalConfigLockPoll    = 25 * time.Millisecond
+)
+
+// GlobalOptionListUpdate appends deduplicated string values to a global app binding's list option.
+type GlobalOptionListUpdate struct {
+	HomeDir   string
+	App       string
+	OptionKey string
+	AddValues []string
+}
+
+func acquireGlobalConfigLock(ctx context.Context, homeDir string) (func(), error) {
+	lockPath := filepath.Join(homeDir, globalConfigLockFile)
+	deadline := time.Now().Add(globalConfigLockTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, trustErr("BLOCKED_INFRA", fmt.Sprintf("open global config lock %s: %v", lockPath, err), err)
+		}
+		if time.Now().After(deadline) {
+			return nil, trustErr("BLOCKED_INFRA", "timed out waiting for global config lock: "+lockPath, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, trustErr("BLOCKED_INFRA", "canceled waiting for global config lock: "+lockPath, ctx.Err())
+		case <-time.After(globalConfigLockPoll):
+		}
+	}
+}
+
+// UpdateGlobalAppOptionList locks $DELIVERY_GATE_HOME/.config.json.lock and appends deduplicated option values.
+func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	homeDir := expandHomePath(strings.TrimSpace(upd.HomeDir))
+	app := strings.TrimSpace(upd.App)
+	optKey := strings.TrimSpace(upd.OptionKey)
+	if homeDir == "" {
+		return trustErr("INVALID_ARGS", "home directory must not be empty", nil)
+	}
+	if app == "" {
+		return trustErr("INVALID_ARGS", "app name must not be empty", nil)
+	}
+	if optKey == "" {
+		return trustErr("INVALID_ARGS", "option key must not be empty", nil)
+	}
+	if len(upd.AddValues) == 0 {
+		return trustErr("INVALID_ARGS", "add values must not be empty", nil)
+	}
+	addVals := make([]string, 0, len(upd.AddValues))
+	for _, rawVal := range upd.AddValues {
+		trimmed := strings.TrimSpace(rawVal)
+		if trimmed == "" {
+			return trustErr("INVALID_ARGS", "add values must not contain empty entries", nil)
+		}
+		addVals = append(addVals, trimmed)
+	}
+
+	if err := firstErr(trustNoSym(homeDir), os.MkdirAll(homeDir, 0o700)); err != nil {
+		return err
+	}
+	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
+		return err
+	}
+	unlock, err := acquireGlobalConfigLock(ctx, homeDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	rawHC, err := loadHomeConfigRaw(homeDir)
+	if err != nil {
+		return err
+	}
+	lockData, _ := ReadAppsLock(homeDir)
+	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
+	canon := metaReg.resolveCanon(app)
+	defer metaReg.Close()
+
+	_, gCfg, err := ResolveGlobalConfig(homeDir, lockData)
+	if err != nil {
+		return err
+	}
+
+	appsMap, _ := rawHC["apps"].(map[string]any)
+	if appsMap == nil {
+		appsMap = map[string]any{}
+	} else {
+		appsMap = maps.Clone(appsMap)
+	}
+
+	bindingID := ""
+	ids := make([]string, 0, len(appsMap))
+	for id := range appsMap {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		ent, ok := appsMap[id].(map[string]any)
+		if !ok {
+			continue
+		}
+		entApp := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
+		if id == canon || metaReg.resolveCanon(entApp) == canon {
+			bindingID = id
+			break
+		}
+	}
+	if bindingID == "" {
+		for _, b := range gCfg.Apps {
+			if b.ID == canon || metaReg.resolveCanon(b.App) == canon {
+				bindingID = b.ID
+				break
+			}
+		}
+	}
+	if bindingID == "" {
+		bindingID = canon
+	}
+
+	var merged []string
+	appendUnique := func(items []string) {
+		for _, item := range items {
+			v := strings.TrimSpace(item)
+			if v != "" && !slices.Contains(merged, v) {
+				merged = append(merged, v)
+			}
+		}
+	}
+	for _, b := range gCfg.Apps {
+		if b.ID == bindingID || metaReg.resolveCanon(b.App) == canon {
+			if b.Options != nil {
+				appendUnique(asStrSliceRT(b.Options[optKey]))
+			}
+		}
+	}
+	var ent map[string]any
+	if existing, ok := appsMap[bindingID].(map[string]any); ok {
+		ent = maps.Clone(existing)
+	} else {
+		ent = map[string]any{"app": canon, "enabled": true}
+	}
+	var opts map[string]any
+	if existingOpts, ok := ent["options"].(map[string]any); ok {
+		opts = maps.Clone(existingOpts)
+		appendUnique(asStrSliceRT(opts[optKey]))
+	} else {
+		opts = map[string]any{}
+	}
+	appendUnique(addVals)
+	opts[optKey] = merged
+	ent["options"] = opts
+	appsMap[bindingID] = ent
+
+	out := maps.Clone(rawHC)
+	if out == nil {
+		out = map[string]any{}
+	}
+	if v, ok := asIntStrict(out["version"]); !ok || v == 0 {
+		out["version"] = core.ConfigVersion
+	}
+	out["apps"] = appsMap
+	if _, _, err := SaveHomeConfig(homeDir, out); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ResolveGlobalConfig loads $DELIVERY_GATE_HOME/config.json and resolves its global v3 bindings.
 func ResolveGlobalConfig(homeDir string, lockData map[string]any) (HomeConfig, core.ProjectConfig, error) {
 	hc, err := LoadHomeConfig(homeDir)
