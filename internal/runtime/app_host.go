@@ -369,6 +369,7 @@ func (p *AppProcess) ensureRunning(ctx context.Context, timeout time.Duration) (
 		return 0, newAppHostError("missing command:"+p.appName, "BLOCKED_INFRA", p.appName, "", nil)
 	}
 	cmd := exec.Command(p.cmdArgs[0], p.cmdArgs[1:]...)
+	configureSubprocess(cmd)
 	cmd.Dir, cmd.Env = p.dir, EnvMapToSlice(p.env)
 	stdin, e1 := cmd.StdinPipe()
 	stdout, e2 := cmd.StdoutPipe()
