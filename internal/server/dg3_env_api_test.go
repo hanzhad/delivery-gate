@@ -104,6 +104,16 @@ func setupDG3Fixture(t *testing.T) dg3Fixture {
 		"capabilities": []string{"global_rules_sync"},
 	}, "")
 
+	registerDG3LocalApp(t, home, base, "demo-forge", map[string]any{
+		"schema":      1,
+		"api_version": 1,
+		"name":        "demo-forge",
+		"version":     "1.0.0",
+		"provides":    []string{"forge"},
+		"command":     []string{"true"},
+		"scopes":      []string{"project"},
+	}, "")
+
 	globalCfg := map[string]any{
 		"version":   4,
 		"harnesses": []any{"demo-harness"},
@@ -122,6 +132,7 @@ func setupDG3Fixture(t *testing.T) dg3Fixture {
   "repo": "acme/dg3",
   "default_branch": "main",
   "apps": {
+    "demo-forge": { "enabled": true },
     "env-guard": { "enabled": true },
     "disabled-env-app": { "enabled": false }
   }
