@@ -15,10 +15,10 @@ const (
 )
 
 var (
-	adv32                   = syscall.NewLazyDLL("advapi32.dll")
-	pCreateKey, pOpenKey    = adv32.NewProc("RegCreateKeyExW"), adv32.NewProc("RegOpenKeyExW")
-	pQueryVal, pSetVal      = adv32.NewProc("RegQueryValueExW"), adv32.NewProc("RegSetValueExW")
-	pDeleteTree, pCloseKey  = adv32.NewProc("RegDeleteTreeW"), adv32.NewProc("RegCloseKey")
+	adv32                  = syscall.NewLazyDLL("advapi32.dll")
+	pCreateKey, pOpenKey   = adv32.NewProc("RegCreateKeyExW"), adv32.NewProc("RegOpenKeyExW")
+	pQueryVal, pSetVal     = adv32.NewProc("RegQueryValueExW"), adv32.NewProc("RegSetValueExW")
+	pDeleteTree, pCloseKey = adv32.NewProc("RegDeleteTreeW"), adv32.NewProc("RegCloseKey")
 )
 
 type WindowsRegistryPathStore struct{ subKey string }
@@ -46,9 +46,8 @@ func (s *WindowsRegistryPathStore) open(scope string, access uint32) (uintptr, e
 			sub = `Environment`
 		}
 	}
-	kp, _ := syscall.UTF16PtrFromString(sub)
 	var h uintptr
-	if r, _, _ := pOpenKey.Call(root, uintptr(unsafe.Pointer(kp)), 0, uintptr(access), uintptr(unsafe.Pointer(&h))); r != 0 {
+	if r, _, _ := pOpenKey.Call(root, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(sub))), 0, uintptr(access), uintptr(unsafe.Pointer(&h))); r != 0 {
 		return 0, fmt.Errorf("RegOpenKeyExW: %w", syscall.Errno(r))
 	}
 	return h, nil
@@ -101,11 +100,7 @@ func (s *WindowsRegistryPathStore) DeleteTestKey() error {
 	if s.subKey == "" {
 		return nil
 	}
-	kp, err := syscall.UTF16PtrFromString(s.subKey)
-	if err != nil {
-		return err
-	}
-	if r, _, _ := pDeleteTree.Call(hkeyCU, uintptr(unsafe.Pointer(kp))); r != 0 && r != errNotFound {
+	if r, _, _ := pDeleteTree.Call(hkeyCU, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(s.subKey)))); r != 0 && r != errNotFound {
 		return fmt.Errorf("RegDeleteTreeW: %w", syscall.Errno(r))
 	}
 	return nil

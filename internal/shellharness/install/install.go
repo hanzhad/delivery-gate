@@ -1,6 +1,5 @@
 // Package install manages opt-in shell harness installation, profiles, PATH, and rollback.
 package install
-
 import (
 	"bytes"
 	"encoding/json"
@@ -10,10 +9,8 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
-
 	"github.com/hanzhad/delivery-gate/internal/shellharness/argv"
 )
-
 const (
 	StateInstalled, StateNotInstalled, StatePartialRollback = "installed", "not_installed", "partial_rollback"
 	MarkerBegin, MarkerEnd                                  = "# >>> delivery-gate shell-harness >>>", "# <<< delivery-gate shell-harness <<<"
@@ -21,9 +18,7 @@ const (
 	ErrShimInUse, ErrRollbackPartial                        = "SHIM_IN_USE", "ROLLBACK_PARTIAL"
 	WarnShimsStale, WarnShadowedBySystemPath, noEOLMarker   = "SHIMS_STALE", "SHADOWED_BY_SYSTEM_PATH", "# dg-no-trailing-eol"
 )
-
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
-
 type (
 	Error struct {
 		Code, Message string
@@ -60,13 +55,7 @@ type (
 		Faults                              *FaultInjector
 	}
 )
-
-func (e *Error) Error() string {
-	if e.Err != nil {
-		return fmt.Sprintf("%s: %s: %v", e.Code, e.Message, e.Err)
-	}
-	return fmt.Sprintf("%s: %s", e.Code, e.Message)
-}
+func (e *Error) Error() string { if e.Err != nil { return fmt.Sprintf("%s: %s: %v", e.Code, e.Message, e.Err) }; return fmt.Sprintf("%s: %s", e.Code, e.Message) }
 func (e *Error) Unwrap() error { return e.Err }
 func ToMSYSPath(p string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(p), `\`, "/")
@@ -75,48 +64,11 @@ func ToMSYSPath(p string) string {
 	}
 	return s
 }
-func (m *Manager) isWin() bool {
-	return m.GOOS == "windows" || (m.GOOS == "" && goruntime.GOOS == "windows")
-}
-func (m *Manager) mfPath() string { return filepath.Join(m.HomeDir, "shell-harness.json") }
-func (m *Manager) shimPath(dir, tool string) string {
-	if m.isWin() {
-		return filepath.Join(dir, tool+".exe")
-	}
-	return filepath.Join(dir, tool)
-}
-func addWarn(l []string, v string) []string {
-	if slices.Contains(l, v) {
-		return l
-	}
-	return append(l, v)
-}
-func (m *Manager) loadMF() (Manifest, bool, error) {
-	raw, err := os.ReadFile(m.mfPath())
-	if os.IsNotExist(err) {
-		return Manifest{}, false, nil
-	}
-	var mf Manifest
-	if err != nil {
-		return mf, false, err
-	}
-	return mf, true, json.Unmarshal(raw, &mf)
-}
-func (m *Manager) saveMF(mf Manifest) error {
-	_ = os.MkdirAll(m.HomeDir, 0o700)
-	b, err := json.MarshalIndent(mf, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := m.mfPath() + ".tmp"
-	if err = os.WriteFile(tmp, b, 0o600); err == nil {
-		if err = os.Rename(tmp, m.mfPath()); err == nil {
-			return os.Chmod(m.mfPath(), 0o600)
-		}
-		_ = os.Remove(tmp)
-	}
-	return err
-}
+func (m *Manager) isWin() bool { return m.GOOS == "windows" || (m.GOOS == "" && goruntime.GOOS == "windows") }
+func (m *Manager) shimPath(dir, tool string) string { if m.isWin() { return filepath.Join(dir, tool+".exe") }; return filepath.Join(dir, tool) }
+func addWarn(l []string, v string) []string { if slices.Contains(l, v) { return l }; return append(l, v) }
+func (m *Manager) loadMF() (Manifest, bool, error) { raw, err := os.ReadFile(filepath.Join(m.HomeDir, "shell-harness.json")); if os.IsNotExist(err) { return Manifest{}, false, nil }; var mf Manifest; if err != nil { return mf, false, err }; return mf, true, json.Unmarshal(raw, &mf) }
+func (m *Manager) saveMF(mf Manifest) error { _ = os.MkdirAll(m.HomeDir, 0o700); b, err := json.MarshalIndent(mf, "", "  "); if err != nil { return err }; p := filepath.Join(m.HomeDir, "shell-harness.json"); if err = os.WriteFile(p+".tmp", b, 0o600); err == nil { if err = os.Rename(p+".tmp", p); err == nil { return os.Chmod(p, 0o600) }; _ = os.Remove(p+".tmp") }; return err }
 func (m *Manager) createShim(target, bin string) error {
 	_ = os.Chmod(target, 0o600)
 	_ = os.Remove(target)
@@ -135,26 +87,8 @@ func (m *Manager) createShim(target, bin string) error {
 	}
 	return os.WriteFile(target, b, 0o755)
 }
-func (m *Manager) removeShim(dir, tool string) error {
-	if m.Faults != nil && m.Faults.FailRemoveShim == tool {
-		return fmt.Errorf("cannot remove shim %s", tool)
-	}
-	sp := m.shimPath(dir, tool)
-	_ = os.Chmod(sp, 0o600)
-	if err := os.Remove(sp); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
-}
-func (m *Manager) restoreScope(scope string, bk *PathBackup) error {
-	if m.PathStore == nil || bk == nil {
-		return nil
-	}
-	if m.Faults != nil && m.Faults.FailRemoveScope == scope {
-		return fmt.Errorf("cannot restore %s PATH", scope)
-	}
-	return m.PathStore.Write(scope, bk.Value, bk.ValueType)
-}
+func (m *Manager) removeShim(dir, tool string) error { if m.Faults != nil && m.Faults.FailRemoveShim == tool { return fmt.Errorf("cannot remove shim %s", tool) }; sp := m.shimPath(dir, tool); _ = os.Chmod(sp, 0o600); if err := os.Remove(sp); err != nil && !os.IsNotExist(err) { return err }; return nil }
+func (m *Manager) restoreScope(scope string, bk *PathBackup) error { if m.PathStore == nil || bk == nil { return nil }; if m.Faults != nil && m.Faults.FailRemoveScope == scope { return fmt.Errorf("cannot restore %s PATH", scope) }; return m.PathStore.Write(scope, bk.Value, bk.ValueType) }
 func (m *Manager) probeShadowed() bool {
 	if !m.isWin() || m.SystemPathEntries == nil {
 		return false
@@ -173,19 +107,18 @@ func resolveProfile(path, home string) (string, error) {
 		return path, nil
 	}
 	res, err := filepath.EvalSymlinks(path)
-	if err != nil || home == "" {
-		return res, err
-	}
-	ah, he := filepath.Abs(home)
-	if rh, e := filepath.EvalSymlinks(ah); he == nil && e == nil {
-		ah = rh
-	}
-	if at, te := filepath.Abs(res); he == nil && te == nil {
-		if rel, e := filepath.Rel(ah, at); e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			return "", &Error{Code: ErrProfileMarkerCorrupt, Message: "symlink escapes home: " + path}
+	if err == nil && home != "" {
+		ah, _ := filepath.Abs(home)
+		if rh, e := filepath.EvalSymlinks(ah); e == nil {
+			ah = rh
+		}
+		if at, e := filepath.Abs(res); e == nil {
+			if rel, re := filepath.Rel(ah, at); re != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return "", &Error{Code: ErrProfileMarkerCorrupt, Message: "symlink escapes home: " + path}
+			}
 		}
 	}
-	return res, nil
+	return res, err
 }
 func findMarkers(body []byte) (int, int, bool, error) {
 	b, e := bytes.Index(body, []byte(MarkerBegin)), bytes.Index(body, []byte(MarkerEnd))
@@ -203,13 +136,7 @@ func findMarkers(body []byte) (int, int, bool, error) {
 	}
 	return b, end, true, nil
 }
-func writeProf(path string, data []byte) error {
-	perm := os.FileMode(0o600)
-	if st, err := os.Stat(path); err == nil {
-		perm = st.Mode().Perm()
-	}
-	return os.WriteFile(path, data, perm)
-}
+func writeProf(path string, data []byte) error { perm := os.FileMode(0o600); if st, err := os.Stat(path); err == nil { perm = st.Mode().Perm() }; return os.WriteFile(path, data, perm) }
 func editProfile(path, home, shimsDir string, remove bool) ([]byte, bool, error) {
 	t, err := resolveProfile(path, home)
 	if err != nil {
@@ -233,14 +160,14 @@ func editProfile(path, home, shimsDir string, remove bool) ([]byte, bool, error)
 	if hasBOM {
 		out.Write(utf8BOM)
 	}
-	if found && remove && bytes.Contains(body[s:e], []byte(noEOLMarker)) {
-		if s >= 2 && body[s-2] == '\r' && body[s-1] == '\n' {
-			s -= 2
-		} else if s >= 1 && body[s-1] == '\n' {
-			s--
-		}
-	}
 	if found {
+		if remove && bytes.Contains(body[s:e], []byte(noEOLMarker)) {
+			if s >= 2 && body[s-2] == '\r' && body[s-1] == '\n' {
+				s -= 2
+			} else if s >= 1 && body[s-1] == '\n' {
+				s--
+			}
+		}
 		out.Write(body[:s])
 	} else {
 		out.Write(body)
@@ -265,7 +192,7 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 	if !opts.ConfirmOwner {
 		return Manifest{}, &Error{Code: ErrOwnerConfirmationRequired, Message: "pass --confirm-owner"}
 	}
-	shimsDir := filepath.Join(m.HomeDir, "shims")
+	shimsDir, mfPath := filepath.Join(m.HomeDir, "shims"), filepath.Join(m.HomeDir, "shell-harness.json")
 	mf := Manifest{State: StateInstalled, BinaryPath: m.BinaryPath, ShimsDir: shimsDir}
 	if !opts.NoProfile {
 		targets := m.ProfileTargets
@@ -297,15 +224,10 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 			_ = m.saveMF(mf)
 			return mf, &Error{Code: ErrRollbackPartial, Message: strings.Join(errs, "; "), Err: cause}
 		}
-		_ = os.Remove(m.mfPath())
+		_ = os.Remove(mfPath)
 		return Manifest{}, cause
 	}
-	fail := func(step string) error {
-		if m.Faults != nil && m.Faults.FailStep == step {
-			return fmt.Errorf("injected failure: %s", step)
-		}
-		return nil
-	}
+	fail := func(step string) error { if m.Faults != nil && m.Faults.FailStep == step { return fmt.Errorf("injected failure: %s", step) }; return nil }
 	if err := os.MkdirAll(shimsDir, 0o700); err != nil {
 		return Manifest{}, err
 	}
@@ -336,7 +258,7 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 				if err != nil {
 					return rb(err)
 				}
-				*grp.dst = append(*grp.dst, p)
+				*grp.dst, err = append(*grp.dst, p), nil
 				pc := p
 				rbs = append(rbs, func() error {
 					t, e := resolveProfile(pc, m.UserHome)
@@ -420,7 +342,7 @@ func (m *Manager) Uninstall() error {
 		_ = m.saveMF(mf)
 		return &Error{Code: ErrRollbackPartial, Message: strings.Join(errs, "; ")}
 	}
-	if err = os.Remove(m.mfPath()); os.IsNotExist(err) {
+	if err = os.Remove(filepath.Join(m.HomeDir, "shell-harness.json")); os.IsNotExist(err) {
 		return nil
 	}
 	return err
