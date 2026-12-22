@@ -72,7 +72,9 @@ func writeInstalledApp(t *testing.T, home, name, source string, mf map[string]an
 		"name":        name,
 		"version":     strVal(mf["version"]),
 		"source":      source,
-		"api_version": mf["api_version"],
+		"api_version": 1,
+		"kind":        "script",
+		"entrypoint":  "run.sh",
 		"files": map[string]any{
 			"app.json": shaHex(mfBytes),
 			"run.sh":   shaHex(body),
