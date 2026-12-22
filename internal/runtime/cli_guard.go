@@ -547,7 +547,17 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			leaseRepo := ""
 			if wsID != "" || isMutCall {
 				if ws, err := reg.Workspace(); err == nil && ws != nil {
-					if leases, err := ws.Status(ctx, cfg.ProjectRoot, strPtrOrNilRT(wsID)); err == nil {
+					if wsID != "" || effSID != "" {
+						leases, err := ws.Status(ctx, cfg.ProjectRoot, strPtrOrNilRT(wsID))
+						if err != nil {
+							reg.Close()
+							return map[string]any{
+								"ok":       true,
+								"action":   "deny",
+								"decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping),
+								"reason":   "workspace status failed: " + err.Error(),
+							}, "deny"
+						}
 						for _, ls := range leases {
 							if (wsID != "" && ls.WorkspaceID == wsID) || (wsID == "" && ls.State == core.LeaseStateActive && (ls.Holder == effSID || strings.EqualFold(ls.SessionSHA256, core.HashSessionID(effSID)))) {
 								if wsID == "" {
