@@ -407,3 +407,124 @@ func TestUpgradeBinaryOnlySkipsPostUpgradeUpdate(t *testing.T) {
 		t.Fatalf("binary = (%q, %v), want new-binary", string(gotBin), err)
 	}
 }
+
+func TestUpgradePreflightBlocksIncompatibleInstalledPresets(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "delivery-gate"), []byte("old-binary"), 0o700); err != nil {
+		t.Fatalf("write old binary: %v", err)
+	}
+
+	flatRel := "presets/prov/flat.json"
+	flatBody, err := json.Marshal(map[string]any{
+		"version":            "1.0.0",
+		"min_engine_version": "9.0.0",
+	})
+	if err != nil {
+		t.Fatalf("marshal flat preset: %v", err)
+	}
+	flatFull := filepath.Join(home, filepath.FromSlash(flatRel))
+	if err := os.MkdirAll(filepath.Dir(flatFull), 0o700); err != nil {
+		t.Fatalf("mkdir flat preset dir: %v", err)
+	}
+	if err := os.WriteFile(flatFull, flatBody, 0o600); err != nil {
+		t.Fatalf("write flat preset: %v", err)
+	}
+
+	dirRel := "presets/prov/dir/preset.json"
+	dirBody, err := json.Marshal(map[string]any{
+		"version":            "1.0.0",
+		"min_engine_version": "8.0.0",
+	})
+	if err != nil {
+		t.Fatalf("marshal dir preset: %v", err)
+	}
+	dirFull := filepath.Join(home, filepath.FromSlash(dirRel))
+	if err := os.MkdirAll(filepath.Dir(dirFull), 0o700); err != nil {
+		t.Fatalf("mkdir dir preset dir: %v", err)
+	}
+	if err := os.WriteFile(dirFull, dirBody, 0o600); err != nil {
+		t.Fatalf("write dir preset: %v", err)
+	}
+
+	lock := map[string]any{
+		"schema": 1,
+		"apps":   map[string]any{},
+		"presets": map[string]any{
+			"prov/flat": map[string]any{
+				"version":      "1.0.0",
+				"source":       "official",
+				"path":         flatRel,
+				"sha256":       shaHex(flatBody),
+				"installed_at": "2026-12-22T00:00:00Z",
+			},
+			"prov/dir": map[string]any{
+				"version":      "1.0.0",
+				"source":       "official",
+				"path":         dirRel,
+				"sha256":       shaHex(dirBody),
+				"installed_at": "2026-12-22T00:00:00Z",
+				"files":        map[string]any{"preset.json": shaHex(dirBody)},
+			},
+		},
+	}
+	if _, err := WriteAppsLock(home, lock); err != nil {
+		t.Fatalf("write lock: %v", err)
+	}
+
+	archiveName, _, urls := makeTestUpgradeFixture(t, "v2.5.0", "new-binary")
+	var archiveFetched bool
+	netCfg := MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if strings.HasSuffix(rawURL, archiveName) {
+				archiveFetched = true
+			}
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+
+	chk, err := Upgrade(home, UpgradeOptions{
+		CurrentVersion: "2.0.0",
+		CoreReleaseURL: "https://rel.example.test/latest",
+		CheckOnly:      true,
+		Net:            netCfg,
+	})
+	if err != nil {
+		t.Fatalf("Upgrade --check unexpected error: %v", err)
+	}
+	if chk.OK {
+		t.Fatalf("Upgrade --check expected OK=false for incompatible presets, got %#v", chk)
+	}
+	if len(chk.BlockingApps) != 2 || chk.BlockingApps[0].Name != "prov/dir" || chk.BlockingApps[1].Name != "prov/flat" {
+		t.Fatalf("BlockingApps = %#v, want [prov/dir, prov/flat]", chk.BlockingApps)
+	}
+	if archiveFetched {
+		t.Errorf("CheckOnly must not fetch archive")
+	}
+
+	_, upErr := Upgrade(home, UpgradeOptions{
+		CurrentVersion: "2.0.0",
+		CoreReleaseURL: "https://rel.example.test/latest",
+		Net:            netCfg,
+	})
+	if upErr == nil {
+		t.Fatalf("expected Upgrade to fail before replacing binary when presets are incompatible")
+	}
+	if archiveFetched {
+		t.Errorf("blocked Upgrade must stop before downloading archive")
+	}
+	gotBin, readErr := os.ReadFile(filepath.Join(binDir, "delivery-gate"))
+	if readErr != nil || string(gotBin) != "old-binary" {
+		t.Fatalf("binary modified on blocked preset upgrade: (%q, %v)", string(gotBin), readErr)
+	}
+}

@@ -21,14 +21,12 @@ func loadInstalledAppMeta(homeDir, name string, lockEnt map[string]any) map[stri
 	return lockEnt
 }
 
-func loadInstalledPresetMeta(lockEnt map[string]any) map[string]any {
-	pDir := strings.TrimSpace(strVal(lockEnt["path"]))
-	if pDir != "" {
-		for _, cand := range []string{"preset.json", "config.json"} {
-			if raw, err := os.ReadFile(filepath.Join(pDir, cand)); err == nil {
-				if pm, perr := parseJSONObject(raw, "preset:"+cand, "CONFIG_ERROR"); perr == nil {
-					return pm
-				}
+func loadInstalledPresetMeta(homeDir string, lockEnt map[string]any) map[string]any {
+	rawPath := strings.TrimSpace(strVal(lockEnt["path"]))
+	if relPath, err := trustRel(rawPath, "preset"); err == nil {
+		if raw, err := os.ReadFile(filepath.Join(homeDir, filepath.FromSlash(relPath))); err == nil {
+			if pm, perr := parseJSONObject(raw, "preset:"+relPath, "CONFIG_ERROR"); perr == nil {
+				return pm
 			}
 		}
 	}
@@ -118,7 +116,7 @@ func preflightUpgradeCompat(homeDir, targetVersion string, netCfg MarketplaceNet
 	for _, ref := range slices.Sorted(maps.Keys(presets)) {
 		cur, _ := presets[ref].(map[string]any)
 		srcKey := firstNonEmptyRT(strings.TrimSpace(strVal(cur["source"])), "preset")
-		meta := loadInstalledPresetMeta(cur)
+		meta := loadInstalledPresetMeta(homeDir, cur)
 		if compat, info := checkCatalogAppCompat(ref, srcKey, meta, targetVersion); !compat {
 			blocking = append(blocking, info)
 		}
