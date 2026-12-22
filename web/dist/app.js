@@ -4,6 +4,7 @@ import { renderProjects } from "./screens/projects.js";
 import { renderGlobal } from "./screens/global.js";
 import { renderStore } from "./screens/store.js";
 import { renderUpdates } from "./screens/updates.js";
+import { renderPreset } from "./screens/preset.js";
 
 const TI={skill:"file-text",guard:"lock",preset:"layers",reviewer:"eye",forge:"shield",tracker:"activity",workspace:"terminal",hooks:"sliders",hook:"sliders",harness:"check-circle"};
 const ti=(k)=>TI[String(k||"").toLowerCase()]||"layers",enc=encodeURIComponent;
@@ -628,13 +629,19 @@ const ctx={
 
 function mount(){
   applyTheme();resetScroll();
-  const parts=(location.hash||"#/global").replace(/^#\/?/,"").split("/").filter(Boolean).map(decodeURIComponent);
-  const route={section:parts[0]||"global",parts},header=div("dg-rb"),main=div("dg-stack");
-  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates};
+  const rawHash=(location.hash||"#/global").replace(/^#\/?/,"");
+  const qIdx=rawHash.indexOf("?");
+  const pathPart=qIdx>=0?rawHash.slice(0,qIdx):rawHash;
+  const queryPart=qIdx>=0?rawHash.slice(qIdx+1):"";
+  const parts=pathPart.split("/").filter(Boolean).map(decodeURIComponent);
+  const query=new URLSearchParams(queryPart);
+  const route={section:parts[0]||"global",parts,query},header=div("dg-rb"),main=div("dg-stack");
+  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates,preset:renderPreset};
   const active=views[route.section]?route.section:"global";
+  const navActive=active==="preset"?(NAV.some((n)=>n.id===query.get("from"))?query.get("from"):"global"):active;
   views[active]({ctx,route,header,main});
   const app=document.getElementById("app");
-  if(app){set(app,AppShell({navItems:NAV,activeId:active,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}
+  if(app){set(app,AppShell({navItems:NAV,activeId:navActive,onNavigate:(id)=>navTo(`#/${id}`),theme:st.theme,onToggleTheme:()=>{st.theme=st.theme==="dark"?"light":"dark";applyTheme();mount();},header,main}),el("div",{id:"dg-ov"}));ov();}
 }
 
 window.addEventListener("hashchange",mount);

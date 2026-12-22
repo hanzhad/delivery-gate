@@ -316,6 +316,7 @@ function detail(ctx, slug, initialItem, header, main) {
         settings: item.config || { ref: item.ref, source: item.source },
         settingsActions: [U.btn("Edit preset", () => ctx.navigate("#/store"), "external-link", "tonal")],
         settingsBanner: U.div("dg-hb", Icon("info", { size: 16 }), "Push to GitHub after editing personal presets."),
+        presetOrigin: "projects",
       };
       wb.setRight(EntityInspector({ ctx, entity, actions: [cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
       return;

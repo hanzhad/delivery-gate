@@ -341,6 +341,7 @@ function detail(ctx, src, kind, name, header, main) {
         settings: entry?.meta || (curKind === "preset" ? {} : null),
         filesAppName: curKind === "app" && inst ? curName : "",
         storeDocSource: curSrc,
+        presetOrigin: "store",
       };
       wb.setRight(EntityInspector({
         ctx,
