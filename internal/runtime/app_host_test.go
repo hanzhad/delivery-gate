@@ -516,14 +516,31 @@ func TestAppHostPoolWarmReuseAndRepoEnvInjection(t *testing.T) {
 		t.Errorf("undeclared os_secret leaked: %v", meta["os_secret"])
 	}
 
-	// Global home .env blocks new process creation with CONFIG_ERROR.
-	if err := os.WriteFile(filepath.Join(home, ".env"), []byte("APP_SECRET=global\n"), 0o600); err != nil {
+	// Valid 0600 global .env does not leak into project-only host (GlobalEnvApps == nil).
+	envPath := filepath.Join(home, ".env")
+	if err := os.WriteFile(envPath, []byte("APP_SECRET=global\n"), 0o600); err != nil {
 		t.Fatalf("write global .env: %v", err)
 	}
-	_, err = host.Process("demo-app", map[string]any{"different": true})
+	p3, err := host.Process("demo-app", map[string]any{"different": true})
+	if err != nil {
+		t.Fatalf("Process with valid 0600 global .env failed: %v", err)
+	}
+	if _, err := p3.Call(context.Background(), "echo", map[string]any{"k": "v"}, CallOptions{}); err != nil {
+		t.Fatalf("Call on p3: %v", err)
+	}
+	if p3.Metadata()["app_secret"] != "from-repo-dotenv" {
+		t.Errorf("app_secret = %v, want from-repo-dotenv (must not leak global .env)", p3.Metadata()["app_secret"])
+	}
+	_ = os.Remove(envPath)
+
+	// Invalid directory global .env blocks new process creation with CONFIG_ERROR.
+	if err := os.Mkdir(envPath, 0o700); err != nil {
+		t.Fatalf("mkdir global .env: %v", err)
+	}
+	_, err = host.Process("demo-app", map[string]any{"bad_env": true})
 	var he *AppHostError
 	if !errors.As(err, &he) || he.Code != "CONFIG_ERROR" {
-		t.Fatalf("expected CONFIG_ERROR for global .env, got %v", err)
+		t.Fatalf("expected CONFIG_ERROR for invalid global .env, got %v", err)
 	}
 }
 

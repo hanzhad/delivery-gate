@@ -21,9 +21,10 @@ type RuntimeEnv struct {
 
 // ScrubAppEnvOptions configures environment scrubbing for external app subprocesses.
 type ScrubAppEnvOptions struct {
-	IsPython     bool
-	EnvAllowlist []string
-	EnvPrefixes  []string
+	IsPython       bool
+	AllowGlobalEnv bool
+	EnvAllowlist   []string
+	EnvPrefixes    []string
 }
 
 var osBaseEnv = map[string]bool{
@@ -141,10 +142,10 @@ func ResolveRuntimeEnv(env map[string]string) RuntimeEnv {
 	}
 }
 
-// EnsureCleanRuntimeEnv resolves RuntimeEnv and rejects any global .env under HomeDir.
+// EnsureCleanRuntimeEnv resolves RuntimeEnv and validates any optional global .env under HomeDir.
 func EnsureCleanRuntimeEnv(env map[string]string) (RuntimeEnv, error) {
 	rtEnv := ResolveRuntimeEnv(env)
-	if err := VerifyHomeEnvClean(rtEnv.HomeDir); err != nil {
+	if err := VerifyHomeEnv(rtEnv.HomeDir); err != nil {
 		return RuntimeEnv{}, err
 	}
 	return rtEnv, nil
@@ -290,11 +291,15 @@ func LoadRepoEnv(projectRoot string, envAllowlist, envPrefixes []string) (map[st
 		return out, nil
 	}
 
+	return parseFilteredEnvBytes(rawBytes, allowNames, prefixNames), nil
+}
+
+func parseFilteredEnvBytes(rawBytes []byte, allowNames, prefixNames []string) map[string]string {
+	out := map[string]string{}
 	exact := make(map[string]bool, len(allowNames))
 	for _, k := range allowNames {
 		exact[k] = true
 	}
-
 	for _, line := range strings.Split(string(rawBytes), "\n") {
 		s := strings.TrimSpace(line)
 		if s == "" || strings.HasPrefix(s, "#") {
@@ -323,13 +328,43 @@ func LoadRepoEnv(projectRoot string, envAllowlist, envPrefixes []string) (map[st
 			out[k] = v
 		}
 	}
-	return out, nil
+	return out
 }
 
-// BuildAppEnv verifies homeDir has no global .env, scrubs OS env, and overlays filtered repo .env values.
+// LoadGlobalEnv validates and reads filtered keys from <homeDir>/.env for globally-enabled apps.
+func LoadGlobalEnv(homeDir string, envAllowlist, envPrefixes []string) (map[string]string, error) {
+	allowNames, err := validateEnvNames(envAllowlist, "env_allowlist")
+	if err != nil {
+		return nil, err
+	}
+	prefixNames, err := validateEnvNames(envPrefixes, "env_prefixes")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(homeDir) == "" {
+		return map[string]string{}, nil
+	}
+	if err := VerifyHomeEnv(homeDir); err != nil {
+		return nil, err
+	}
+	if len(allowNames) == 0 && len(prefixNames) == 0 {
+		return map[string]string{}, nil
+	}
+	envPath := filepath.Join(homeDir, ".env")
+	rawBytes, err := os.ReadFile(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]string{}, nil
+		}
+		return nil, trustErr("CONFIG_ERROR", "read global .env:"+envPath, err)
+	}
+	return parseFilteredEnvBytes(rawBytes, allowNames, prefixNames), nil
+}
+
+// BuildAppEnv validates homeDir .env, scrubs OS env, overlays repo .env, and overlays global .env when permitted.
 func BuildAppEnv(homeDir, projectRoot string, environ map[string]string, opts ScrubAppEnvOptions) (map[string]string, error) {
 	if strings.TrimSpace(homeDir) != "" {
-		if err := VerifyHomeEnvClean(homeDir); err != nil {
+		if err := VerifyHomeEnv(homeDir); err != nil {
 			return nil, err
 		}
 	}
@@ -343,6 +378,15 @@ func BuildAppEnv(homeDir, projectRoot string, environ map[string]string, opts Sc
 	}
 	for k, v := range repoEnv {
 		scrubbed[k] = v
+	}
+	if opts.AllowGlobalEnv && strings.TrimSpace(homeDir) != "" {
+		globalEnv, err := LoadGlobalEnv(homeDir, opts.EnvAllowlist, opts.EnvPrefixes)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range globalEnv {
+			scrubbed[k] = v
+		}
 	}
 	return scrubbed, nil
 }

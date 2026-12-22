@@ -27,7 +27,7 @@ Merge-gate, guard, and skill-policy engine for isolated workspaces and host-glob
    - Ship zero built-in adapters, fallback evaluators, or presets in `hanzhad/delivery-gate`.
    - Separate infrastructure failures (`BLOCKED_INFRA`) from invalid contracts or findings (`INVALID` / `FINDINGS`) at every adapter boundary.
    - Reject `https://` URLs in repository configs and presets.
-   - Reject global `$DELIVERY_GATE_HOME/.env`, and inject secrets only from `<repo>/.delivery-gate/.env` through manifest `env_allowlist` or `env_prefixes`.
+   - Allow global `$DELIVERY_GATE_HOME/.env` only as a non-symlink `0600` file scoped to globally-enabled apps, and inject secrets through manifest `env_allowlist` or `env_prefixes` (`OS < repo .env < global .env` for global apps; project-only apps read only `<repo>/.delivery-gate/.env`).
 3. **Segregated Apps:** Each external app owns one domain and installs standalone under `$DELIVERY_GATE_HOME/apps/<name>/` and `apps.lock.json`.
    - Never add `extends`, `dependencies`, or `requires_apps` in `app.json`.
    - Never reference sibling apps, foreign kinds, or external domains inside an app.

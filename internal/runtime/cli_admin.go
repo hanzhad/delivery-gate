@@ -601,7 +601,7 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		}
 		return pay, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps updated"), nil
 	case "run":
-		pf, err := parseSubFlags("app run", args[1:], "project-root", "stdin-json")
+		pf, err := parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json")
 		if err != nil || len(pf.pos) < 2 {
 			return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
 		}
@@ -609,6 +609,10 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		if appName == "" || actionName == "" {
 			return nil, "", errors.New("app run requires <app> and <action>")
 		}
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+		canon := metaReg.resolveCanon(appName)
+		metaReg.Close()
+
 		projectRoot := resolveRootArg(pf.s("project-root"), cli.Cwd)
 		var repo, defBranch string
 		var cfgApps []core.AppBinding
@@ -616,13 +620,81 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		if cfg, cErr := core.LoadConfig(projectRoot, cli.parseOpts()); cErr == nil {
 			repo, defBranch, cfgApps = cfg.Repo, cfg.DefaultBranch, cfg.Apps
 			for _, b := range cfg.Apps {
-				if b.Enabled && (b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+				if b.Enabled && (b.App == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
 					for k, v := range b.Options {
 						appOpts[k] = v
 					}
 					break
 				}
 			}
+		} else if raw, rErr := core.ReadConfigJSON(filepath.Join(projectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR"); rErr == nil {
+			repo = strings.TrimSpace(strVal(raw["repo"]))
+			defBranch = strings.TrimSpace(strVal(raw["default_branch"]))
+			if appsMap, ok := raw["apps"].(map[string]any); ok {
+				for id, rawEnt := range appsMap {
+					ent, ok := rawEnt.(map[string]any)
+					if !ok {
+						continue
+					}
+					if en, hasEn := ent["enabled"].(bool); hasEn && !en {
+						continue
+					}
+					ea := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
+					if ea == canon || id == canon || ea == appName || id == appName {
+						if opts, ok := ent["options"].(map[string]any); ok {
+							for k, v := range opts {
+								appOpts[k] = v
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+		globalEnvApps := map[string]bool{}
+		if _, gCfg, gErr := ResolveGlobalConfig(cli.Env.HomeDir, nil); gErr == nil {
+			gReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+			for _, b := range gCfg.Apps {
+				if !b.Enabled {
+					continue
+				}
+				bc := gReg.resolveCanon(b.App)
+				if bc != "" {
+					globalEnvApps[bc] = true
+				}
+				if (bc == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+					globalWins := slices.Contains(b.Provides, "guard") || len(appOpts) == 0
+					for k, v := range b.Options {
+						if globalWins {
+							appOpts[k] = v
+						} else if _, exists := appOpts[k]; !exists {
+							appOpts[k] = v
+						}
+					}
+				}
+			}
+			gReg.Close()
+		}
+		clampTimeout := func(sec int) time.Duration {
+			if sec < 1 {
+				sec = 1
+			} else if sec > 600 {
+				sec = 600
+			}
+			return time.Duration(sec) * time.Second
+		}
+		timeout := DefaultAppTimeout
+		if mf, mErr := LoadVerifiedAppManifest(cli.Env.HomeDir, canon, nil); mErr == nil {
+			if sec, ok := asIntStrict(mf["action_timeout_sec"]); ok && sec > 0 {
+				timeout = clampTimeout(sec)
+			}
+		}
+		if rawTO := strings.TrimSpace(pf.s("timeout")); rawTO != "" {
+			sec, pErr := strconv.Atoi(rawTO)
+			if pErr != nil || sec <= 0 {
+				return nil, "", fmt.Errorf("invalid --timeout %q: must be positive integer seconds", rawTO)
+			}
+			timeout = clampTimeout(sec)
 		}
 		var stdinParams map[string]any
 		if pf.b("stdin-json") {
@@ -637,10 +709,11 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 			Repo:          repo,
 			DefaultBranch: defBranch,
 			StateDir:      cli.Env.StateDir,
+			Timeout:       timeout,
+			GlobalEnvApps: globalEnvApps,
 			Apps:          cfgApps,
 		})
 		defer reg.Close()
-		canon := reg.resolveCanon(appName)
 		reqParams := map[string]any{
 			"action":  actionName,
 			"options": appOpts,
@@ -659,7 +732,7 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		if len(pf.pos) > 2 {
 			reqParams["args"] = pf.pos[2:]
 		}
-		res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{})
+		res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{Timeout: timeout})
 		if err != nil {
 			return nil, "", err
 		}

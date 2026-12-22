@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
@@ -28,6 +29,7 @@ type AppRegistryOptions struct {
 	HomeDir, ProjectRoot, Repo, DefaultBranch, StateDir string
 	Timeout, GuardBudget                                time.Duration
 	Environ                                             map[string]string
+	GlobalEnvApps                                       map[string]bool
 	GuardOnly                                           bool
 	Apps                                                []core.AppBinding
 	Host                                                *AppHost
@@ -49,6 +51,7 @@ type AppRegistry struct {
 	projectRoot   string
 	repo          string
 	defaultBranch string
+	stateDir      string
 	guardOnly     bool
 	guardBudget   time.Duration
 	apps          []core.AppBinding
@@ -78,14 +81,20 @@ func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
 			StateDir:      opts.StateDir,
 			Timeout:       opts.Timeout,
 			Environ:       opts.Environ,
+			GlobalEnvApps: opts.GlobalEnvApps,
 			Resolver:      resolver,
 		})
+	}
+	stateDir := strings.TrimSpace(opts.StateDir)
+	if stateDir == "" && strings.TrimSpace(opts.HomeDir) != "" {
+		stateDir = filepath.Join(opts.HomeDir, "state")
 	}
 	return &AppRegistry{
 		homeDir:       opts.HomeDir,
 		projectRoot:   opts.ProjectRoot,
 		repo:          opts.Repo,
 		defaultBranch: opts.DefaultBranch,
+		stateDir:      stateDir,
 		guardOnly:     opts.GuardOnly,
 		guardBudget:   budget,
 		apps:          append([]core.AppBinding(nil), opts.Apps...),
@@ -265,12 +274,35 @@ func normCmdName(token string) string {
 	return s
 }
 
+func guardTriggerStateFileExists(manifest map[string]any, stateDir string) bool {
+	gd, _ := manifest["guard"].(map[string]any)
+	rel, err := trustRel(gd["trigger_if_state_file"], "guard.trigger_if_state_file")
+	if err != nil || strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	full := filepath.Join(stateDir, filepath.FromSlash(rel))
+	if core.IsPathLink(full) {
+		return false
+	}
+	st, err := os.Lstat(full)
+	return err == nil && st.Mode().IsRegular()
+}
+
 // GuardMatchesTriggers reports whether manifest's declarative guard triggers match toolName or commandSegments.
 func GuardMatchesTriggers(manifest map[string]any, toolName string, commandSegments [][]string) bool {
+	return GuardMatchesTriggersWithState(manifest, toolName, commandSegments, "")
+}
+
+// GuardMatchesTriggersWithState reports whether manifest's declarative guard triggers or trigger_if_state_file match.
+func GuardMatchesTriggersWithState(manifest map[string]any, toolName string, commandSegments [][]string, stateDir string) bool {
+	if guardTriggerStateFileExists(manifest, stateDir) {
+		return true
+	}
 	gd, _ := manifest["guard"].(map[string]any)
 	_, hasTT := gd["trigger_tools"]
 	_, hasTC := gd["trigger_commands"]
-	if !hasTT && !hasTC {
+	hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
+	if !hasTT && !hasTC && !hasSF {
 		return true
 	}
 	if toolName != "" {
@@ -331,7 +363,7 @@ func (r *AppRegistry) NeedsTickets(toolName string, commandSegments [][]string) 
 		if needs, ok := gd["needs_tickets"].(bool); !ok || !needs {
 			continue
 		}
-		if !filterActive || GuardMatchesTriggers(mf, toolName, commandSegments) {
+		if !filterActive || GuardMatchesTriggersWithState(mf, toolName, commandSegments, r.stateDir) {
 			return true
 		}
 	}
@@ -539,18 +571,20 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 		if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
 			continue
 		}
-		if filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments) {
-			continue
-		}
 		gd, _ := mf["guard"].(map[string]any)
 		_, hasTT := gd["trigger_tools"]
 		_, hasTC := gd["trigger_commands"]
-		hasTrig := hasTT || hasTC
+		hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
+		hasTrig := hasTT || hasTC || hasSF
+		stateActive := guardTriggerStateFileExists(mf, r.stateDir)
+		if !stateActive && ((filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments)) || (hasSF && !hasTT && !hasTC)) {
+			continue
+		}
 		targets = append(targets, guardTarget{
 			canonApp: canon,
 			binding:  b,
-			needCmd:  !hasTrig || len(toStringSlice(gd["trigger_commands"])) > 0,
-			needMCP:  !hasTrig || len(toStringSlice(gd["trigger_tools"])) > 0,
+			needCmd:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_commands"])) > 0,
+			needMCP:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_tools"])) > 0,
 		})
 	}
 	if len(targets) == 0 {
@@ -567,11 +601,15 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 		err error
 	}
 	outcomes := make([]outcome, len(targets))
+	var denied atomic.Bool
 	var wg sync.WaitGroup
 	for i, tgt := range targets {
 		wg.Add(1)
 		go func(idx int, t guardTarget) {
 			defer wg.Done()
+			if denied.Load() {
+				return
+			}
 			tokens := make([]string, len(payload.Tokens))
 			copy(tokens, payload.Tokens)
 			optsCopy := map[string]any{}
@@ -585,18 +623,29 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 			}
 			rem := time.Until(evalDeadline)
 			if rem <= 0 {
+				if denied.Load() {
+					return
+				}
 				outcomes[idx].err = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", context.DeadlineExceeded)
 				return
 			}
 			res, callErr := r.host.Call(evalCtx, t.canonApp, t.binding.Options, "guard.eval", reqParams, CallOptions{Timeout: rem, CallbackHandler: guardCB})
 			if callErr != nil {
+				if denied.Load() && errors.Is(evalCtx.Err(), context.Canceled) {
+					return
+				}
 				if errors.Is(evalCtx.Err(), context.DeadlineExceeded) && !IsInfraError(callErr) {
 					callErr = newAppHostError("timeout:"+t.canonApp+":guard.eval", "BLOCKED_INFRA", t.canonApp, "", callErr)
 				}
 				outcomes[idx].err = wrapHostErr(callErr, t.canonApp, "")
 				return
 			}
-			outcomes[idx].dec = parseGuardDecision(res)
+			dec := parseGuardDecision(res)
+			outcomes[idx].dec = dec
+			if dec != nil && dec.Action == core.GuardActionDeny {
+				denied.Store(true)
+				cancel()
+			}
 		}(i, tgt)
 	}
 	wg.Wait()

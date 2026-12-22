@@ -158,6 +158,11 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 			return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%sbad priority:%v", l, v), nil)
 		}
 	}
+	if v, has := m["action_timeout_sec"]; has {
+		if n, ok := asIntStrict(v); !ok || n <= 0 {
+			return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%sbad action_timeout_sec:%v", l, v), nil)
+		}
+	}
 	for _, bk := range []string{"run_last", "evaluates_on_findings", "counts_toward_breaker", "singleton", "default", "required"} {
 		if v, has := m[bk]; has && !isBoolVal(v) {
 			return nil, trustErr("TRUST_ERROR", fmt.Sprintf("%sbad %s:%v", l, bk, v), nil)
@@ -315,6 +320,11 @@ func validateManifestGuard(raw any, l string) error {
 	}
 	if v, ok := gd["needs_tickets"]; ok && !isBoolVal(v) {
 		return trustErr("TRUST_ERROR", l+"bad guard.needs_tickets", nil)
+	}
+	if v, ok := gd["trigger_if_state_file"]; ok {
+		if _, err := trustRel(v, l+"guard.trigger_if_state_file"); err != nil {
+			return err
+		}
 	}
 	if v, ok := gd["barriers"]; ok {
 		if err := checkNonEmptyStrList(v, l+"bad guard.barriers"); err != nil {

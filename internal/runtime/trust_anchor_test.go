@@ -107,12 +107,12 @@ func TestNormalizeSourceURLAllFormsAndRejections(t *testing.T) {
 	}
 }
 
-func TestVerifyHomeEnvCleanSourcesRoundTripAndAssertTrustedPath(t *testing.T) {
+func TestVerifyHomeEnvSourcesRoundTripAndAssertTrustedPath(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "dg-home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatalf("mkdir home: %v", err)
 	}
-	if err := VerifyHomeEnvClean(home); err != nil {
+	if err := VerifyHomeEnv(home); err != nil {
 		t.Fatalf("clean home failed: %v", err)
 	}
 
@@ -120,17 +120,19 @@ func TestVerifyHomeEnvCleanSourcesRoundTripAndAssertTrustedPath(t *testing.T) {
 	if err := os.WriteFile(envFile, []byte("SECRET=1\n"), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
-	assertTrustErr(t, VerifyHomeEnvClean(home), "CONFIG_ERROR")
+	if err := VerifyHomeEnv(home); err != nil {
+		t.Fatalf("0600 global .env failed: %v", err)
+	}
 	_ = os.Remove(envFile)
 
 	if err := os.Mkdir(envFile, 0o700); err != nil {
 		t.Fatalf("mkdir .env: %v", err)
 	}
-	assertTrustErr(t, VerifyHomeEnvClean(home), "CONFIG_ERROR")
+	assertTrustErr(t, VerifyHomeEnv(home), "CONFIG_ERROR")
 	_ = os.Remove(envFile)
 
 	if err := os.Symlink(filepath.Join(home, "missing"), envFile); err == nil {
-		assertTrustErr(t, VerifyHomeEnvClean(home), "CONFIG_ERROR")
+		assertTrustErr(t, VerifyHomeEnv(home), "TAMPER_DETECTED")
 		_ = os.Remove(envFile)
 	}
 

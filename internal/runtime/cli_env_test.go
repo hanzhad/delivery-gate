@@ -88,13 +88,14 @@ func TestResolveRuntimeEnvAndCleanCheck(t *testing.T) {
 			t.Errorf("HomeDir = %q, want %q", got.HomeDir, home)
 		}
 
-		// File .env under home rejected.
+		// Regular 0600 .env under home accepted.
 		globalEnv := filepath.Join(home, ".env")
 		if err := os.WriteFile(globalEnv, []byte("SECRET=1\n"), 0o600); err != nil {
 			t.Fatalf("write global .env: %v", err)
 		}
-		_, err = EnsureCleanRuntimeEnv(envMap)
-		assertCliEnvTrustCode(t, err, "CONFIG_ERROR")
+		if _, err = EnsureCleanRuntimeEnv(envMap); err != nil {
+			t.Fatalf("0600 global .env should be accepted, got %v", err)
+		}
 		if err := os.Remove(globalEnv); err != nil {
 			t.Fatalf("remove global .env: %v", err)
 		}
@@ -109,14 +110,14 @@ func TestResolveRuntimeEnvAndCleanCheck(t *testing.T) {
 			t.Fatalf("remove global .env dir: %v", err)
 		}
 
-		// Symlink .env under home rejected.
+		// Symlink .env under home rejected with TAMPER_DETECTED.
 		target := filepath.Join(t.TempDir(), "outside.env")
 		if err := os.WriteFile(target, []byte("SECRET=1\n"), 0o600); err != nil {
 			t.Fatalf("write target: %v", err)
 		}
 		if err := os.Symlink(target, globalEnv); err == nil {
 			_, err = EnsureCleanRuntimeEnv(envMap)
-			assertCliEnvTrustCode(t, err, "CONFIG_ERROR")
+			assertCliEnvTrustCode(t, err, "TAMPER_DETECTED")
 		}
 	})
 }
@@ -325,12 +326,24 @@ func TestBuildAppEnvAndEnvMapToSlice(t *testing.T) {
 		t.Errorf("EnvMapToSlice = %v, want [A=1 B=2]", slice)
 	}
 
-	// Global home .env causes BuildAppEnv to fail with CONFIG_ERROR.
+	// Valid 0600 global .env is ignored unless AllowGlobalEnv is true, where global wins over repo.
 	if err := os.WriteFile(filepath.Join(home, ".env"), []byte("SVC_TOKEN=global\n"), 0o600); err != nil {
 		t.Fatalf("write global .env: %v", err)
 	}
-	_, err = BuildAppEnv(home, repo, osEnv, ScrubAppEnvOptions{EnvAllowlist: []string{"SVC_TOKEN"}})
-	assertCliEnvTrustCode(t, err, "CONFIG_ERROR")
+	projOnly, err := BuildAppEnv(home, repo, osEnv, ScrubAppEnvOptions{EnvAllowlist: []string{"SVC_TOKEN"}})
+	if err != nil {
+		t.Fatalf("BuildAppEnv with AllowGlobalEnv=false failed: %v", err)
+	}
+	if projOnly["SVC_TOKEN"] != "from-repo" {
+		t.Errorf("SVC_TOKEN = %q, want from-repo (must not read global .env)", projOnly["SVC_TOKEN"])
+	}
+	withGlobal, err := BuildAppEnv(home, repo, osEnv, ScrubAppEnvOptions{AllowGlobalEnv: true, EnvAllowlist: []string{"SVC_TOKEN"}})
+	if err != nil {
+		t.Fatalf("BuildAppEnv with AllowGlobalEnv=true failed: %v", err)
+	}
+	if withGlobal["SVC_TOKEN"] != "global" {
+		t.Errorf("SVC_TOKEN = %q, want global", withGlobal["SVC_TOKEN"])
+	}
 }
 
 func TestScanRawLayerDiscovery(t *testing.T) {

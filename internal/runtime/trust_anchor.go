@@ -303,13 +303,26 @@ func ResolveOfficialIndexURL(officialIndexURL string, env map[string]string) (st
 	return raw, nil
 }
 
-// VerifyHomeEnvClean rejects any global .env file, directory, or symlink under homeDir.
-func VerifyHomeEnvClean(homeDir string) error {
+// VerifyHomeEnv validates that an optional global .env under homeDir is a trusted regular 0600 file.
+func VerifyHomeEnv(homeDir string) error {
 	envPath := filepath.Join(homeDir, ".env")
-	if core.IsPathLink(envPath) || pathExists(envPath) {
-		return trustErr("CONFIG_ERROR", "global .env forbidden:"+envPath, nil)
+	st, err := os.Lstat(envPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return trustErr("CONFIG_ERROR", "stat global .env:"+envPath, err)
 	}
-	return nil
+	if st.Mode()&os.ModeSymlink != 0 || core.IsPathLink(envPath) {
+		return trustErr("TAMPER_DETECTED", "symlink global .env:"+envPath, nil)
+	}
+	if !st.Mode().IsRegular() {
+		return trustErr("CONFIG_ERROR", "global .env must be a regular file:"+envPath, nil)
+	}
+	if goruntime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		return trustErr("CONFIG_ERROR", "global .env must have mode 0600:"+envPath, nil)
+	}
+	return AssertTrustedPath(envPath, homeDir, true, nil)
 }
 
 // RecoveryHintForApp returns an actionable CLI recovery hint for an app error.

@@ -75,9 +75,33 @@ func guardBaseDir(c GuardContext) string { return firstNonEmpty(c.Cwd, c.Project
 func denyDecision(reason string) *GuardDecision {
 	return &GuardDecision{Action: GuardActionDeny, Reason: reason}
 }
+func joinDistinctReasons(cur, next string) string {
+	cur, next = strings.TrimSpace(cur), strings.TrimSpace(next)
+	if next == "" {
+		return cur
+	}
+	if cur == "" {
+		return next
+	}
+	seen := map[string]bool{}
+	var parts []string
+	for _, s := range append(strings.Split(cur, "; "), strings.Split(next, "; ")...) {
+		if t := strings.TrimSpace(s); t != "" && !seen[t] {
+			seen[t] = true
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
 func pickDecision(cur GuardDecision, next *GuardDecision) GuardDecision {
-	if next != nil && guardActionRank[next.Action] > guardActionRank[cur.Action] {
+	if next == nil {
+		return cur
+	}
+	if guardActionRank[next.Action] > guardActionRank[cur.Action] {
 		return *next
+	}
+	if next.Action == cur.Action && cur.Action != GuardActionAllow {
+		cur.Reason = joinDistinctReasons(cur.Reason, next.Reason)
 	}
 	return cur
 }
@@ -303,15 +327,76 @@ func checkDGSubpath(chk string, dgAction GuardAction, isRead bool) *GuardDecisio
 	}
 	return best
 }
+func extractSubpathAfterPrefix(haystack, prefix string) []string {
+	var subs []string
+	for off := 0; off < len(haystack); {
+		idx := strings.Index(haystack[off:], prefix)
+		if idx < 0 {
+			break
+		}
+		start := off + idx + len(prefix)
+		end := start
+		for end < len(haystack) && !strings.ContainsRune("'\"\t\n\r ),;", rune(haystack[end])) {
+			end++
+		}
+		if sub := path.Clean(strings.Trim(haystack[start:end], "/")); sub != "" && sub != "." && sub != ".." && !strings.HasPrefix(sub, "../") {
+			subs = append(subs, sub)
+		}
+		off = start
+	}
+	return subs
+}
 func checkSensitivePaths(paths []string, ctx GuardContext) *GuardDecision {
 	base := guardBaseDir(ctx)
+	hdKey := ""
+	if strings.TrimSpace(ctx.HomeDir) != "" {
+		hdKey = guardRootKey(ctx.HomeDir)
+	}
+	var envPrefixes [][2]string
+	for _, ev := range ctx.ProtectedEnvVars {
+		if t := strings.TrimSpace(ev); t != "" {
+			lo := strings.ToLower(t)
+			for _, pfx := range []string{"$" + lo + "/", "${" + lo + "}/", "%" + lo + "%/", "$env:" + lo + "/", "${env:" + lo + "}/"} {
+				envPrefixes = append(envPrefixes, [2]string{pfx, t})
+			}
+		}
+	}
 	for _, raw := range paths {
-		if raw == "" || strings.HasPrefix(raw, "-") {
+		if raw == "" {
 			continue
 		}
-		ap := firstNonEmpty(normAbsPath(raw, base), raw)
+		cand := raw
+		if strings.HasPrefix(raw, "-") {
+			idx := strings.IndexByte(raw, '=')
+			if idx <= 0 || idx+1 >= len(raw) {
+				continue
+			}
+			cand = raw[idx+1:]
+		}
+		candSlash := strings.ToLower(strings.ReplaceAll(cand, `\`, "/"))
+		ap := firstNonEmpty(normAbsPath(cand, base), cand)
 		if d := checkDGSubpath(strings.ToLower(strings.ReplaceAll(ap, `\`, "/")), GuardActionAllow, true); d != nil {
 			return d
+		}
+		if hdKey != "" {
+			rk := guardRootKey(ap)
+			if isPathInside(rk, hdKey) && len(rk) > len(hdKey) {
+				if sub := path.Clean(strings.TrimPrefix(rk[len(hdKey):], "/")); isSecretDGFile(sub) {
+					return denyDecision("protected: home_dir/" + sub)
+				}
+			}
+			for _, sub := range extractSubpathAfterPrefix(candSlash, strings.ToLower(hdKey)+"/") {
+				if isSecretDGFile(sub) {
+					return denyDecision("protected: home_dir/" + sub)
+				}
+			}
+		}
+		for _, ep := range envPrefixes {
+			for _, sub := range extractSubpathAfterPrefix(candSlash, ep[0]) {
+				if isSecretDGFile(sub) {
+					return denyDecision("protected: $" + ep[1] + "/" + sub)
+				}
+			}
 		}
 	}
 	return nil
@@ -534,8 +619,11 @@ func evalAskRules(ts string, uArgs map[string]any, ps, views, redirs []string, c
 			if rule.Regex.MatchString(s) {
 				reason := firstNonEmpty(rule.Reason, rule.Name, "blocked by guard rule")
 				cand := &GuardDecision{Action: act, Reason: reason}
-				if best == nil || guardActionRank[cand.Action] > guardActionRank[best.Action] {
+				if best == nil {
 					best = cand
+				} else {
+					merged := pickDecision(*best, cand)
+					best = &merged
 				}
 				break
 			}
@@ -604,7 +692,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			cmdOnly[i] = ShellToken{Value: v, Quoted: true}
 		}
 		cmdMut := IsMutatingCommand(cmdOnly, c.IsWindows)
-		allArgs := append(append([]string(nil), cmdToks[min(1, len(cmdToks)):]...), redirs...)
+		allArgs := append(append([]string(nil), cmdToks...), redirs...)
 		if enginePerimeter {
 			dec = pickDecision(dec, checkSensitivePaths(allArgs, c))
 		}
