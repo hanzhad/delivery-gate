@@ -312,7 +312,7 @@ func TestUpdateCommandFullFlow(t *testing.T) {
 		t.Fatalf("expected synced_global=true, got %#v", pay["synced_global"])
 	}
 	if n, ok := asIntStrict(pay["synced_projects"]); !ok || n != 1 {
-		t.Fatalf("expected synced_projects=1, got %#v", pay["synced_projects"])
+		t.Fatalf("expected synced_projects=1, got %#v (warnings=%#v)", pay["synced_projects"], pay["warnings"])
 	}
 }
 
