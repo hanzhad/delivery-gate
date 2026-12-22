@@ -637,7 +637,7 @@ function mount(){
   const parts=pathPart.split("/").filter(Boolean).map(decodeURIComponent);
   const query=new URLSearchParams(queryPart);
   const route={section:parts[0]||"global",parts,query},header=div("dg-rb"),main=div("dg-stack");
-  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates,upgrade:renderUpgrade,preset:renderPreset};
+  const views={projects:renderProjects,global:renderGlobal,store:renderStore,updates:renderUpdates,upgrade: renderUpgrade,preset:renderPreset};
   const active=views[route.section]?route.section:"global";
   const navActive=active==="preset"?(NAV.some((n)=>n.id===query.get("from"))?query.get("from"):"global"):active;
   views[active]({ctx,route,header,main});

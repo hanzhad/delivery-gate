@@ -32,9 +32,8 @@ export function SourceSwitcher({
     ? options
     : SOURCE_OPTIONS.filter((opt) => opt.defaultVisible || (includeCommunity && opt.id === "community"));
   const root = document.createElement("div");
-  root.className = "dg-source-switch";
-  root.setAttribute("role", "group");
-  root.setAttribute("aria-label", ariaLabel);
+  const attrs = { class: "dg-source-switch", role: "group", "aria-label": ariaLabel };
+  for (const [k, v] of Object.entries(attrs)) root.setAttribute(k, v);
   for (const opt of list) {
     const isSelected = active === opt.id;
     const btn = document.createElement("button");

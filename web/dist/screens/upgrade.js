@@ -30,7 +30,7 @@ export function renderUpgrade({ ctx, header, main }) {
 
     U.set(header, U.row(
       U.h1("Upgrade"),
-      hasUpgrade ? U.bdg(up.update_available ? `${curVer} -> ${latestVer || "?"}` : `v${curVer}`, "secondary") : null,
+      hasUpgrade ? U.bdg(up.update_available ? `${up.current_version || "dev"} -> ${latestVer || "?"}` : `v${up.current_version || "dev"}`, "secondary") : null,
       hasUpgrade ? U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary") : null,
       bumpBadge(bump),
       up.platform ? U.bdg(up.platform) : null,

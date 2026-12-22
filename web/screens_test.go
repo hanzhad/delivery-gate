@@ -131,7 +131,7 @@ func TestWave2RouterAndScreenCoverage(t *testing.T) {
 			wants: []string{
 				"/api/v1/store/catalog", "EntityInspector", "U.splitWorkbench",
 				"/api/v1/store/install", "/api/v1/store/register", "/api/v1/store/remove",
-				"Official", "My Repos", "Local", "SourceSwitcher",
+				"SourceSwitcher", "matchesSource",
 				"Register local", "Install", "Uninstall", "Skeleton", "EmptyState",
 			},
 		},
