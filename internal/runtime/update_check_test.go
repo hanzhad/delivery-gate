@@ -318,6 +318,7 @@ func TestConsumeCachedUpdateAdvisoryOncePerVersion(t *testing.T) {
 func TestRunGuardCheckEmitsCachedAdvisoryWithoutNetwork(t *testing.T) {
 	home := t.TempDir()
 	stateDir := t.TempDir()
+	workDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(home, "apps.lock.json"), []byte(`{"schema":1,"apps":{},"presets":{}}`), 0o600); err != nil {
 		t.Fatalf("write apps.lock.json: %v", err)
 	}
@@ -334,6 +335,7 @@ func TestRunGuardCheckEmitsCachedAdvisoryWithoutNetwork(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := RunGuardCLI(context.Background(), &CLIContext{
 			Env:    RuntimeEnv{HomeDir: home, StateDir: stateDir},
+			Cwd:    workDir,
 			Stdin:  strings.NewReader(`{"tool_name":"Read","tool_input":{"file_path":"README.md"}}`),
 			Stdout: &stdout,
 			Stderr: &stderr,
