@@ -132,7 +132,7 @@ export function renderUpdates({ ctx, route, header, main }) {
           installed: true,
           badges: [[sSrc, sSrc === "local" ? "secondary" : "primary"]],
           docs: { readme: "", rules: "", skill: "" },
-          settings: isPreTab ? { ref: sName, source: sSrc, version: it.version || "" } : null,
+          settings: null,
           settingsBanner: tab === "local" ? "Source changed? Re-register to refresh local snapshot." : null,
           filesAppName: isPreTab ? "" : sName,
           storeDocSource: sSrc,

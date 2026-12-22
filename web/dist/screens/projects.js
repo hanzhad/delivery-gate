@@ -313,7 +313,7 @@ function detail(ctx, slug, initialItem, header, main) {
         installed: true,
         badges: [],
         docs: { readme: item.readme || "", rules: item.agents_md || "", skill: "" },
-        settings: item.config || { ref: item.ref, source: item.source },
+        settings: item.config || null,
         settingsActions: [U.btn("Edit preset", () => ctx.navigate("#/store"), "external-link", "tonal")],
         settingsBanner: U.div("dg-hb", Icon("info", { size: 16 }), "Push to GitHub after editing personal presets."),
         presetOrigin: "projects",
