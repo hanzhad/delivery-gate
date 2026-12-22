@@ -205,3 +205,70 @@ func TestSourceAddListAndRemoveOps(t *testing.T) {
 	_, missErr := RemoveSource(home, "team")
 	assertMktErr(t, missErr, "NOT_FOUND")
 }
+
+func TestUpdateAppsPrunesStaleBackupOnUnchangedApp(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	scriptV1 := []byte("#!/bin/sh\necho v1\n")
+	mfV1, _ := json.Marshal(map[string]any{
+		"schema": 1, "api_version": 1, "name": "off-app", "version": "1.0.0",
+		"entrypoint": "run.sh", "files": map[string]any{"run.sh": shaHex(scriptV1)},
+	})
+	idxV1, _ := json.Marshal(map[string]any{
+		"schema": 1,
+		"apps": map[string]any{
+			"off-app": map[string]any{
+				"version":         "1.0.0",
+				"manifest_url":    "https://cdn.example.test/apps/off-app/app.json",
+				"manifest_sha256": shaHex(mfV1),
+			},
+		},
+	})
+
+	urls := map[string][]byte{
+		"https://cdn.example.test/index.json":            idxV1,
+		"https://cdn.example.test/apps/off-app/app.json": mfV1,
+		"https://cdn.example.test/apps/off-app/run.sh":   scriptV1,
+	}
+	fetches := map[string]int{}
+	netCfg := MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			fetches[rawURL]++
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+
+	if _, err := InstallApp(home, "off-app", InstallAppOptions{Net: netCfg}); err != nil {
+		t.Fatalf("InstallApp off-app v1: %v", err)
+	}
+
+	staleBackup := filepath.Join(home, "apps", "off-app.old.123456")
+	if err := os.MkdirAll(staleBackup, 0o700); err != nil {
+		t.Fatalf("mkdir staleBackup: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staleBackup, "stale.bin"), []byte("old-bytes"), 0o600); err != nil {
+		t.Fatalf("write stale.bin: %v", err)
+	}
+	applyReadonlyTree(staleBackup)
+
+	fetches = map[string]int{}
+	res, err := UpdateApps(home, UpdateAppsOptions{Net: netCfg})
+	if err != nil {
+		t.Fatalf("UpdateApps unchanged: %v", err)
+	}
+	if len(res.Updated) != 0 || len(res.Unchanged) != 1 || res.Unchanged[0] != "off-app" {
+		t.Fatalf("unexpected UpdateApps result: %#v", res)
+	}
+	if _, err := os.Stat(staleBackup); !os.IsNotExist(err) {
+		t.Errorf("expected stale backup %s to be pruned for unchanged app, stat err = %v", staleBackup, err)
+	}
+	if fetches["https://cdn.example.test/apps/off-app/app.json"] != 0 || fetches["https://cdn.example.test/apps/off-app/run.sh"] != 0 {
+		t.Errorf("expected zero manifest/script fetches when unchanged, got %#v", fetches)
+	}
+}

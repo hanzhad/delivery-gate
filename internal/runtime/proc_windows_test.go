@@ -3,7 +3,12 @@
 package runtime
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -26,5 +31,81 @@ func TestConfigureSubprocessWindowsAttributes(t *testing.T) {
 	}
 	if cmd.SysProcAttr.CreationFlags&createNoWindowFlag == 0 {
 		t.Errorf("expected cmd.SysProcAttr.CreationFlags to include 0x08000000, got 0x%x", cmd.SysProcAttr.CreationFlags)
+	}
+}
+
+func TestIsFileLockErrorWindows(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "not exist", err: os.ErrNotExist, want: false},
+		{name: "permission", err: os.ErrPermission, want: true},
+		{name: "sharing violation", err: syscall.Errno(32), want: true},
+		{name: "lock violation", err: syscall.Errno(33), want: true},
+		{name: "wrapped sharing violation", err: fmt.Errorf("rename: %w", syscall.Errno(32)), want: true},
+		{name: "wrapped lock violation", err: fmt.Errorf("rename: %w", syscall.Errno(33)), want: true},
+	}
+	for _, tc := range cases {
+		if got := isFileLockError(tc.err); got != tc.want {
+			t.Errorf("isFileLockError(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestReplaceFileWindowsSafeRotatesOnSharingViolation(t *testing.T) {
+	tmp := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(tmp) })
+
+	src := filepath.Join(tmp, "new.exe")
+	dst := filepath.Join(tmp, "app.exe")
+	if err := os.WriteFile(src, []byte("v2-binary"), 0o700); err != nil {
+		t.Fatalf("write src: %v", err)
+	}
+	if err := os.WriteFile(dst, []byte("v1-binary"), 0o700); err != nil {
+		t.Fatalf("write dst: %v", err)
+	}
+
+	injected := false
+	replaceFn := func(oldPath, newPath string) error {
+		if !injected && newPath == dst && oldPath != dst {
+			injected = true
+			return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: syscall.Errno(32)}
+		}
+		return os.Rename(oldPath, newPath)
+	}
+
+	if err := replaceFileWindowsSafe(src, dst, replaceFn); err != nil {
+		t.Fatalf("replaceFileWindowsSafe: %v", err)
+	}
+	if !injected {
+		t.Fatal("expected sharing violation to be injected")
+	}
+
+	gotDst, err := os.ReadFile(dst)
+	if err != nil || string(gotDst) != "v2-binary" {
+		t.Fatalf("dst content = (%q, %v), want v2-binary", string(gotDst), err)
+	}
+
+	entries, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatalf("readdir tmp: %v", err)
+	}
+	foundOld := false
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), "app.exe") && strings.HasSuffix(ent.Name(), ".old") {
+			b, rerr := os.ReadFile(filepath.Join(tmp, ent.Name()))
+			if rerr == nil && string(b) == "v1-binary" {
+				foundOld = true
+				break
+			}
+		}
+	}
+	if !foundOld {
+		t.Errorf("expected rotated .old backup containing v1-binary in %s", tmp)
 	}
 }
