@@ -488,7 +488,53 @@ func runOverrideSub(cli CLIContext, args []string) (map[string]any, string, erro
 	return nil, "", fmt.Errorf("unknown override action %q", args[0])
 }
 
+// AppActionRequest configures an in-process action.run call against an installed app.
+type AppActionRequest struct {
+	HomeDir, App, Action, Cwd string
+	Args                      []string
+	Params                    map[string]any
+	Env                       RuntimeEnv
+	Timeout                   time.Duration
+	GlobalOnly                bool
+}
+
+// AppActionResult holds the canonical app name, action name, OK flag, and decoded RPC result.
+type AppActionResult struct {
+	OK          bool
+	App, Action string
+	Result      any
+}
+
+// RunInstalledAppAction executes action.run on an installed app, skipping project config when GlobalOnly is set.
+func RunInstalledAppAction(ctx context.Context, req AppActionRequest) (AppActionResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	env := req.Env
+	if hd := strings.TrimSpace(req.HomeDir); hd != "" {
+		env.HomeDir = hd
+		if env.StateDir == "" {
+			env.StateDir = filepath.Join(hd, "state")
+		}
+	}
+	if env.HomeDir == "" || env.StateDir == "" {
+		def := ResolveRuntimeEnv(nil)
+		env.HomeDir, env.StateDir = firstNonEmptyRT(env.HomeDir, def.HomeDir), firstNonEmptyRT(env.StateDir, def.StateDir)
+	}
+	cli := (&CLIContext{Env: env, Cwd: req.Cwd}).normalized()
+	pay, _, err := runAppSubWithOpts(ctx, cli, []string{"run", req.App, req.Action}, &req)
+	if err != nil {
+		return AppActionResult{}, err
+	}
+	okVal, _ := pay["ok"].(bool)
+	return AppActionResult{OK: okVal, App: strVal(pay["app"]), Action: strVal(pay["action"]), Result: pay["result"]}, nil
+}
+
 func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
+	return runAppSubWithOpts(ctx, cli, args, nil)
+}
+
+func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actionReq *AppActionRequest) (map[string]any, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("app requires action: install|update|remove|register|list|run|source")
 	}
@@ -622,94 +668,40 @@ func runAppSub(ctx context.Context, cli CLIContext, args []string) (map[string]a
 		}
 		return pay, firstNonEmptyRT(strings.Join(lines, "\n"), "no apps updated"), nil
 	case "run":
-		pf, err := parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json")
-		if err != nil || len(pf.pos) < 2 {
-			return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
-		}
-		var timeout time.Duration
-		if rawTO := strings.TrimSpace(pf.s("timeout")); rawTO != "" {
-			sec, pErr := strconv.Atoi(rawTO)
-			if pErr != nil || sec <= 0 {
-				return nil, "", fmt.Errorf("invalid --timeout %q: must be positive integer seconds", rawTO)
-			}
-			timeout = time.Duration(min(sec, 600)) * time.Second
-		}
-		var stdinParams map[string]any
-		if pf.b("stdin-json") {
-			if stdinParams, err = readStdinJSON(cli.Stdin); err != nil {
-				return nil, "", err
-			}
-		}
+		var pf parsedFlags
+		var err error
+		var appName, actionName string
 		var callArgs []string
-		if len(pf.pos) > 2 {
-			callArgs = pf.pos[2:]
+		globalOnly := actionReq != nil && actionReq.GlobalOnly
+		if actionReq != nil {
+			appName, actionName, callArgs = strings.TrimSpace(actionReq.App), strings.TrimSpace(actionReq.Action), actionReq.Args
+		} else {
+			pf, err = parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json")
+			if err != nil || len(pf.pos) < 2 {
+				return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
+			}
+			appName, actionName = strings.TrimSpace(pf.arg(0)), strings.TrimSpace(pf.arg(1))
+			if len(pf.pos) > 2 {
+				callArgs = pf.pos[2:]
+			}
 		}
-		res, err := runInstalledAppAction(ctx, AppActionRequest{HomeDir: cli.Env.HomeDir, App: pf.arg(0), Action: pf.arg(1), Args: callArgs, Params: stdinParams, Cwd: cli.Cwd, Env: cli.Env, Timeout: timeout}, pf.s("project-root"))
-		if err != nil {
-			return nil, "", err
+		if appName == "" || actionName == "" {
+			return nil, "", errors.New("app run requires <app> and <action>")
 		}
-		return map[string]any{"ok": res.OK, "app": res.App, "action": res.Action, "result": res.Result}, fmt.Sprintf("%s:%s ok", res.App, res.Action), nil
-	case "list":
-		if _, err := parseSubFlags("app list", args[1:], "project-root", ""); err != nil {
-			return nil, "", err
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+		canon := metaReg.resolveCanon(appName)
+		metaReg.Close()
+
+		var projectRoot, repo, defBranch string
+		var cfgApps []core.AppBinding
+		appOpts := map[string]any{}
+		var projCfg core.ProjectConfig
+		projCfgErr := errors.New("global only")
+		if !globalOnly {
+			projectRoot = resolveRootArg(pf.s("project-root"), cli.Cwd)
+			projCfg, projCfgErr = core.LoadConfig(projectRoot, cli.parseOpts())
 		}
-		return listAppsPayload(cli.Env.HomeDir)
-	}
-	return nil, "", fmt.Errorf("unknown app action %q", args[0])
-}
-
-// AppActionRequest configures an in-process action.run call against an installed app.
-type AppActionRequest struct {
-	HomeDir, App, Action, Cwd string
-	Args                      []string
-	Params                    map[string]any
-	Env                       RuntimeEnv
-	Timeout                   time.Duration
-	GlobalOnly                bool
-}
-
-// AppActionResult holds the canonical app name, action name, OK flag, and decoded RPC result.
-type AppActionResult struct {
-	OK          bool
-	App, Action string
-	Result      any
-}
-
-// RunInstalledAppAction executes action.run on an installed app, skipping project config when GlobalOnly is set.
-func RunInstalledAppAction(ctx context.Context, req AppActionRequest) (AppActionResult, error) {
-	return runInstalledAppAction(ctx, req, "")
-}
-
-func runInstalledAppAction(ctx context.Context, req AppActionRequest, projectRootArg string) (AppActionResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	appName, actionName := strings.TrimSpace(req.App), strings.TrimSpace(req.Action)
-	if appName == "" || actionName == "" {
-		return AppActionResult{}, errors.New("app run requires <app> and <action>")
-	}
-	env := req.Env
-	if hd := strings.TrimSpace(req.HomeDir); hd != "" {
-		env.HomeDir = hd
-		if env.StateDir == "" {
-			env.StateDir = filepath.Join(hd, "state")
-		}
-	}
-	if env.HomeDir == "" || env.StateDir == "" {
-		def := ResolveRuntimeEnv(nil)
-		env.HomeDir, env.StateDir = firstNonEmptyRT(env.HomeDir, def.HomeDir), firstNonEmptyRT(env.StateDir, def.StateDir)
-	}
-	cli := (&CLIContext{Env: env, Cwd: req.Cwd}).normalized()
-	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
-	canon := metaReg.resolveCanon(appName)
-	metaReg.Close()
-
-	var projectRoot, repo, defBranch string
-	var cfgApps []core.AppBinding
-	appOpts := map[string]any{}
-	if !req.GlobalOnly {
-		projectRoot = resolveRootArg(projectRootArg, cli.Cwd)
-		if cfg, cErr := core.LoadConfig(projectRoot, cli.parseOpts()); cErr == nil {
+		if cfg := projCfg; projCfgErr == nil {
 			repo, defBranch, cfgApps = cfg.Repo, cfg.DefaultBranch, cfg.Apps
 			for _, b := range cfg.Apps {
 				if b.Enabled && (b.App == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
@@ -719,8 +711,14 @@ func runInstalledAppAction(ctx context.Context, req AppActionRequest, projectRoo
 					break
 				}
 			}
-		} else if raw, rErr := core.ReadConfigJSON(filepath.Join(projectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR"); rErr == nil {
-			repo, defBranch = strings.TrimSpace(strVal(raw["repo"])), strings.TrimSpace(strVal(raw["default_branch"]))
+		} else if raw, rErr := func() (map[string]any, error) {
+			if globalOnly {
+				return nil, projCfgErr
+			}
+			return core.ReadConfigJSON(filepath.Join(projectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		}(); rErr == nil {
+			repo = strings.TrimSpace(strVal(raw["repo"]))
+			defBranch = strings.TrimSpace(strVal(raw["default_branch"]))
 			if appsMap, ok := raw["apps"].(map[string]any); ok {
 				for id, rawEnt := range appsMap {
 					ent, ok := rawEnt.(map[string]any)
@@ -730,7 +728,8 @@ func runInstalledAppAction(ctx context.Context, req AppActionRequest, projectRoo
 					if en, hasEn := ent["enabled"].(bool); hasEn && !en {
 						continue
 					}
-					if ea := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id); ea == canon || id == canon || ea == appName || id == appName {
+					ea := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
+					if ea == canon || id == canon || ea == appName || id == appName {
 						if opts, ok := ent["options"].(map[string]any); ok {
 							for k, v := range opts {
 								appOpts[k] = v
@@ -741,58 +740,109 @@ func runInstalledAppAction(ctx context.Context, req AppActionRequest, projectRoo
 				}
 			}
 		}
-	}
-	globalEnvApps := map[string]bool{}
-	if _, gCfg, gErr := ResolveGlobalConfig(env.HomeDir, nil); gErr == nil {
-		gReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
-		for _, b := range gCfg.Apps {
-			if !b.Enabled {
-				continue
-			}
-			bc := gReg.resolveCanon(b.App)
-			if bc != "" {
-				globalEnvApps[bc] = true
-			}
-			if (bc == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
-				globalWins := req.GlobalOnly || slices.Contains(b.Provides, "guard") || len(appOpts) == 0
-				for k, v := range b.Options {
-					if _, exists := appOpts[k]; globalWins || !exists {
-						appOpts[k] = v
+		globalEnvApps := map[string]bool{}
+		if _, gCfg, gErr := ResolveGlobalConfig(cli.Env.HomeDir, nil); gErr == nil {
+			gReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+			for _, b := range gCfg.Apps {
+				if !b.Enabled {
+					continue
+				}
+				bc := gReg.resolveCanon(b.App)
+				if bc != "" {
+					globalEnvApps[bc] = true
+				}
+				if (bc == canon || b.ID == canon || b.App == appName || b.ID == appName) && len(b.Options) > 0 {
+					globalWins := globalOnly || slices.Contains(b.Provides, "guard") || len(appOpts) == 0
+					for k, v := range b.Options {
+						if globalWins {
+							appOpts[k] = v
+						} else if _, exists := appOpts[k]; !exists {
+							appOpts[k] = v
+						}
 					}
 				}
 			}
+			gReg.Close()
 		}
-		gReg.Close()
-	}
-	timeout := DefaultAppTimeout
-	if mf, mErr := LoadVerifiedAppManifest(env.HomeDir, canon, nil); mErr == nil {
-		if sec, ok := asIntStrict(mf["action_timeout_sec"]); ok && sec > 0 {
-			timeout = time.Duration(min(max(sec, 1), 600)) * time.Second
+		clampTimeout := func(sec int) time.Duration {
+			if sec < 1 {
+				sec = 1
+			} else if sec > 600 {
+				sec = 600
+			}
+			return time.Duration(sec) * time.Second
 		}
-	}
-	if req.Timeout > 0 {
-		timeout = req.Timeout
-	}
-	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, ProjectRoot: projectRoot, Repo: repo, DefaultBranch: defBranch, StateDir: env.StateDir, Timeout: timeout, GlobalEnvApps: globalEnvApps, Apps: cfgApps})
-	defer reg.Close()
-	reqParams := map[string]any{"action": actionName, "options": appOpts, "event": map[string]any{"project_root": projectRoot, "cwd": cli.Cwd, "repo": repo, "default_branch": defBranch, "state_dir": env.StateDir, "options": appOpts}}
-	if len(req.Params) > 0 {
-		reqParams["params"] = req.Params
-	}
-	if len(req.Args) > 0 {
-		reqParams["args"] = req.Args
-	}
-	res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{Timeout: timeout})
-	if err != nil {
-		return AppActionResult{}, err
-	}
-	okFlag := true
-	if rm, ok := res.(map[string]any); ok {
-		if okVal, hasOK := rm["ok"].(bool); hasOK && !okVal {
-			okFlag = false
+		timeout := DefaultAppTimeout
+		if mf, mErr := LoadVerifiedAppManifest(cli.Env.HomeDir, canon, nil); mErr == nil {
+			if sec, ok := asIntStrict(mf["action_timeout_sec"]); ok && sec > 0 {
+				timeout = clampTimeout(sec)
+			}
 		}
+		if actionReq != nil && actionReq.Timeout > 0 {
+			timeout = actionReq.Timeout
+		} else if rawTO := strings.TrimSpace(pf.s("timeout")); rawTO != "" {
+			sec, pErr := strconv.Atoi(rawTO)
+			if pErr != nil || sec <= 0 {
+				return nil, "", fmt.Errorf("invalid --timeout %q: must be positive integer seconds", rawTO)
+			}
+			timeout = clampTimeout(sec)
+		}
+		var stdinParams map[string]any
+		if actionReq != nil {
+			stdinParams = actionReq.Params
+		} else if pf.b("stdin-json") {
+			stdinParams, err = readStdinJSON(cli.Stdin)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		reg := NewAppRegistry(AppRegistryOptions{
+			HomeDir:       cli.Env.HomeDir,
+			ProjectRoot:   projectRoot,
+			Repo:          repo,
+			DefaultBranch: defBranch,
+			StateDir:      cli.Env.StateDir,
+			Timeout:       timeout,
+			GlobalEnvApps: globalEnvApps,
+			Apps:          cfgApps,
+		})
+		defer reg.Close()
+		reqParams := map[string]any{
+			"action":  actionName,
+			"options": appOpts,
+			"event": map[string]any{
+				"project_root":   projectRoot,
+				"cwd":            cli.Cwd,
+				"repo":           repo,
+				"default_branch": defBranch,
+				"state_dir":      cli.Env.StateDir,
+				"options":        appOpts,
+			},
+		}
+		if len(stdinParams) > 0 {
+			reqParams["params"] = stdinParams
+		}
+		if len(callArgs) > 0 {
+			reqParams["args"] = callArgs
+		}
+		res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{Timeout: timeout})
+		if err != nil {
+			return nil, "", err
+		}
+		pay := map[string]any{"ok": true, "app": canon, "action": actionName, "result": res}
+		if rm, ok := res.(map[string]any); ok {
+			if okVal, hasOK := rm["ok"].(bool); hasOK && !okVal {
+				pay["ok"] = false
+			}
+		}
+		return pay, fmt.Sprintf("%s:%s ok", canon, actionName), nil
+	case "list":
+		if _, err := parseSubFlags("app list", args[1:], "project-root", ""); err != nil {
+			return nil, "", err
+		}
+		return listAppsPayload(cli.Env.HomeDir)
 	}
-	return AppActionResult{OK: okFlag, App: canon, Action: actionName, Result: res}, nil
+	return nil, "", fmt.Errorf("unknown app action %q", args[0])
 }
 
 func runAppSourceSub(cli CLIContext, args []string) (map[string]any, string, error) {
