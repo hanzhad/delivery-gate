@@ -76,7 +76,7 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/windows-amd64/delivery-gate.exe ./cmd/delivery-gate
           (cd dist/windows-amd64 && zip -q -9 ../../release-assets/delivery-gate-windows-amd64.zip delivery-gate.exe)
 
-          (cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-H windowsgui ${LDFLAGS}" -o ../dist/windows-amd64/delivery-gate-desktop.exe .)
+          (cd desktop && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags desktop,production -trimpath -ldflags="-H windowsgui ${LDFLAGS}" -o ../dist/windows-amd64/delivery-gate-desktop.exe .)
           (cd dist/windows-amd64 && zip -q -9 ../../release-assets/delivery-gate-desktop-windows-amd64.zip delivery-gate-desktop.exe)
 
           (
