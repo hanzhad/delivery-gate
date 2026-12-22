@@ -81,13 +81,15 @@ function dedupEnv(list) {
   return Array.from(m.values());
 }
 
-function envStrip(list) {
-  const env = dedupEnv(list);
+function envStrip(ctx, slug, list, onSaved) {
+  const env = dedupEnv(list).map((k) => ({ ...k, tone: k.present ? "primary" : "secondary" }));
   const setCount = env.filter((k) => k.present).length;
   const meta = env.length ? `${setCount}/${env.length} set (presence only)` : "None";
-  const body = env.length
-    ? U.div("dg-p", env.map((k) => U.bdg(`${k.key}: ${k.present ? "set" : "missing"}`, k.present ? "primary" : "secondary", k.present ? "check" : "info")))
-    : U.sub("No .env keys configured.");
+  const body = U.envEditor(ctx, {
+    saveUrl: `/api/v1/projects/${U.enc(slug)}/env`,
+    envStatus: env,
+    onSaved,
+  });
   return U.el("details", { className: "dg-disclosure" },
     U.el("summary", { className: "dg-disclosure-trigger" },
       U.el("span", { className: "dg-disclosure-label" }, ".env keys"),
@@ -274,7 +276,7 @@ function detail(ctx, slug, initialItem, header, main) {
       wb.setRight(
         cfgErr ? U.Err(cfgErr) : null,
         editor,
-        envStrip(ins?.env_status));
+        envStrip(ctx, slug, ins?.env_status, () => { cache.ins.delete(slug); reload(); }));
       return;
     }
     const item = resolveItem(curKey);
