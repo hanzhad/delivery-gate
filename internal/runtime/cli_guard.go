@@ -893,6 +893,25 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 		ServerVersion: firstNonEmptyRT(pf.s("server-version"), Version),
 		State:         core.NewStateStore(cli.Env.StateDir),
 		ConfigLoader:  func(root string) (core.ProjectConfig, error) { return core.LoadConfig(root, pOpts) },
+		GlobalConfigLoader: func() (core.ProjectConfig, error) {
+			_, cfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil)
+			return cfg, err
+		},
+		GlobalConfigSaver: func(raw map[string]any) (core.ProjectConfig, error) {
+			_, cfg, err := SaveHomeConfig(cli.Env.HomeDir, raw)
+			if err != nil {
+				return core.ProjectConfig{}, err
+			}
+			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env})
+			var appNames []string
+			for _, b := range cfg.Apps {
+				if b.Enabled {
+					appNames = append(appNames, b.App)
+				}
+			}
+			emitLayer1CapWarnings(ctx, cli, appNames)
+			return cfg, nil
+		},
 		PresetLoader:  pOpts.PresetLoader, AppManifestLoader: pOpts.AppManifestLoader,
 		AdapterFactory: func(cfg core.ProjectConfig) (*core.MCPAdapterBundle, error) {
 			reg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, Apps: cfg.Apps})

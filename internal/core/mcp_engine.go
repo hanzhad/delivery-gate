@@ -43,6 +43,8 @@ type MCPServerOptions struct {
 	Forge                  ForgePort
 	State                  *StateStore
 	ConfigLoader           func(projectRoot string) (ProjectConfig, error)
+	GlobalConfigLoader     func() (ProjectConfig, error)
+	GlobalConfigSaver      func(raw map[string]any) (ProjectConfig, error)
 	AdapterFactory         func(cfg ProjectConfig) (*MCPAdapterBundle, error)
 	PresetLoader           PresetLoader
 	AppManifestLoader      AppManifestLoader
@@ -63,6 +65,8 @@ type MCPServer struct {
 	fg                             ForgePort
 	st                             *StateStore
 	cfgLoader                      func(string) (ProjectConfig, error)
+	globalCfgLoader                func() (ProjectConfig, error)
+	globalCfgSaver                 func(map[string]any) (ProjectConfig, error)
 	adapterFactory                 func(ProjectConfig) (*MCPAdapterBundle, error)
 	presetLoader                   PresetLoader
 	manifestLoader                 AppManifestLoader
@@ -75,16 +79,22 @@ type MCPServer struct {
 	now                            *time.Time
 }
 
-func mcpToolDef(name string, props map[string]any, required ...string) map[string]any {
+func mcpToolDefOptionalRoot(name string, props map[string]any, required ...string) map[string]any {
 	allProps := copyMap(props)
 	allProps["project_root"] = map[string]any{"type": "string", "description": "Absolute path to the repository root containing .delivery-gate/config.json"}
+	req := make([]string, len(required))
+	copy(req, required)
 	return map[string]any{
 		"name": name, "description": name,
 		"inputSchema": map[string]any{
 			"type": "object", "properties": allProps,
-			"required": append([]string{"project_root"}, required...), "additionalProperties": false,
+			"required": req, "additionalProperties": false,
 		},
 	}
+}
+
+func mcpToolDef(name string, props map[string]any, required ...string) map[string]any {
+	return mcpToolDefOptionalRoot(name, props, append([]string{"project_root"}, required...)...)
 }
 
 func builtInMCPTools(mode ToolMode) []map[string]any {
@@ -92,7 +102,7 @@ func builtInMCPTools(mode ToolMode) []map[string]any {
 	if mode == ToolModeRO {
 		return []map[string]any{
 			mcpToolDef("pr_gate_status", map[string]any{"pr": i, "repo": s, "session": s, "workspace_id": s}, "pr"),
-			mcpToolDef("gate_config_get", map[string]any{"repo": s, "pr": i, "task": s, "session": s, "files": map[string]any{"type": "array", "items": s}}),
+			mcpToolDefOptionalRoot("gate_config_get", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "repo": s, "pr": i, "task": s, "session": s, "files": map[string]any{"type": "array", "items": s}}),
 		}
 	}
 	return []map[string]any{
@@ -100,7 +110,7 @@ func builtInMCPTools(mode ToolMode) []map[string]any {
 			"pr": i, "repo": s, "expected_head_sha": s, "session": s, "workspace_id": s,
 			"confirm_owner": map[string]any{"type": "boolean", "default": false},
 		}, "pr"),
-		mcpToolDef("gate_config_set", map[string]any{"config": o}, "config"),
+		mcpToolDefOptionalRoot("gate_config_set", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "config": o}, "config"),
 		mcpToolDef("gate_override_set", map[string]any{"override": o, "session": s}, "override"),
 	}
 }
@@ -162,7 +172,7 @@ func NewMCPServer(opts MCPServerOptions) (*MCPServer, error) {
 	return &MCPServer{
 		Mode: mode, SessionID: opts.SessionID, serverVersion: firstNonEmpty(strings.TrimSpace(opts.ServerVersion), "3.0.0"),
 		root: root, cfg: opts.Config, ws: opts.Workspace, fg: opts.Forge, st: opts.State,
-		cfgLoader: loader, adapterFactory: opts.AdapterFactory, presetLoader: opts.PresetLoader,
+		cfgLoader: loader, globalCfgLoader: opts.GlobalConfigLoader, globalCfgSaver: opts.GlobalConfigSaver, adapterFactory: opts.AdapterFactory, presetLoader: opts.PresetLoader,
 		manifestLoader: opts.AppManifestLoader, actionResolver: opts.ActionResolver,
 		sensitiveKeys: sk, sensitiveRe: skr, adapterTools: byMode, adapterOrder: order, adapterRunner: runner, now: opts.Now,
 	}, nil
@@ -263,6 +273,28 @@ func toStrSlice(v any) []string {
 		return out
 	}
 	return nil
+}
+
+func resolveConfigScope(a map[string]any) (string, error) {
+	scope := "project"
+	if raw, ok := a["scope"]; ok && raw != nil {
+		sv, isStr := raw.(string)
+		if !isStr {
+			return "", NewConfigError("INVALID_ARGS", "scope must be a string")
+		}
+		if trimmed := strings.ToLower(strings.TrimSpace(sv)); trimmed != "" {
+			scope = trimmed
+		}
+	}
+	if scope != "project" && scope != "global" {
+		return "", NewConfigError("INVALID_ARGS", "scope must be 'project' or 'global'")
+	}
+	if scope == "global" {
+		if pr, ok := a["project_root"].(string); ok && strings.TrimSpace(pr) != "" {
+			return "", NewConfigError("INVALID_ARGS", "scope 'global' conflicts with project_root")
+		}
+	}
+	return scope, nil
 }
 
 func (s *MCPServer) reqRoot(a map[string]any) (string, error) {
@@ -369,19 +401,50 @@ func (s *MCPServer) CallTool(ctx context.Context, name string, arguments map[str
 	if isAdapter {
 		return s.callAdapterTool(ctx, s.adapterTools[name], a, sessPtr)
 	}
-	if name == "gate_config_get" || name == "pr_gate_status" || name == "gate_merge" {
+	if name == "gate_config_get" {
+		scope, err := resolveConfigScope(a)
+		if err != nil {
+			return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+		}
+		if scope == "global" {
+			if s.globalCfgLoader == nil {
+				return mcpErr("NOT_SUPPORTED", "global config loader not configured")
+			}
+			cfg, err := s.globalCfgLoader()
+			if err != nil {
+				return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+			}
+			return s.handleConfigGet(ctx, cfg, nil, a, sessPtr)
+		}
 		return s.handleReadOrMerge(ctx, name, a, sessPtr)
 	}
-	rt, err := s.reqRoot(a)
-	if err != nil {
-		return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+	if name == "pr_gate_status" || name == "gate_merge" {
+		return s.handleReadOrMerge(ctx, name, a, sessPtr)
 	}
-	pOpts := ParseOptions{PresetLoader: s.presetLoader, AppManifestLoader: s.manifestLoader, Now: s.now}
 	if name == "gate_config_set" {
+		scope, err := resolveConfigScope(a)
+		if err != nil {
+			return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+		}
 		rawCfg, ok := a["config"].(map[string]any)
 		if !ok {
 			return mcpErr("ERROR", "config must be an object")
 		}
+		if scope == "global" {
+			if s.globalCfgSaver == nil {
+				return mcpErr("NOT_SUPPORTED", "global config saver not configured")
+			}
+			cfg, err := s.globalCfgSaver(rawCfg)
+			if err != nil {
+				return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+			}
+			return map[string]any{"ok": true, "scope": "global", "config": ConfigToDict(cfg)}
+		}
+		rt, err := s.reqRoot(a)
+		if err != nil {
+			return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+		}
+		pOpts := ParseOptions{PresetLoader: s.presetLoader, AppManifestLoader: s.manifestLoader, Now: s.now}
 		cfg, err := WriteConfig(rt, rawCfg, pOpts)
 		if err != nil {
 			return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
@@ -394,6 +457,11 @@ func (s *MCPServer) CallTool(ctx context.Context, name string, arguments map[str
 		}
 		return map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": cfgDict}
 	}
+	rt, err := s.reqRoot(a)
+	if err != nil {
+		return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+	}
+	pOpts := ParseOptions{PresetLoader: s.presetLoader, AppManifestLoader: s.manifestLoader, Now: s.now}
 	rawOvr, ok := a["override"].(map[string]any)
 	if !ok {
 		return mcpErr("ERROR", "override must be an object")

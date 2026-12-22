@@ -38,10 +38,11 @@ type UnwrapMCPResult struct {
 
 // UnwrapCommandResult holds unwrapped shell tokens and any wrapper directory changes.
 type UnwrapCommandResult struct {
-	Tokens        []ShellToken
-	Dir           string
-	DirChanged    bool
-	WrapperPrefix []string
+	Tokens         []ShellToken
+	Dir            string
+	DirChanged     bool
+	WrapperPrefix  []string
+	EnvAssignments []string
 }
 
 func wordSet(words string) map[string]bool {
@@ -406,7 +407,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		}
 	}
 	cd, dirChanged := baseDir, false
-	var wrapperPfx, envPfx []string
+	var wrapperPfx, envPfx, envAssigns []string
 
 	for step := 0; step < 16 && len(ps) > 0; step++ {
 		tk := make([]string, len(ps))
@@ -428,12 +429,22 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 					i += 2
 				} else if (t == "-S" || t == "--split-string") && i+1 < n {
 					rem = TokenizeShell(tk[i+1], true)
+					rStart := 0
+					for rStart < len(rem) && strings.Contains(rem[rStart].Value, "=") && !strings.HasPrefix(rem[rStart].Value, "=") && !strings.HasPrefix(rem[rStart].Value, "-") {
+						envAssigns = append(envAssigns, rem[rStart].Value)
+						envPfx = append(envPfx, rem[rStart].Value)
+						rStart++
+					}
+					rem = rem[rStart:]
 					if wrapperPfx == nil {
 						wrapperPfx = []string{}
 					}
 					i += 2
 					break
 				} else {
+					if !strings.HasPrefix(t, "-") && strings.Contains(t, "=") && !strings.HasPrefix(t, "=") {
+						envAssigns = append(envAssigns, t)
+					}
 					i++
 				}
 			}
@@ -506,7 +517,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				if t == "-W" || t == "-X" {
 					i += 2
 				} else if t == "-c" || t == "-m" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')) {
-					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx}
+					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
 				} else if strings.HasPrefix(t, "-") {
 					i++
 				} else {
@@ -514,7 +525,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				}
 			}
 		default:
-			return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx}
+			return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
 		}
 
 		if inline != nil && wrapperPfx == nil && !guardPyCmdRe.MatchString(ex) {
@@ -532,7 +543,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		}
 		ps = ps[i:]
 	}
-	return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx}
+	return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
 }
 
 func parseGitSubcommand(cmdToks []string) (string, []string) {
