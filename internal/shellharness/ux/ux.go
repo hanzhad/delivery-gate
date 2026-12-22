@@ -68,13 +68,11 @@ func decideInteractive(ctx context.Context, in DecisionInput, ports ActionPorts,
 	trustEntries := validTrustEntries(in.Verdict.TrustTarget)
 	canQuarantine := !hardBlock && ports.Quarantine != nil && (in.Command.Kind == KindGitClone || in.Command.Kind == KindGHRepoClone)
 	canTrust := !hardBlock && ports.Trust != nil && len(trustEntries) > 0
-
 	options := buildMenuOptions(hardBlock, canQuarantine, canTrust)
 	writeHeader(out, interactiveLabel(in.Verdict, hardBlock), in.Command, in.Verdict, hardBlock)
 	for i, opt := range options {
 		_, _ = fmt.Fprintf(out, "  %d) %s\n", i+1, opt.label)
 	}
-
 	lines := startLineReader(in.IO.Stdin)
 	invalidCount := 0
 	for {
@@ -133,12 +131,7 @@ func executeChoice(ctx context.Context, selected string, in DecisionInput, ports
 	case "continue_once":
 		return DecisionOutcome{Kind: OutcomeExecNative, ChosenAction: "continue_once", SuppressNestedGuard: suppressNested}
 	case "quarantine_scan":
-		req := QuarantineRequest{
-			RepoURL: normalizeQuarantineURL(in.Command),
-			DestDir: in.Command.DestDir,
-			Cwd:     in.Command.Cwd,
-			Stderr:  out,
-		}
+		req := QuarantineRequest{RepoURL: normalizeQuarantineURL(in.Command), DestDir: in.Command.DestDir, Cwd: in.Command.Cwd, Stderr: out}
 		res, err := ports.Quarantine.RunQuarantineClone(ctx, req)
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "delivery-gate: quarantine clone failed: %v\n", err)
@@ -160,12 +153,7 @@ func executeChoice(ctx context.Context, selected string, in DecisionInput, ports
 		}
 		return DecisionOutcome{Kind: OutcomeHandled, ExitCode: res.ExitCode, ChosenAction: "quarantine_scan"}
 	case "trust_and_continue":
-		req := TrustMutation{
-			App:          strings.TrimSpace(in.Verdict.TrustTarget.App),
-			Option:       strings.TrimSpace(in.Verdict.TrustTarget.Option),
-			Entries:      trustEntries,
-			ConfirmOwner: true,
-		}
+		req := TrustMutation{App: strings.TrimSpace(in.Verdict.TrustTarget.App), Option: strings.TrimSpace(in.Verdict.TrustTarget.Option), Entries: trustEntries, ConfirmOwner: true}
 		res, err := ports.Trust.AddTrust(ctx, req)
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "delivery-gate: failed to save trust entry: %v\n", err)
@@ -233,13 +221,31 @@ func isHardBlock(v GuardVerdict) bool {
 }
 
 func isMalware(v GuardVerdict) bool {
-	if strings.EqualFold(v.Code, "MALWARE") || strings.Contains(strings.ToUpper(v.Reason), "MAL-") {
+	if strings.EqualFold(v.Code, "MALWARE") {
 		return true
 	}
 	for _, id := range v.AdvisoryIDs {
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(id)), "MAL-") {
 			return true
 		}
+	}
+	return hasMalwareAdvisoryToken(v.Reason)
+}
+
+func hasMalwareAdvisoryToken(s string) bool {
+	upper := strings.ToUpper(s)
+	for offset := 0; offset < len(upper); {
+		idx := strings.Index(upper[offset:], "MAL-")
+		if idx < 0 {
+			return false
+		}
+		pos, after := offset+idx, offset+idx+len("MAL-")
+		atBoundary := pos == 0 || !((upper[pos-1] >= 'A' && upper[pos-1] <= 'Z') || (upper[pos-1] >= '0' && upper[pos-1] <= '9') || upper[pos-1] == '_')
+		hasDigit := after < len(upper) && upper[after] >= '0' && upper[after] <= '9'
+		if atBoundary && hasDigit {
+			return true
+		}
+		offset = after
 	}
 	return false
 }
