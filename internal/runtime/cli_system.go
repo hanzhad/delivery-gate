@@ -222,6 +222,15 @@ func RunUpdateCLI(ctx context.Context, c *CLIContext, args []string) int {
 		res.SyncedProjects = len(kRes.Synced)
 		res.Warnings = append(res.Warnings, kRes.Warnings...)
 	}
+	if !netCfg.Offline {
+		if ucRes, ucErr := CheckForUpdates(cli.Env.HomeDir, UpdateCheckOptions{
+			CurrentVersion: Version,
+			IndexURL:       netCfg.OfficialIndexURL,
+			Offline:        netCfg.Offline,
+		}); ucErr == nil && ucRes.Advisory != "" && res.Advice == "" {
+			res.Advice = ucRes.Advisory
+		}
+	}
 	if asJSON {
 		sysWriteJSON(cli.Stdout, res)
 		return 0

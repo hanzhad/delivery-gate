@@ -651,6 +651,9 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	if len(finalDec.RewrittenArgs) > 0 {
 		res["rewritten_args"] = finalDec.RewrittenArgs
 	}
+	if adv, ok := ConsumeCachedUpdateAdvisory(cli.Env.HomeDir, Version); ok {
+		res["advisory"] = adv
+	}
 	return res, string(finalDec.Action)
 }
 
