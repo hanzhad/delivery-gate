@@ -326,6 +326,11 @@ func checkInlineEnvTamper(toks []ShellToken) *GuardDecision {
 	return nil
 }
 
+func isLeadingEnvAssignToken(tok string) bool {
+	trimmed := strings.TrimSpace(tok)
+	return trimmed != "" && !strings.HasPrefix(trimmed, "-") && !strings.HasPrefix(trimmed, "=") && strings.Contains(trimmed, "=")
+}
+
 func checkProtectedEnvTamper(envAssigns []string, rawToks []ShellToken, cmdToks []string) *GuardDecision {
 	// Surface 1: UnwrapCommandResult.EnvAssignments
 	for _, entry := range envAssigns {
@@ -333,40 +338,51 @@ func checkProtectedEnvTamper(envAssigns []string, rawToks []ShellToken, cmdToks 
 			return protectedEnvDeny(m[1])
 		}
 	}
-	// Surface 2: Raw and unwrapped tokens (assignments, builtins, PowerShell env provider)
-	for _, tok := range rawToks {
+	// Surface 2: Raw and unwrapped tokens (all leading VAR=val assignments, builtins, PowerShell env provider)
+	rawHead := 0
+	for i, tok := range rawToks {
 		if m := guardProtectedPwshEnvRe.FindStringSubmatch(tok.Value); m != nil {
 			return protectedEnvDeny(m[1])
 		}
+		if i == rawHead && isLeadingEnvAssignToken(tok.Value) {
+			if m := guardProtectedEnvAssignRe.FindStringSubmatch(strings.TrimSpace(tok.Value)); m != nil {
+				return protectedEnvDeny(m[1])
+			}
+			rawHead++
+		}
 	}
+	cmdHead := 0
 	for i, tok := range cmdToks {
 		trimmed := strings.TrimSpace(tok)
 		if m := guardProtectedPwshEnvRe.FindStringSubmatch(trimmed); m != nil {
 			return protectedEnvDeny(m[1])
 		}
-		if i == 0 {
-			if strings.Contains(trimmed, "=") {
-				if m := guardProtectedEnvAssignRe.FindStringSubmatch(trimmed); m != nil {
-					return protectedEnvDeny(m[1])
-				}
+		if i == cmdHead && isLeadingEnvAssignToken(trimmed) {
+			if m := guardProtectedEnvAssignRe.FindStringSubmatch(trimmed); m != nil {
+				return protectedEnvDeny(m[1])
 			}
-			base := guardCmdBase(trimmed)
-			if guardEnvMutateBuiltins[base] || base == "env" {
-				for _, arg := range cmdToks[1:] {
-					if m := guardProtectedControlEnvRe.FindStringSubmatch(arg); m != nil {
-						return protectedEnvDeny(m[1])
-					}
+			cmdHead++
+		}
+	}
+	if cmdHead < len(cmdToks) {
+		base := guardCmdBase(strings.TrimSpace(cmdToks[cmdHead]))
+		if guardEnvMutateBuiltins[base] || base == "env" {
+			for _, arg := range cmdToks[cmdHead+1:] {
+				if m := guardProtectedControlEnvRe.FindStringSubmatch(arg); m != nil {
+					return protectedEnvDeny(m[1])
 				}
 			}
 		}
 	}
-	// Surface 3: Inline scripts
-	if d := checkInlineEnvTamper(rawToks); d != nil {
-		return d
+	// Surface 3: Inline scripts (skip leading VAR=val assignments before interpreter head)
+	if rawHead < len(rawToks) {
+		if d := checkInlineEnvTamper(rawToks[rawHead:]); d != nil {
+			return d
+		}
 	}
-	if len(cmdToks) > 0 {
-		ct := make([]ShellToken, len(cmdToks))
-		for i, v := range cmdToks {
+	if cmdHead < len(cmdToks) {
+		ct := make([]ShellToken, len(cmdToks)-cmdHead)
+		for i, v := range cmdToks[cmdHead:] {
 			ct[i] = ShellToken{Value: v}
 		}
 		if d := checkInlineEnvTamper(ct); d != nil {
