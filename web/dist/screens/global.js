@@ -327,6 +327,25 @@ export function renderGlobal({ ctx, route, header, main }) {
         });
         const envStatus = data?.env_status || [];
         const envFile = data?.env_file || null;
+        const prefixSet = new Set();
+        for (const g of data?.guards || []) {
+          if (!g || g.enabled === false) continue;
+          for (const px of Array.isArray(g.env_prefixes) ? g.env_prefixes : []) {
+            const v = String(px || "").trim();
+            if (v) prefixSet.add(v);
+          }
+        }
+        const cfgApps = data?.config?.apps || {};
+        for (const a of data?.installed_apps || []) {
+          if (!a || !a.name) continue;
+          const entry = cfgApps[a.name];
+          if (!entry || entry.enabled === false) continue;
+          for (const px of Array.isArray(a.env_prefixes) ? a.env_prefixes : []) {
+            const v = String(px || "").trim();
+            if (v) prefixSet.add(v);
+          }
+        }
+        const envPrefixes = Array.from(prefixSet).sort();
         const setCount = new Set(envStatus.filter((x) => x?.present).map((x) => x.key)).size;
         const totalKeys = new Set([...envStatus.map((x) => x.key), ...(envFile?.keys || [])].filter(Boolean)).size;
         const envMeta = totalKeys ? `${setCount}/${totalKeys} set (presence only)` : "None";
@@ -340,6 +359,7 @@ export function renderGlobal({ ctx, route, header, main }) {
             envStatus,
             envFile,
             prefillKeys: pendingEnvKeys,
+            envPrefixes,
             onSaved: () => {
               pendingEnvKeys = [];
               glCache = null;
