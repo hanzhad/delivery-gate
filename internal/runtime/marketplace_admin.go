@@ -274,7 +274,7 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return SetupResult{}, err
 	}
-	if err := VerifyHomeEnvClean(homeDir); err != nil {
+	if err := VerifyHomeEnv(homeDir); err != nil {
 		return SetupResult{}, mktFromTrust(err)
 	}
 	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
@@ -415,10 +415,14 @@ func Doctor(homeDir string) DoctorResult {
 	} else {
 		add("binary", false, "binary missing", "warn", "delivery-gate upgrade")
 	}
-	if err := VerifyHomeEnvClean(homeDir); err != nil {
-		add("home_env", false, err.Error(), "error", "Remove global .env from DELIVERY_GATE_HOME")
+	if err := VerifyHomeEnv(homeDir); err != nil {
+		cmd := "Remove or fix global .env in DELIVERY_GATE_HOME"
+		if strings.Contains(err.Error(), "0600") {
+			cmd = "chmod 600 " + filepath.Join(homeDir, ".env")
+		}
+		add("home_env", false, err.Error(), "error", cmd)
 	} else {
-		add("home_env", true, "no global .env", "error", "")
+		add("home_env", true, "global .env valid", "error", "")
 	}
 	if err := AssertTrustedPath(homeDir, homeDir, true, nil); err != nil {
 		add("home_trust", false, err.Error(), "error", "Move DELIVERY_GATE_HOME outside git checkouts and project configs")

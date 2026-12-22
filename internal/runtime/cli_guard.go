@@ -426,7 +426,7 @@ func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload Guar
 		return out, nil
 	}
 	reg := NewAppRegistry(AppRegistryOptions{
-		HomeDir: cli.Env.HomeDir, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: guardApps,
+		HomeDir: cli.Env.HomeDir, StateDir: cli.Env.StateDir, GlobalEnvApps: out.globalApps, GuardOnly: true, Apps: guardApps,
 	})
 	defer reg.Close()
 	if out.barriers, err = reg.CollectDeclarativeBarriers(); err != nil {
@@ -705,9 +705,9 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		}
 	}
 
-	var stopApps []core.AppBinding
+	var globalStopApps, projStopApps []core.AppBinding
 	seenKey := map[string]bool{}
-	addStopApps := func(apps []core.AppBinding) {
+	collectStopApps := func(apps []core.AppBinding, dst *[]core.AppBinding) {
 		for _, b := range apps {
 			if !b.Enabled {
 				continue
@@ -721,19 +721,19 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 				continue
 			}
 			seenKey[k] = true
-			stopApps = append(stopApps, b)
+			*dst = append(*dst, b)
 		}
 	}
 	if _, gCfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil); err == nil {
-		addStopApps(gCfg.Apps)
+		collectStopApps(gCfg.Apps, &globalStopApps)
 	}
 	if cfg != nil {
-		addStopApps(cfg.Apps)
+		collectStopApps(cfg.Apps, &projStopApps)
 	} else if len(rawProjApps) > 0 {
-		addStopApps(rawProjApps)
+		collectStopApps(rawProjApps, &projStopApps)
 	}
 
-	if len(stopApps) == 0 {
+	if len(globalStopApps) == 0 && len(projStopApps) == 0 {
 		ds := mapGuardDecision(core.GuardActionAllow, "stop", gm.responseMapping)
 		return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": "no active stop guards"}, ds
 	}
@@ -743,61 +743,77 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: apps lock unavailable (%v)", lockErr)}, ds
 	}
 
-	reg := NewAppRegistry(AppRegistryOptions{
-		HomeDir: cli.Env.HomeDir, ProjectRoot: projectRoot, Repo: repo,
-		DefaultBranch: defBranch, StateDir: cli.Env.StateDir, GuardOnly: true, Apps: stopApps,
-	})
-	defer reg.Close()
+	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+	am := metaReg.aliasMap(lockData)
+	metaReg.Close()
 
-	am := reg.aliasMap(lockData)
 	appsMap, _ := lockData["apps"].(map[string]any)
 	actionRank := map[core.GuardAction]int{core.GuardActionAllow: 0, core.GuardActionRewrite: 1, core.GuardActionAsk: 2, core.GuardActionDeny: 3}
 	finalDec := core.GuardDecision{Action: core.GuardActionAllow, Reason: "clean"}
 	var warnings []string
 
-	for _, b := range stopApps {
-		canon := firstNonEmptyRT(am[b.App], b.App)
-		mf, mErr := reg.loadManifest(canon, lockData)
-		if mErr != nil {
-			warnings = append(warnings, fmt.Sprintf("warning: %s manifest unavailable (%v)", canon, mErr))
-			continue
+	evalStopGroup := func(apps []core.AppBinding, allowGlobal bool) {
+		if len(apps) == 0 {
+			return
 		}
-		lockEnt, _ := appsMap[canon].(map[string]any)
-		if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
-			continue
+		var globalEnvApps map[string]bool
+		if allowGlobal {
+			globalEnvApps = map[string]bool{}
+			for _, b := range apps {
+				globalEnvApps[firstNonEmptyRT(am[b.App], b.App)] = true
+			}
 		}
-		optsCopy := map[string]any{}
-		maps.Copy(optsCopy, b.Options)
-		reqParams := map[string]any{
-			"session_id":      eff,
-			"root_session_id": rsid,
-			"payload":         maps.Clone(pay),
-			"options":         optsCopy,
-			"context": map[string]any{
-				"project_root": projectRoot,
-				"repo":         repo,
-				"state_dir":    cli.Env.StateDir,
-				"cwd":          cwd,
-				"session_id":   eff,
-			},
-		}
-		tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
-		res, callErr := reg.Host().Call(tCtx, canon, b.Options, "guard.stop", reqParams, CallOptions{Timeout: guardStopStatusTimeout})
-		cancel()
-		if callErr != nil {
-			var he *AppHostError
-			if errors.As(callErr, &he) && he.Code == "METHOD_NOT_FOUND" {
+		reg := NewAppRegistry(AppRegistryOptions{
+			HomeDir: cli.Env.HomeDir, ProjectRoot: projectRoot, Repo: repo,
+			DefaultBranch: defBranch, StateDir: cli.Env.StateDir, GlobalEnvApps: globalEnvApps, GuardOnly: true, Apps: apps,
+		})
+		defer reg.Close()
+		for _, b := range apps {
+			canon := firstNonEmptyRT(am[b.App], b.App)
+			mf, mErr := reg.loadManifest(canon, lockData)
+			if mErr != nil {
+				warnings = append(warnings, fmt.Sprintf("warning: %s manifest unavailable (%v)", canon, mErr))
 				continue
 			}
-			warnings = append(warnings, fmt.Sprintf("warning: %s guard.stop unavailable (%v)", canon, callErr))
-			continue
-		}
-		if d := parseGuardDecision(res); d != nil {
-			if actionRank[d.Action] > actionRank[finalDec.Action] {
-				finalDec = *d
+			lockEnt, _ := appsMap[canon].(map[string]any)
+			if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
+				continue
+			}
+			optsCopy := map[string]any{}
+			maps.Copy(optsCopy, b.Options)
+			reqParams := map[string]any{
+				"session_id":      eff,
+				"root_session_id": rsid,
+				"payload":         maps.Clone(pay),
+				"options":         optsCopy,
+				"context": map[string]any{
+					"project_root": projectRoot,
+					"repo":         repo,
+					"state_dir":    cli.Env.StateDir,
+					"cwd":          cwd,
+					"session_id":   eff,
+				},
+			}
+			tCtx, cancel := context.WithTimeout(ctx, guardStopStatusTimeout)
+			res, callErr := reg.Host().Call(tCtx, canon, b.Options, "guard.stop", reqParams, CallOptions{Timeout: guardStopStatusTimeout})
+			cancel()
+			if callErr != nil {
+				var he *AppHostError
+				if errors.As(callErr, &he) && he.Code == "METHOD_NOT_FOUND" {
+					continue
+				}
+				warnings = append(warnings, fmt.Sprintf("warning: %s guard.stop unavailable (%v)", canon, callErr))
+				continue
+			}
+			if d := parseGuardDecision(res); d != nil {
+				if actionRank[d.Action] > actionRank[finalDec.Action] {
+					finalDec = *d
+				}
 			}
 		}
 	}
+	evalStopGroup(globalStopApps, true)
+	evalStopGroup(projStopApps, false)
 
 	if finalDec.Action == core.GuardActionAllow && len(warnings) > 0 {
 		finalDec.Reason = strings.Join(warnings, "; ")

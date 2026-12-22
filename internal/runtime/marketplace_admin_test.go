@@ -93,15 +93,22 @@ func TestResolveCoreReleaseURLAndSetupAndDoctor(t *testing.T) {
 		t.Fatalf("Doctor with binary = %#v, want OK with 0 actions", doc2)
 	}
 
-	// Doctor detects global .env and tampered app.
+	// Doctor accepts 0600 global .env and rejects invalid directory global .env.
 	envFile := filepath.Join(home, ".env")
 	if err := os.WriteFile(envFile, []byte("X=1\n"), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
-	if docEnv := Doctor(home); docEnv.OK {
-		t.Errorf("Doctor with global .env should fail, got %#v", docEnv)
+	if docEnv := Doctor(home); !docEnv.OK {
+		t.Errorf("Doctor with 0600 global .env should pass, got %#v", docEnv)
 	}
 	_ = os.Remove(envFile)
+	if err := os.Mkdir(envFile, 0o700); err != nil {
+		t.Fatalf("mkdir .env: %v", err)
+	}
+	if docEnv := Doctor(home); docEnv.OK {
+		t.Errorf("Doctor with directory global .env should fail, got %#v", docEnv)
+	}
+	_ = os.RemoveAll(envFile)
 
 	runPath := filepath.Join(home, "apps", "core-app", "run.sh")
 	_ = ClearReadonly(runPath)

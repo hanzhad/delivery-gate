@@ -190,6 +190,15 @@ func extractMapPaths(u map[string]any) []string {
 	for _, k := range guardTargetPathKeys {
 		if v, ok := u[k].(string); ok && strings.TrimSpace(v) != "" {
 			out = append(out, strings.TrimSpace(v))
+			continue
+		}
+		for uk, uv := range u {
+			if strings.EqualFold(uk, k) {
+				if v, ok := uv.(string); ok && strings.TrimSpace(v) != "" {
+					out = append(out, strings.TrimSpace(v))
+					break
+				}
+			}
 		}
 	}
 	switch pa := u["paths"].(type) {
@@ -258,6 +267,12 @@ func extractRawCommandTokens(u map[string]any) []ShellToken {
 	}
 	for _, k := range []string{"argv", "command", "cmd"} {
 		addVal(u[k])
+	}
+	for uk, uv := range u {
+		lo := strings.ToLower(uk)
+		if lo == "command_line" || lo == "commandline" {
+			addVal(uv)
+		}
 	}
 	switch cmds := u["commands"].(type) {
 	case []string:

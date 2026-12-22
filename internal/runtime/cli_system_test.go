@@ -65,17 +65,26 @@ func TestRunSetupDoctorAndUpgradeCLI(t *testing.T) {
 		t.Fatalf("RunDoctorCLI clean = (code=%d, out=%q)", code, out.String())
 	}
 
-	// Global .env makes doctor fail with exit code 1.
+	// Valid 0600 global .env passes doctor; non-regular global .env fails with exit code 1.
 	envFile := filepath.Join(home, ".env")
 	if err := os.WriteFile(envFile, []byte("K=V\n"), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
 	out.Reset()
 	code = RunDoctorCLI([]string{"--json"}, &out, &errBuf, SysCLIOptions{Env: env})
-	if code != 1 {
-		t.Errorf("RunDoctorCLI with global .env code = %d, want 1", code)
+	if code != 0 {
+		t.Errorf("RunDoctorCLI with 0600 global .env code = %d, want 0", code)
 	}
 	_ = os.Remove(envFile)
+	if err := os.Mkdir(envFile, 0o700); err != nil {
+		t.Fatalf("mkdir .env: %v", err)
+	}
+	out.Reset()
+	code = RunDoctorCLI([]string{"--json"}, &out, &errBuf, SysCLIOptions{Env: env})
+	if code != 1 {
+		t.Errorf("RunDoctorCLI with directory global .env code = %d, want 1", code)
+	}
+	_ = os.RemoveAll(envFile)
 
 	// Upgrade --check (read-only A-12).
 	out.Reset()

@@ -544,6 +544,7 @@ type (
 		HomeDir, ProjectRoot, Repo, DefaultBranch, StateDir string
 		Timeout                                             time.Duration
 		Environ                                             map[string]string
+		GlobalEnvApps                                       map[string]bool
 		Resolver                                            AppResolver
 	}
 	// AppHost manages a pool of warm api_version: 1 subprocesses keyed by app and canonical options.
@@ -595,7 +596,8 @@ func (h *AppHost) Process(appName string, options map[string]any) (*AppProcess, 
 	if isPy && !slices.Contains(cmd[1:], "-B") {
 		cmd = append([]string{cmd[0], "-B"}, cmd[1:]...)
 	}
-	env, err := BuildAppEnv(h.cfg.HomeDir, h.cfg.ProjectRoot, h.cfg.Environ, ScrubAppEnvOptions{IsPython: isPy, EnvAllowlist: res.EnvAllowlist, EnvPrefixes: res.EnvPrefixes})
+	allowGlobal := h.cfg.GlobalEnvApps != nil && h.cfg.GlobalEnvApps[appName]
+	env, err := BuildAppEnv(h.cfg.HomeDir, h.cfg.ProjectRoot, h.cfg.Environ, ScrubAppEnvOptions{IsPython: isPy, AllowGlobalEnv: allowGlobal, EnvAllowlist: res.EnvAllowlist, EnvPrefixes: res.EnvPrefixes})
 	if err != nil {
 		return nil, wrapHostErr(err, appName, res.Source)
 	}
