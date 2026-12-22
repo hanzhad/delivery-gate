@@ -38,7 +38,7 @@ func TestSlice2HelperProcess(t *testing.T) {
 		id := req["id"]
 		method, _ := req["method"].(string)
 		params, _ := req["params"].(map[string]any)
-		if captureFile != "" {
+		if captureFile != "" && (method == "guard.eval" || method == "action.run") {
 			if b, err := json.Marshal(req); err == nil {
 				_ = os.WriteFile(captureFile, b, 0o600)
 			}
@@ -46,6 +46,8 @@ func TestSlice2HelperProcess(t *testing.T) {
 		switch method {
 		case "initialize":
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"guard"}}})
+		case "shutdown":
+			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{}})
 		case "guard.eval":
 			if mode == "guard-sleep" {
 				ms, _ := strconv.Atoi(os.Getenv("DG_S2_SLEEP_MS"))
@@ -225,7 +227,7 @@ func s2InstallPreset(t *testing.T, homeDir, provider, name string, obj map[strin
 			"source_url":   "",
 			"installed_at": "2026-12-22T00:00:00Z",
 			"sha256":       h,
-			"file":         name + ".json",
+			"path":         "presets/" + provider + "/" + name + ".json",
 		}
 		return nil
 	}); err != nil {
@@ -411,7 +413,8 @@ func TestEvaluateShellGuardFailClosed(t *testing.T) {
 		if res.Action != core.GuardActionDeny {
 			t.Fatalf("tamper Action = %q, want deny", res.Action)
 		}
-		if res.InfraError == nil || !strings.Contains(res.InfraError.Error(), "TAMPER_DETECTED") {
+		var te *TrustError
+		if res.InfraError == nil || ((!errors.As(res.InfraError, &te) || te.Code != "TAMPER_DETECTED") && !strings.Contains(res.InfraError.Error(), "TAMPER_DETECTED")) {
 			t.Fatalf("tamper InfraError = %v, want TAMPER_DETECTED", res.InfraError)
 		}
 	})
