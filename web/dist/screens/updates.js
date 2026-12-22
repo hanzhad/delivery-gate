@@ -1,6 +1,7 @@
 import { Icon } from "../icons.js";
 import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
+import { SourceSwitcher, matchesSource } from "../source-switcher.js";
 import { U } from "../app.js";
 
 let updatesCache = null;
@@ -15,6 +16,7 @@ export function renderUpdates({ ctx, route, header, main }) {
       ? `app:${initName}`
       : "";
   let l = !updatesCache, s = false, d = updatesCache, err = "", loadSeq = 0;
+  let sourceFilter = "all", globalOnly = false;
 
   const keyOf = (isPre, nm) => (isPre ? `preset:${nm}` : `app:${nm}`);
   const urlForKey = (key) => (key.startsWith("preset:")
@@ -28,17 +30,14 @@ export function renderUpdates({ ctx, route, header, main }) {
   };
 
   const draw = () => {
-    const up = d?.upgrade || {};
     U.set(header, U.row(
-      U.h1("Updates"),
-      d?.upgrade ? U.bdg(up.update_available ? `${up.current_version || "dev"} -> ${up.latest_version || "?"}` : `v${up.current_version || "dev"}`, "secondary") : null,
-      d?.upgrade ? U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary") : null,
-      up.platform ? U.bdg(up.platform) : null,
+      U.h1("Installed"),
     ), Button({
-      label: up.update_available ? `Upgrade ${up.latest_version}` : "Upgrade",
+      label: "Update",
       variant: "primary",
       icon: "refresh",
-      onClick: () => ctx.ownerPost("Upgrade", "Install release.", "/api/v1/updates/upgrade", {}, "Upgraded.", refresh),
+      disabled: l || s,
+      onClick: () => ctx.ownerPost("Update", "Update installed presets and apps.", "/api/v1/updates/all", {}, "Updated.", refresh),
     }));
     if (l || s) {
       U.set(main, Skeleton({ lines: 5 }));
@@ -50,9 +49,10 @@ export function renderUpdates({ ctx, route, header, main }) {
     }
 
     const cmp = (a, b) => String(a || "").localeCompare(String(b || ""));
-    const apps = [...(d?.apps || [])].sort((a, b) => cmp(a.name, b.name));
-    const pre = [...(d?.presets || [])].sort((a, b) => cmp(a.ref, b.ref));
-    const loc = [...(d?.local_apps || [])].sort((a, b) => cmp(a.name, b.name));
+    const matchEntry = (x) => matchesSource(x.source, sourceFilter) && (!globalOnly || Boolean(x.used_in_global));
+    const apps = [...(d?.apps || [])].filter(matchEntry).sort((a, b) => cmp(a.name, b.name));
+    const pre = [...(d?.presets || [])].filter(matchEntry).sort((a, b) => cmp(a.ref, b.ref));
+    const loc = [...(d?.local_apps || [])].filter(matchEntry).sort((a, b) => cmp(a.name, b.name));
 
     if (selKey && selKey.startsWith("app:") && tab === "apps") {
       const targetName = selKey.slice(4);
@@ -175,9 +175,33 @@ export function renderUpdates({ ctx, route, header, main }) {
       }, (it) => U.itemRow(U.ti(itemKind(it)), itemName(it), it.version || "0.0.0", [[it.source || "official", it.source === "local" ? "secondary" : "primary"]], () => pick(it)))), { subtitle: `${items.length} installed`, actions: tabAct });
     }
 
+    const globalToggle = U.el("button", {
+      type: "button",
+      className: globalOnly ? "dg-filter-toggle dg-filter-toggle--active" : "dg-filter-toggle",
+      "aria-pressed": globalOnly ? "true" : "false",
+      onClick: () => {
+        globalOnly = !globalOnly;
+        selKey = "";
+        history.replaceState(null, "", "#/updates");
+        draw();
+      },
+    }, Icon("shield", { size: 14 }), "Global");
+
     U.set(main,
-      d?.upgrade_error ? U.Err(d.upgrade_error) : null,
-      U.tabs("Updates sections", tab, [
+      U.div("dg-tb",
+        SourceSwitcher({
+          value: sourceFilter,
+          ariaLabel: "Sources",
+          onChange: (id) => {
+            sourceFilter = id;
+            selKey = "";
+            history.replaceState(null, "", "#/updates");
+            draw();
+          },
+        }),
+        globalToggle,
+      ),
+      U.tabs("Installed sections", tab, [
         ["apps", `Installed apps (${apps.length})`],
         ["presets", `Installed presets (${pre.length})`],
         ["local", `Local apps (${loc.length})`],

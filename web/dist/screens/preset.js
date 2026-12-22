@@ -7,7 +7,7 @@ const ORIGINS = {
   store: ["Store", "#/store"],
   global: ["Global", "#/global"],
   projects: ["Projects", "#/projects"],
-  updates: ["Updates", "#/updates"],
+  updates: ["Installed", "#/updates"],
 };
 
 function parseTrailEntry(entry, fallbackSrc) {
