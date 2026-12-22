@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/hanzhad/delivery-gate/internal/runtime"
 )
 
 func TestGetUpdatesIncludesUsedInGlobal(t *testing.T) {
@@ -13,8 +16,10 @@ func TestGetUpdatesIncludesUsedInGlobal(t *testing.T) {
 	srv, err := New(Options{
 		Env:     env,
 		Version: "1.0.0",
-		Net: func(method, url string, headers map[string]string, body []byte) (int, map[string]string, []byte, error) {
-			return http.StatusOK, nil, []byte(`{"tag_name":"v1.0.0","assets":[]}`), nil
+		Net: runtime.MarketplaceNet{
+			HTTPGet: func(rawURL string, timeout time.Duration) ([]byte, error) {
+				return []byte(`{"tag_name":"v1.0.0","assets":[]}`), nil
+			},
 		},
 	})
 	if err != nil {
@@ -60,8 +65,10 @@ func TestPostUpdatesAllRequiresOwnerConfirmAndSucceeds(t *testing.T) {
 	srv, err := New(Options{
 		Env:     env,
 		Version: "1.0.0",
-		Net: func(method, url string, headers map[string]string, body []byte) (int, map[string]string, []byte, error) {
-			return http.StatusOK, nil, []byte(`{"apps":{},"presets":{}}`), nil
+		Net: runtime.MarketplaceNet{
+			HTTPGet: func(rawURL string, timeout time.Duration) ([]byte, error) {
+				return []byte(`{"apps":{},"presets":{}}`), nil
+			},
 		},
 	})
 	if err != nil {
