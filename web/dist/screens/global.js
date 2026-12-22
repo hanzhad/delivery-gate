@@ -195,8 +195,25 @@ function collectGlobalGroups(data, onToggleGuard) {
     };
   }).sort(cmp));
 
+  const presets = dedupe((data?.installed_presets || []).map((p) => {
+    const badges = [];
+    if (p.used_in_global) badges.push(["Global", "primary"]);
+    const pc = Array.isArray(p.used_in_projects) ? p.used_in_projects.length : 0;
+    if (pc > 0) badges.push([pc === 1 ? "1 project" : `${pc} projects`, "secondary"]);
+    if (!badges.length) badges.push(["Installed", "neutral"]);
+    return {
+      key: `preset:${p.ref}`,
+      icon: U.ti("preset"),
+      title: p.ref,
+      subtitle: p.version ? `v${p.version}` : (p.source || "preset"),
+      badges,
+    };
+  }).sort(cmp));
+
   const groups = [
+    { label: "Presets", items: presets },
     { label: "Global Skills", items: skills },
+
     { label: "Global Guards", items: guards },
     { label: "Global Rules", items: harnesses },
     { label: "Installed on this PC", items: installed },
@@ -205,7 +222,13 @@ function collectGlobalGroups(data, onToggleGuard) {
 }
 
 function resolveGlobalItem(data, nm) {
+  if (nm.startsWith("preset:")) {
+    const ref = nm.slice(7);
+    const pr = (data?.installed_presets || []).find((p) => p.ref === ref);
+    return pr ? { ...pr, name: pr.ref, provides: ["preset"], isPreset: true, isInstalled: true } : null;
+  }
   const meta = (data?.apps || []).find((a) => a.name === nm);
+
   const guard = (data?.guards || []).find((g) => g.app === nm);
   const harness = (data?.rules_sync?.harnesses || []).find((h) => h.app === nm);
   const inst = (data?.installed_apps || []).find((a) => a.name === nm);
@@ -356,8 +379,29 @@ export function renderGlobal({ ctx, route, header, main }) {
         return;
       }
 
-      const isInstalledApp = (data?.installed_apps || []).some((a) => a.name === key);
       const openConfig = () => wb.select("__config__");
+      if (item.isPreset) {
+        const entity = {
+          id: key,
+          name: item.name,
+          entityType: "preset",
+          kind: "preset",
+          provides: ["preset"],
+          version: item.version || "",
+          source: item.source || "",
+          githubUrl: item.github_url || "",
+          installed: true,
+          badges: [["preset", "neutral"]],
+          docs: { readme: "", rules: "", skill: "" },
+          settings: null,
+          storeDocSource: item.source || "",
+          presetOrigin: "global",
+        };
+        wb.setRight(EntityInspector({ ctx, entity, actions: [U.btn("Global config", openConfig, "sliders", "ghost")], onNavigate: ctx.navigate }));
+        return;
+      }
+      const isInstalledApp = (data?.installed_apps || []).some((a) => a.name === key);
+
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
         item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled, openConfigureEnv)), guardOn ? "alert-triangle" : "shield", "tonal") : null,

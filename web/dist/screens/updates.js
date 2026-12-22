@@ -132,10 +132,11 @@ export function renderUpdates({ ctx, route, header, main }) {
           installed: true,
           badges: [[sSrc, sSrc === "local" ? "secondary" : "primary"]],
           docs: { readme: "", rules: "", skill: "" },
-          settings: isPreTab ? { ref: sName, source: sSrc, version: it.version || "" } : null,
+          settings: null,
           settingsBanner: tab === "local" ? "Source changed? Re-register to refresh local snapshot." : null,
           filesAppName: isPreTab ? "" : sName,
           storeDocSource: sSrc,
+          presetOrigin: "updates",
         };
         const banner = tab === "local"
           ? U.div("dg-hb", Icon("alert-triangle", { size: 16 }), "Source changed? Re-register to refresh local snapshot.")

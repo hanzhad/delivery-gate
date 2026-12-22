@@ -48,6 +48,7 @@ export function EntityInspector({
   entity = {},
   actions = [],
   projectSlug = "",
+  hideOpenPreset = false,
   onNavigate,
 } = {}) {
   const ent = entity || {};
@@ -61,6 +62,8 @@ export function EntityInspector({
   const installed = Boolean(ent.installed);
   const filesAppName = String(ent.filesAppName || (entityType === "app" && installed ? name : ""));
   const storeDocSource = String(ent.storeDocSource || source || "");
+  const presetOrigin = String(ent.presetOrigin || "");
+  const presetTrail = Array.isArray(ent.presetTrail) ? ent.presetTrail : [];
   const nav = onNavigate || (ctx && ctx.navigate);
 
   const rawDocs = ent.docs && typeof ent.docs === "object" ? ent.docs : {};
@@ -74,6 +77,8 @@ export function EntityInspector({
   let settingsData = ent.settings !== undefined ? ent.settings : null;
   let attemptedSettings = settingsData !== null;
   let appIndexPromise = null;
+  let presetInspectPromise = null;
+  let presetInspectData = null;
   let reqId = 0;
 
   const root = U.div("dg-ei dg-cfg");
@@ -97,8 +102,20 @@ export function EntityInspector({
     version ? U.bdg(`v${version.replace(/^v/i, "")}`, "neutral") : null,
     source ? U.bdg(source, "secondary") : null,
   ];
-  const actionNodes = Array.isArray(actions) ? actions.filter(Boolean) : [];
+  const buildPresetHref = (pSrc, pRef, pTrail = presetTrail, itemKey = "") => {
+    const qs = new URLSearchParams();
+    if (presetOrigin) qs.set("from", presetOrigin);
+    if (pTrail.length) qs.set("trail", pTrail.join(","));
+    if (itemKey) qs.set("item", itemKey);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return `#/preset/${U.enc(pSrc || source || "official")}/${U.enc(pRef)}${suffix}`;
+  };
+  const openPresetBtn = entityType === "preset" && !hideOpenPreset && !ent.hideOpenPreset && name.includes("/")
+    ? U.btn("Open preset", () => { if (nav) nav(buildPresetHref(source || storeDocSource, name)); }, "external-link", "tonal")
+    : null;
+  const actionNodes = [openPresetBtn, ...(Array.isArray(actions) ? actions : [])].filter(Boolean);
   const header = U.div("dg-rb", U.row(...metaNodes), U.row(ghSlot, ...actionNodes));
+
 
   const tabItems = [];
   const hasPresetReadme = entityType === "preset" && (Boolean(docs.readme) || Boolean(storeDocSource));
@@ -108,6 +125,9 @@ export function EntityInspector({
   tabItems.push({ id: "rules", label: "Rules" });
   if (entityType !== "preset") {
     tabItems.push({ id: "skill", label: "Skill" });
+  }
+  if (entityType === "preset") {
+    tabItems.push({ id: "apps", label: "Apps" });
   }
   tabItems.push({ id: "settings", label: "Settings" });
   if (entityType !== "preset" && installed && filesAppName) {
@@ -133,7 +153,76 @@ export function EntityInspector({
     return appIndexPromise;
   };
 
+  const ensurePresetInspect = () => {
+    if (entityType !== "preset" || !name.includes("/") || !ctx || typeof ctx.api !== "function") {
+      return Promise.resolve(null);
+    }
+    if (presetInspectData) return Promise.resolve(presetInspectData);
+    if (!presetInspectPromise) {
+      const qs = new URLSearchParams({ ref: name });
+      if (source || storeDocSource) qs.set("source", source || storeDocSource);
+      presetInspectPromise = ctx.api(`/api/v1/presets/inspect?${qs.toString()}`).then((res) => {
+        presetInspectData = res;
+        if (!githubUrl && res && typeof res.github_url === "string" && res.github_url) {
+          githubUrl = res.github_url;
+          drawGhLink();
+        }
+        return res;
+      }).catch((err) => {
+        presetInspectPromise = null;
+        throw err;
+      });
+    }
+    return presetInspectPromise;
+  };
+
+  const renderApps = (myReq) => {
+    U.set(body, Skeleton({ lines: 4 }));
+    ensurePresetInspect().then((res) => {
+      if (myReq !== reqId) return;
+      const curSrc = (res && res.source) || source || storeDocSource || "official";
+      const nextTrail = [...presetTrail, `${curSrc}::${name}`];
+      const nested = Array.isArray(res && res.presets) ? res.presets : [];
+      const apps = Array.isArray(res && res.apps) ? res.apps : [];
+      const sections = [];
+      if (nested.length) {
+        sections.push(U.div("dg-s",
+          U.el("div", { className: "dg-grp-h" }, "Included Presets"),
+          U.div("dg-l", nested.map((pRef) => {
+            const cSrc = pRef.includes("/") ? pRef.split("/")[0] : curSrc;
+            return U.itemRow(U.ti("preset"), pRef, "Included preset", [["Preset", "neutral"]], () => {
+              if (nav) nav(buildPresetHref(cSrc, pRef, nextTrail));
+            });
+          })),
+        ));
+      }
+      if (apps.length) {
+        sections.push(U.div("dg-s",
+          U.el("div", { className: "dg-grp-h" }, "Included Apps"),
+          U.div("dg-l", apps.map((a) => {
+            const provs = Array.isArray(a.provides) ? a.provides : [];
+            const k = provs[0] || "layers";
+            const bs = [[a.enabled !== false ? "Enabled" : "Disabled", a.enabled !== false ? "primary" : "neutral"]];
+            if (!a.installed) bs.push(["Not installed", "secondary"]);
+            return U.itemRow(U.ti(k), a.name, a.description || k, bs, () => {
+              if (nav) nav(buildPresetHref(curSrc, name, presetTrail, `app:${a.name}`));
+            });
+          })),
+        ));
+      }
+      if (!sections.length) {
+        U.set(body, FileViewer({ filename: "preset.json", kind: "empty", emptyTitle: "No included presets or apps", emptyDescription: "This preset declares no nested presets or apps." }));
+        return;
+      }
+      U.set(body, U.div("dg-scroll-list", sections));
+    }).catch(() => {
+      if (myReq !== reqId) return;
+      U.set(body, FileViewer({ filename: "preset.json", kind: "empty", emptyTitle: "Failed to load preset apps", emptyDescription: "Select Apps again to retry." }));
+    });
+  };
+
   const fetchDocContent = async (tabKey) => {
+
     const spec = DOC_TABS[tabKey];
     if (!spec || !ctx || typeof ctx.api !== "function") return "";
 
@@ -230,6 +319,24 @@ export function EntityInspector({
   };
 
   const renderSettings = (myReq) => {
+    if (entityType === "preset" && !attemptedSettings && name.includes("/") && ctx && typeof ctx.api === "function") {
+      U.set(body, Skeleton({ lines: 4 }));
+      ensurePresetInspect().then((res) => {
+        if (myReq !== reqId) return;
+        attemptedSettings = true;
+        settingsData = (res && res.config) || settingsData || {};
+        renderSettingsContent();
+      }).catch(() => {
+        if (myReq !== reqId) return;
+        U.set(body, FileViewer({
+          filename: "preset.json",
+          kind: "empty",
+          emptyTitle: "Failed to load settings",
+          emptyDescription: "Select Settings again to retry.",
+        }));
+      });
+      return;
+    }
     if (settingsData !== null || attemptedSettings || !filesAppName || !ctx || typeof ctx.api !== "function") {
       renderSettingsContent();
       return;
@@ -265,6 +372,10 @@ export function EntityInspector({
 
   function drawBody() {
     const myReq = ++reqId;
+    if (activeTab === "apps") {
+      renderApps(myReq);
+      return;
+    }
     if (activeTab === "files") {
       U.set(body, U.appFilesView(ctx, filesAppName || name, { onNavigate: nav }));
       return;

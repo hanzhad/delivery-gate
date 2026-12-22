@@ -338,9 +338,10 @@ function detail(ctx, src, kind, name, header, main) {
         installed: inst,
         badges,
         docs: { readme: "", rules: "", skill: "" },
-        settings: entry?.meta || (curKind === "preset" ? {} : null),
+        settings: curKind === "preset" ? null : (entry?.meta || null),
         filesAppName: curKind === "app" && inst ? curName : "",
         storeDocSource: curSrc,
+        presetOrigin: "store",
       };
       wb.setRight(EntityInspector({
         ctx,
