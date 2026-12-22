@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
@@ -69,4 +70,30 @@ func ReadCatalogDoc(homeDir, sourceName, relPath string, netCfg MarketplaceNet) 
 	} else {
 		return fetchRefBytes(src, rel, netCfg)
 	}
+}
+
+// CollectCatalogTags returns sorted deduplicated kebab-case tags from index apps.
+func CollectCatalogTags(idx map[string]any) []string {
+	apps, _ := idx["apps"].(map[string]any)
+	seen := map[string]bool{}
+	for _, rawApp := range apps {
+		am, ok := rawApp.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, tag := range asStrSliceRT(am["tags"]) {
+			if core.ValidateKebabTags([]any{tag}, "CONFIG_ERROR") == nil {
+				seen[tag] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for tag := range seen {
+		out = append(out, tag)
+	}
+	sort.Strings(out)
+	return out
 }

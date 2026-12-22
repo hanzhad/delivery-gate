@@ -325,6 +325,11 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 		if ver, exists := pd["version"]; exists && !isSupportedVersion(ver) {
 			return nil, nil, nil, NewConfigError("", "ver")
 		}
+		if ap == "official" {
+			if pt, ok := pd["preset_type"].(string); ok && pt == "project" {
+				return nil, nil, nil, NewConfigError("CONFIG_ERROR", fmt.Sprintf("official preset %s/%s cannot have preset_type=project", ap, nm))
+			}
+		}
 		var branchGuidance []PresetRef
 		if subP, exists := pd["presets"]; exists {
 			sl, sr, sg, err := expandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
@@ -350,7 +355,7 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 				})
 			}
 		}
-		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags", "replaces_guidance", "suppress_guidance"), inPreset: true})
+		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags", "replaces_guidance", "suppress_guidance", "preset_type", "folder"), inPreset: true})
 		refs = append(refs, ref)
 		guidance = appendPresetRefDedup(guidance, ref)
 	}

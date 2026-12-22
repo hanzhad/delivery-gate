@@ -37,7 +37,7 @@ var (
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance")
+	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance preset_type folder")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
@@ -49,6 +49,8 @@ var (
 
 var (
 	identRe         = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	kebabTagRe      = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+	semverRe        = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 	urlSchemeRe     = regexp.MustCompile(`(?i)(?:https?|ssh|git|file)://`)
 	ovrReasonRe     = regexp.MustCompile(`(?:^|\.)overrides\[\d+\]\.reason$|^override\.reason$`)
 	homePathRe      = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.*-])/(?:home|Users)/[^/\s'"]+`)
@@ -299,6 +301,49 @@ func ValidateTags(raw any, code string) error {
 	return eachSliceItem(raw, "bad tags", code, func(item any) error { _, err := requireString(item, "tags", code); return err })
 }
 
+// ValidatePresetType validates a preset_type value ("general" or "project").
+func ValidatePresetType(v any, code string) (string, error) {
+	s, ok := v.(string)
+	if !ok || (s != "general" && s != "project") {
+		return "", NewConfigError(code, "bad preset_type")
+	}
+	return s, nil
+}
+
+// ValidatePresetFolder validates a safe relative forward-slash folder path.
+func ValidatePresetFolder(v any, code string) (string, error) {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") || hasControlChar(s, false) || strings.Contains(s, "\\") || winDriveRe.MatchString(s) {
+		return "", NewConfigError(code, "bad folder")
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "" || seg == "." || seg == ".." || !identRe.MatchString(seg) {
+			return "", NewConfigError(code, "bad folder")
+		}
+	}
+	return s, nil
+}
+
+// ValidateKebabTags validates that raw is a list of lowercase kebab-case tags.
+func ValidateKebabTags(raw any, code string) error {
+	return eachSliceItem(raw, "bad tags", code, func(item any) error {
+		s, ok := item.(string)
+		if !ok || !kebabTagRe.MatchString(s) {
+			return NewConfigError(code, "bad tags")
+		}
+		return nil
+	})
+}
+
+// ValidateMinEngineVersion validates a semantic version string.
+func ValidateMinEngineVersion(v any, code string) (string, error) {
+	s, ok := v.(string)
+	if !ok || !semverRe.MatchString(s) {
+		return "", NewConfigError(code, "bad min_engine_version")
+	}
+	return s, nil
+}
+
 // ValidateScopes validates an app manifest scopes list drawn strictly from ValidScopes.
 func ValidateScopes(raw any, code string) ([]string, error) {
 	items, ok := asAnySlice(raw)
@@ -457,7 +502,7 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		return err
 	}
 	if !allowPresetGuidance {
-		for _, pk := range []string{"replaces_guidance", "suppress_guidance"} {
+		for _, pk := range []string{"replaces_guidance", "suppress_guidance", "preset_type", "folder"} {
 			if _, exists := m[pk]; exists {
 				return NewConfigError(code, "preset-only key: "+pk)
 			}
@@ -468,6 +513,8 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		checkKey(m, "repo", true, func(v any) error { _, e := ValidateSlug(v, "repo", code); return e }),
 		checkKey(m, "default_branch", true, func(v any) error { _, e := ValidateRelSlash(v, "dbr", code); return e }),
 		checkKey(m, "allowed_base_branches", false, func(v any) error { _, e := ValidateAllowedBaseBranches(v, code); return e }),
+		checkKey(m, "preset_type", false, func(v any) error { _, e := ValidatePresetType(v, code); return e }),
+		checkKey(m, "folder", false, func(v any) error { _, e := ValidatePresetFolder(v, code); return e }),
 		checkKey(m, "replaces_guidance", false, checkBool("replaces_guidance", code)),
 		checkKey(m, "suppress_guidance", false, func(v any) error {
 			return eachSliceItem(v, "suppress_guidance", code, func(it any) error {
