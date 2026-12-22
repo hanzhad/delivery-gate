@@ -59,9 +59,10 @@ function mergeEnvEntries(envStatus, envFile, prefillKeys, scope) {
   return list;
 }
 
-export function EnvManager(ctx, { saveUrl, scope = "project", envStatus, envFile, prefillKeys, onSaved } = {}) {
+export function EnvManager(ctx, { saveUrl, scope = "project", envStatus, envFile, prefillKeys, envPrefixes = [], onSaved } = {}) {
   const entries = mergeEnvEntries(envStatus, envFile, prefillKeys, scope);
   const fileKeys = new Set((envFile?.keys || []).map((k) => String(k || "").trim()).filter(Boolean));
+  const prefixes = Array.from(new Set((envPrefixes || []).map((p) => String(p || "").trim()).filter(Boolean))).sort();
 
   const rows = entries.map((k) => {
     const valInput = U.el("input", {
@@ -133,57 +134,88 @@ export function EnvManager(ctx, { saveUrl, scope = "project", envStatus, envFile
       U.div("dg-env-controls", valInput, saveBtn, unsetBtn));
   });
 
-  const keyInput = U.el("input", {
-    type: "text",
-    className: "dg-i dg-env-key-in",
-    placeholder: "KEY",
-    autocomplete: "off",
-    "aria-label": "Key name",
-  });
-  const addValInput = U.el("input", {
-    type: "password",
-    className: "dg-i dg-env-val",
-    placeholder: "Secret value",
-    autocomplete: "off",
-    "aria-label": "Secret value",
-  });
-  const addBtn = U.btn("Add", async () => {
-    const key = keyInput.value.trim();
-    const val = addValInput.value;
-    if (!key) {
-      ctx.toast("Enter a key name.");
-      keyInput.focus();
-      return;
-    }
-    if (!val) {
-      ctx.toast("Enter a value.");
-      addValInput.focus();
-      return;
-    }
-    addBtn.disabled = true;
-    try {
-      await ctx.api(saveUrl, {
-        method: "PUT",
-        body: { set: { [key]: val }, confirm_owner: true },
-      });
+  let addToggleBtn = null;
+  let addRow = null;
+  if (prefixes.length > 0) {
+    const prefixSelect = U.el("select", {
+      className: "dg-i dg-env-prefix-sel",
+      "aria-label": "Key prefix",
+    }, ...prefixes.map((p) => U.el("option", { value: p }, p)));
+    const keyInput = U.el("input", {
+      type: "text",
+      className: "dg-i dg-env-key-in",
+      placeholder: "KEY_SUFFIX",
+      autocomplete: "off",
+      "aria-label": "Key suffix",
+    });
+    const addValInput = U.el("input", {
+      type: "password",
+      className: "dg-i dg-env-val",
+      placeholder: "Secret value",
+      autocomplete: "off",
+      "aria-label": "Secret value",
+    });
+
+    const collapseAddForm = () => {
       keyInput.value = "";
       addValInput.value = "";
-      ctx.toast(`Saved ${key}.`);
-      if (onSaved) onSaved();
-    } catch (e) {
-      ctx.toast(e.message);
-    } finally {
-      addBtn.disabled = false;
-    }
-  }, "plus", "tonal");
+      addRow.hidden = true;
+      addToggleBtn.setAttribute("aria-expanded", "false");
+    };
 
-  const addRow = U.div("dg-env-add",
-    U.el("div", { className: "dg-env-add-label" }, "Add key"),
-    U.div("dg-env-controls", keyInput, addValInput, addBtn));
+    const addBtn = U.btn("Add", async () => {
+      const suffix = keyInput.value.trim().toUpperCase();
+      const val = addValInput.value;
+      if (!suffix) {
+        ctx.toast("Enter a key suffix.");
+        keyInput.focus();
+        return;
+      }
+      if (!val) {
+        ctx.toast("Enter a value.");
+        addValInput.focus();
+        return;
+      }
+      const fullKey = `${prefixSelect.value}${suffix}`;
+      addBtn.disabled = true;
+      try {
+        await ctx.api(saveUrl, {
+          method: "PUT",
+          body: { set: { [fullKey]: val }, confirm_owner: true },
+        });
+        collapseAddForm();
+        ctx.toast(`Saved ${fullKey}.`);
+        if (onSaved) onSaved();
+      } catch (e) {
+        ctx.toast(e.message);
+      } finally {
+        addBtn.disabled = false;
+      }
+    }, "plus", "tonal");
+
+    const cancelBtn = U.btn("Cancel", () => {
+      collapseAddForm();
+    }, null, "ghost");
+
+    addRow = U.div("dg-env-add",
+      U.el("div", { className: "dg-env-add-label" }, "Add prefix key"),
+      U.div("dg-env-add-controls", prefixSelect, keyInput, addValInput, addBtn, cancelBtn));
+    addRow.hidden = true;
+
+    addToggleBtn = U.btn("Add prefix key", () => {
+      const nextOpen = addRow.hidden;
+      addRow.hidden = !nextOpen;
+      addToggleBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      if (nextOpen) keyInput.focus();
+    }, "plus", "tonal");
+    addToggleBtn.classList.add("dg-env-add-toggle");
+    addToggleBtn.setAttribute("aria-expanded", "false");
+  }
 
   return U.div("dg-env",
     envFile?.error ? U.Err(envFile.error) : null,
     rows.length ? U.div("dg-env-list", rows) : U.sub("No .env keys configured."),
+    addToggleBtn,
     addRow);
 }
 

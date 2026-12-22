@@ -85,13 +85,19 @@
 .dg-src-sub{font-size:12px;color:var(--on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dg-env{display:flex;flex-direction:column;gap:10px;min-width:0}
 .dg-env-list{display:flex;flex-direction:column;gap:8px;min-width:0}
-.dg-env-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-low);min-width:0}
+.dg-env-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-lowest);box-shadow:var(--shadow-card);min-width:0}
 .dg-env-meta{display:flex;align-items:center;gap:8px;min-width:0;flex:0 1 auto}
 .dg-env-key{font:600 12.5px var(--font-mono);color:var(--on-surface);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}
 .dg-env-controls{display:flex;align-items:center;gap:8px;flex:1 1 260px;min-width:0;flex-wrap:wrap}
 .dg-env-val{flex:1 1 160px;min-width:120px}
 .dg-env-key-in{flex:0 1 180px;min-width:120px;font-family:var(--font-mono)}
-.dg-env-add{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-low);min-width:0}
+.dg-env-add{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-container-lowest);box-shadow:var(--shadow-card);min-width:0}
+.dg-env-add[hidden]{display:none}
+.dg-env-add-controls{display:flex;align-items:center;gap:8px;flex:none;min-width:0;flex-wrap:wrap}
+.dg-env-prefix-sel{width:auto;flex:0 0 auto;font-family:var(--font-mono);font-weight:600;cursor:pointer}
+.dg-env-add-toggle{align-self:flex-start}
+.dg-env .dg-i{background:var(--surface-container-low)}
+.dg-env-row--highlight .dg-i{background:var(--surface-container-lowest)}
 .dg-env-add-label{font:600 12px var(--font-body);color:var(--on-surface-variant)}
 .dg-env-row--highlight{background:var(--error-container);color:var(--on-error-container)}
 .dg-env-apps{font:500 11.5px var(--font-mono);color:var(--on-surface-variant);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:220px}

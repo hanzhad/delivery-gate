@@ -87,7 +87,7 @@ function dedupEnv(list) {
   return Array.from(m.values());
 }
 
-function envStrip(ctx, slug, list, onSaved, { envFile, prefillKeys } = {}) {
+function envStrip(ctx, slug, list, onSaved, { envFile, prefillKeys, envPrefixes } = {}) {
   const env = dedupEnv(list).map((k) => ({ ...k, tone: k.present ? "primary" : "secondary" }));
   const setCount = env.filter((k) => k.present).length;
   const meta = env.length ? `${setCount}/${env.length} set (presence only)` : "None";
@@ -98,6 +98,7 @@ function envStrip(ctx, slug, list, onSaved, { envFile, prefillKeys } = {}) {
         envStatus: list,
         envFile,
         prefillKeys,
+        envPrefixes,
         onSaved,
       })
     : U.envEditor(ctx, {
@@ -289,10 +290,15 @@ function detail(ctx, slug, initialItem, header, main) {
         const rawTab = Array.from(editor.querySelectorAll('[role="tab"]')).find((b) => b.textContent === "Raw JSON");
         if (rawTab) rawTab.click();
       }
+      const envPrefixes = Array.from(new Set((ins?.apps || [])
+        .filter((a) => a && a.enabled !== false)
+        .flatMap((a) => (Array.isArray(a.env_prefixes) ? a.env_prefixes : []))
+        .map((x) => String(x || "").trim())
+        .filter(Boolean))).sort();
       wb.setRight(
         cfgErr ? U.Err(cfgErr) : null,
         editor,
-        envStrip(ctx, slug, ins?.env_status, () => { pendingEnvKeys = []; cache.ins.delete(slug); reload(); }, { envFile: ins?.env_file, prefillKeys: pendingEnvKeys }));
+        envStrip(ctx, slug, ins?.env_status, () => { pendingEnvKeys = []; cache.ins.delete(slug); reload(); }, { envFile: ins?.env_file, prefillKeys: pendingEnvKeys, envPrefixes }));
       return;
     }
     const item = resolveItem(curKey);
