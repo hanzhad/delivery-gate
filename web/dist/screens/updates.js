@@ -29,7 +29,12 @@ export function renderUpdates({ ctx, route, header, main }) {
 
   const draw = () => {
     const up = d?.upgrade || {};
-    U.set(header, U.h1("Updates"), Button({
+    U.set(header, U.row(
+      U.h1("Updates"),
+      d?.upgrade ? U.bdg(up.update_available ? `${up.current_version || "dev"} -> ${up.latest_version || "?"}` : `v${up.current_version || "dev"}`, "secondary") : null,
+      d?.upgrade ? U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary") : null,
+      up.platform ? U.bdg(up.platform) : null,
+    ), Button({
       label: up.update_available ? `Upgrade ${up.latest_version}` : "Upgrade",
       variant: "primary",
       icon: "refresh",
@@ -171,10 +176,6 @@ export function renderUpdates({ ctx, route, header, main }) {
 
     U.set(main,
       d?.upgrade_error ? U.Err(d.upgrade_error) : null,
-      U.crd("Engine", U.row(
-        U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary"),
-        up.platform ? U.bdg(up.platform) : null,
-      ), { subtitle: `${up.current_version || "dev"} -> ${up.latest_version || up.current_version || "?"}`, tone: "low" }),
       U.tabs("Updates sections", tab, [
         ["apps", `Installed apps (${apps.length})`],
         ["presets", `Installed presets (${pre.length})`],
