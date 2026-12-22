@@ -498,7 +498,103 @@ function splitWorkbench({title,subtitle="",actions=null,pinnedRow=null,groups=nu
   return{root,rightPane,select,setRight};
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench};
+function envEditor(ctx,{saveUrl,envStatus,onSaved}={}){
+  const byKey=new Map();
+  for(const item of (envStatus||[])){
+    const key=String(item?.key||"").trim();
+    if(!key)continue;
+    const prev=byKey.get(key);
+    byKey.set(key,{key,present:Boolean(prev?.present||item.present),tone:item.tone||prev?.tone||""});
+  }
+  const keys=Array.from(byKey.values());
+  const rows=keys.map((k)=>{
+    const valInput=el("input",{
+      type:"password",
+      className:"dg-i dg-env-val",
+      placeholder:k.present?"Enter new value":"Enter value",
+      autocomplete:"off",
+      "aria-label":`Value for ${k.key}`,
+    });
+    const saveBtn=btn("Save",async()=>{
+      const val=valInput.value;
+      if(!val){ctx.toast("Enter a value first.");valInput.focus();return;}
+      saveBtn.disabled=true;
+      try{
+        await ctx.api(saveUrl,{method:"PUT",body:{set:{[k.key]:val},confirm_owner:true}});
+        valInput.value="";
+        ctx.toast(`Saved ${k.key}.`);
+        if(onSaved)onSaved();
+      }catch(e){
+        ctx.toast(e.message);
+      }finally{
+        saveBtn.disabled=false;
+      }
+    },"check","tonal");
+    const removeBtn=k.present?btn("Remove",()=>{
+      ctx.confirmOwner({
+        title:`Remove ${k.key}`,
+        subtitle:`Remove ${k.key} from .env.`,
+        confirmLabel:"Remove",
+        onConfirm:async()=>{
+          try{
+            await ctx.api(saveUrl,{method:"PUT",body:{unset:[k.key],confirm_owner:true}});
+            valInput.value="";
+            ctx.toast(`Removed ${k.key}.`);
+            if(onSaved)onSaved();
+          }catch(e){
+            ctx.toast(e.message);
+          }
+        },
+      });
+    },"trash","ghost"):null;
+    const tone=k.tone||(k.present?"primary":"secondary");
+    return div("dg-env-row",
+      div("dg-env-meta",
+        el("span",{className:"dg-env-key",title:k.key},k.key),
+        bdg(k.present?"Set":"Missing",tone,k.present?"check":"info")),
+      div("dg-env-controls",valInput,saveBtn,removeBtn));
+  });
+  const keyInput=el("input",{
+    type:"text",
+    className:"dg-i dg-env-key-in",
+    placeholder:"KEY",
+    autocomplete:"off",
+    "aria-label":"Key name",
+  });
+  const addValInput=el("input",{
+    type:"password",
+    className:"dg-i dg-env-val",
+    placeholder:"Secret value",
+    autocomplete:"off",
+    "aria-label":"Secret value",
+  });
+  const addBtn=btn("Add",async()=>{
+    const key=keyInput.value.trim();
+    const val=addValInput.value;
+    if(!key){ctx.toast("Enter a key name.");keyInput.focus();return;}
+    if(!val){ctx.toast("Enter a value.");addValInput.focus();return;}
+    addBtn.disabled=true;
+    try{
+      await ctx.api(saveUrl,{method:"PUT",body:{set:{[key]:val},confirm_owner:true}});
+      keyInput.value="";
+      addValInput.value="";
+      ctx.toast(`Saved ${key}.`);
+      if(onSaved)onSaved();
+    }catch(e){
+      ctx.toast(e.message);
+    }finally{
+      addBtn.disabled=false;
+    }
+  },"plus","tonal");
+  const addRow=div("dg-env-add",
+    el("div",{className:"dg-env-add-label"},"Add key"),
+    div("dg-env-controls",keyInput,addValInput,addBtn));
+  return div("dg-env",
+    rows.length?div("dg-env-list",rows):sub("No .env keys configured."),
+    addRow);
+}
+
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench,envEditor};
 
 const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};
