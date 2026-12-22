@@ -65,7 +65,11 @@ var (
 	guardDGSubRe          = regexp.MustCompile(`(?:^|[/\\'"(\s=:])\.delivery-gate(?:[/\\]+([^'"\s),;]+)|[/\\'"\s),;]|$)`)
 	guardPwshWriteCmds    = wordSet("set-content out-file add-content new-item remove-item move-item copy-item")
 	guardPwshPathFlags    = wordSet("-path -literalpath -filepath -destination")
-	guardPwshNonPathFlags = wordSet("-value -encoding -itemtype -width -delimiter -stream -credential -filter -include -exclude -name")
+	guardPwshNonPathFlags      = wordSet("-value -encoding -itemtype -width -delimiter -stream -credential -filter -include -exclude -name")
+	guardProtectedControlEnvRe = regexp.MustCompile(`(?i)\b(DELIVERY_GATE_(?:BYPASS|GUARDED))\b`)
+	guardProtectedEnvAssignRe  = regexp.MustCompile(`(?i)^\$?(?:env:)?(DELIVERY_GATE_(?:BYPASS|GUARDED))(?:=|$)`)
+	guardProtectedPwshEnvRe    = regexp.MustCompile(`(?i)\$\{?env:(DELIVERY_GATE_(?:BYPASS|GUARDED))\}?`)
+	guardEnvMutateBuiltins     = wordSet("export declare typeset set setx unset set-item remove-item")
 )
 
 func effectiveRootSession(c GuardContext) string {
@@ -265,6 +269,113 @@ func hostDenyReason(ctx GuardContext) string {
 	}
 	return "host-checkout write blocked: use an isolated workspace; if isolated workspace tools are unavailable, stop and report."
 }
+func protectedEnvDeny(name string) *GuardDecision {
+	return denyDecision("protected env var " + strings.ToUpper(name) + " cannot be modified by agents")
+}
+
+func checkProtectedEnvMap(uArgs map[string]any) *GuardDecision {
+	if uArgs == nil {
+		return nil
+	}
+	switch em := uArgs["env"].(type) {
+	case map[string]any:
+		for k := range em {
+			if m := guardProtectedEnvAssignRe.FindStringSubmatch(strings.TrimSpace(k)); m != nil {
+				return protectedEnvDeny(m[1])
+			}
+		}
+	case map[string]string:
+		for k := range em {
+			if m := guardProtectedEnvAssignRe.FindStringSubmatch(strings.TrimSpace(k)); m != nil {
+				return protectedEnvDeny(m[1])
+			}
+		}
+	}
+	return nil
+}
+
+func checkInlineEnvTamper(toks []ShellToken) *GuardDecision {
+	if len(toks) == 0 {
+		return nil
+	}
+	c := guardCmdBase(toks[0].Value)
+	for i := 1; i < len(toks); i++ {
+		t := toks[i].Value
+		lo := strings.ToLower(t)
+		isScript := false
+		switch {
+		case guardPyCmdRe.MatchString(c):
+			isScript = t == "-c" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c'))
+		case c == "node" || c == "ruby" || c == "perl":
+			isScript = t == "-e" || t == "-p"
+		case guardPwshShells[c]:
+			isScript = lo == "-command" || lo == "-c"
+		case guardPosixShells[c]:
+			isScript = strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')
+		}
+		if !isScript {
+			continue
+		}
+		for j := i + 1; j < len(toks); j++ {
+			if m := guardProtectedControlEnvRe.FindStringSubmatch(toks[j].Value); m != nil {
+				return protectedEnvDeny(m[1])
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func checkProtectedEnvTamper(envAssigns []string, rawToks []ShellToken, cmdToks []string) *GuardDecision {
+	// Surface 1: UnwrapCommandResult.EnvAssignments
+	for _, entry := range envAssigns {
+		if m := guardProtectedEnvAssignRe.FindStringSubmatch(strings.TrimSpace(entry)); m != nil {
+			return protectedEnvDeny(m[1])
+		}
+	}
+	// Surface 2: Raw and unwrapped tokens (assignments, builtins, PowerShell env provider)
+	for _, tok := range rawToks {
+		if m := guardProtectedPwshEnvRe.FindStringSubmatch(tok.Value); m != nil {
+			return protectedEnvDeny(m[1])
+		}
+	}
+	for i, tok := range cmdToks {
+		trimmed := strings.TrimSpace(tok)
+		if m := guardProtectedPwshEnvRe.FindStringSubmatch(trimmed); m != nil {
+			return protectedEnvDeny(m[1])
+		}
+		if i == 0 {
+			if strings.Contains(trimmed, "=") {
+				if m := guardProtectedEnvAssignRe.FindStringSubmatch(trimmed); m != nil {
+					return protectedEnvDeny(m[1])
+				}
+			}
+			base := guardCmdBase(trimmed)
+			if guardEnvMutateBuiltins[base] || base == "env" {
+				for _, arg := range cmdToks[1:] {
+					if m := guardProtectedControlEnvRe.FindStringSubmatch(arg); m != nil {
+						return protectedEnvDeny(m[1])
+					}
+				}
+			}
+		}
+	}
+	// Surface 3: Inline scripts
+	if d := checkInlineEnvTamper(rawToks); d != nil {
+		return d
+	}
+	if len(cmdToks) > 0 {
+		ct := make([]ShellToken, len(cmdToks))
+		for i, v := range cmdToks {
+			ct[i] = ShellToken{Value: v}
+		}
+		if d := checkInlineEnvTamper(ct); d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
 func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 	if len(cmdToks) < 2 || guardCmdBase(cmdToks[0]) != "delivery-gate" {
 		return nil
@@ -295,7 +406,7 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 		sub = "app " + pos[1]
 	} else if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
 		sub = "app source " + pos[2]
-	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") {
+	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") || (pos[0] == "shell-harness" && (pos[1] == "install" || pos[1] == "uninstall")) {
 		sub = pos[0] + " " + pos[1]
 	}
 	if sub != "" {
@@ -658,11 +769,14 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		return nil
 	}
 	dec, rwa := GuardDecision{Action: GuardActionAllow}, map[string]any{}
+	if enginePerimeter && (ts == "gate_config_set" || ts == "gate_override_set") {
+		dec = GuardDecision{Action: GuardActionAsk, Reason: ts}
+	}
 	if enforceLayerB {
-		if enginePerimeter && (ts == "gate_config_set" || ts == "gate_override_set") {
-			dec = GuardDecision{Action: GuardActionAsk, Reason: ts}
-		}
 		dec = mergeDecision(dec, bindDeliveryGateMCP(ts, uArgs, ctx), rwa)
+	}
+	if enginePerimeter {
+		dec = pickDecision(dec, checkProtectedEnvMap(uArgs))
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
 	var views, allRedirs, stack []string
@@ -670,6 +784,13 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	var evalSeg func(sp []ShellToken, c GuardContext, jn string) string
 	evalSeg = func(sp []ShellToken, c GuardContext, jn string) string {
 		un := UnwrapCommand(sp, c.CLIModuleAliases, guardBaseDir(c))
+		if enginePerimeter {
+			rawVals := make([]string, len(sp))
+			for i, tk := range sp {
+				rawVals[i] = tk.Value
+			}
+			dec = pickDecision(dec, checkProtectedEnvTamper(un.EnvAssignments, sp, rawVals))
+		}
 		if hasControlOp(un.Tokens) {
 			sd := un.Dir
 			for _, sub := range SplitShellSegments(un.Tokens) {
@@ -691,6 +812,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 			}
 		}
 		if enginePerimeter {
+			dec = pickDecision(dec, checkProtectedEnvTamper(un.EnvAssignments, sp, cmdToks))
 			dec = pickDecision(dec, checkDeliveryGateCLI(cmdToks))
 		}
 		cmdOnly := make([]ShellToken, len(cmdToks))

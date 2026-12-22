@@ -76,6 +76,23 @@ var osBaseEnv = map[string]bool{
 
 var osBaseEnvPrefixes = []string{"GIT_"}
 
+var forbiddenAppEnvKeys = map[string]bool{
+	"DELIVERY_GATE_BYPASS":  true,
+	"DELIVERY_GATE_GUARDED": true,
+}
+
+func isForbiddenAppEnvPrefix(upperPfx string) bool {
+	if forbiddenAppEnvKeys[upperPfx] {
+		return true
+	}
+	for target := range forbiddenAppEnvKeys {
+		if strings.HasPrefix(target, upperPfx) && len(upperPfx) >= len("DELIVERY_GATE") {
+			return true
+		}
+	}
+	return false
+}
+
 // OSBaseEnvKeys returns a sorted copy of the default OS environment allowlist.
 func OSBaseEnvKeys() []string {
 	keys := make([]string, 0, len(osBaseEnv))
@@ -207,9 +224,19 @@ func ScrubAppEnv(environ map[string]string, opts ScrubAppEnvOptions) (map[string
 	if err != nil {
 		return nil, err
 	}
+	for _, k := range allowNames {
+		if forbiddenAppEnvKeys[k] {
+			return nil, trustErr("TRUST_ERROR", fmt.Sprintf("forbidden env_allowlist key:%q", k), nil)
+		}
+	}
 	prefixNames, err := validateEnvNames(opts.EnvPrefixes, "env_prefixes")
 	if err != nil {
 		return nil, err
+	}
+	for _, pfx := range prefixNames {
+		if isForbiddenAppEnvPrefix(pfx) {
+			return nil, trustErr("TRUST_ERROR", fmt.Sprintf("forbidden env_prefixes entry:%q", pfx), nil)
+		}
 	}
 
 	src := environ
@@ -231,10 +258,14 @@ func ScrubAppEnv(environ map[string]string, opts ScrubAppEnvOptions) (map[string
 	out := make(map[string]string, len(src)+3)
 	for k, v := range src {
 		ku := strings.ToUpper(k)
+		if forbiddenAppEnvKeys[ku] {
+			continue
+		}
 		if exact[ku] || hasAnyPrefix(ku, prefixes) {
 			out[k] = v
 		}
 	}
+	out["DELIVERY_GATE_GUARDED"] = "1"
 	out["PYTHONUTF8"] = "1"
 	out["PYTHONIOENCODING"] = "utf-8"
 	if opts.IsPython {
