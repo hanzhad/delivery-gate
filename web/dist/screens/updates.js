@@ -29,7 +29,15 @@ export function renderUpdates({ ctx, route, header, main }) {
 
   const draw = () => {
     const up = d?.upgrade || {};
-    U.set(header, U.h1("Updates"), Button({
+    const curVer = up.current_version || "dev";
+    const latestVer = up.latest_version || curVer;
+    const verText = up.update_available ? `${curVer} -> ${latestVer}` : `v${curVer.replace(/^v/i, "")}`;
+    U.set(header, U.row(
+      U.h1("Updates"),
+      d?.upgrade ? U.bdg(verText, "neutral") : null,
+      d?.upgrade ? U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary") : null,
+      up.platform ? U.bdg(up.platform, "neutral") : null,
+    ), Button({
       label: up.update_available ? `Upgrade ${up.latest_version}` : "Upgrade",
       variant: "primary",
       icon: "refresh",
@@ -131,6 +139,7 @@ export function renderUpdates({ ctx, route, header, main }) {
           settingsBanner: tab === "local" ? "Source changed? Re-register to refresh local snapshot." : null,
           filesAppName: isPreTab ? "" : sName,
           storeDocSource: sSrc,
+          presetOrigin: isPreTab ? "updates" : "",
         };
         const banner = tab === "local"
           ? U.div("dg-hb", Icon("alert-triangle", { size: 16 }), "Source changed? Re-register to refresh local snapshot.")
@@ -171,10 +180,6 @@ export function renderUpdates({ ctx, route, header, main }) {
 
     U.set(main,
       d?.upgrade_error ? U.Err(d.upgrade_error) : null,
-      U.crd("Engine", U.row(
-        U.bdg(up.update_available ? "Update available" : "Up to date", up.update_available ? "secondary" : "primary"),
-        up.platform ? U.bdg(up.platform) : null,
-      ), { subtitle: `${up.current_version || "dev"} -> ${up.latest_version || up.current_version || "?"}`, tone: "low" }),
       U.tabs("Updates sections", tab, [
         ["apps", `Installed apps (${apps.length})`],
         ["presets", `Installed presets (${pre.length})`],

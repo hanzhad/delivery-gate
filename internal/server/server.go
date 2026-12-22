@@ -263,6 +263,8 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	case "GET store/sources":
 		srcs, err := runtime.ListSources(s.Env.HomeDir)
 		return M{"ok": true, "sources": slices.Clone(srcs)}, err
+	case "GET presets/inspect":
+		return s.handlePresetInspect(r)
 	case "GET updates":
 		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 		lockPresets := mapOrNil(lock["presets"])
@@ -793,6 +795,29 @@ func (s *Server) handleGlobalGet() (any, error) {
 		guards = append(guards, g)
 	}
 	slices.SortFunc(harnesses, func(a, b M) int { return strings.Compare(strF(a, "app"), strF(b, "app")) })
+	globalPresetUsed, projPresetUsed := s.presetUsageIndex(homeCfg)
+	installedPresetsList, _ := runtime.ListPresets(s.Env.HomeDir)
+	lockPresets := mapOrNil(lock["presets"])
+	installedPresetsOut := make([]M, 0, len(installedPresetsList))
+	for _, p := range installedPresetsList {
+		lEnt := mapOrNil(lockPresets[p.Ref])
+		srcURL := strF(lEnt, "source_url")
+		shortName := p.Ref
+		if _, after, ok := strings.Cut(p.Ref, "/"); ok {
+			shortName = after
+		}
+		usedSlugs := projPresetUsed[p.Ref]
+		if usedSlugs == nil {
+			usedSlugs = []string{}
+		}
+		installedPresetsOut = append(installedPresetsOut, M{
+			"ref": p.Ref, "version": p.Version, "source": p.Source,
+			"github_url":       githubURLFromSource(srcURL, "presets", shortName),
+			"used_in_global":   globalPresetUsed[p.Ref],
+			"used_in_projects": usedSlugs,
+		})
+	}
+	slices.SortFunc(installedPresetsOut, func(a, b M) int { return strings.Compare(strF(a, "ref"), strF(b, "ref")) })
 	envFile := M{"exists": false, "keys": []string{}}
 	if vErr := runtime.VerifyHomeEnv(s.Env.HomeDir); vErr != nil {
 		envFile["error"] = vErr.Error()
@@ -806,12 +831,298 @@ func (s *Server) handleGlobalGet() (any, error) {
 	if envStatus == nil {
 		envStatus = []runtime.EnvKeyStatus{}
 	}
-	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "apps": appsOut, "installed_apps": installedOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir), "env_status": envStatus, "env_file": envFile}
+	resp := M{"ok": true, "config": homeCfg, "resolved": core.ConfigToDict(cfg), "presets": cfg.Presets, "installed_presets": installedPresetsOut, "apps": appsOut, "installed_apps": installedOut, "skills": skills, "guards": guards, "rules_sync": M{"harnesses": harnesses, "configured": homeCfg.Harnesses}, "doctor": runtime.Doctor(s.Env.HomeDir), "env_status": envStatus, "env_file": envFile}
 	if cfgErr != nil {
 		resp["config_error"] = cfgErr.Error()
 	}
 	return resp, nil
 }
+func presetRefFromAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		for _, k := range []string{"ref", "app", "name"} {
+			if s := strF(x, k); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) sourceURLForName(src string) string {
+	if src == "official" {
+		if offURL, err := runtime.ResolveOfficialIndexURL(s.Net.OfficialIndexURL, nil); err == nil {
+			return offURL
+		}
+		return ""
+	}
+	srcs, _ := runtime.ListSources(s.Env.HomeDir)
+	for _, ent := range srcs {
+		if strF(ent, "name") == src {
+			return strF(ent, "url")
+		}
+	}
+	return ""
+}
+
+func (s *Server) presetUsageIndex(homeCfg runtime.HomeConfig) (map[string]bool, map[string][]string) {
+	globalUsed := map[string]bool{}
+	for _, p := range homeCfg.Presets {
+		if ref := presetRefFromAny(p); ref != "" {
+			globalUsed[ref] = true
+		}
+	}
+	projUsed := map[string][]string{}
+	known, _ := runtime.LoadKnownProjects(s.Env.StateDir)
+	for _, kp := range known {
+		rawCfg, err := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+		if err != nil {
+			continue
+		}
+		rawPresets, _ := rawCfg["presets"].([]any)
+		seen := map[string]bool{}
+		for _, p := range rawPresets {
+			ref := presetRefFromAny(p)
+			if ref == "" || seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			projUsed[ref] = append(projUsed[ref], kp.ProjectSlug)
+		}
+	}
+	for k := range projUsed {
+		slices.Sort(projUsed[k])
+	}
+	return globalUsed, projUsed
+}
+
+func (s *Server) handlePresetInspect(r *http.Request) (any, error) {
+	ref := strings.TrimSpace(r.URL.Query().Get("ref"))
+	prov, name, ok := strings.Cut(ref, "/")
+	if !ok || prov == "" || name == "" || strings.Contains(name, "/") {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid preset ref")
+	}
+	if _, err := runtime.SafeIdentifier(prov); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid preset provider")
+	}
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid preset name")
+	}
+	src := strings.TrimSpace(r.URL.Query().Get("source"))
+	if src == "" {
+		src = prov
+	}
+	if _, err := runtime.SafeIdentifier(src); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid preset source")
+	}
+
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	lockPresets := mapOrNil(lock["presets"])
+	lockApps := mapOrNil(lock["apps"])
+	homeCfg, gCfg, _ := runtime.ResolveGlobalConfig(s.Env.HomeDir, lock)
+
+	var (
+		installed   bool
+		version     string
+		srcURL      string
+		readme      string
+		agentsMD    string
+		presetDoc   map[string]any
+		catalogApps map[string]any
+	)
+
+	pPath, pErr := runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil)
+	if pErr == nil {
+		installed = true
+		lEnt := mapOrNil(lockPresets[ref])
+		version = strF(lEnt, "version")
+		srcURL = strF(lEnt, "source_url")
+		if s := strF(lEnt, "source"); s != "" {
+			src = s
+		}
+		doc, err := core.ReadConfigJSON(pPath, "CONFIG_ERROR")
+		if err != nil {
+			return nil, err
+		}
+		presetDoc = doc
+		if filepath.Base(pPath) == "preset.json" {
+			pDir := filepath.Dir(pPath)
+			if b, rErr := os.ReadFile(filepath.Join(pDir, "AGENTS.md")); rErr == nil {
+				agentsMD = string(b)
+			}
+			if b, rErr := os.ReadFile(filepath.Join(pDir, "README.md")); rErr == nil {
+				readme = string(b)
+			}
+		}
+	} else {
+		raw, err := runtime.ReadCatalogDoc(s.Env.HomeDir, src, "presets/"+name+"/preset.json", s.Net)
+		if err != nil {
+			raw, err = runtime.ReadCatalogDoc(s.Env.HomeDir, src, "presets/"+name+".json", s.Net)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := json.Unmarshal(raw, &presetDoc); err != nil {
+			return nil, core.NewConfigError("CONFIG_ERROR", "invalid preset json: "+err.Error())
+		}
+		if b, rErr := runtime.ReadCatalogDoc(s.Env.HomeDir, src, "presets/"+name+"/README.md", s.Net); rErr == nil {
+			readme = string(b)
+		}
+		if b, rErr := runtime.ReadCatalogDoc(s.Env.HomeDir, src, "presets/"+name+"/AGENTS.md", s.Net); rErr == nil {
+			agentsMD = string(b)
+		}
+		srcURL = s.sourceURLForName(src)
+	}
+
+	if idx, err := runtime.LoadCatalogIndex(s.Env.HomeDir, src, s.Net); err == nil {
+		catalogApps = mapOrNil(idx["apps"])
+		if version == "" {
+			pMeta := mapOrNil(mapOrNil(idx["presets"])[name])
+			version = strF(pMeta, "version")
+		}
+	}
+	if srcURL == "" {
+		srcURL = s.sourceURLForName(src)
+	}
+	ghURL := githubURLFromSource(srcURL, "presets", name)
+
+	nestedPresets := []M{}
+	if rawNested, ok := presetDoc["presets"].([]any); ok {
+		for _, item := range rawNested {
+			cRef := presetRefFromAny(item)
+			if cRef == "" {
+				continue
+			}
+			cProv, cName, _ := strings.Cut(cRef, "/")
+			cSrc := cProv
+			cVer := ""
+			cSrcURL := ""
+			cInst := false
+			if lEnt := mapOrNil(lockPresets[cRef]); lEnt != nil {
+				cInst = true
+				cVer = strF(lEnt, "version")
+				cSrcURL = strF(lEnt, "source_url")
+				if s := strF(lEnt, "source"); s != "" {
+					cSrc = s
+				}
+			}
+			if cSrcURL == "" && cSrc != "" {
+				cSrcURL = s.sourceURLForName(cSrc)
+			}
+			nestedPresets = append(nestedPresets, M{
+				"ref":        cRef,
+				"source":     cSrc,
+				"installed":  cInst,
+				"version":    cVer,
+				"github_url": githubURLFromSource(cSrcURL, "presets", cName),
+			})
+		}
+	}
+
+	enabledGlobal := map[string]bool{}
+	for _, b := range gCfg.Apps {
+		if b.Enabled {
+			enabledGlobal[b.App] = true
+		}
+	}
+
+	rawApps := mapOrNil(presetDoc["apps"])
+	appNames := make([]string, 0, len(rawApps))
+	for aName := range rawApps {
+		appNames = append(appNames, aName)
+	}
+	slices.Sort(appNames)
+
+	appsOut := make([]M, 0, len(appNames))
+	for _, aName := range appNames {
+		aCfg := rawApps[aName]
+		lEnt := mapOrNil(lockApps[aName])
+		isInst := lEnt != nil
+		var (
+			provs   []string
+			aVer    string
+			aDesc   string
+			aSrc    string
+			aSrcURL string
+			aRM     string
+			aAG     string
+			aSK     string
+		)
+		if isInst {
+			aSrc = strF(lEnt, "source")
+			aSrcURL = strF(lEnt, "source_url")
+			if mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, aName, lock); mErr == nil {
+				provs = strSl(mf["provides"])
+				aVer = strF(mf, "version")
+				aDesc = strF(mf, "description")
+			}
+			appDir := filepath.Join(s.Env.HomeDir, "apps", aName)
+			if b, rErr := os.ReadFile(filepath.Join(appDir, "README.md")); rErr == nil {
+				aRM = string(b)
+			}
+			if b, rErr := os.ReadFile(filepath.Join(appDir, "AGENTS.md")); rErr == nil {
+				aAG = string(b)
+			}
+			if b, rErr := os.ReadFile(filepath.Join(appDir, "SKILL.md")); rErr == nil {
+				aSK = string(b)
+			}
+		} else if meta := mapOrNil(catalogApps[aName]); meta != nil {
+			aSrc = src
+			aSrcURL = srcURL
+			provs = strSl(meta["provides"])
+			aVer = strF(meta, "version")
+			aDesc = strF(meta, "summary")
+			if aDesc == "" {
+				aDesc = strF(meta, "description")
+			}
+		} else {
+			aSrc = src
+			aSrcURL = srcURL
+		}
+		if provs == nil {
+			provs = []string{}
+		}
+		appsOut = append(appsOut, M{
+			"name":        aName,
+			"provides":    provs,
+			"version":     aVer,
+			"description": aDesc,
+			"source":      aSrc,
+			"github_url":  githubURLFromSource(aSrcURL, "apps", aName),
+			"readme":      aRM,
+			"agents_md":   aAG,
+			"skill_md":    aSK,
+			"installed":   isInst,
+			"enabled":     enabledGlobal[aName],
+			"config":      aCfg,
+		})
+	}
+
+	globalPresetUsed, projPresetUsed := s.presetUsageIndex(homeCfg)
+	usedProjects := projPresetUsed[ref]
+	if usedProjects == nil {
+		usedProjects = []string{}
+	}
+
+	return M{
+		"ok":               true,
+		"ref":              ref,
+		"source":           src,
+		"version":          version,
+		"installed":        installed,
+		"github_url":       ghURL,
+		"config":           presetDoc,
+		"readme":           readme,
+		"agents_md":        agentsMD,
+		"presets":          nestedPresets,
+		"apps":             appsOut,
+		"used_in_global":   globalPresetUsed[ref],
+		"used_in_projects": usedProjects,
+	}, nil
+}
+
 func (s *Server) handleStoreCatalog() (any, error) {
 	srcSt, errs, appsOut, preOut, names := []M{}, []M{}, []M{}, []M{}, []string{"official"}
 	sourceURLByName := map[string]string{}
