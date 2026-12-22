@@ -79,16 +79,22 @@ type MCPServer struct {
 	now                            *time.Time
 }
 
-func mcpToolDef(name string, props map[string]any, required ...string) map[string]any {
+func mcpToolDefOptionalRoot(name string, props map[string]any, required ...string) map[string]any {
 	allProps := copyMap(props)
 	allProps["project_root"] = map[string]any{"type": "string", "description": "Absolute path to the repository root containing .delivery-gate/config.json"}
+	req := make([]string, len(required))
+	copy(req, required)
 	return map[string]any{
 		"name": name, "description": name,
 		"inputSchema": map[string]any{
 			"type": "object", "properties": allProps,
-			"required": append([]string{"project_root"}, required...), "additionalProperties": false,
+			"required": req, "additionalProperties": false,
 		},
 	}
+}
+
+func mcpToolDef(name string, props map[string]any, required ...string) map[string]any {
+	return mcpToolDefOptionalRoot(name, props, append([]string{"project_root"}, required...)...)
 }
 
 func builtInMCPTools(mode ToolMode) []map[string]any {
@@ -96,7 +102,7 @@ func builtInMCPTools(mode ToolMode) []map[string]any {
 	if mode == ToolModeRO {
 		return []map[string]any{
 			mcpToolDef("pr_gate_status", map[string]any{"pr": i, "repo": s, "session": s, "workspace_id": s}, "pr"),
-			mcpToolDef("gate_config_get", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "repo": s, "pr": i, "task": s, "session": s, "files": map[string]any{"type": "array", "items": s}}),
+			mcpToolDefOptionalRoot("gate_config_get", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "repo": s, "pr": i, "task": s, "session": s, "files": map[string]any{"type": "array", "items": s}}),
 		}
 	}
 	return []map[string]any{
@@ -104,7 +110,7 @@ func builtInMCPTools(mode ToolMode) []map[string]any {
 			"pr": i, "repo": s, "expected_head_sha": s, "session": s, "workspace_id": s,
 			"confirm_owner": map[string]any{"type": "boolean", "default": false},
 		}, "pr"),
-		mcpToolDef("gate_config_set", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "config": o}, "config"),
+		mcpToolDefOptionalRoot("gate_config_set", map[string]any{"scope": map[string]any{"type": "string", "enum": []string{"project", "global"}}, "config": o}, "config"),
 		mcpToolDef("gate_override_set", map[string]any{"override": o, "session": s}, "override"),
 	}
 }

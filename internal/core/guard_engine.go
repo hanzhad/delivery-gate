@@ -307,14 +307,34 @@ func checkInlineEnvTamper(toks []ShellToken) *GuardDecision {
 		case guardPyCmdRe.MatchString(c):
 			isScript = t == "-c" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c'))
 		case c == "node" || c == "ruby" || c == "perl":
-			isScript = t == "-e" || t == "-p"
+			isScript = strings.HasPrefix(t, "-e") || strings.HasPrefix(t, "-p")
 		case guardPwshShells[c]:
-			isScript = lo == "-command" || lo == "-c"
+			isScript = lo == "-command" || lo == "-c" || strings.HasPrefix(lo, "-command:") || strings.HasPrefix(lo, "-command=") || strings.HasPrefix(lo, "-c:") || strings.HasPrefix(lo, "-c=")
 		case guardPosixShells[c]:
 			isScript = strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')
 		}
 		if !isScript {
 			continue
+		}
+		attached := ""
+		switch {
+		case guardPyCmdRe.MatchString(c) || guardPosixShells[c]:
+			if idx := strings.IndexByte(t[1:], 'c'); idx >= 0 {
+				attached = t[1+idx+1:]
+			}
+		case c == "node" || c == "ruby" || c == "perl":
+			if len(t) > 2 {
+				attached = t[2:]
+			}
+		case guardPwshShells[c]:
+			if idx := strings.IndexAny(t, ":="); idx >= 0 {
+				attached = t[idx+1:]
+			}
+		}
+		if attached != "" {
+			if m := guardProtectedControlEnvRe.FindStringSubmatch(attached); m != nil {
+				return protectedEnvDeny(m[1])
+			}
 		}
 		for j := i + 1; j < len(toks); j++ {
 			if m := guardProtectedControlEnvRe.FindStringSubmatch(toks[j].Value); m != nil {
