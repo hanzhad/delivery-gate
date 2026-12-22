@@ -106,7 +106,7 @@ func TestUpgradePreflightBlocksIncompatibleLocalApp(t *testing.T) {
 		"apps":    map[string]any{"my-local": localEntry},
 		"presets": map[string]any{},
 	}
-	if err := WriteAppsLock(home, lock); err != nil {
+	if _, err := WriteAppsLock(home, lock); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
 
@@ -192,7 +192,7 @@ func TestUpgradePreflightAutoUpgradesCompatibleCatalogApp(t *testing.T) {
 		"apps":    map[string]any{"demo-app": oldEntry},
 		"presets": map[string]any{},
 	}
-	if err := WriteAppsLock(home, lock); err != nil {
+	if _, err := WriteAppsLock(home, lock); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
 
@@ -297,7 +297,7 @@ func TestUpgradeRollbackRestoresBinaryAndLockOnUpdateFailure(t *testing.T) {
 		"apps":    map[string]any{"demo-app": appEntry},
 		"presets": map[string]any{},
 	}
-	if err := WriteAppsLock(home, lock); err != nil {
+	if _, err := WriteAppsLock(home, lock); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
 	origLockBytes, err := os.ReadFile(filepath.Join(home, "apps.lock.json"))
@@ -375,7 +375,7 @@ func TestUpgradeBinaryOnlySkipsPostUpgradeUpdate(t *testing.T) {
 		"apps":    map[string]any{"demo-app": appEntry},
 		"presets": map[string]any{},
 	}
-	if err := WriteAppsLock(home, lock); err != nil {
+	if _, err := WriteAppsLock(home, lock); err != nil {
 		t.Fatalf("write lock: %v", err)
 	}
 
