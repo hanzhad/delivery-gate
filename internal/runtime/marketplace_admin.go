@@ -56,7 +56,9 @@ type DoctorResult struct {
 type UpgradeOptions struct {
 	CurrentVersion, CoreReleaseURL string
 	DesktopBinPath                 string
+	StateDir                       string
 	CheckOnly                      bool
+	BinaryOnly                     bool
 	Net                            MarketplaceNet
 	ReplaceFn                      func(oldPath, newPath string) error
 }
@@ -66,7 +68,12 @@ type UpgradeResult struct {
 	OK                                      bool
 	CurrentVersion, LatestVersion, Platform string
 	UpdateAvailable                         bool
+	BinaryOnly                              bool
+	RolledBack                              bool
 	UpgradedApps                            []string
+	AutoUpgradeApps                         []string
+	BlockingApps                            []IncompatibleApp
+	Advice                                  string
 }
 
 // ResolveCoreReleaseURL resolves the core release API URL with optional environment override.
@@ -819,11 +826,30 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	}
 	latest := strings.TrimPrefix(strings.TrimSpace(strVal(rel["tag_name"])), "v")
 	plat := CurrentPlatform("", "")
+	autoUp, blocking, advice := preflightUpgradeCompat(homeDir, latest, opts.Net)
 	if opts.CheckOnly {
 		return UpgradeResult{
-			OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-			UpdateAvailable: latest != "" && latest != opts.CurrentVersion, Platform: plat,
+			OK:              len(blocking) == 0,
+			CurrentVersion:  opts.CurrentVersion,
+			LatestVersion:   latest,
+			UpdateAvailable: latest != "" && latest != opts.CurrentVersion,
+			Platform:        plat,
+			AutoUpgradeApps: autoUp,
+			BlockingApps:    blocking,
+			Advice:          advice,
 		}, nil
+	}
+	if len(blocking) > 0 {
+		return UpgradeResult{
+			OK:              false,
+			CurrentVersion:  opts.CurrentVersion,
+			LatestVersion:   latest,
+			UpdateAvailable: latest != "" && latest != opts.CurrentVersion,
+			Platform:        plat,
+			AutoUpgradeApps: autoUp,
+			BlockingApps:    blocking,
+			Advice:          advice,
+		}, mktErr("INCOMPATIBLE_APP", advice, nil)
 	}
 	binDir := filepath.Join(homeDir, "bin")
 	PruneOldFiles(binDir)
@@ -886,24 +912,55 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if err != nil {
 		return UpgradeResult{}, err
 	}
+	backupDir := filepath.Join(tmp, "backup")
+	binExisted, err := backupDirContents(binDir, filepath.Join(backupDir, "bin"))
+	if err != nil {
+		return UpgradeResult{}, err
+	}
+	lockPath := filepath.Join(homeDir, "apps.lock.json")
+	lockBytes, lockErr := os.ReadFile(lockPath)
+	lockExisted := lockErr == nil
+	desktopBackup := ""
+	if stagedDesktop != "" {
+		desktopBackup = filepath.Join(backupDir, desktopBinaryName)
+		if err := copyRegularFile(desktopTarget, desktopBackup, 0o700); err != nil {
+			desktopBackup = ""
+		}
+	}
 	if err := ReplaceTreeWindowsSafe(stg, binDir, opts.ReplaceFn); err != nil {
 		return UpgradeResult{}, err
 	}
 	if stagedDesktop != "" {
 		if err := replaceFileWindowsSafe(stagedDesktop, desktopTarget, opts.ReplaceFn); err != nil {
-			return UpgradeResult{}, err
+			restoreUpgradeBackup(homeDir, binDir, backupDir, binExisted, lockBytes, lockExisted, desktopTarget, desktopBackup, opts.ReplaceFn)
+			return UpgradeResult{RolledBack: true}, fmt.Errorf("upgrade rolled back after desktop binary replace failure: %w", err)
 		}
 	}
-	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{Net: opts.Net})
-	if err != nil {
-		return UpgradeResult{}, err
+	if opts.BinaryOnly {
+		return UpgradeResult{
+			OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
+			Platform: plat, BinaryOnly: true, AutoUpgradeApps: autoUp,
+		}, nil
 	}
-	upgraded := make([]string, 0, len(upRes.Updated))
-	for _, u := range upRes.Updated {
+	upRes, err := Update(homeDir, UpdateOptions{CurrentVersion: latest, StateDir: opts.StateDir, Net: opts.Net})
+	if err != nil {
+		restoreUpgradeBackup(homeDir, binDir, backupDir, binExisted, lockBytes, lockExisted, desktopTarget, desktopBackup, opts.ReplaceFn)
+		return UpgradeResult{
+			OK:              false,
+			CurrentVersion:  opts.CurrentVersion,
+			LatestVersion:   latest,
+			Platform:        plat,
+			RolledBack:      true,
+			AutoUpgradeApps: autoUp,
+		}, fmt.Errorf("upgrade rolled back after post-upgrade update failure: %w", err)
+	}
+	upgraded := make([]string, 0, len(upRes.InstalledApps)+len(upRes.UpdatedApps))
+	upgraded = append(upgraded, upRes.InstalledApps...)
+	for _, u := range upRes.UpdatedApps {
 		upgraded = append(upgraded, strVal(u["name"]))
 	}
 	return UpgradeResult{
 		OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-		Platform: plat, UpgradedApps: upgraded,
+		Platform: plat, UpgradedApps: upgraded, AutoUpgradeApps: autoUp,
 	}, nil
 }
