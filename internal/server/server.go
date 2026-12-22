@@ -632,6 +632,7 @@ func (s *Server) handleGlobalAppToggle(r *http.Request, name string) (any, error
 	return M{"ok": true, "app": name, "enabled": enabled, "config": saved, "missing_env_keys": missingKeys, "warnings": warnings}, nil
 }
 
+// handleProjAppToggle toggles a project app by resolving aliased preset instance IDs and cleaning stale phantom entries.
 func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, lock M, name string) (any, error) {
 	if _, err := runtime.SafeIdentifier(name); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
@@ -648,17 +649,53 @@ func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, l
 	if err != nil {
 		return nil, err
 	}
+	curCfg, parseErr := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock))
 	apps := mapOrNil(rawCfg["apps"])
 	if apps == nil {
 		apps = M{}
 		rawCfg["apps"] = apps
 	}
-	ent := mapOrNil(apps[name])
-	if ent == nil {
-		ent = M{}
+	var aliasedIDs []string
+	hasDirect := false
+	if parseErr == nil {
+		for _, b := range curCfg.Apps {
+			if b.ID != name && b.App != name {
+				continue
+			}
+			if b.ID != "" && b.ID != name {
+				if !slices.Contains(aliasedIDs, b.ID) {
+					aliasedIDs = append(aliasedIDs, b.ID)
+				}
+			} else {
+				hasDirect = true
+			}
+		}
 	}
-	ent["enabled"] = enabled
-	apps[name] = ent
+	setEnabled := func(id string) {
+		ent := mapOrNil(apps[id])
+		if ent == nil {
+			ent = M{}
+		}
+		ent["enabled"] = enabled
+		apps[id] = ent
+	}
+	if len(aliasedIDs) > 0 {
+		isPhantom := false
+		if rawEnt := mapOrNil(apps[name]); rawEnt != nil {
+			if _, hasEnabled := rawEnt["enabled"]; len(rawEnt) == 1 && hasEnabled {
+				delete(apps, name)
+				isPhantom = true
+			}
+		}
+		for _, id := range aliasedIDs {
+			setEnabled(id)
+		}
+		if hasDirect && !isPhantom {
+			setEnabled(name)
+		}
+	} else {
+		setEnabled(name)
+	}
 	cfg, err := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock))
 	if err != nil {
 		return nil, err
