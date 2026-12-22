@@ -6,7 +6,7 @@
   "presets": [
     {
       "app": "delivery-gate-personal-presets",
-      "name": "preset-strict"
+      "name": "strict"
     }
   ],
   "apps": {
