@@ -260,3 +260,132 @@ func TestDG4ToggleOnMissingEnvWarningModal(t *testing.T) {
 		t.Errorf("missing-env toggle warning modal must open via ctx.openModal(...) in env-manager.js or screen toggle handlers")
 	}
 }
+func dg4CSSRuleBody(css, selector string) (string, bool) {
+	re := regexp.MustCompile(regexp.QuoteMeta(selector) + `\s*\{([^}]*)\}`)
+	m := re.FindStringSubmatch(css)
+	if len(m) < 2 {
+		return "", false
+	}
+	return m[1], true
+}
+
+func TestDG4EnvManagerTonalLayoutAndNoVerticalGap(t *testing.T) {
+	css := readDistFile(t, "app.css")
+
+	for _, sel := range []string{".dg-env-row", ".dg-env-add"} {
+		body, ok := dg4CSSRuleBody(css, sel)
+		if !ok {
+			t.Errorf("web/dist/app.css missing rule %s", sel)
+			continue
+		}
+		if !strings.Contains(body, "var(--surface-container-lowest)") {
+			t.Errorf("web/dist/app.css %s must use var(--surface-container-lowest), got %q", sel, body)
+		}
+	}
+
+	envInputBody, ok := dg4CSSRuleBody(css, ".dg-env .dg-i")
+	if !ok {
+		t.Errorf("web/dist/app.css missing rule .dg-env .dg-i")
+	} else if !strings.Contains(envInputBody, "var(--surface-container-low)") {
+		t.Errorf("web/dist/app.css .dg-env .dg-i must use var(--surface-container-low), got %q", envInputBody)
+	}
+
+	hlInputBody, ok := dg4CSSRuleBody(css, ".dg-env-row--highlight .dg-i")
+	if !ok {
+		t.Errorf("web/dist/app.css missing rule .dg-env-row--highlight .dg-i")
+	} else if !strings.Contains(hlInputBody, "var(--surface-container-lowest)") {
+		t.Errorf("web/dist/app.css .dg-env-row--highlight .dg-i must use var(--surface-container-lowest), got %q", hlInputBody)
+	}
+
+	reEnvBorder := regexp.MustCompile(`\.dg-env[^{]*\{([^}]*)\}`)
+	for _, m := range reEnvBorder.FindAllStringSubmatch(css, -1) {
+		if strings.Contains(m[1], "1px solid") {
+			t.Errorf("web/dist/app.css .dg-env* rule must not use 1px solid border: %q", m[0])
+		}
+	}
+
+	addCtrlBody, ok := dg4CSSRuleBody(css, ".dg-env-add-controls")
+	if !ok {
+		t.Errorf("web/dist/app.css missing rule .dg-env-add-controls")
+	} else {
+		if strings.Contains(addCtrlBody, "260px") {
+			t.Errorf("web/dist/app.css .dg-env-add-controls must not use 260px flex-basis, got %q", addCtrlBody)
+		}
+		reFlexNone := regexp.MustCompile(`flex\s*:\s*(?:none|0\s+0\s+auto)\b`)
+		if !reFlexNone.MatchString(addCtrlBody) {
+			t.Errorf("web/dist/app.css .dg-env-add-controls must use flex: none or flex: 0 0 auto, got %q", addCtrlBody)
+		}
+	}
+}
+
+func TestDG4EnvManagerCollapsiblePrefixPicker(t *testing.T) {
+	src := dg4ReadEmbedded(t, "env-manager.js")
+
+	if !strings.Contains(src, "envPrefixes") {
+		t.Errorf("web/dist/env-manager.js EnvManager must accept envPrefixes option")
+	}
+	if !strings.Contains(src, "Add prefix key") {
+		t.Errorf(`web/dist/env-manager.js must render toggle button labeled "Add prefix key"`)
+	}
+	if !strings.Contains(src, "aria-expanded") {
+		t.Errorf(`web/dist/env-manager.js must track collapsible state with "aria-expanded"`)
+	}
+	if !regexp.MustCompile(`["']select["']`).MatchString(src) {
+		t.Errorf("web/dist/env-manager.js must render a <select> of allowed prefixes")
+	}
+	if !strings.Contains(src, ".toUpperCase()") {
+		t.Errorf("web/dist/env-manager.js must uppercase the suffix input via .toUpperCase()")
+	}
+	if !reDG4PasswordInput.MatchString(src) {
+		t.Errorf(`web/dist/env-manager.js must render a password value <input>`)
+	}
+	if !regexp.MustCompile(`["']Add["']`).MatchString(src) {
+		t.Errorf(`web/dist/env-manager.js must render an "Add" button in the prefix picker`)
+	}
+	if !regexp.MustCompile(`["']Cancel["']`).MatchString(src) {
+		t.Errorf(`web/dist/env-manager.js must render a "Cancel" button in the prefix picker`)
+	}
+	rePrefixPut := regexp.MustCompile(`set\s*:\s*\{\s*\[\s*(?:fullKey|prefix\s*\+\s*suffix|key)\s*\]\s*:\s*val\s*\}\s*,\s*confirm_owner\s*:\s*true`)
+	if !rePrefixPut.MatchString(src) {
+		t.Errorf(`web/dist/env-manager.js must submit PUT body { set: { [fullKey]: val }, confirm_owner: true }`)
+	}
+	reEmptyGuard := regexp.MustCompile(`\.length\s*(?:>|\?|:)`)
+	if !reEmptyGuard.MatchString(src) || !strings.Contains(src, "dg-env-add-controls") {
+		t.Errorf("web/dist/env-manager.js must guard add-key UI on non-empty envPrefixes and use dg-env-add-controls")
+	}
+}
+
+func TestDG4ProjectsScreenPassesActiveEnvPrefixes(t *testing.T) {
+	src := readDistFile(t, "screens/projects.js")
+	envStripFn := dg4ExtractFunction(t, src, "function envStrip(")
+
+	if !strings.Contains(envStripFn, "envPrefixes") {
+		t.Errorf("web/dist/screens/projects.js envStrip must pass envPrefixes into EnvManager")
+	}
+	if !strings.Contains(src, "env_prefixes") {
+		t.Errorf("web/dist/screens/projects.js must collect active env_prefixes from enabled ins?.apps")
+	}
+	if !strings.Contains(src, "ins?.apps") {
+		t.Errorf("web/dist/screens/projects.js must inspect ins?.apps when collecting envPrefixes")
+	}
+}
+
+func TestDG4GlobalScreenPassesActiveEnvPrefixes(t *testing.T) {
+	src := readDistFile(t, "screens/global.js")
+
+	if !strings.Contains(src, "envPrefixes") {
+		t.Errorf("web/dist/screens/global.js must pass envPrefixes into EnvManager")
+	}
+	if !strings.Contains(src, "env_prefixes") {
+		t.Errorf("web/dist/screens/global.js must collect active env_prefixes")
+	}
+	if !strings.Contains(src, "data?.guards") {
+		t.Errorf("web/dist/screens/global.js must inspect enabled data?.guards for env_prefixes")
+	}
+	if !strings.Contains(src, "data?.config?.apps") {
+		t.Errorf("web/dist/screens/global.js must inspect enabled data?.config?.apps for env_prefixes")
+	}
+	if !strings.Contains(src, "data?.installed_apps") {
+		t.Errorf("web/dist/screens/global.js must match enabled data?.config?.apps against data?.installed_apps")
+	}
+}
