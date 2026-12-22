@@ -632,6 +632,7 @@ func (s *Server) handleGlobalAppToggle(r *http.Request, name string) (any, error
 	return M{"ok": true, "app": name, "enabled": enabled, "config": saved, "missing_env_keys": missingKeys, "warnings": warnings}, nil
 }
 
+// handleProjAppToggle toggles a project app by resolving aliased preset instance IDs and cleaning stale phantom entries.
 func (s *Server) handleProjAppToggle(r *http.Request, kp runtime.KnownProject, lock M, name string) (any, error) {
 	if _, err := runtime.SafeIdentifier(name); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
