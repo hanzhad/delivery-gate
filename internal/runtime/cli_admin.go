@@ -431,7 +431,7 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 	for i, b := range eff.Apps {
 		effApps[i] = core.AppBindingToDict(b)
 	}
-	pay := map[string]any{"ok": true, "resolved": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(eff), "reviewer_health": map[string]any{}}
+	pay := map[string]any{"ok": true, "resolved": true, "local_overlay_active": cfg.LocalOverlayActive, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(eff), "reviewer_health": map[string]any{}}
 	for k, v := range meta {
 		pay[k] = v
 	}

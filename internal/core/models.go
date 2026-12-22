@@ -162,9 +162,10 @@ type ProjectConfig struct {
 	Apps            []AppBinding            `json:"apps,omitempty"`
 	PathRules       []PathRule              `json:"path_rules,omitempty"`
 	Overrides       []GateOverride          `json:"overrides,omitempty"`
-	Presets         []PresetRef             `json:"presets,omitempty"`
-	Roles           map[string]RoleOverride `json:"roles,omitempty"`
-	GuidancePresets []PresetRef             `json:"guidance_presets,omitempty"`
+	Presets            []PresetRef             `json:"presets,omitempty"`
+	Roles              map[string]RoleOverride `json:"roles,omitempty"`
+	GuidancePresets    []PresetRef             `json:"guidance_presets,omitempty"`
+	LocalOverlayActive bool                    `json:"local_overlay_active,omitempty"`
 }
 
 // Hooks returns hooks from enabled app bindings with merged app and hook options.
