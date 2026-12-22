@@ -24,8 +24,8 @@ func TestSaveAndReadConfigJSONAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read .gitignore: %v", err)
 	}
-	if string(gitignoreBytes) != "*\n" {
-		t.Errorf(".gitignore = %q, want %q", string(gitignoreBytes), "*\n")
+	if !strings.Contains(string(gitignoreBytes), "config.local.json") {
+		t.Errorf(".gitignore = %q, want entry containing %q", string(gitignoreBytes), "config.local.json")
 	}
 
 	cfgPath := filepath.Join(dgDir, "config.json")

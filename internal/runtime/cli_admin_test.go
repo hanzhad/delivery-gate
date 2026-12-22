@@ -67,6 +67,30 @@ func TestCLIConfigAndOverrideSubcommands(t *testing.T) {
 	if resGet["ok"] != true || resGet["resolved"] != true {
 		t.Fatalf("config get = %v", resGet)
 	}
+	if active, exists := resGet["local_overlay_active"]; !exists || active != false {
+		t.Errorf("local_overlay_active without config.local.json = %#v (exists=%v), want false", active, exists)
+	}
+
+	// config get --resolved --json reports local_overlay_active=true when config.local.json exists.
+	localCfgPath := filepath.Join(projRoot, ".delivery-gate", "config.local.json")
+	if err := os.WriteFile(localCfgPath, []byte(`{"version":4,"apps":{"fg":{"options":{"note":"local"}}}}`), 0o600); err != nil {
+		t.Fatalf("write config.local.json: %v", err)
+	}
+	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")
+	rc = RunAdminSubcommand(context.Background(), cli, "config", []string{"get", "--project-root", projRoot, "--resolved", "--json"}, "")
+	if rc != 0 {
+		t.Fatalf("config get with local overlay rc=%d out=%s", rc, out.String())
+	}
+	resGetLocal := decodeCLIJSON(t, out)
+	if resGetLocal["ok"] != true || resGetLocal["resolved"] != true {
+		t.Fatalf("config get with local overlay = %v", resGetLocal)
+	}
+	if active, exists := resGetLocal["local_overlay_active"]; !exists || active != true {
+		t.Errorf("local_overlay_active with config.local.json = %#v (exists=%v), want true", active, exists)
+	}
+	if err := os.Remove(localCfgPath); err != nil {
+		t.Fatalf("remove config.local.json: %v", err)
+	}
 
 	// Conflicting --json and --format text returns exit code 1.
 	cli, out, _ = newTestCLI(t, homeDir, projRoot, "")

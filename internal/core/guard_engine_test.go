@@ -655,4 +655,38 @@ func TestEvaluatePreToolGuardBarriers(t *testing.T) {
 	})
 }
 
+func TestEvaluatePreToolProtectsConfigLocalJSON(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".delivery-gate"), 0o755); err != nil {
+		t.Fatalf("mkdir .delivery-gate: %v", err)
+	}
+	ctx := GuardContext{
+		SessionID:     "sess-local",
+		ProjectRoot:   repo,
+		Cwd:           repo,
+		MutatingTools: []string{"write_file", "edit_file"},
+		ExecTools:     []string{"run_command"},
+		ReadOnlyTools: []string{"read_file"},
+	}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}}
+
+	basePath := filepath.Join(repo, ".delivery-gate", "config.json")
+	localPath := filepath.Join(repo, ".delivery-gate", "config.local.json")
+	for _, tool := range []string{"write_file", "edit_file"} {
+		decBase := EvaluatePreTool(tool, map[string]any{"path": basePath}, ctx, opts)
+		decLocal := EvaluatePreTool(tool, map[string]any{"path": localPath}, ctx, opts)
+		if decBase.Action == GuardActionAllow {
+			t.Fatalf("%s on config.json = %#v, want ask or deny", tool, decBase)
+		}
+		if decLocal.Action != decBase.Action {
+			t.Errorf("%s on config.local.json = %#v, want action %s (matching config.json)", tool, decLocal, decBase.Action)
+		}
+	}
+
+	decRead := EvaluatePreTool("read_file", map[string]any{"path": localPath}, ctx, opts)
+	if decRead.Action != GuardActionAllow {
+		t.Errorf("read_file on config.local.json = %#v, want allow", decRead)
+	}
+}
+
 func strPtr(s string) *string { return &s }
