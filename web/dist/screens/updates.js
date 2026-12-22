@@ -161,65 +161,81 @@ export function renderUpdates({ ctx, route, header, main }) {
       renderRight(selKey);
       body = wb.root;
     } else {
-      const catalogItems = [
-        ...apps.map((a) => ({
-          raw: a,
-          isPre: false,
-          isLocal: a.source === "local",
-          name: a.name || "Unknown app",
-          source: a.source || "official",
-          entityType: "app",
-          kind: a.kind || "layers",
-          icon: U.ti(a.kind || "layers"),
-          provides: [a.kind || "layers"],
-          tags: Array.isArray(a.tags) ? a.tags : [],
-          version: a.version || "0.0.0",
-          description: a.description || "",
-          installed: true,
-        })),
-        ...pre.map((p) => ({
-          raw: p,
-          isPre: true,
-          isLocal: false,
-          name: p.ref || "Unknown preset",
-          source: p.source || "official",
-          entityType: "preset",
-          kind: "preset",
-          icon: U.ti(p.preset_type === "project" || p.folder ? "folder" : "preset"),
-          provides: ["preset"],
-          tags: Array.isArray(p.tags) ? p.tags : [],
-          preset_type: p.preset_type || "",
-          folder: p.folder || "",
-          version: p.version || "0.0.0",
-          description: p.description || "",
-          installed: true,
-        })),
-      ];
-      body = U.div("dg-scroll-list dg-scroll-list--full", CatalogView({
-        items: catalogItems,
-        category,
-        folder,
-        tag,
-        query,
-        showCompat: false,
-        onCategory: (next) => { category = next; folder = ""; draw(); },
-        onFolder: (next) => { folder = next; category = next ? "projects" : category; draw(); },
-        onTag: (next) => { tag = next; draw(); },
-        onQuery: (next) => { query = next; draw(); },
-        onSelect: (it) => {
-          tab = it.isPre ? "presets" : it.isLocal ? "local" : "apps";
-          selKey = keyOf(it.isPre, it.name);
-          history.replaceState(null, "", urlForKey(selKey));
-          draw();
-        },
-        renderActions: (it) => (it.isLocal
-          ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${it.name}`, "Refresh.", "/api/v1/store/register", { name: it.name, path: it.raw.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
-          : it.isPre
-            ? U.btn("Update preset", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/presets", { ref: it.name, source: it.source }, "Updated.", refresh), "refresh", "tonal")
-            : U.btn("Update app", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/apps", { name: it.name }, "Updated.", refresh), "refresh", "tonal")),
-        emptyTitle: "No matches",
-        searchPlaceholder: "Search installed",
+      const mapApp = (a) => ({
+        raw: a,
+        isPre: false,
+        isLocal: a.source === "local",
+        name: a.name || "Unknown app",
+        source: a.source || "official",
+        entityType: "app",
+        kind: a.kind || "layers",
+        icon: U.ti(a.kind || "layers"),
+        provides: [a.kind || "layers"],
+        tags: Array.isArray(a.tags) ? a.tags : [],
+        version: a.version || "0.0.0",
+        description: a.description || "",
+        installed: true,
+      });
+      const mapPreset = (p) => ({
+        raw: p,
+        isPre: true,
+        isLocal: false,
+        name: p.ref || "Unknown preset",
+        source: p.source || "official",
+        entityType: "preset",
+        kind: "preset",
+        icon: U.ti(p.preset_type === "project" || p.folder ? "folder" : "preset"),
+        provides: ["preset"],
+        tags: Array.isArray(p.tags) ? p.tags : [],
+        preset_type: p.preset_type || "",
+        folder: p.folder || "",
+        version: p.version || "0.0.0",
+        description: p.description || "",
+        installed: true,
+      });
+      const catalogItems = tab === "presets"
+        ? pre.map(mapPreset)
+        : tab === "local"
+          ? loc.map(mapApp)
+          : apps.map(mapApp);
+      const catalogHost = U.div("dg-scroll-list dg-scroll-list--full");
+      const renderCatalog = () => {
+        catalogHost.replaceChildren(CatalogView({
+          items: catalogItems,
+          category,
+          folder,
+          tag,
+          query,
+          showCompat: false,
+          showSearch: false,
+          onCategory: (next) => { category = next; folder = ""; renderCatalog(); },
+          onFolder: (next) => { folder = next; category = next ? "projects" : category; renderCatalog(); },
+          onTag: (next) => { tag = next; renderCatalog(); },
+          onSelect: (it) => {
+            tab = it.isPre ? "presets" : it.isLocal ? "local" : "apps";
+            selKey = keyOf(it.isPre, it.name);
+            history.replaceState(null, "", urlForKey(selKey));
+            draw();
+          },
+          renderActions: (it) => (it.isLocal
+            ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${it.name}`, "Refresh.", "/api/v1/store/register", { name: it.name, path: it.raw.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
+            : it.isPre
+              ? U.btn("Update preset", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/presets", { ref: it.name, source: it.source }, "Updated.", refresh), "refresh", "tonal")
+              : U.btn("Update app", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/apps", { name: it.name }, "Updated.", refresh), "refresh", "tonal")),
+          emptyTitle: "No matches",
+        }));
+      };
+      const searchRow = U.div("dg-catalog-search", U.el("input", {
+        id: "dg-uq",
+        className: "dg-i",
+        type: "search",
+        value: query,
+        placeholder: "Search installed",
+        "aria-label": "Search installed",
+        onInput: (e) => { query = e.target.value; renderCatalog(); },
       }));
+      renderCatalog();
+      body = U.stk(searchRow, catalogHost);
     }
 
     const globalToggle = U.el("button", {
