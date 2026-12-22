@@ -570,6 +570,11 @@ func UpdateEnvFile(envPath string, setMap map[string]string, unsetKeys []string,
 	for _, k := range newKeys {
 		outLines, keySet[k] = append(outLines, k+"="+formatEnvValue(setMap[k])), true
 	}
+	if ensureGitignore {
+		if err := ensureEnvGitignore(dir); err != nil {
+			return nil, err
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".env.tmp-*")
 	if err != nil {
 		return nil, err
@@ -590,11 +595,6 @@ func UpdateEnvFile(envPath string, setMap map[string]string, unsetKeys []string,
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		return nil, err
-	}
-	if ensureGitignore {
-		if err := ensureEnvGitignore(dir); err != nil {
-			return nil, err
-		}
 	}
 	sortedKeys := make([]string, 0, len(keySet))
 	for k := range keySet {

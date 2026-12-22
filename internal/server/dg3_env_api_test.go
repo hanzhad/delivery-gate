@@ -727,3 +727,34 @@ func TestDG3ToggleWarningsAndGlobalSyncGlobalRules(t *testing.T) {
 		t.Fatalf("expected project toggle warnings mentioning DG3_DISABLED_KEY, got %v", pResp.Warnings)
 	}
 }
+
+func TestDG3ProjectEnvSymlinkGitignoreLeavesEnvAbsent(t *testing.T) {
+	fx := setupDG3Fixture(t)
+	h := fx.srv.Handler()
+
+	target := filepath.Join(t.TempDir(), "outside.gitignore")
+	if err := os.WriteFile(target, []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	giPath := filepath.Join(fx.proj, ".delivery-gate", ".gitignore")
+	if err := os.Symlink(target, giPath); err != nil {
+		t.Fatalf("symlink .gitignore: %v", err)
+	}
+
+	rec := doJSONReq(t, h, http.MethodPut, "/api/v1/projects/"+fx.slug+"/env", fx.srv.Token(), map[string]any{
+		"confirm_owner": true,
+		"set":           map[string]any{"FOO": "x"},
+	}, nil)
+	var resp struct {
+		OK   bool   `json:"ok"`
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if rec.Code != http.StatusBadRequest || resp.OK || resp.Code != "TAMPER_DETECTED" {
+		t.Fatalf("expected 400 TAMPER_DETECTED on symlink .gitignore, got %d resp=%+v body=%s", rec.Code, resp, rec.Body.String())
+	}
+	envPath := filepath.Join(fx.proj, ".delivery-gate", ".env")
+	if _, err := os.Lstat(envPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to remain absent after symlink .gitignore failure, stat err=%v", envPath, err)
+	}
+}
