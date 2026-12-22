@@ -369,6 +369,7 @@ func UpdateApps(homeDir string, opts UpdateAppsOptions) (UpdateAppsResult, error
 					curSHA := strings.ToLower(strings.TrimSpace(strVal(curFiles["app.json"])))
 					if catVer != "" && strVal(cur["version"]) == catVer && catSHA != "" && curSHA == catSHA {
 						if _, verr := VerifyInstalledApp(homeDir, nm, lock); verr == nil {
+							cleanupStaleInstalledBackups(filepath.Join(homeDir, "apps", nm))
 							res.Unchanged = append(res.Unchanged, nm)
 							continue
 						}

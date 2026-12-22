@@ -341,3 +341,129 @@ func TestSwapInstalledDirReplacesCleanlyWithoutLeftoverBackup(t *testing.T) {
 		t.Errorf("unexpected leftover backup entries in appsRoot: %v", entries)
 	}
 }
+
+func TestSwapInstalledDirFallsBackToInPlaceMoveOnDirLock(t *testing.T) {
+	tmp := t.TempDir()
+	appsRoot := filepath.Join(tmp, "apps")
+	dst := filepath.Join(appsRoot, "demo")
+	stg := filepath.Join(tmp, "stage-demo")
+	if err := os.MkdirAll(filepath.Join(dst, "bin"), 0o700); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "app.json"), []byte(`{"name":"demo","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatalf("write old app.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "bin", "tool"), []byte("v1-binary"), 0o700); err != nil {
+		t.Fatalf("write old tool: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "old-only.txt"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write old-only.txt: %v", err)
+	}
+	applyReadonlyTree(dst)
+	t.Cleanup(func() { _ = ClearReadonlyTree(appsRoot) })
+
+	if err := os.MkdirAll(filepath.Join(stg, "bin"), 0o700); err != nil {
+		t.Fatalf("mkdir stg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "app.json"), []byte(`{"name":"demo","version":"2.0.0"}`), 0o600); err != nil {
+		t.Fatalf("write new app.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "bin", "tool"), []byte("v2-binary"), 0o700); err != nil {
+		t.Fatalf("write new tool: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "extra.txt"), []byte("new"), 0o600); err != nil {
+		t.Fatalf("write extra.txt: %v", err)
+	}
+
+	var dirRenameFailed bool
+	renameFn := func(oldpath, newpath string) error {
+		if oldpath == dst && strings.HasPrefix(filepath.Base(newpath), "demo.old.") {
+			dirRenameFailed = true
+			return os.ErrPermission
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := swapInstalledDirWithRename(stg, dst, renameFn); err != nil {
+		t.Fatalf("swapInstalledDirWithRename: %v", err)
+	}
+	if !dirRenameFailed {
+		t.Fatal("expected directory rename attempt to be intercepted")
+	}
+
+	gotTool, err := os.ReadFile(filepath.Join(dst, "bin", "tool"))
+	if err != nil || string(gotTool) != "v2-binary" {
+		t.Fatalf("dst bin/tool = (%q, %v), want v2-binary", string(gotTool), err)
+	}
+	gotExtra, err := os.ReadFile(filepath.Join(dst, "extra.txt"))
+	if err != nil || string(gotExtra) != "new" {
+		t.Fatalf("dst extra.txt = (%q, %v), want new", string(gotExtra), err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "old-only.txt")); !os.IsNotExist(err) {
+		t.Errorf("expected old-only.txt to be removed from dst, stat err = %v", err)
+	}
+	_ = filepath.WalkDir(dst, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || p == dst {
+			return werr
+		}
+		if strings.Contains(d.Name(), ".old") {
+			t.Errorf("unexpected .old entry inside dst: %s", p)
+		}
+		return nil
+	})
+}
+
+func TestSwapInstalledDirInPlaceRollsBackOnFileMoveFailure(t *testing.T) {
+	tmp := t.TempDir()
+	appsRoot := filepath.Join(tmp, "apps")
+	dst := filepath.Join(appsRoot, "demo")
+	stg := filepath.Join(tmp, "stage-demo")
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatalf("mkdir dst: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "a.txt"), []byte("v1-a"), 0o600); err != nil {
+		t.Fatalf("write old a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "b.txt"), []byte("v1-b"), 0o600); err != nil {
+		t.Fatalf("write old b.txt: %v", err)
+	}
+	applyReadonlyTree(dst)
+	t.Cleanup(func() { _ = ClearReadonlyTree(appsRoot) })
+
+	if err := os.MkdirAll(stg, 0o700); err != nil {
+		t.Fatalf("mkdir stg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "a.txt"), []byte("v2-a"), 0o600); err != nil {
+		t.Fatalf("write new a.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(stg, "b.txt"), []byte("v2-b"), 0o600); err != nil {
+		t.Fatalf("write new b.txt: %v", err)
+	}
+
+	movedOut := 0
+	renameFn := func(oldpath, newpath string) error {
+		if oldpath == dst && strings.HasPrefix(filepath.Base(newpath), "demo.old.") {
+			return os.ErrPermission
+		}
+		if filepath.Dir(oldpath) == dst && strings.Contains(newpath, ".old.") {
+			movedOut++
+			if movedOut >= 2 {
+				return errors.New("simulated file move failure")
+			}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if err := swapInstalledDirWithRename(stg, dst, renameFn); err == nil {
+		t.Fatal("swapInstalledDirWithRename = nil, want error on file move failure")
+	}
+
+	gotA, err := os.ReadFile(filepath.Join(dst, "a.txt"))
+	if err != nil || string(gotA) != "v1-a" {
+		t.Errorf("dst a.txt after rollback = (%q, %v), want v1-a", string(gotA), err)
+	}
+	gotB, err := os.ReadFile(filepath.Join(dst, "b.txt"))
+	if err != nil || string(gotB) != "v1-b" {
+		t.Errorf("dst b.txt after rollback = (%q, %v), want v1-b", string(gotB), err)
+	}
+}
