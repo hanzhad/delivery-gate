@@ -38,7 +38,7 @@ var (
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance preset_type folder")
+	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance preset_type folder requires_apps")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
@@ -503,7 +503,7 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		return err
 	}
 	if !allowPresetGuidance {
-		for _, pk := range []string{"replaces_guidance", "suppress_guidance", "preset_type", "folder"} {
+		for _, pk := range []string{"replaces_guidance", "suppress_guidance", "preset_type", "folder", "requires_apps"} {
 			if _, exists := m[pk]; exists {
 				return NewConfigError(code, "preset-only key: "+pk)
 			}
@@ -522,6 +522,9 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 				_, e := ValidatePresetRefString(it, "suppress_guidance", code)
 				return e
 			})
+		}),
+		checkKey(m, "requires_apps", false, func(v any) error {
+			return eachSliceItem(v, "requires_apps", code, checkIdent("requires_apps", code))
 		}),
 		checkKey(m, "roles", false, func(v any) error { return validateRolesMap(v, "roles", code) }),
 		checkKey(m, "apps", false, func(v any) error { return validateAppsMap(v, "apps", code) }),

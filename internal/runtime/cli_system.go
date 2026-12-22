@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -185,6 +186,56 @@ func RunDoctorCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) i
 	}
 	if !res.OK {
 		return 1
+	}
+	return 0
+}
+
+// RunUpdateCLI handles the `delivery-gate update` subcommand.
+func RunUpdateCLI(ctx context.Context, c *CLIContext, args []string) int {
+	cli := c.normalized()
+	fs := sysNewFlagSet("update", cli.Stderr)
+	offline := fs.Bool("offline", false, "Run without network access")
+	format := fs.String("format", "text", "Output format (text|json)")
+	jsonFlag := fs.Bool("json", false, "Emit JSON output")
+	if ok, code := sysParseFlags(fs, args, cli.Stdout); !ok {
+		return code
+	}
+	asJSON := sysIsJSON(*format, *jsonFlag)
+	netCfg := cli.Net
+	netCfg.Offline = netCfg.Offline || *offline
+	res, err := Update(cli.Env.HomeDir, UpdateOptions{
+		CurrentVersion: Version,
+		StateDir:       cli.Env.StateDir,
+		Net:            netCfg,
+	})
+	if err != nil {
+		return sysEmitErr(cli.Stdout, cli.Stderr, asJSON, err)
+	}
+	if _, sErr := SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()}); sErr != nil {
+		res.Warnings = append(res.Warnings, "global rules sync: "+sErr.Error())
+	} else {
+		res.SyncedGlobal = true
+	}
+	if kRes, kErr := SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()}); kErr != nil {
+		res.Warnings = append(res.Warnings, "known projects sync: "+kErr.Error())
+	} else {
+		res.SyncedProjects = len(kRes.Synced)
+		res.Warnings = append(res.Warnings, kRes.Warnings...)
+	}
+	if asJSON {
+		sysWriteJSON(cli.Stdout, res)
+		return 0
+	}
+	_, _ = fmt.Fprintf(cli.Stdout, "updated: %d presets, %d installed apps, %d updated apps, %d synced projects\n",
+		len(res.UpdatedPresets), len(res.InstalledApps), len(res.UpdatedApps), res.SyncedProjects)
+	if len(res.SkippedLocal) > 0 {
+		_, _ = fmt.Fprintf(cli.Stdout, "skipped local: %s\n", strings.Join(res.SkippedLocal, ", "))
+	}
+	for _, inc := range res.SkippedIncompatible {
+		_, _ = fmt.Fprintf(cli.Stdout, "skipped incompatible: %s (%s)\n", inc.Name, inc.Reason)
+	}
+	if res.Advice != "" {
+		_, _ = fmt.Fprintln(cli.Stdout, res.Advice)
 	}
 	return 0
 }

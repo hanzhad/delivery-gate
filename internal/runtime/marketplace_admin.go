@@ -330,6 +330,14 @@ func collectPresetAppRefs(homeDir, prov, pn string, lockData map[string]any) ([]
 				}
 			}
 		}
+		if reqs, ok := pd["requires_apps"].([]any); ok {
+			for _, item := range reqs {
+				if appName := strings.TrimSpace(strVal(item)); appName != "" && !seenApps[appName] {
+					seenApps[appName] = true
+					collected = append(collected, appName)
+				}
+			}
+		}
 		if appsMap, ok := pd["apps"].(map[string]any); ok {
 			for _, id := range slices.Sorted(maps.Keys(appsMap)) {
 				appName := strings.TrimSpace(id)
