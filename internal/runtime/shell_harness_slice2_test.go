@@ -476,7 +476,7 @@ func TestUpdateGlobalAppOptionListPreservesPresetAndResolvesBindingID(t *testing
 	})
 	s2WriteHomeConfig(t, homeDir, map[string]any{
 		"version": core.ConfigVersion,
-		"presets": []any{"org/base"},
+		"presets": []any{map[string]any{"app": "org", "name": "base"}},
 		"apps": map[string]any{
 			"repo-guard-binding": map[string]any{
 				"app":     "s2-repo-guard",
