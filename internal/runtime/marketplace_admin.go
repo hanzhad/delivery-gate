@@ -741,17 +741,17 @@ func findExtractedFile(dir, targetName string) (string, bool) {
 	return found, found != ""
 }
 
-func upgradeInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string]map[string]any, sumName string, sumBytes []byte, opts UpgradeOptions) error {
+func stageInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string]map[string]any, sumName string, sumBytes []byte, opts UpgradeOptions) (string, error) {
 	if desktopPath == "" {
-		return nil
+		return "", nil
 	}
 	st, err := os.Stat(desktopPath)
 	if err != nil || !st.Mode().IsRegular() {
-		return nil
+		return "", nil
 	}
 	desktopAsset, ok := assets[desktopReleaseAsset]
 	if !ok {
-		return nil
+		return "", nil
 	}
 	exp := ""
 	if sumName != "" && !strings.HasSuffix(sumName, ".sha256") {
@@ -765,7 +765,7 @@ func upgradeInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string
 			if sumAsset, exists := assets[cand]; exists {
 				rawSums, err := mktHTTPGet(strVal(sumAsset["browser_download_url"]), opts.Net, 30*time.Second)
 				if err != nil {
-					return err
+					return "", err
 				}
 				exp = parseChecksum(string(rawSums), desktopReleaseAsset)
 				if exp != "" {
@@ -776,24 +776,24 @@ func upgradeInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string
 	}
 	ab, err := mktHTTPGet(strVal(desktopAsset["browser_download_url"]), opts.Net, 30*time.Second)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, err := verifyDataSHA256(ab, exp, desktopReleaseAsset); err != nil {
-		return err
+		return "", err
 	}
 	arc := filepath.Join(tmpDir, desktopReleaseAsset)
 	stg := filepath.Join(tmpDir, "desktop-stg")
 	if err := os.WriteFile(arc, ab, 0o600); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := SafeExtractArchive(arc, stg); err != nil {
-		return mktFromTrust(err)
+		return "", mktFromTrust(err)
 	}
 	extracted, found := findExtractedFile(stg, desktopBinaryName)
 	if !found {
-		return mktErr("TAMPER_DETECTED", "missing desktop binary in archive", nil)
+		return "", mktErr("TAMPER_DETECTED", "missing desktop binary in archive", nil)
 	}
-	return replaceFileWindowsSafe(extracted, desktopPath, opts.ReplaceFn)
+	return extracted, nil
 }
 
 // Upgrade checks for or installs a verified core release archive and updates non-local installed apps.
@@ -874,11 +874,18 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if _, err := SafeExtractArchive(arc, stg); err != nil {
 		return UpgradeResult{}, mktFromTrust(err)
 	}
+	desktopTarget := resolveDesktopBinPath(opts.DesktopBinPath)
+	stagedDesktop, err := stageInstalledDesktopBinary(desktopTarget, tmp, assets, sname, sBytes, opts)
+	if err != nil {
+		return UpgradeResult{}, err
+	}
 	if err := ReplaceTreeWindowsSafe(stg, binDir, opts.ReplaceFn); err != nil {
 		return UpgradeResult{}, err
 	}
-	if err := upgradeInstalledDesktopBinary(resolveDesktopBinPath(opts.DesktopBinPath), tmp, assets, sname, sBytes, opts); err != nil {
-		return UpgradeResult{}, err
+	if stagedDesktop != "" {
+		if err := replaceFileWindowsSafe(stagedDesktop, desktopTarget, opts.ReplaceFn); err != nil {
+			return UpgradeResult{}, err
+		}
 	}
 	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{Net: opts.Net})
 	if err != nil {
