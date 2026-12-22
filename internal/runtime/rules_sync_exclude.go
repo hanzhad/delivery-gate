@@ -31,6 +31,7 @@ type SyncKnownResult struct {
 
 func defaultRulesGitRunner(ctx context.Context, projectRoot string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", projectRoot}, args...)...)
+	configureSubprocess(cmd)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {

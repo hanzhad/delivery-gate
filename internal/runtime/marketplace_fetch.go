@@ -140,6 +140,7 @@ func mktRunCmd(argv []string, netCfg MarketplaceNet, timeout time.Duration) (Com
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	configureSubprocess(cmd)
 	cmd.Env = env
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
