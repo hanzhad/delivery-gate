@@ -18,7 +18,7 @@ func isPathLink(path string) bool {
 func checkConfigSymlinks(root, code string) (string, error) {
 	dgDir := filepath.Join(root, ".delivery-gate")
 	cfgPath := filepath.Join(dgDir, "config.json")
-	for _, p := range []string{root, dgDir, cfgPath, filepath.Join(dgDir, ".gitignore")} {
+	for _, p := range []string{root, dgDir, cfgPath, filepath.Join(dgDir, "config.local.json"), filepath.Join(dgDir, ".gitignore")} {
 		if isPathLink(p) {
 			return "", NewConfigError(code, "symlink: "+p)
 		}
@@ -170,7 +170,7 @@ func SaveConfigJSON(root string, data map[string]any) error {
 		return NewConfigError("CONFIG_ERROR", fmt.Sprintf("encode config JSON: %v", err))
 	}
 	return firstErr(
-		atomicWriteFile(dgDir, ".gitignore", []byte("*\n")),
+		atomicWriteFile(dgDir, ".gitignore", []byte("*\nconfig.local.json\n")),
 		atomicWriteFile(dgDir, "config.json", buf.Bytes()),
 	)
 }

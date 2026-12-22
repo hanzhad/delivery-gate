@@ -3,6 +3,8 @@ package core
 import (
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -451,6 +453,27 @@ func ParseGlobalConfig(raw map[string]any, opts ParseOptions) (ProjectConfig, er
 
 // ParseConfig validates and parses a raw v3 project configuration map.
 func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
+	return parseConfigWithLocal(raw, nil, false, projectRoot, opts)
+}
+
+func appendLocalOverlayLayers(layers []configLayer, refs, guidance []PresetRef, localRaw map[string]any, hasLocal bool, opts ParseOptions) ([]configLayer, []PresetRef, []PresetRef, error) {
+	if !hasLocal {
+		return layers, refs, guidance, nil
+	}
+	if rawP, exists := localRaw["presets"]; exists {
+		sl, sr, sg, err := expandPresets(rawP, opts.PresetLoader, 1, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		layers = append(layers, sl...)
+		refs = append(refs, sr...)
+		guidance = appendPresetRefDedup(guidance, sg...)
+	}
+	layers = append(layers, configLayer{data: excludeKeys(localRaw, "presets", "version")})
+	return layers, refs, guidance, nil
+}
+
+func parseConfigWithLocal(raw, localRaw map[string]any, hasLocal bool, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
 	if err != nil {
 		return ProjectConfig{}, err
@@ -495,11 +518,20 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 		}
 	}
 	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "repos", "inherit", "kind")})
+	layers, refs, guidance, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
 	var pRaw map[string]any
 	if kindStr == "workspace" {
 		pRaw = m
 	}
-	return parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, guidance, opts, pls, pRaw)
+	cfg, err := parseV3Layers(layers, projectRoot, ProjectKind(kindStr), refs, guidance, opts, pls, pRaw)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.LocalOverlayActive = hasLocal
+	return cfg, nil
 }
 
 func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, refs, guidance []PresetRef, opts ParseOptions, presetLayers []configLayer, pRaw map[string]any) (ProjectConfig, error) {
@@ -647,7 +679,38 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 	return cfg, nil
 }
 
-// LoadConfig validates symlinks, reads .delivery-gate/config.json, and resolves workspace inheritance.
+func loadLocalOverlay(localPath string) (map[string]any, bool, error) {
+	if _, err := os.Lstat(localPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, NewConfigError("CONFIG_ERROR", fmt.Sprintf("stat local overlay: %v", err))
+	}
+	if isPathLink(localPath) {
+		return nil, false, NewConfigError("CONFIG_ERROR", "symlink: "+localPath)
+	}
+	raw, err := ReadConfigJSON(localPath, "CONFIG_ERROR")
+	if err != nil {
+		return nil, false, err
+	}
+	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
+	if err != nil {
+		return nil, false, err
+	}
+	if err := rejectLocalOverlayPaths(m, "config.local", "CONFIG_ERROR"); err != nil {
+		return nil, false, err
+	}
+	if unk := unknownKeys(m, LocalConfigKeys); len(unk) > 0 {
+		return nil, false, NewConfigError("CONFIG_ERROR", fmt.Sprintf("local config contains unknown key(s): %s", strings.Join(unk, ", ")))
+	}
+	if ver, exists := m["version"]; exists && !isSupportedVersion(ver) {
+		return nil, false, NewConfigError("CONFIG_ERROR", fmt.Sprintf("unsupported local config version %v (supported: %v)", ver, SupportedVersions))
+	}
+	return m, true, nil
+}
+
+// LoadConfig validates symlinks, reads .delivery-gate/config.json and optional
+// .delivery-gate/config.local.json, and resolves workspace inheritance.
 func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	cfgPath, err := checkConfigSymlinks(projectRoot, "CONFIG_ERROR")
 	if err != nil {
@@ -657,6 +720,10 @@ func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	if err != nil {
 		return ProjectConfig{}, err
 	}
+	localRaw, hasLocal, err := loadLocalOverlay(filepath.Join(filepath.Dir(cfgPath), "config.local.json"))
+	if err != nil {
+		return ProjectConfig{}, err
+	}
 	opts.RequireUnexpired = false
-	return resolveRawConfig(projectRoot, raw, opts)
+	return resolveRawConfigWithLocal(projectRoot, raw, localRaw, hasLocal, opts)
 }

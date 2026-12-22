@@ -417,8 +417,12 @@ func validateWorkspaceChildren(root string, pRaw map[string]any, presetLayers []
 }
 
 func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions) (ProjectConfig, error) {
+	return resolveRawConfigWithLocal(projectRoot, raw, nil, false, opts)
+}
+
+func resolveRawConfigWithLocal(projectRoot string, raw, localRaw map[string]any, hasLocal bool, opts ParseOptions) (ProjectConfig, error) {
 	if inh, hasInh := raw["inherit"]; !hasInh || inh == false {
-		return ParseConfig(raw, projectRoot, opts)
+		return parseConfigWithLocal(raw, localRaw, hasLocal, projectRoot, opts)
 	}
 	m, err := ValidateUntrustedRaw(raw, "CONFIG_ERROR")
 	if err != nil {
@@ -504,5 +508,14 @@ func resolveRawConfig(projectRoot string, raw map[string]any, opts ParseOptions)
 		configLayer{data: excludeKeys(ent, "presets")},
 		configLayer{data: excludeKeys(m, "inherit", "presets")},
 	)
-	return parseV3Layers(layers, projectRoot, ProjectKindRepo, refs, guidance, opts, nil, nil)
+	layers, refs, guidance, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg, err := parseV3Layers(layers, projectRoot, ProjectKindRepo, refs, guidance, opts, nil, nil)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.LocalOverlayActive = hasLocal
+	return cfg, nil
 }

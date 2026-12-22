@@ -33,6 +33,7 @@ var (
 	LegacyTopKeys       = keySet("workspace forge trackers hooks gates")
 	TopKeysV4           = keySet("version kind inherit repo default_branch allowed_base_branches presets roles apps path_rules overrides repos")
 	GlobalConfigKeys    = keySet("version presets roles apps")
+	LocalConfigKeys     = keySet("version presets roles apps")
 	ManifestOnlyKeys    = keySet("provides priority run_last evaluates_on_findings singleton option_weakening default_hooks")
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
@@ -560,6 +561,31 @@ func ValidateUntrustedRaw(raw any, code string) (map[string]any, error) {
 		return nil, err
 	}
 	return m, firstErr(WalkUntrusted(m, "config", code, false), ValidateUntrustedFields(m, code, nil))
+}
+
+func rejectLocalOverlayPaths(val any, path, code string) error {
+	switch v := val.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+			return NewConfigError(code, "forbidden local path in "+path)
+		}
+	case map[string]any:
+		for k, item := range v {
+			if err := rejectLocalOverlayPaths(item, path+"."+k, code); err != nil {
+				return err
+			}
+		}
+	default:
+		if items, ok := asAnySlice(val); ok {
+			for idx, item := range items {
+				if err := rejectLocalOverlayPaths(item, path+"["+strconv.Itoa(idx)+"]", code); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // HashSessionID returns the lowercase SHA-256 hex digest of sessionID.
