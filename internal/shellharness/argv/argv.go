@@ -482,7 +482,7 @@ func ExtractOwner(rawURL string, allowShorthand bool) string {
 		slash := strings.IndexByte(s, '/')
 		if slash > 0 && slash < len(s)-1 {
 			owner, repo := s[:slash], s[slash+1:]
-			if !strings.ContainsByte(repo, '/') && strings.TrimSuffix(repo, ".git") != "" {
+			if strings.IndexByte(repo, '/') < 0 && strings.TrimSuffix(repo, ".git") != "" {
 				return "github.com/" + strings.ToLower(owner)
 			}
 		}
