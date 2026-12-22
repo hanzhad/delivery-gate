@@ -26,11 +26,12 @@ type SetupOptions struct {
 	Net       MarketplaceNet
 }
 
-// SetupResult summarizes apps and presets installed by Setup.
+// SetupResult summarizes apps, presets, and activated global presets installed by Setup.
 type SetupResult struct {
-	OK      bool
-	Apps    []string
-	Presets []string
+	OK                     bool
+	Apps                   []string
+	Presets                []string
+	ActivatedGlobalPresets []string
 }
 
 // DoctorCheck records a single diagnostic check outcome.
@@ -269,7 +270,143 @@ func autoEnableGlobalRequiredApps(homeDir string, reqApps []string) error {
 	return nil
 }
 
-// Setup initializes homeDir, verifies home trust, installs required and default or requested apps, auto-enables global required apps, and installs default presets.
+func defaultGlobalPresetsFromIndex(idx map[string]any) []string {
+	pMap, _ := idx["presets"].(map[string]any)
+	if len(pMap) == 0 {
+		return nil
+	}
+	var out []string
+	for _, pn := range slices.Sorted(maps.Keys(pMap)) {
+		meta, ok := pMap[pn].(map[string]any)
+		if !ok {
+			continue
+		}
+		dg, ok := meta["default_global"].(bool)
+		if ok && dg {
+			if name := strings.TrimSpace(pn); name != "" {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func collectPresetAppRefs(homeDir, prov, pn string, lockData map[string]any) ([]string, error) {
+	var collected []string
+	seenApps := map[string]bool{}
+	var walk func(ap, nm string, depth int, stack []core.PresetRef) error
+	walk = func(ap, nm string, depth int, stack []core.PresetRef) error {
+		ref := core.PresetRef{App: ap, Name: nm}
+		if depth > core.MaxPresetDepth || slices.Contains(stack, ref) {
+			return nil
+		}
+		pd, err := LoadVerifiedPreset(homeDir, ap, nm, lockData, nil)
+		if err != nil {
+			return mktFromTrust(err)
+		}
+		nextStack := append(append([]core.PresetRef(nil), stack...), ref)
+		if subPresets, ok := pd["presets"].([]any); ok {
+			for _, item := range subPresets {
+				pm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				subName := strings.TrimSpace(strVal(pm["name"]))
+				if subName == "" {
+					continue
+				}
+				subProv := strings.TrimSpace(strVal(pm["app"]))
+				if subProv == "" {
+					subProv = "local"
+				}
+				if err := walk(subProv, subName, depth+1, nextStack); err != nil {
+					return err
+				}
+			}
+		}
+		if appsMap, ok := pd["apps"].(map[string]any); ok {
+			for _, id := range slices.Sorted(maps.Keys(appsMap)) {
+				appName := strings.TrimSpace(id)
+				if cfgMap, ok := appsMap[id].(map[string]any); ok {
+					if explicit := strings.TrimSpace(strVal(cfgMap["app"])); explicit != "" {
+						appName = explicit
+					}
+				}
+				if appName != "" && !seenApps[appName] {
+					seenApps[appName] = true
+					collected = append(collected, appName)
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(prov, pn, 1, nil); err != nil {
+		return nil, err
+	}
+	return collected, nil
+}
+
+func autoActivateDefaultGlobalPresets(homeDir string, refs []core.PresetRef) ([]string, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	rawHC, err := loadHomeConfigRaw(homeDir)
+	if err != nil {
+		return nil, mktFromTrust(err)
+	}
+	present := map[string]bool{}
+	var presetsSlice []any
+	if rawPresets, ok := rawHC["presets"].([]any); ok {
+		presetsSlice = append(presetsSlice, rawPresets...)
+		for _, item := range rawPresets {
+			pm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			pn := strings.TrimSpace(strVal(pm["name"]))
+			if pn == "" {
+				continue
+			}
+			ap := strings.TrimSpace(strVal(pm["app"]))
+			if ap == "" {
+				ap = "local"
+			}
+			present[ap+"/"+pn] = true
+		}
+	}
+	if len(presetsSlice) > 0 {
+		if _, resolved, rErr := ResolveGlobalConfig(homeDir, nil); rErr == nil {
+			for _, pr := range resolved.Presets {
+				present[pr.App+"/"+pr.Name] = true
+			}
+		}
+	}
+	var activated []string
+	changed := false
+	for _, ref := range refs {
+		key := ref.App + "/" + ref.Name
+		if present[key] {
+			continue
+		}
+		presetsSlice = append(presetsSlice, map[string]any{"app": ref.App, "name": ref.Name})
+		present[key] = true
+		activated = append(activated, key)
+		changed = true
+	}
+	if !changed {
+		return activated, nil
+	}
+	if _, hasVer := rawHC["version"]; !hasVer {
+		rawHC["version"] = core.ConfigVersion
+	}
+	rawHC["presets"] = presetsSlice
+	if _, _, err := SaveHomeConfig(homeDir, rawHC); err != nil {
+		return nil, mktFromTrust(err)
+	}
+	return activated, nil
+}
+
+// Setup initializes homeDir, verifies home trust, installs seed and default_global presets, installs required, preset-referenced, and default or requested apps, auto-enables global required apps, and activates default_global presets.
 func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return SetupResult{}, err
@@ -283,6 +420,72 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	offIdx, err := loadSourceIndex(nil, opts.Net)
 	if err != nil {
 		return SetupResult{}, err
+	}
+	var installedPresets []string
+	var defaultGlobalRefs []core.PresetRef
+	installSeeds := func(prov string, idx, src map[string]any, fallbackAll bool) error {
+		pMap, _ := idx["presets"].(map[string]any)
+		var names []string
+		seen := map[string]bool{}
+		addName := func(pn string) {
+			pn = strings.TrimSpace(pn)
+			if pn == "" || seen[pn] {
+				return
+			}
+			seen[pn] = true
+			names = append(names, pn)
+		}
+		if defs, ok := idx["default_presets"].([]any); ok && len(defs) > 0 {
+			for _, d := range defs {
+				addName(strVal(d))
+			}
+		} else if fallbackAll {
+			for _, pn := range slices.Sorted(maps.Keys(pMap)) {
+				addName(pn)
+			}
+		}
+		dgNames := defaultGlobalPresetsFromIndex(idx)
+		for _, pn := range dgNames {
+			addName(pn)
+		}
+		for _, pn := range names {
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			ent, err := installPresetFromMeta(homeDir, prov, pn, pm, src, opts.Net)
+			if err != nil {
+				return err
+			}
+			installedPresets = append(installedPresets, ent.Ref)
+		}
+		for _, pn := range dgNames {
+			if _, ok := pMap[pn].(map[string]any); ok {
+				defaultGlobalRefs = append(defaultGlobalRefs, core.PresetRef{App: prov, Name: pn})
+			}
+		}
+		return nil
+	}
+	if err := installSeeds("official", offIdx, nil, false); err != nil {
+		return SetupResult{}, err
+	}
+	if strings.TrimSpace(opts.SourceURL) != "" {
+		spec, err := AddSource(homeDir, opts.SourceURL, "", "main")
+		if err != nil {
+			return SetupResult{}, err
+		}
+		var repoVal any
+		if spec.Repo != nil {
+			repoVal = *spec.Repo
+		}
+		srcObj := map[string]any{"name": spec.Name, "url": spec.URL, "repo": repoVal, "ref": spec.Ref, "auth": spec.Auth}
+		sIdx, err := loadSourceIndex(srcObj, opts.Net)
+		if err != nil {
+			return SetupResult{}, err
+		}
+		if err := installSeeds(spec.Name, sIdx, srcObj, true); err != nil {
+			return SetupResult{}, err
+		}
 	}
 	reqSet := map[string]bool{}
 	var reqApps []string
@@ -333,7 +536,22 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	for _, nm := range reqApps {
 		addWant(nm)
 	}
-	var installedApps, installedPresets []string
+	if len(defaultGlobalRefs) > 0 {
+		lockData, err := ReadAppsLock(homeDir)
+		if err != nil {
+			return SetupResult{}, mktFromTrust(err)
+		}
+		for _, ref := range defaultGlobalRefs {
+			presetApps, err := collectPresetAppRefs(homeDir, ref.App, ref.Name, lockData)
+			if err != nil {
+				return SetupResult{}, err
+			}
+			for _, nm := range presetApps {
+				addWant(nm)
+			}
+		}
+	}
+	var installedApps []string
 	for _, nm := range want {
 		ent, err := InstallApp(homeDir, nm, InstallAppOptions{Net: opts.Net})
 		if err != nil {
@@ -344,53 +562,16 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err := autoEnableGlobalRequiredApps(homeDir, reqApps); err != nil {
 		return SetupResult{}, err
 	}
-	installSeeds := func(prov string, idx, src map[string]any, fallbackAll bool) error {
-		pMap, _ := idx["presets"].(map[string]any)
-		var names []string
-		if defs, ok := idx["default_presets"].([]any); ok && len(defs) > 0 {
-			for _, d := range defs {
-				if pn := strings.TrimSpace(strVal(d)); pn != "" {
-					names = append(names, pn)
-				}
-			}
-		} else if fallbackAll {
-			names = slices.Sorted(maps.Keys(pMap))
-		}
-		for _, pn := range names {
-			pm, ok := pMap[pn].(map[string]any)
-			if !ok {
-				continue
-			}
-			ent, err := installPresetFromMeta(homeDir, prov, pn, pm, src, opts.Net)
-			if err != nil {
-				return err
-			}
-			installedPresets = append(installedPresets, ent.Ref)
-		}
-		return nil
-	}
-	if err := installSeeds("official", offIdx, nil, false); err != nil {
+	activated, err := autoActivateDefaultGlobalPresets(homeDir, defaultGlobalRefs)
+	if err != nil {
 		return SetupResult{}, err
 	}
-	if strings.TrimSpace(opts.SourceURL) != "" {
-		spec, err := AddSource(homeDir, opts.SourceURL, "", "main")
-		if err != nil {
-			return SetupResult{}, err
-		}
-		var repoVal any
-		if spec.Repo != nil {
-			repoVal = *spec.Repo
-		}
-		srcObj := map[string]any{"name": spec.Name, "url": spec.URL, "repo": repoVal, "ref": spec.Ref, "auth": spec.Auth}
-		sIdx, err := loadSourceIndex(srcObj, opts.Net)
-		if err != nil {
-			return SetupResult{}, err
-		}
-		if err := installSeeds(spec.Name, sIdx, srcObj, true); err != nil {
-			return SetupResult{}, err
-		}
-	}
-	return SetupResult{OK: true, Apps: installedApps, Presets: installedPresets}, nil
+	return SetupResult{
+		OK:                     true,
+		Apps:                   installedApps,
+		Presets:                installedPresets,
+		ActivatedGlobalPresets: activated,
+	}, nil
 }
 
 // Doctor verifies home trust, global env cleanliness, lockfile integrity, installed apps, presets, and binary presence.
