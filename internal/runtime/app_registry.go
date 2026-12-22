@@ -301,7 +301,8 @@ func GuardMatchesTriggersWithState(manifest map[string]any, toolName string, com
 	gd, _ := manifest["guard"].(map[string]any)
 	_, hasTT := gd["trigger_tools"]
 	_, hasTC := gd["trigger_commands"]
-	if !hasTT && !hasTC {
+	hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
+	if !hasTT && !hasTC && !hasSF {
 		return true
 	}
 	if toolName != "" {
@@ -570,14 +571,15 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 		if strings.TrimSpace(strVal(lockEnt["entrypoint"])) == "" && len(toStringSlice(mf["command"])) == 0 {
 			continue
 		}
-		stateActive := guardTriggerStateFileExists(mf, r.stateDir)
-		if filterActive && !stateActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments) {
-			continue
-		}
 		gd, _ := mf["guard"].(map[string]any)
 		_, hasTT := gd["trigger_tools"]
 		_, hasTC := gd["trigger_commands"]
-		hasTrig := hasTT || hasTC
+		hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
+		hasTrig := hasTT || hasTC || hasSF
+		stateActive := guardTriggerStateFileExists(mf, r.stateDir)
+		if !stateActive && ((filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments)) || (hasSF && !hasTT && !hasTC)) {
+			continue
+		}
 		targets = append(targets, guardTarget{
 			canonApp: canon,
 			binding:  b,

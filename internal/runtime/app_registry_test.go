@@ -636,3 +636,73 @@ func TestAppRegistryCollectDeclarativeBarriers(t *testing.T) {
 		t.Fatalf("expected TRUST_ERROR for unknown barrier, got %v", badErr)
 	}
 }
+
+func TestTriggerIfStateFileOnlyDoesNotMatchWhenAbsent(t *testing.T) {
+	t.Setenv("DG_DG1_HELPER", "1")
+	home := filepath.Join(t.TempDir(), "dg-home")
+	stateDir := filepath.Join(home, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir stateDir: %v", err)
+	}
+	mf := map[string]any{
+		"guard": map[string]any{
+			"trigger_if_state_file": "x",
+		},
+	}
+
+	// Absent state file: GuardMatchesTriggersWithState returns false.
+	if GuardMatchesTriggersWithState(mf, "run_command", [][]string{{"echo", "hi"}}, stateDir) {
+		t.Fatalf("GuardMatchesTriggersWithState matched when state-file-only trigger file is absent")
+	}
+
+	installDG1SubprocessApp(t, home, "dg1-state-only", mf)
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:   home,
+		StateDir:  stateDir,
+		GuardOnly: true,
+		Apps: []core.AppBinding{
+			{
+				ID: "dg1-state-only", App: "dg1-state-only", Provides: []string{"guard"}, Enabled: true,
+				Options: map[string]any{"action": "deny", "reason": "state-only"},
+			},
+		},
+	})
+	defer reg.Close()
+
+	// Absent state file: CollectGuardRules returns 0 rules for both filtered and unfiltered payloads.
+	rulesAbsent, err := reg.CollectGuardRules(context.Background(), GuardEvalPayload{
+		ToolName:        "run_command",
+		CommandSegments: [][]string{{"echo", "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("CollectGuardRules (absent): %v", err)
+	}
+	if len(rulesAbsent) != 0 {
+		t.Fatalf("expected 0 rules when state file absent, got %d", len(rulesAbsent))
+	}
+	rulesUnfiltered, err := reg.CollectGuardRules(context.Background(), GuardEvalPayload{})
+	if err != nil {
+		t.Fatalf("CollectGuardRules (absent, unfiltered): %v", err)
+	}
+	if len(rulesUnfiltered) != 0 {
+		t.Fatalf("expected 0 rules for unfiltered payload when state file absent, got %d", len(rulesUnfiltered))
+	}
+
+	// Present state file: both GuardMatchesTriggersWithState and CollectGuardRules match.
+	if err := os.WriteFile(filepath.Join(stateDir, "x"), []byte("1"), 0o600); err != nil {
+		t.Fatalf("write state file: %v", err)
+	}
+	if !GuardMatchesTriggersWithState(mf, "run_command", [][]string{{"echo", "hi"}}, stateDir) {
+		t.Fatalf("GuardMatchesTriggersWithState did not match when state file exists")
+	}
+	rulesPresent, err := reg.CollectGuardRules(context.Background(), GuardEvalPayload{
+		ToolName:        "run_command",
+		CommandSegments: [][]string{{"echo", "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("CollectGuardRules (present): %v", err)
+	}
+	if len(rulesPresent) != 1 {
+		t.Fatalf("expected 1 rule when state file present, got %d", len(rulesPresent))
+	}
+}
