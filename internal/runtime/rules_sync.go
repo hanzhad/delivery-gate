@@ -369,26 +369,20 @@ const (
 
 // GlobalOptionListUpdate appends deduplicated string values to a global app binding's list option.
 type GlobalOptionListUpdate struct {
-	HomeDir   string
-	App       string
-	OptionKey string
-	AddValues []string
+	HomeDir, App, OptionKey string
+	AddValues               []string
 }
 
 func acquireGlobalConfigLock(ctx context.Context, homeDir string) (func(), error) {
-	lockPath := filepath.Join(homeDir, globalConfigLockFile)
-	deadline := time.Now().Add(globalConfigLockTimeout)
+	lockPath, deadline := filepath.Join(homeDir, globalConfigLockFile), time.Now().Add(globalConfigLockTimeout)
 	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
+		if f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
 			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 			_ = f.Close()
 			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if !os.IsExist(err) {
+		} else if !os.IsExist(err) {
 			return nil, trustErr("BLOCKED_INFRA", fmt.Sprintf("open global config lock %s: %v", lockPath, err), err)
-		}
-		if time.Now().After(deadline) {
+		} else if time.Now().After(deadline) {
 			return nil, trustErr("BLOCKED_INFRA", "timed out waiting for global config lock: "+lockPath, err)
 		}
 		select {
@@ -423,23 +417,9 @@ func withHomeConfigLock(ctx context.Context, homeDir string, fn func() error) er
 
 // UpdateGlobalAppOptionList locks $DELIVERY_GATE_HOME/.config.json.lock and appends deduplicated option values.
 func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	homeDir := expandHomePath(strings.TrimSpace(upd.HomeDir))
-	app := strings.TrimSpace(upd.App)
-	optKey := strings.TrimSpace(upd.OptionKey)
-	if homeDir == "" {
-		return trustErr("INVALID_ARGS", "home directory must not be empty", nil)
-	}
-	if app == "" {
-		return trustErr("INVALID_ARGS", "app name must not be empty", nil)
-	}
-	if optKey == "" {
-		return trustErr("INVALID_ARGS", "option key must not be empty", nil)
-	}
-	if len(upd.AddValues) == 0 {
-		return trustErr("INVALID_ARGS", "add values must not be empty", nil)
+	homeDir, app, optKey := expandHomePath(strings.TrimSpace(upd.HomeDir)), strings.TrimSpace(upd.App), strings.TrimSpace(upd.OptionKey)
+	if homeDir == "" || app == "" || optKey == "" || len(upd.AddValues) == 0 {
+		return trustErr("INVALID_ARGS", "homeDir, app, optionKey, and addValues are required", nil)
 	}
 	addVals := make([]string, 0, len(upd.AddValues))
 	for _, rawVal := range upd.AddValues {
@@ -449,7 +429,6 @@ func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) 
 		}
 		addVals = append(addVals, trimmed)
 	}
-
 	return withHomeConfigLock(ctx, homeDir, func() error {
 		rawHC, err := loadHomeConfigRaw(homeDir)
 		if err != nil {
@@ -459,34 +438,27 @@ func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) 
 		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
 		canon := metaReg.resolveCanon(app)
 		defer metaReg.Close()
-
 		_, gCfg, err := ResolveGlobalConfig(homeDir, lockData)
 		if err != nil {
 			return err
 		}
-
 		appsMap, _ := rawHC["apps"].(map[string]any)
 		if appsMap == nil {
 			appsMap = map[string]any{}
 		} else {
 			appsMap = maps.Clone(appsMap)
 		}
-
-		bindingID := ""
-		ids := make([]string, 0, len(appsMap))
+		bindingID, ids := "", make([]string, 0, len(appsMap))
 		for id := range appsMap {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
-			ent, ok := appsMap[id].(map[string]any)
-			if !ok {
-				continue
-			}
-			entApp := firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)
-			if id == canon || metaReg.resolveCanon(entApp) == canon {
-				bindingID = id
-				break
+			if ent, ok := appsMap[id].(map[string]any); ok {
+				if id == canon || metaReg.resolveCanon(firstNonEmptyRT(strings.TrimSpace(strVal(ent["app"])), id)) == canon {
+					bindingID = id
+					break
+				}
 			}
 		}
 		if bindingID == "" {
@@ -500,41 +472,30 @@ func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) 
 		if bindingID == "" {
 			bindingID = canon
 		}
-
 		var merged []string
 		appendUnique := func(items []string) {
 			for _, item := range items {
-				v := strings.TrimSpace(item)
-				if v != "" && !slices.Contains(merged, v) {
+				if v := strings.TrimSpace(item); v != "" && !slices.Contains(merged, v) {
 					merged = append(merged, v)
 				}
 			}
 		}
 		for _, b := range gCfg.Apps {
-			if b.ID == bindingID || metaReg.resolveCanon(b.App) == canon {
-				if b.Options != nil {
-					appendUnique(asStrSliceRT(b.Options[optKey]))
-				}
+			if (b.ID == bindingID || metaReg.resolveCanon(b.App) == canon) && b.Options != nil {
+				appendUnique(asStrSliceRT(b.Options[optKey]))
 			}
 		}
-		var ent map[string]any
+		ent := map[string]any{"app": canon, "enabled": true}
 		if existing, ok := appsMap[bindingID].(map[string]any); ok {
 			ent = maps.Clone(existing)
-		} else {
-			ent = map[string]any{"app": canon, "enabled": true}
 		}
-		var opts map[string]any
+		opts := map[string]any{}
 		if existingOpts, ok := ent["options"].(map[string]any); ok {
 			opts = maps.Clone(existingOpts)
 			appendUnique(asStrSliceRT(opts[optKey]))
-		} else {
-			opts = map[string]any{}
 		}
 		appendUnique(addVals)
-		opts[optKey] = merged
-		ent["options"] = opts
-		appsMap[bindingID] = ent
-
+		opts[optKey], ent["options"], appsMap[bindingID] = merged, opts, ent
 		out := maps.Clone(rawHC)
 		if out == nil {
 			out = map[string]any{}
@@ -543,10 +504,8 @@ func UpdateGlobalAppOptionList(ctx context.Context, upd GlobalOptionListUpdate) 
 			out["version"] = core.ConfigVersion
 		}
 		out["apps"] = appsMap
-		if _, _, err := SaveHomeConfig(homeDir, out); err != nil {
-			return err
-		}
-		return nil
+		_, _, err = SaveHomeConfig(homeDir, out)
+		return err
 	})
 }
 
