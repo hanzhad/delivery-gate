@@ -829,8 +829,24 @@ func runPresetSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 	}
 	switch args[0] {
 	case "list":
+		pf, err := parseSubFlags("preset list", args[1:], "", "all")
+		if err != nil {
+			return nil, "", err
+		}
 		ps, err := ListPresets(cli.Env.HomeDir)
-		return map[string]any{"ok": true, "presets": ps}, "ok", err
+		if err != nil {
+			return nil, "", err
+		}
+		if !pf.b("all") {
+			filtered := make([]InstalledPresetInfo, 0, len(ps))
+			for _, p := range ps {
+				if p.PresetType != "project" {
+					filtered = append(filtered, p)
+				}
+			}
+			ps = filtered
+		}
+		return map[string]any{"ok": true, "presets": ps}, "ok", nil
 	case "import":
 		pf, err := parseSubFlags("preset import", args[1:], "name", "")
 		if err != nil || len(pf.pos) != 1 {

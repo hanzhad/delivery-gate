@@ -217,6 +217,16 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 			return nil, trustErr("TRUST_ERROR", l+err.Error(), err)
 		}
 	}
+	if raw, has := m["tags"]; has {
+		if err := core.ValidateKebabTags(raw, "TRUST_ERROR"); err != nil {
+			return nil, trustErr("TRUST_ERROR", l+err.Error(), err)
+		}
+	}
+	if raw, has := m["min_engine_version"]; has {
+		if _, err := core.ValidateMinEngineVersion(raw, "TRUST_ERROR"); err != nil {
+			return nil, trustErr("TRUST_ERROR", l+err.Error(), err)
+		}
+	}
 	if slices.Contains(asStrSliceRT(m["provides"]), "harness") {
 		if _, hasDH := m["default_hooks"]; hasDH {
 			return nil, trustErr("TRUST_ERROR", l+"harness app cannot declare default_hooks", nil)

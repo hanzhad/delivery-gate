@@ -19,6 +19,7 @@ import (
 // InstalledPresetInfo summarizes a locked preset entry from apps.lock.json.
 type InstalledPresetInfo struct {
 	Ref, Version, Source, Path, SHA256, InstalledAt string
+	PresetType, Folder                              string
 }
 
 // UpdatePresetsOptions configures UpdatePresets behavior.
@@ -153,7 +154,17 @@ func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, a
 		rel = fmt.Sprintf("presets/%s/%s.json", prov, pn)
 	}
 
+	var presetMeta map[string]any
+	_ = json.Unmarshal(presetRaw, &presetMeta)
+	presetType := strVal(presetMeta["preset_type"])
+	folder := strVal(presetMeta["folder"])
 	ent := map[string]any{"version": version, "source": source, "path": rel, "sha256": sh, "installed_at": now}
+	if presetType != "" {
+		ent["preset_type"] = presetType
+	}
+	if folder != "" {
+		ent["folder"] = folder
+	}
 	if filesMap != nil {
 		ent["files"] = filesMap
 	}
@@ -187,10 +198,27 @@ func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, a
 	}); err != nil {
 		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
-	return InstalledPresetInfo{Ref: ref, Version: version, Source: source, Path: rel, SHA256: sh, InstalledAt: now}, nil
+	return InstalledPresetInfo{
+		Ref: ref, Version: version, Source: source, Path: rel, SHA256: sh, InstalledAt: now,
+		PresetType: presetType, Folder: folder,
+	}, nil
 }
 
 func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, netCfg MarketplaceNet) (InstalledPresetInfo, error) {
+	if rawType, has := meta["preset_type"]; has && rawType != nil {
+		pt, err := core.ValidatePresetType(rawType, "CONFIG_ERROR")
+		if err != nil {
+			return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", err.Error(), err)
+		}
+		if prov == "official" && pt == "project" {
+			return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("official preset %s/%s cannot have preset_type=project", prov, pn), nil)
+		}
+	}
+	if rawFolder, has := meta["folder"]; has && rawFolder != nil {
+		if _, err := core.ValidatePresetFolder(rawFolder, "CONFIG_ERROR"); err != nil {
+			return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", err.Error(), err)
+		}
+	}
 	pURL := firstNonEmptyRT(strVal(meta["url"]), "presets/"+pn+".json")
 	raw, err := fetchRefBytes(src, pURL, netCfg)
 	if err != nil {
@@ -205,6 +233,9 @@ func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, n
 	}
 	if err := validatePresetData(parsed); err != nil {
 		return InstalledPresetInfo{}, err
+	}
+	if prov == "official" && strVal(parsed["preset_type"]) == "project" {
+		return InstalledPresetInfo{}, mktErr("CONFIG_ERROR", fmt.Sprintf("official preset %s/%s cannot have preset_type=project", prov, pn), nil)
 	}
 	agentsURL := strings.TrimSpace(strVal(meta["agents_md_url"]))
 	agentsSHA := strings.TrimSpace(strVal(meta["agents_md_sha256"]))
@@ -440,9 +471,24 @@ func ListPresets(homeDir string) ([]InstalledPresetInfo, error) {
 	out := make([]InstalledPresetInfo, 0, len(refs))
 	for _, ref := range refs {
 		m, _ := presets[ref].(map[string]any)
+		relPath := strVal(m["path"])
+		presetType := strVal(m["preset_type"])
+		folder := strVal(m["folder"])
+		if presetType == "" && relPath != "" {
+			if b, rErr := os.ReadFile(filepath.Join(homeDir, filepath.FromSlash(relPath))); rErr == nil {
+				var doc map[string]any
+				if json.Unmarshal(b, &doc) == nil {
+					presetType = strVal(doc["preset_type"])
+					if folder == "" {
+						folder = strVal(doc["folder"])
+					}
+				}
+			}
+		}
 		out = append(out, InstalledPresetInfo{
 			Ref: ref, Version: strVal(m["version"]), Source: strVal(m["source"]),
-			Path: strVal(m["path"]), SHA256: strVal(m["sha256"]), InstalledAt: strVal(m["installed_at"]),
+			Path: relPath, SHA256: strVal(m["sha256"]), InstalledAt: strVal(m["installed_at"]),
+			PresetType: presetType, Folder: folder,
 		})
 	}
 	return out, nil

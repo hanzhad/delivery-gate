@@ -297,6 +297,56 @@ func loadSourceIndex(src map[string]any, netCfg MarketplaceNet) (map[string]any,
 	if sc, ok := asIntStrict(d["schema"]); !ok || sc != 1 || !isMapVal(d["apps"]) {
 		return nil, mktErr("BLOCKED_INFRA", "bad index", nil)
 	}
+	for appName, rawApp := range d["apps"].(map[string]any) {
+		am, ok := rawApp.(map[string]any)
+		if !ok {
+			continue
+		}
+		if rawTags, has := am["tags"]; has && rawTags != nil {
+			if err := core.ValidateKebabTags(rawTags, "CONFIG_ERROR"); err != nil {
+				return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("app %s: %s", appName, err.Error()), err)
+			}
+		}
+		if rawVer, has := am["min_engine_version"]; has && rawVer != nil {
+			if _, err := core.ValidateMinEngineVersion(rawVer, "CONFIG_ERROR"); err != nil {
+				return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("app %s: %s", appName, err.Error()), err)
+			}
+		}
+	}
+	if presetsMap, ok := d["presets"].(map[string]any); ok {
+		for presetName, rawPreset := range presetsMap {
+			pm, ok := rawPreset.(map[string]any)
+			if !ok {
+				continue
+			}
+			if rawType, has := pm["preset_type"]; has && rawType != nil {
+				pt, err := core.ValidatePresetType(rawType, "CONFIG_ERROR")
+				if err != nil {
+					return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("preset %s: %s", presetName, err.Error()), err)
+				}
+				if src == nil && pt == "project" {
+					return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("official preset %s cannot have preset_type=project", presetName), nil)
+				}
+			}
+			if rawFolder, has := pm["folder"]; has && rawFolder != nil {
+				if _, err := core.ValidatePresetFolder(rawFolder, "CONFIG_ERROR"); err != nil {
+					return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("preset %s: %s", presetName, err.Error()), err)
+				}
+			}
+		}
+	}
+	if rawTags, has := d["tags"]; has && rawTags != nil {
+		if err := core.ValidateKebabTags(rawTags, "CONFIG_ERROR"); err != nil {
+			return nil, mktErr("CONFIG_ERROR", err.Error(), err)
+		}
+	}
+	if tags := CollectCatalogTags(d); len(tags) > 0 {
+		anyTags := make([]any, len(tags))
+		for i, t := range tags {
+			anyTags[i] = t
+		}
+		d["tags"] = anyTags
+	}
 	return d, nil
 }
 
