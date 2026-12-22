@@ -536,7 +536,7 @@ func RunInstalledAppAction(ctx context.Context, req AppActionRequest) (AppAction
 	appOpts := map[string]any{}
 	if !req.GlobalOnly {
 		projectRoot = resolveRootArg("", req.Cwd)
-		cli := CLIContext{Env: env, Cwd: req.Cwd}.normalized()
+		cli := (&CLIContext{Env: env, Cwd: req.Cwd}).normalized()
 		if cfg, cErr := core.LoadConfig(projectRoot, cli.parseOpts()); cErr == nil {
 			repo, defBranch, cfgApps = cfg.Repo, cfg.DefaultBranch, cfg.Apps
 			for _, b := range cfg.Apps {
