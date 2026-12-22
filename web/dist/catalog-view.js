@@ -91,7 +91,7 @@ export function CatalogView({
   items = [], category = "all", folder = "", tag = "", query = "",
   engineVersion = "", showCompat = false, onCategory = () => {}, onFolder = () => {},
   onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null,
-  emptyTitle = "No matches", searchPlaceholder = "Search catalog",
+  emptyTitle = "No matches", searchPlaceholder = "Search catalog", showSearch = true,
 } = {}) {
   const list = Array.isArray(items) ? items : [];
   const counts = { all: list.length, apps: 0, skills: 0, presets: 0, projects: 0, harnesses: 0 };
@@ -166,5 +166,6 @@ export function CatalogView({
   });
 
   const gridBody = cards.length > 0 ? el("div", { className: "dg-catalog-grid" }, cards) : EmptyState({ icon: "search", title: emptyTitle });
-  return el("div", { className: "dg-catalog" }, sidebar, el("div", { className: "dg-catalog-main" }, el("div", { className: "dg-catalog-search" }, search), gridBody));
+  const searchBox = showSearch ? el("div", { className: "dg-catalog-search" }, search) : null;
+  return el("div", { className: "dg-catalog" }, sidebar, el("div", { className: "dg-catalog-main" }, searchBox, gridBody));
 }

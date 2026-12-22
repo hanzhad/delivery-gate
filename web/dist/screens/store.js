@@ -232,7 +232,7 @@ function allCatalogItems(cat) {
 function catalog(ctx, header, main) {
   let l = !catCache, tab = "all", category = "all", folder = "", tag = "", q = "", cat = catCache, err = "", loadSeq = 0;
   const th = U.div(""), results = U.div("dg-scroll-list dg-scroll-list--full");
-  const drawRes = () => {
+  const drawRes=() => {
     const inTab = (x) => matchesSource(x, tab);
     const items = allCatalogItems(cat).filter((it) => inTab(it.source));
     U.set(th, SourceSwitcher({ value: tab, ariaLabel: "Sources", onChange: (id) => { tab = id; folder = ""; tag = ""; U.resetScroll(); drawRes(); } }));
@@ -246,6 +246,7 @@ function catalog(ctx, header, main) {
           query: q,
           engineVersion: cat?.engine_version || "",
           showCompat: true,
+          showSearch: false,
           onCategory: (next) => { category = next; folder = ""; U.resetScroll(); drawRes(); },
           onFolder: (next) => { folder = next; category = next ? "projects" : category; U.resetScroll(); drawRes(); },
           onTag: (next) => { tag = next; U.resetScroll(); drawRes(); },
@@ -261,7 +262,6 @@ function catalog(ctx, header, main) {
             });
           },
           emptyTitle: "No matches",
-          searchPlaceholder: "Search store",
         });
     results.replaceChildren(...U.nodes(
       err ? U.Err(err) : false,
@@ -293,7 +293,10 @@ function catalog(ctx, header, main) {
     drawRes();
   };
   U.set(header, U.h1("Store"), U.row(Button({ label: "Sources", variant: "tonal", icon: "sliders", onClick: () => openSources(ctx, () => load(true)) }), Button({ label: "Register local", variant: "primary", icon: "plus", onClick: () => openReg(ctx, () => load(true)) })));
-  main.replaceChildren(U.div("dg-tb", th), results);
+  main.replaceChildren(
+    U.div("dg-tb", th, U.fld("dg-sq", "Search", U.el("input", { id:"dg-sq", className: "dg-i", type: "search", value: q, onInput: (e) => { q = e.target.value; U.resetScroll(); drawRes(); } }))),
+    results,
+  );
   load();
 }
 
