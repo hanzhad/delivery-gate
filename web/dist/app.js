@@ -598,9 +598,11 @@ function envEditor(ctx,{saveUrl,envStatus,onSaved}={}){
 
 export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench,envEditor};
 
-const st={token:"",theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
+const st={token:"",capabilities:null,theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};
-const tok=async()=>st.token||(st.token=((await(await fetch("/api/v1/health")).json())||{}).session_token||"");
+const fetchHealth=async()=>{const h=((await(await fetch("/api/v1/health")).json())||{});if(h.session_token)st.token=h.session_token;if(h.capabilities)st.capabilities=h.capabilities;return h;};
+const tok=async()=>st.token||(await fetchHealth()).session_token||"";
+const getCapabilities=async()=>st.capabilities||((await fetchHealth()).capabilities||{});
 
 async function api(p,{method="GET",body}={}){
   const h={Accept:"application/json"};
@@ -621,7 +623,7 @@ function ov(){
 }
 
 const ctx={
-  api,navigate:navTo,
+  api,getCapabilities,navigate:navTo,
   toast(m){st.snack=m;ov();setTimeout(()=>{if(st.snack===m){st.snack=null;ov();}},3500);},
   openModal(o){st.modal=o;ov();},closeModal(){st.modal=null;ov();},
   confirmOwner({title,subtitle,confirmLabel="Confirm",onConfirm}){this.openModal({title,subtitle,body:sub("Sends confirm_owner: true."),footer:[btn("Cancel",()=>this.closeModal(),null,"ghost"),Button({label:confirmLabel,variant:"primary",onClick:async()=>{this.closeModal();await onConfirm();}})]});},

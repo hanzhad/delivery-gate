@@ -40,7 +40,7 @@ func newProjectInitTestServer(t *testing.T, pick func(context.Context) (string, 
 	return srv, home, state
 }
 
-func doJSONReq(t *testing.T, srv *Server, method, target string, body any) (int, map[string]any) {
+func doInitJSONReq(t *testing.T, srv *Server, method, target string, body any) (int, map[string]any) {
 	t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
@@ -64,7 +64,7 @@ func doJSONReq(t *testing.T, srv *Server, method, target string, body any) (int,
 
 func TestHealthReportsPickDirectoryCapability(t *testing.T) {
 	srvNoPick, _, _ := newProjectInitTestServer(t, nil)
-	code, body := doJSONReq(t, srvNoPick, http.MethodGet, "/api/v1/health", nil)
+	code, body := doInitJSONReq(t, srvNoPick, http.MethodGet, "/api/v1/health", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/v1/health status = %d, want 200", code)
 	}
@@ -76,7 +76,7 @@ func TestHealthReportsPickDirectoryCapability(t *testing.T) {
 	srvWithPick, _, _ := newProjectInitTestServer(t, func(context.Context) (string, error) {
 		return "/picked", nil
 	})
-	code, body = doJSONReq(t, srvWithPick, http.MethodGet, "/api/v1/health", nil)
+	code, body = doInitJSONReq(t, srvWithPick, http.MethodGet, "/api/v1/health", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/v1/health status = %d, want 200", code)
 	}
@@ -88,7 +88,7 @@ func TestHealthReportsPickDirectoryCapability(t *testing.T) {
 
 func TestProjectsPickEndpoint(t *testing.T) {
 	srvNoPick, _, _ := newProjectInitTestServer(t, nil)
-	_, body := doJSONReq(t, srvNoPick, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
+	_, body := doInitJSONReq(t, srvNoPick, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
 	if ok, _ := body["ok"].(bool); ok {
 		t.Errorf("pick with nil callback returned ok=true, want error")
 	}
@@ -99,7 +99,7 @@ func TestProjectsPickEndpoint(t *testing.T) {
 	srvPicked, _, _ := newProjectInitTestServer(t, func(context.Context) (string, error) {
 		return "/picked", nil
 	})
-	httpCode, body := doJSONReq(t, srvPicked, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
+	httpCode, body := doInitJSONReq(t, srvPicked, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
 	if httpCode != http.StatusOK {
 		t.Fatalf("pick status = %d, want 200: %#v", httpCode, body)
 	}
@@ -116,7 +116,7 @@ func TestProjectsPickEndpoint(t *testing.T) {
 	srvCancel, _, _ := newProjectInitTestServer(t, func(context.Context) (string, error) {
 		return "", nil
 	})
-	httpCode, body = doJSONReq(t, srvCancel, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
+	httpCode, body = doInitJSONReq(t, srvCancel, http.MethodPost, "/api/v1/projects/pick", map[string]any{"confirm_owner": true})
 	if httpCode != http.StatusOK {
 		t.Fatalf("pick cancelled status = %d, want 200: %#v", httpCode, body)
 	}
@@ -138,7 +138,7 @@ func TestProjectsInitEndpoint(t *testing.T) {
 		t.Fatalf("mkdir projDir: %v", err)
 	}
 
-	_, errBody := doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/init", map[string]any{"path": projDir})
+	_, errBody := doInitJSONReq(t, srv, http.MethodPost, "/api/v1/projects/init", map[string]any{"path": projDir})
 	if ok, _ := errBody["ok"].(bool); ok {
 		t.Fatalf("init without confirm_owner returned ok=true, want rejection: %#v", errBody)
 	}
@@ -146,7 +146,7 @@ func TestProjectsInitEndpoint(t *testing.T) {
 		t.Fatalf("init without confirm_owner must not create config.json")
 	}
 
-	httpCode, body := doJSONReq(t, srv, http.MethodPost, "/api/v1/projects/init", map[string]any{
+	httpCode, body := doInitJSONReq(t, srv, http.MethodPost, "/api/v1/projects/init", map[string]any{
 		"path":          projDir,
 		"confirm_owner": true,
 	})
@@ -170,7 +170,7 @@ func TestProjectsInitEndpoint(t *testing.T) {
 		t.Errorf("expected config.json to be created: %v", err)
 	}
 
-	listCode, listBody := doJSONReq(t, srv, http.MethodGet, "/api/v1/projects", nil)
+	listCode, listBody := doInitJSONReq(t, srv, http.MethodGet, "/api/v1/projects", nil)
 	if listCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/projects status = %d, want 200", listCode)
 	}

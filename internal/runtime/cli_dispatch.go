@@ -22,6 +22,7 @@ Commands:
   rules         Sync or verify agent rules files
   harness       Inspect harness status or invoke session capabilities
   shell-harness Manage or execute system shell/PATH shims
+  init          Initialize a project directory and register it with delivery-gate
   setup         Initialize home directory, default apps, and presets
   doctor        Verify home trust, lockfile, apps, presets, and binary
   update        Update presets, install preset apps, update apps, and sync rules
@@ -146,6 +147,8 @@ dispatch:
 	switch sub {
 	case "config", "override", "app", "preset", "rules":
 		return RunAdminSubcommand(context.Background(), &nc, sub, rest, globalFormat)
+	case "init":
+		return RunInitCLI(context.Background(), &nc, sysArgs)
 	case "setup":
 		return RunSetupCLI(sysArgs, nc.Stdout, nc.Stderr, sysOpts)
 	case "doctor":

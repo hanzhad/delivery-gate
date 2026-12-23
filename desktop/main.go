@@ -1,14 +1,33 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/hanzhad/delivery-gate/internal/server"
 )
+
+type desktopHost struct {
+	mu     sync.Mutex
+	appCtx context.Context
+}
+
+func (h *desktopHost) setContext(ctx context.Context) {
+	h.mu.Lock()
+	h.appCtx = ctx
+	h.mu.Unlock()
+}
+
+func (h *desktopHost) getContext() context.Context {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.appCtx
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -48,12 +67,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	srv, err := server.New(server.Options{})
+	host := &desktopHost{}
+	srv, err := server.New(server.Options{
+		PickDirectory: func(ctx context.Context) (string, error) {
+			return pickDirectory(host, ctx)
+		},
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: initialize server: %v\n", err)
 		return 1
 	}
-	if err := runDesktop(srv); err != nil {
+	if err := runDesktop(srv, host); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
