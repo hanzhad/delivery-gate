@@ -72,6 +72,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		PickDirectory: func(ctx context.Context) (string, error) {
 			return pickDirectory(host, ctx)
 		},
+		RelaunchFn: newRelaunchFn(host),
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: initialize server: %v\n", err)

@@ -44,14 +44,16 @@ type Options struct {
 	StaticFS                       fs.FS
 	HarnessSync                    runtime.HarnessSyncFunc
 	PickDirectory                  func(ctx context.Context) (string, error)
+	RelaunchFn                     func() error
 	ReplaceFn                      func(oldPath, newPath string) error
 }
 
 // Server serves the Control Plane API and embedded UI over loopback.
 type Server struct {
 	Options
-	handler http.Handler
-	cache   *serverCache
+	handler    http.Handler
+	cache      *serverCache
+	upgradeJob *upgradeState
 }
 
 // New creates a Control Plane Server with security middleware and all v1 routes.
@@ -70,7 +72,7 @@ func New(opts Options) (*Server, error) {
 		_, _ = rand.Read(b[:])
 		opts.Token = hex.EncodeToString(b[:])
 	}
-	s := &Server{Options: opts, cache: newServerCache()}
+	s := &Server{Options: opts, cache: newServerCache(), upgradeJob: newUpgradeState(opts.Version)}
 	mux, fsSrv := http.NewServeMux(), http.FileServerFS(s.StaticFS)
 	mux.HandleFunc("/api/v1/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		if res, err := s.dispatchAPI(r); err != nil {
@@ -244,7 +246,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	}
 	switch key {
 	case "GET health":
-		out := M{"ok": true, "api_version": 1, "version": s.Version, "home_dir": s.Env.HomeDir, "state_dir": s.Env.StateDir, "platform": runtime.CurrentPlatform("", ""), "capabilities": M{"pick_directory": s.PickDirectory != nil}}
+		out := M{"ok": true, "api_version": 1, "version": s.Version, "home_dir": s.Env.HomeDir, "state_dir": s.Env.StateDir, "platform": runtime.CurrentPlatform("", ""), "capabilities": M{"pick_directory": s.PickDirectory != nil, "relaunch": s.RelaunchFn != nil}}
 		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 			out["session_token"] = s.Options.Token
 		}
@@ -269,6 +271,8 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		return M{"ok": true, "sources": slices.Clone(srcs)}, err
 	case "GET presets/inspect":
 		return s.handlePresetInspect(r)
+	case "GET updates/upgrade/status":
+		return s.upgradeJob.snapshotMap(), nil
 	case "GET updates":
 		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
 		homeCfg, gCfg, _ := s.resolveGlobalConfig(lock)
@@ -301,7 +305,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
 		}
 		return resp, nil
-	case "PUT global/config", "POST projects/pick", "POST projects/init", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
+	case "PUT global/config", "POST projects/pick", "POST projects/init", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade", "POST updates/upgrade/start", "POST app/relaunch":
 		b, err := decodeBody(r, true)
 		if err != nil {
 			return nil, err
@@ -392,6 +396,10 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 				_, _ = syncG()
 			}
 			return M{"ok": true, "updated": res}, err
+		case "POST updates/upgrade/start":
+			return s.handleUpgradeStart(), nil
+		case "POST app/relaunch":
+			return s.handleAppRelaunch()
 		default:
 			res, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, Net: s.Net, ReplaceFn: s.ReplaceFn})
 			return M{"ok": res.OK, "current_version": res.CurrentVersion, "latest_version": res.LatestVersion, "platform": res.Platform, "upgraded_apps": res.UpgradedApps}, err
