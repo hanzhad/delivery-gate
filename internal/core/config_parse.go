@@ -412,7 +412,7 @@ func checkCardinality(kind ProjectKind, bindings []AppBinding) error {
 	if wsCount > 1 {
 		return NewConfigError("", "ws>1")
 	}
-	if fgCount > 1 || (kind == ProjectKindRepo && fgCount != 1) {
+	if fgCount > 1 || (kind == ProjectKindRepo && len(bindings) > 0 && fgCount != 1) {
 		return NewConfigError("", "forge")
 	}
 	return nil
