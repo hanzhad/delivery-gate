@@ -11,7 +11,6 @@ func TestGuardRequiresAskForUpgradeCommands(t *testing.T) {
 	}
 	askCmds := []string{
 		"delivery-gate upgrade",
-		"delivery-gate upgrade --check",
 		"delivery-gate upgrade --binary-only",
 		"delivery-gate upgrade --json",
 	}
@@ -22,8 +21,14 @@ func TestGuardRequiresAskForUpgradeCommands(t *testing.T) {
 		}
 	}
 
-	allowDec := EvaluatePreTool("run_command", map[string]any{"CommandLine": "delivery-gate upgrade --help"}, ctx, opts)
-	if allowDec.Action != GuardActionAllow {
-		t.Errorf("delivery-gate upgrade --help: got action %q (%q), want %q", allowDec.Action, allowDec.Reason, GuardActionAllow)
+	allowCmds := []string{
+		"delivery-gate upgrade --help",
+		"delivery-gate upgrade --check",
+	}
+	for _, cmd := range allowCmds {
+		allowDec := EvaluatePreTool("run_command", map[string]any{"CommandLine": cmd}, ctx, opts)
+		if allowDec.Action != GuardActionAllow {
+			t.Errorf("%s: got action %q (%q), want %q", cmd, allowDec.Action, allowDec.Reason, GuardActionAllow)
+		}
 	}
 }
