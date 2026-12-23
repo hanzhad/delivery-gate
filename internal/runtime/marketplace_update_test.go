@@ -378,3 +378,46 @@ func TestUpdateCommandPreservesNarrowSubcommands(t *testing.T) {
 		t.Fatalf("app update failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
 	}
 }
+
+func TestUpdateRollsBackPresetAndLockOnAppInstallFailure(t *testing.T) {
+	home, stateDir, _, netCfg, urls, _, _, _, _ := setupUpdateTestEnv(t)
+
+	presetPath := filepath.Join(home, "presets", "official", "base.json")
+	lockPath := filepath.Join(home, "apps.lock.json")
+	prePreset, err := os.ReadFile(presetPath)
+	if err != nil {
+		t.Fatalf("read pre-update preset: %v", err)
+	}
+	preLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read pre-update apps.lock.json: %v", err)
+	}
+
+	// Corrupt missing-skill payload so InstallApp fails with sha256 mismatch
+	// after official/base v2 introduces missing-skill via requires_apps.
+	urls["https://cdn.example.test/apps/missing-skill/SKILL.md"] = []byte("corrupted payload\n")
+
+	if _, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: netCfg}); err == nil {
+		t.Fatalf("expected Update to fail when missing-skill download has sha256 mismatch")
+	}
+
+	postPreset, err := os.ReadFile(presetPath)
+	if err != nil {
+		t.Fatalf("read post-failure preset: %v", err)
+	}
+	if !bytes.Equal(postPreset, prePreset) {
+		t.Errorf("preset was not rolled back:\ngot:  %q\nwant: %q", postPreset, prePreset)
+	}
+
+	postLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read post-failure apps.lock.json: %v", err)
+	}
+	if !bytes.Equal(postLock, preLock) {
+		t.Errorf("apps.lock.json was not rolled back:\ngot:  %s\nwant: %s", postLock, preLock)
+	}
+
+	if _, err := os.Stat(filepath.Join(home, "apps", "missing-skill")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected broken app missing-skill to be absent from apps/, got err=%v", err)
+	}
+}
