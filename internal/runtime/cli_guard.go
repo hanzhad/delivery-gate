@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -677,11 +678,12 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		barriers := globalEval.barriers
 		wrs := staticWritableRoots(cfg, cli.Env)
 		if cfg != nil {
-			if effCfg, _, rErr := core.ResolveEffectiveConfig(ctx, *cfg, core.ResolveOptions{
+			rOpts := core.ResolveOptions{
 				SessionID: strPtrOrNilRT(effSID),
 				TaskID:    strPtrOrNilRT(strVal(pay["task_id"])),
 				Now:       cli.Now,
-			}); rErr == nil {
+			}
+			if effCfg, _, rErr := core.ResolveEffectiveConfig(ctx, *cfg, rOpts); rErr == nil {
 				cfg = &effCfg
 			}
 			reg := NewAppRegistry(AppRegistryOptions{
@@ -724,12 +726,31 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			targetRepo := firstNonEmptyRT(leaseRepo, extractArgRepo(pay, ta, evalArgs, gm.repoKeys), hostRepo)
 			crossRepo := targetRepo != "" && !strings.EqualFold(targetRepo, hostRepo)
 
+			guardProjectRoot := cfg.ProjectRoot
+			guardDefaultBranch := cfg.DefaultBranch
 			projApps := filterProjectGuardApps(cfg.Apps, globalEval.globalApps, globalEval.aliasMap)
 			guardReg := reg
+			if crossRepo {
+				targetCfg, tErr := loadCrossRepoConfig(ctx, cli.Env.StateDir, targetRepo, pOpts, rOpts)
+				if tErr != nil {
+					reg.Close()
+					return map[string]any{
+						"ok":       true,
+						"action":   "deny",
+						"decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping),
+						"reason":   "target project config failed to load: " + tErr.Error(),
+					}, "deny"
+				}
+				if targetCfg != nil {
+					projApps = filterProjectGuardApps(targetCfg.Apps, globalEval.globalApps, globalEval.aliasMap)
+					guardProjectRoot = targetCfg.ProjectRoot
+					guardDefaultBranch = targetCfg.DefaultBranch
+				}
+			}
 			if crossRepo || len(globalEval.globalApps) > 0 {
 				guardReg = NewAppRegistry(AppRegistryOptions{
-					HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: targetRepo,
-					DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true,
+					HomeDir: cli.Env.HomeDir, ProjectRoot: guardProjectRoot, Repo: targetRepo,
+					DefaultBranch: guardDefaultBranch, StateDir: cli.Env.StateDir, GuardOnly: true,
 					Apps: projApps,
 				})
 			}
@@ -747,7 +768,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			}
 			guardCtxMap := map[string]any{
 				"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
-				"project_root": cfg.ProjectRoot, "cwd": cwd, "repo": targetRepo,
+				"project_root": guardProjectRoot, "cwd": cwd, "repo": targetRepo,
 				"workspace_id": wsID, "branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
 			if isExecTool {
@@ -803,6 +824,39 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		res["advisory"] = adv
 	}
 	return res, string(finalDec.Action)
+}
+
+func loadCrossRepoConfig(ctx context.Context, stateDir, targetRepo string, pOpts core.ParseOptions, rOpts core.ResolveOptions) (*core.ProjectConfig, error) {
+	stateDir = strings.TrimSpace(stateDir)
+	targetRepo = normalizeRepoSlug(targetRepo)
+	if stateDir == "" || targetRepo == "" {
+		return nil, nil
+	}
+	entries, err := LoadKnownProjects(stateDir)
+	if err != nil {
+		return nil, nil
+	}
+	for _, entry := range entries {
+		if !strings.EqualFold(normalizeRepoSlug(entry.Repo), targetRepo) {
+			continue
+		}
+		if strings.TrimSpace(entry.ProjectRoot) == "" {
+			continue
+		}
+		cfgPath := filepath.Join(entry.ProjectRoot, ".delivery-gate", "config.json")
+		if info, statErr := os.Stat(cfgPath); statErr != nil || info.IsDir() {
+			continue
+		}
+		loaded, loadErr := core.LoadConfig(entry.ProjectRoot, pOpts)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if effCfg, _, rErr := core.ResolveEffectiveConfig(ctx, loaded, rOpts); rErr == nil {
+			return &effCfg, nil
+		}
+		return &loaded, nil
+	}
+	return nil, nil
 }
 
 func loadStopAppsFromRawProjectConfig(rt, homeDir string, lockData map[string]any) (string, string, []core.AppBinding) {
