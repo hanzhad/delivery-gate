@@ -643,3 +643,36 @@ func isPythonInlineMutating(rest []string) bool {
 	}
 	return false
 }
+
+// IsShellParseAmbiguous reports whether a raw command string has unclosed quotes or a trailing POSIX escape.
+func IsShellParseAmbiguous(text string, posix bool) bool {
+	var quote byte
+	n := len(text)
+	for i := 0; i < n; i++ {
+		ch := text[i]
+		if quote != 0 {
+			if quote == '"' && posix && ch == '\\' {
+				if i+1 >= n {
+					return true
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if posix && ch == '\\' {
+			if i+1 >= n {
+				return true
+			}
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+		}
+	}
+	return quote != 0
+}

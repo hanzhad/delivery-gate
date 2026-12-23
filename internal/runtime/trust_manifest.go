@@ -26,7 +26,7 @@ var (
 	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
 	trustMCPWrapperKeys = rtSet("tool name_keys args_keys")
 	trustGuardBarriers  = rtSet("host_checkout_write coordinator_mutating_tools engine_perimeter")
-	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
+	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "protected_env_vars", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
 
 func rtSet(words string) map[string]bool {

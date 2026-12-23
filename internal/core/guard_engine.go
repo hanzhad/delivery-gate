@@ -709,14 +709,15 @@ func collectStringLeaves(v any, out *[]string) {
 	}
 }
 
-func evalAskRules(ts string, uArgs map[string]any, ps, views, redirs []string, ctx GuardContext, rules []AskRule) *GuardDecision {
+func evalAskRules(ts string, uArgs map[string]any, ps, views, redirs, pipelines []string, ctx GuardContext, rules []AskRule) *GuardDecision {
 	if len(rules) == 0 {
 		return nil
 	}
 	isExecTool := toSet(ctx.ExecTools, false)[ts]
-	execTargets := make([]string, 0, len(views)+len(redirs))
+	execTargets := make([]string, 0, len(views)+len(redirs)+len(pipelines))
 	execTargets = append(execTargets, views...)
 	execTargets = append(execTargets, redirs...)
+	execTargets = append(execTargets, pipelines...)
 	var leaves []string
 	leavesLoaded := false
 	var best *GuardDecision
@@ -815,8 +816,9 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkProtectedEnvMap(uArgs))
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
-	var views, allRedirs, stack []string
-	seenViews, seenRedirs, cdir := map[string]bool{}, map[string]bool{}, ctx.Cwd
+	var views, allRedirs, pipelines, stack []string
+	seenViews, seenRedirs, seenPipes, cdir := map[string]bool{}, map[string]bool{}, map[string]bool{}, ctx.Cwd
+	prevPipeCmd := ""
 	var evalSeg func(sp []ShellToken, c GuardContext, jn string) string
 	evalSeg = func(sp []ShellToken, c GuardContext, jn string) string {
 		un := UnwrapCommand(sp, c.CLIModuleAliases, guardBaseDir(c))
@@ -829,18 +831,35 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		}
 		if hasControlOp(un.Tokens) {
 			sd := un.Dir
-			for _, sub := range SplitShellSegments(un.Tokens) {
+			subSegs := SplitShellSegments(un.Tokens)
+			for idx, sub := range subSegs {
+				effJn := sub.JoinerAfter
+				if idx == len(subSegs)-1 && effJn == "" {
+					effJn = jn
+				}
 				sc := c
 				sc.Cwd = sd
-				sd = evalSeg(sub.Tokens, sc, sub.JoinerAfter)
+				sd = evalSeg(sub.Tokens, sc, effJn)
 			}
 			return c.Cwd
 		}
 		bc := c.Cwd
 		c.Cwd = un.Dir
 		cmdToks, redirs := SplitRedirections(un.Tokens, c.IsWindows)
-		if s := strings.Join(cmdToks, " "); len(cmdToks) > 0 && !seenViews[s] {
-			seenViews[s], views = true, append(views, s)
+		cmdView := strings.Join(cmdToks, " ")
+		if len(cmdToks) > 0 && !seenViews[cmdView] {
+			seenViews[cmdView], views = true, append(views, cmdView)
+		}
+		if prevPipeCmd != "" && cmdView != "" {
+			pair := prevPipeCmd + " | " + cmdView
+			if !seenPipes[pair] {
+				seenPipes[pair], pipelines = true, append(pipelines, pair)
+			}
+		}
+		if jn == "|" && cmdView != "" {
+			prevPipeCmd = cmdView
+		} else {
+			prevPipeCmd = ""
 		}
 		for _, r := range redirs {
 			if r != "" && !seenRedirs[r] {
@@ -888,7 +907,7 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
-	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, ctx, opts.AskRules))
+	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, pipelines, ctx, opts.AskRules))
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
 		if rule.Matcher != nil {
@@ -913,3 +932,95 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	return dec
 }
 
+
+func extractRawCommandStrings(u map[string]any) []string {
+	if u == nil {
+		return nil
+	}
+	var out []string
+	addStr := func(v any) {
+		switch seq := v.(type) {
+		case string:
+			if s := strings.TrimSpace(seq); s != "" {
+				out = append(out, s)
+			}
+		case []string:
+			for _, s := range seq {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		case []any:
+			for _, item := range seq {
+				if s, ok := item.(string); ok {
+					if t := strings.TrimSpace(s); t != "" {
+						out = append(out, t)
+					}
+				}
+			}
+		}
+	}
+	for _, k := range []string{"command", "cmd"} {
+		addStr(u[k])
+	}
+	for uk, uv := range u {
+		lo := strings.ToLower(uk)
+		if lo == "command_line" || lo == "commandline" {
+			addStr(uv)
+		}
+	}
+	if cmds, ok := u["commands"]; ok {
+		addStr(cmds)
+	}
+	return out
+}
+
+// ExtractExecPipeline returns adjacent pipe-joined unwrapped command segments and whether raw parsing was ambiguous.
+func ExtractExecPipeline(args any, ctx GuardContext) ([]string, bool) {
+	argMap, _ := args.(map[string]any)
+	if argMap == nil {
+		return nil, false
+	}
+	ambiguous := false
+	for _, raw := range extractRawCommandStrings(argMap) {
+		if IsShellParseAmbiguous(raw, !ctx.IsWindows) {
+			ambiguous = true
+			break
+		}
+	}
+	var pipelines []string
+	seen := map[string]bool{}
+	prevPipeCmd := ""
+	var walk func(sp []ShellToken, dir, jn string)
+	walk = func(sp []ShellToken, dir, jn string) {
+		un := UnwrapCommand(sp, ctx.CLIModuleAliases, dir)
+		if hasControlOp(un.Tokens) {
+			subSegs := SplitShellSegments(un.Tokens)
+			for idx, sub := range subSegs {
+				effJn := sub.JoinerAfter
+				if idx == len(subSegs)-1 && effJn == "" {
+					effJn = jn
+				}
+				walk(sub.Tokens, un.Dir, effJn)
+			}
+			return
+		}
+		cmdToks, _ := SplitRedirections(un.Tokens, ctx.IsWindows)
+		cmdView := strings.Join(cmdToks, " ")
+		if prevPipeCmd != "" && cmdView != "" {
+			pair := prevPipeCmd + " | " + cmdView
+			if !seen[pair] {
+				seen[pair], pipelines = true, append(pipelines, pair)
+			}
+		}
+		if jn == "|" && cmdView != "" {
+			prevPipeCmd = cmdView
+		} else {
+			prevPipeCmd = ""
+		}
+	}
+	for _, seg := range SplitShellSegments(extractRawCommandTokens(argMap)) {
+		walk(seg.Tokens, guardBaseDir(ctx), seg.JoinerAfter)
+	}
+	return pipelines, ambiguous
+}
