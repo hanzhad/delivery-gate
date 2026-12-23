@@ -189,6 +189,45 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		SkippedIncompatible: []IncompatibleApp{},
 	}
 
+	presetsDir := filepath.Join(homeDir, "presets")
+	backupDir, err := os.MkdirTemp("", "dg-update-backup-*")
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(backupDir) }()
+	presetsBackupDir := filepath.Join(backupDir, "presets")
+	presetsExisted, err := backupDirContents(presetsDir, presetsBackupDir)
+	if err != nil {
+		return UpdateResult{}, err
+	}
+	lockPath := filepath.Join(homeDir, "apps.lock.json")
+	lockBytes, lockReadErr := os.ReadFile(lockPath)
+	lockExisted := lockReadErr == nil
+	if lockReadErr != nil && !os.IsNotExist(lockReadErr) {
+		return UpdateResult{}, lockReadErr
+	}
+
+	rollbackUpdate := func() {
+		for _, nm := range res.InstalledApps {
+			appDir := filepath.Join(homeDir, "apps", nm)
+			_ = ClearReadonlyTree(appDir)
+			_ = os.RemoveAll(appDir)
+		}
+		_ = ClearReadonlyTree(presetsDir)
+		_ = os.RemoveAll(presetsDir)
+		if presetsExisted {
+			_, _ = backupDirContents(presetsBackupDir, presetsDir)
+		}
+		_ = withLockfileMutex(homeDir, func() error {
+			if lockExisted {
+				return atomicWriteFile(lockPath, lockBytes, 0o444)
+			}
+			_ = os.Chmod(lockPath, 0o600)
+			_ = os.Remove(lockPath)
+			return nil
+		})
+	}
+
 	updatedPresets, err := UpdatePresets(homeDir, UpdatePresetsOptions{Net: opts.Net})
 	if err != nil {
 		return UpdateResult{}, err
@@ -261,6 +300,7 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 					srcOpt = cat.name
 				}
 				if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
+					rollbackUpdate()
 					return UpdateResult{}, iErr
 				}
 				res.InstalledApps = append(res.InstalledApps, canon)
