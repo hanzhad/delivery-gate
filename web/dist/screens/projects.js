@@ -329,6 +329,47 @@ function detail(ctx, slug, initialItem, header, main) {
     return pr ? { ...pr, name: pr.ref, provides: ["preset"], isPreset: true } : null;
   };
 
+  const openRemoveModal = () => {
+    const delBox = U.el("input", { type: "checkbox", className: "dg-proj-pick-cb", id: "dg-remove-cfg" });
+    const confirmBtn = Button({
+      label: "Remove",
+      variant: "tonal",
+      icon: "trash",
+      onClick: async () => {
+        confirmBtn.disabled = true;
+        try {
+          await ctx.api(`${p}/remove`, {
+            method: "POST",
+            body: { confirm_owner: true, delete_config: Boolean(delBox.checked) },
+          });
+          cache.ins.delete(slug);
+          cache.cfg.delete(slug);
+          ctx.closeModal();
+          ctx.toast("Project removed.");
+          ctx.navigate("#/projects");
+        } catch (x) {
+          ctx.toast(x.message);
+        } finally {
+          confirmBtn.disabled = false;
+        }
+      },
+    });
+    const body = U.stk(
+      U.el("label", { className: "dg-proj-pick-row", for: "dg-remove-cfg" },
+        delBox,
+        U.div("dg-proj-pick-meta",
+          U.el("span", { className: "dg-proj-pick-name" }, "Also delete .delivery-gate folder from disk"),
+        ),
+      ),
+    );
+    ctx.openModal({
+      title: `Remove ${title}`,
+      subtitle: "Disconnect this project from delivery-gate.",
+      body,
+      footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost"), confirmBtn],
+    });
+  };
+
   const drawHeader = () => {
     const isItem = curKey && curKey !== "__config__";
     const crumbs = isItem ? [["Projects", "#/projects"], [title, `#/projects/${e}`, slug], [keyToName(curKey)]] : [["Projects", "#/projects"], [title, null, slug]];
@@ -336,7 +377,8 @@ function detail(ctx, slug, initialItem, header, main) {
     addBtn.disabled = !ins;
     U.set(header, U.crumb(crumbs, "#/projects"), U.row(
       addBtn,
-      U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost")));
+      U.btn("Sync rules", async () => { try { await ctx.api(`${p}/rules-sync`, { method: "POST" }); ctx.toast("Synced."); } catch (x) { ctx.toast(x.message); } }, "refresh", "ghost"),
+      U.btn("Remove", openRemoveModal, "trash", "ghost")));
   };
 
   const drawRight = () => {
