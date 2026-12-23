@@ -1,5 +1,12 @@
 #!/bin/sh
 set -eu
+NO_SETUP="${DELIVERY_GATE_NO_SETUP:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --no-setup) NO_SETUP=1 ;;
+    *) printf 'Unknown argument: %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
 HOME_DIR="${DELIVERY_GATE_HOME:-$HOME/.delivery-gate}"
 VERSION="${DELIVERY_GATE_VERSION:-latest}"
 REPO="${DELIVERY_GATE_REPO:-hanzhad/delivery-gate}"
@@ -81,4 +88,9 @@ case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *) add_path "$HOME/.profile"; add_path "$HOME/.bashrc"; add_path "$HOME/.zshrc" ;;
 esac
-printf 'Installed delivery-gate into %s. Run: delivery-gate doctor --json\n' "$BIN_DIR"
+if [ "$NO_SETUP" != "1" ]; then
+  "${BIN_DIR}/delivery-gate" setup
+  printf 'Installed and configured delivery-gate in %s.\n' "$BIN_DIR"
+else
+  printf 'Installed delivery-gate into %s. Run: delivery-gate setup\n' "$BIN_DIR"
+fi
