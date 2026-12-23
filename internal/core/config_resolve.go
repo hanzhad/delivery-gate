@@ -279,7 +279,11 @@ func WriteConfig(projectRoot string, raw map[string]any, opts ParseOptions) (Pro
 					kept = append(kept, o)
 				}
 			}
-			m["overrides"] = kept
+			if len(kept) == 0 {
+				delete(m, "overrides")
+			} else {
+				m["overrides"] = kept
+			}
 		}
 	}
 	resolveOpts := opts
@@ -300,7 +304,13 @@ func WriteConfig(projectRoot string, raw map[string]any, opts ParseOptions) (Pro
 				}
 				normOvrs = append(normOvrs, d)
 			}
-			stored["overrides"] = normOvrs
+			if len(normOvrs) == 0 {
+				delete(stored, "overrides")
+			} else {
+				stored["overrides"] = normOvrs
+			}
+		} else {
+			delete(stored, "overrides")
 		}
 	}
 	if err := SaveConfigJSON(projectRoot, stored); err != nil {
@@ -380,12 +390,14 @@ func AddOverride(projectRoot string, rawOverride map[string]any, sessionID *stri
 	if err != nil {
 		return GateOverride{}, err
 	}
+	fileOvrs, _, err := ReadOverridesJSON(filepath.Join(projectRoot, ".delivery-gate", "overrides.json"))
+	if err != nil {
+		return GateOverride{}, err
+	}
 	var existing []any
-	if rawOvrs, ok := asAnySlice(raw["overrides"]); ok {
-		for _, o := range rawOvrs {
-			if !isExpiredOverride(o, ts) {
-				existing = append(existing, o)
-			}
+	for _, o := range fileOvrs {
+		if !isExpiredOverride(o, ts) {
+			existing = append(existing, o)
 		}
 	}
 	for _, o := range existing {
@@ -393,19 +405,46 @@ func AddOverride(projectRoot string, rawOverride map[string]any, sessionID *stri
 			return GateOverride{}, NewConfigError("", "duplicate override: "+ovr.ID)
 		}
 	}
-	updated := copyMap(raw)
-	updated["overrides"] = append(existing, storedOvr)
-	if err := SaveConfigJSON(projectRoot, updated); err != nil {
+	if legacyOvrs, ok := asAnySlice(raw["overrides"]); ok {
+		for _, o := range legacyOvrs {
+			if !isExpiredOverride(o, ts) {
+				if m, ok := o.(map[string]any); ok && m["id"] == ovr.ID {
+					return GateOverride{}, NewConfigError("", "duplicate override: "+ovr.ID)
+				}
+			}
+		}
+	}
+	if err := SaveOverridesJSON(projectRoot, append(existing, storedOvr)); err != nil {
 		return GateOverride{}, err
 	}
 	return ovr, nil
 }
 
-// ClearOverride removes overrideID from .delivery-gate/config.json atomically.
+// ClearOverride removes overrideID from .delivery-gate/overrides.json, falling back to legacy config.json.
 func ClearOverride(projectRoot, overrideID string) (string, error) {
 	cfgPath, err := checkConfigSymlinks(projectRoot, "CONFIG_ERROR")
 	if err != nil {
 		return "", err
+	}
+	ovrPath := filepath.Join(filepath.Dir(cfgPath), "overrides.json")
+	fileOvrs, hasOvrFile, err := ReadOverridesJSON(ovrPath)
+	if err != nil {
+		return "", err
+	}
+	if hasOvrFile {
+		kept := make([]any, 0, len(fileOvrs))
+		for _, o := range fileOvrs {
+			if m, ok := o.(map[string]any); ok && m["id"] == overrideID {
+				continue
+			}
+			kept = append(kept, o)
+		}
+		if len(kept) != len(fileOvrs) {
+			if err := SaveOverridesJSON(projectRoot, kept); err != nil {
+				return "", err
+			}
+			return overrideID, nil
+		}
 	}
 	raw, err := ReadConfigJSON(cfgPath, "CONFIG_ERROR")
 	if err != nil {
@@ -429,7 +468,11 @@ func ClearOverride(projectRoot, overrideID string) (string, error) {
 		return "", NewConfigError("NOT_FOUND", "not found: "+overrideID)
 	}
 	updated := copyMap(raw)
-	updated["overrides"] = kept
+	if len(kept) == 0 {
+		delete(updated, "overrides")
+	} else {
+		updated["overrides"] = kept
+	}
 	if err := SaveConfigJSON(projectRoot, updated); err != nil {
 		return "", err
 	}

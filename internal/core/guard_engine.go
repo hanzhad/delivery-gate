@@ -474,7 +474,7 @@ func checkDGSubpath(chk string, dgAction GuardAction, isRead bool) *GuardDecisio
 		if isSecretDGFile(sub) || (!isRead && (sub == ".gitignore" || sub == "rules" || strings.HasPrefix(sub, "rules/"))) {
 			return denyDecision("protected: .delivery-gate/" + sub)
 		}
-		if (sub == "config.json" || sub == "config.local.json") && dgAction != GuardActionAllow && (best == nil || guardActionRank[dgAction] > guardActionRank[best.Action]) {
+		if (sub == "config.json" || sub == "config.local.json" || sub == "overrides.json") && dgAction != GuardActionAllow && (best == nil || guardActionRank[dgAction] > guardActionRank[best.Action]) {
 			best = &GuardDecision{Action: dgAction, Reason: "protected: .delivery-gate/" + sub + " (use gate_config_set or delivery-gate config set)"}
 		}
 	}

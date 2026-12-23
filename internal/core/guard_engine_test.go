@@ -689,4 +689,38 @@ func TestEvaluatePreToolProtectsConfigLocalJSON(t *testing.T) {
 	}
 }
 
+func TestEvaluatePreToolProtectsOverridesJSON(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".delivery-gate"), 0o755); err != nil {
+		t.Fatalf("mkdir .delivery-gate: %v", err)
+	}
+	ctx := GuardContext{
+		SessionID:     "sess-ovr",
+		ProjectRoot:   repo,
+		Cwd:           repo,
+		MutatingTools: []string{"write_file", "edit_file"},
+		ExecTools:     []string{"run_command"},
+		ReadOnlyTools: []string{"read_file"},
+	}
+	opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}}
+
+	basePath := filepath.Join(repo, ".delivery-gate", "config.json")
+	overridesPath := filepath.Join(repo, ".delivery-gate", "overrides.json")
+	for _, tool := range []string{"write_file", "edit_file"} {
+		decBase := EvaluatePreTool(tool, map[string]any{"path": basePath}, ctx, opts)
+		decOvr := EvaluatePreTool(tool, map[string]any{"path": overridesPath}, ctx, opts)
+		if decBase.Action == GuardActionAllow {
+			t.Fatalf("%s on config.json = %#v, want ask or deny", tool, decBase)
+		}
+		if decOvr.Action != decBase.Action {
+			t.Errorf("%s on overrides.json = %#v, want action %s (matching config.json)", tool, decOvr, decBase.Action)
+		}
+	}
+
+	decRead := EvaluatePreTool("read_file", map[string]any{"path": overridesPath}, ctx, opts)
+	if decRead.Action != GuardActionAllow {
+		t.Errorf("read_file on overrides.json = %#v, want allow", decRead)
+	}
+}
+
 func strPtr(s string) *string { return &s }

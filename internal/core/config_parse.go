@@ -709,8 +709,9 @@ func loadLocalOverlay(localPath string) (map[string]any, bool, error) {
 	return m, true, nil
 }
 
-// LoadConfig validates symlinks, reads .delivery-gate/config.json and optional
-// .delivery-gate/config.local.json, and resolves workspace inheritance.
+// LoadConfig validates symlinks, reads .delivery-gate/config.json, optional
+// .delivery-gate/config.local.json, and optional .delivery-gate/overrides.json,
+// and resolves workspace inheritance.
 func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	cfgPath, err := checkConfigSymlinks(projectRoot, "CONFIG_ERROR")
 	if err != nil {
@@ -723,6 +724,23 @@ func LoadConfig(projectRoot string, opts ParseOptions) (ProjectConfig, error) {
 	localRaw, hasLocal, err := loadLocalOverlay(filepath.Join(filepath.Dir(cfgPath), "config.local.json"))
 	if err != nil {
 		return ProjectConfig{}, err
+	}
+	ovrItems, hasOverrides, err := ReadOverridesJSON(filepath.Join(filepath.Dir(cfgPath), "overrides.json"))
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	if hasOverrides && len(ovrItems) > 0 {
+		raw = copyMap(raw)
+		var merged []any
+		if existing, exists := raw["overrides"]; exists {
+			exItems, ok := asAnySlice(existing)
+			if !ok {
+				return ProjectConfig{}, NewConfigError("CONFIG_ERROR", "ov")
+			}
+			merged = append(merged, exItems...)
+		}
+		merged = append(merged, ovrItems...)
+		raw["overrides"] = merged
 	}
 	opts.RequireUnexpired = false
 	return resolveRawConfigWithLocal(projectRoot, raw, localRaw, hasLocal, opts)
