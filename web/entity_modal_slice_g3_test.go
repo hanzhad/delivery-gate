@@ -60,7 +60,7 @@ func TestSliceG3CatalogViewClickAndGlobalToggleContract(t *testing.T) {
 	}
 	for _, want := range []string{
 		"dg-catalog-card--clickable",
-		"renderGlobalToggle",
+		"renderBadge",
 		`closest("button,a,summary,details,[role=`,
 		"onSelect(it)",
 	} {
@@ -103,9 +103,10 @@ func TestSliceG3ScreensIntegrateEntityModalAndGlobalToggles(t *testing.T) {
 	for _, want := range []string{
 		`from "../entity-modal.js"`,
 		"openEntityModal(",
-		"renderGlobalToggle",
-		"dg-card-global-toggle",
-		"U.toggleSwitch(",
+		"renderBadge",
+		"onToggleGlobal",
+		"Update app",
+		"Update preset",
 		"/api/v1/global/apps/",
 		"/toggle",
 		"/api/v1/global/config",
@@ -113,6 +114,11 @@ func TestSliceG3ScreensIntegrateEntityModalAndGlobalToggles(t *testing.T) {
 	} {
 		if !strings.Contains(updatesSrc, want) {
 			t.Errorf("web/dist/screens/updates.js missing Slice G3 token %q", want)
+		}
+	}
+	for _, forbidden := range []string{"renderGlobalToggle:", "renderActions:"} {
+		if strings.Contains(updatesSrc, forbidden) {
+			t.Errorf("web/dist/screens/updates.js must not contain %q", forbidden)
 		}
 	}
 }
@@ -134,6 +140,17 @@ func TestSliceG3CSSAndServerAssets(t *testing.T) {
 	} {
 		if !strings.Contains(appCSS, want) {
 			t.Errorf("web/dist/app.css missing Slice G3 selector %q", want)
+		}
+	}
+	desktopApp := desktopCSS(appCSS)
+	for _, sel := range []string{".dg-modal:has(.dg-entity-modal)", ".dg-entity-modal-body"} {
+		rule, ok := cssRule(desktopApp, sel)
+		if !ok {
+			t.Errorf("web/dist/app.css missing %s rule", sel)
+			continue
+		}
+		if !strings.Contains(compactCSS(rule), "min-height:") {
+			t.Errorf("web/dist/app.css %s must set min-height:, got %q", sel, rule)
 		}
 	}
 

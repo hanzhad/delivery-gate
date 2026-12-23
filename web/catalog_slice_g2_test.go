@@ -64,8 +64,8 @@ func TestSliceG2CatalogViewContract(t *testing.T) {
 		"dg-catalog-folder-tree",
 		"dg-tag-more",
 		"+ More",
-		"dg-card-tech",
-		"Technical details",
+		"dg-catalog-card-meta",
+		"renderBadge",
 		"dg-compat-badge",
 		"Requires engine >=",
 		"#/upgrade",
@@ -73,6 +73,11 @@ func TestSliceG2CatalogViewContract(t *testing.T) {
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("web/dist/catalog-view.js missing contract token %q", want)
+		}
+	}
+	for _, forbidden := range []string{"dg-card-tech", "Technical details"} {
+		if strings.Contains(src, forbidden) {
+			t.Errorf("web/dist/catalog-view.js must not contain %q", forbidden)
 		}
 	}
 }
@@ -109,12 +114,15 @@ func TestSliceG2TokensAndStylesContrast(t *testing.T) {
 		".dg-catalog-grid",
 		".dg-catalog-card",
 		".dg-catalog-folder-tree",
-		".dg-card-tech",
+		".dg-catalog-card-meta",
 		".dg-compat-badge",
 	} {
 		if !strings.Contains(appCSS, want) {
 			t.Errorf("web/dist/app.css missing Slice G2 selector %q", want)
 		}
+	}
+	if strings.Contains(appCSS, ".dg-card-tech") {
+		t.Errorf("web/dist/app.css must not contain %q", ".dg-card-tech")
 	}
 }
 
