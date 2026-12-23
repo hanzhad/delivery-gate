@@ -131,3 +131,35 @@ func BenchmarkGuardCheck(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkGuardCheckConcurrentExecGuards(b *testing.B) {
+	homeDir, repoDir, env := setupGuardBenchFixture(b)
+	bin := buildSlice2EchoGuardBinary(b, b.TempDir(), "bench-exec-guard")
+	installSlice2ExecGuardApp(b, homeDir, "exec-guard-a", bin, map[string]any{"trigger_on_exec": true})
+	installSlice2ExecGuardApp(b, homeDir, "exec-guard-b", bin, map[string]any{"trigger_on_exec": true})
+
+	cfg := `{"version":4,"kind":"repo","repo":"acme/bench","default_branch":"main","apps":{"exec-guard-a":{"app":"exec-guard-a","enabled":true,"provides":["guard"],"options":{"action":"allow"}},"exec-guard-b":{"app":"exec-guard-b","enabled":true,"provides":["guard"],"options":{"action":"allow"}}}}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".delivery-gate", "config.json"), []byte(cfg), 0o600); err != nil {
+		b.Fatalf("write config.json: %v", err)
+	}
+
+	slashRepo := filepath.ToSlash(repoDir)
+	payload := `{"cwd":"` + slashRepo + `","session_id":"bench-s2","tool_name":"run_command","args":{"CommandLine":"echo ok"}}`
+	var out, errBuf bytes.Buffer
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out.Reset()
+		errBuf.Reset()
+		cliCtx := &CLIContext{
+			Stdin:  strings.NewReader(payload),
+			Stdout: &out,
+			Stderr: &errBuf,
+			Cwd:    repoDir,
+			Env:    env,
+		}
+		if rc := RunGuardCLI(context.Background(), cliCtx, []string{"check", "--stdin-json"}); rc != 0 {
+			b.Fatalf("guard check failed: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+		}
+	}
+}

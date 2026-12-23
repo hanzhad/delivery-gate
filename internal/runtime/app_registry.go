@@ -43,6 +43,7 @@ type GuardEvalPayload struct {
 	Tokens          []string
 	Args            map[string]any
 	Context         map[string]any
+	IsExec          bool
 }
 
 // AppRegistry manages verified installed app manifests, warm subprocesses, and guard evaluation.
@@ -295,14 +296,24 @@ func GuardMatchesTriggers(manifest map[string]any, toolName string, commandSegme
 
 // GuardMatchesTriggersWithState reports whether manifest's declarative guard triggers or trigger_if_state_file match.
 func GuardMatchesTriggersWithState(manifest map[string]any, toolName string, commandSegments [][]string, stateDir string) bool {
+	return GuardMatchesTriggersWithExec(manifest, toolName, commandSegments, stateDir, false)
+}
+
+// GuardMatchesTriggersWithExec reports whether manifest's declarative guard triggers, trigger_if_state_file, or trigger_on_exec match.
+func GuardMatchesTriggersWithExec(manifest map[string]any, toolName string, commandSegments [][]string, stateDir string, isExec bool) bool {
 	if guardTriggerStateFileExists(manifest, stateDir) {
 		return true
 	}
 	gd, _ := manifest["guard"].(map[string]any)
 	_, hasTT := gd["trigger_tools"]
 	_, hasTC := gd["trigger_commands"]
+	triggerOnExec, _ := gd["trigger_on_exec"].(bool)
+	_, hasTOE := gd["trigger_on_exec"]
 	hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
-	if !hasTT && !hasTC && !hasSF {
+	if !hasTT && !hasTC && !hasSF && !hasTOE {
+		return true
+	}
+	if triggerOnExec && (isExec || len(commandSegments) > 0) {
 		return true
 	}
 	if toolName != "" {
@@ -562,7 +573,7 @@ func (r *AppRegistry) collectGuardOutcomes(ctx context.Context, payload GuardEva
 		return nil, err
 	}
 	am := r.aliasMap(lockData)
-	filterActive := payload.ToolName != "" || len(payload.CommandSegments) > 0
+	filterActive := payload.ToolName != "" || len(payload.CommandSegments) > 0 || payload.IsExec
 
 	var targets []guardTarget
 	for _, b := range r.apps {
@@ -582,16 +593,18 @@ func (r *AppRegistry) collectGuardOutcomes(ctx context.Context, payload GuardEva
 		gd, _ := mf["guard"].(map[string]any)
 		_, hasTT := gd["trigger_tools"]
 		_, hasTC := gd["trigger_commands"]
+		triggerOnExec, _ := gd["trigger_on_exec"].(bool)
+		_, hasTOE := gd["trigger_on_exec"]
 		hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
-		hasTrig := hasTT || hasTC || hasSF
+		hasTrig := hasTT || hasTC || hasSF || hasTOE
 		stateActive := guardTriggerStateFileExists(mf, r.stateDir)
-		if !stateActive && ((filterActive && !GuardMatchesTriggers(mf, payload.ToolName, payload.CommandSegments)) || (hasSF && !hasTT && !hasTC)) {
+		if !stateActive && ((filterActive && !GuardMatchesTriggersWithExec(mf, payload.ToolName, payload.CommandSegments, r.stateDir, payload.IsExec)) || (hasSF && !hasTT && !hasTC && !hasTOE)) {
 			continue
 		}
 		targets = append(targets, guardTarget{
 			canonApp: canon,
 			binding:  b,
-			needCmd:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_commands"])) > 0,
+			needCmd:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_commands"])) > 0 || triggerOnExec,
 			needMCP:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_tools"])) > 0,
 		})
 	}

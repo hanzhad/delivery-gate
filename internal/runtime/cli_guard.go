@@ -472,7 +472,7 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		cmdSegs = append(cmdSegs, append([]string(nil), req.NormalizedCmd...))
 	}
 	evalArgs := map[string]any{"argv": argvCopy}
-	payload := GuardEvalPayload{ToolName: "shell_exec", CommandSegments: cmdSegs, Tokens: argvCopy, Args: evalArgs, Context: map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}}
+	payload := GuardEvalPayload{ToolName: "shell_exec", CommandSegments: cmdSegs, Tokens: argvCopy, Args: evalArgs, Context: map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}, IsExec: true}
 	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir, GlobalEnvApps: globalApps, GuardOnly: true, GuardBudget: budget, Apps: guardApps})
 	defer reg.Close()
 	barriers, err := reg.CollectDeclarativeBarriers()
@@ -648,7 +648,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 
 	globalEval, gErr := loadGlobalGuardEvaluation(ctx, cli, GuardEvalPayload{
 		ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs,
-		Context: globalCtxMap,
+		Context: globalCtxMap, IsExec: isExecTool,
 	})
 	if gErr != nil {
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "global guard eval failed: " + gErr.Error()}, "deny"
@@ -757,7 +757,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			pBarriers, bErr := guardReg.CollectDeclarativeBarriers()
 			pAskRules, aErr := guardReg.CollectDeclarativeAskRules()
 			rules, gErr := guardReg.CollectGuardRules(ctx, GuardEvalPayload{
-				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap,
+				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap, IsExec: isExecTool,
 			})
 			if guardReg != reg {
 				guardReg.Close()
