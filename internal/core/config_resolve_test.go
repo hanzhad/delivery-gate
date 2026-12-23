@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -138,6 +140,23 @@ func TestWriteConfigAddOverrideAutoPruneAndClearOverride(t *testing.T) {
 		t.Errorf("WriteConfig should prune expired override, got %+v", cfg.Overrides)
 	}
 
+	cfgPath := filepath.Join(root, ".delivery-gate", "config.json")
+	ovrPath := filepath.Join(root, ".delivery-gate", "overrides.json")
+
+	// WriteConfig omits "overrides" key from config.json when empty after pruning.
+	afterWrite, err := ReadConfigJSON(cfgPath, "CONFIG_ERROR")
+	if err != nil {
+		t.Fatalf("ReadConfigJSON after WriteConfig: %v", err)
+	}
+	if _, hasOverrides := afterWrite["overrides"]; hasOverrides {
+		t.Errorf("config.json should omit \"overrides\" when empty after pruning, got %v", afterWrite["overrides"])
+	}
+
+	cfgBeforeAdd, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile config.json before AddOverride: %v", err)
+	}
+
 	// AddOverride auto-scopes to sessionID when no narrow scope is given.
 	sessID := "session-xyz"
 	added, err := AddOverride(root, map[string]any{
@@ -152,6 +171,30 @@ func TestWriteConfigAddOverrideAutoPruneAndClearOverride(t *testing.T) {
 	}
 	if added.SessionSHA256 == nil || *added.SessionSHA256 != HashSessionID(sessID) {
 		t.Errorf("AddOverride session_sha256 mismatch: %+v", added)
+	}
+
+	// AddOverride writes to overrides.json and leaves config.json unchanged.
+	ovrBytes, err := os.ReadFile(ovrPath)
+	if err != nil {
+		t.Errorf("expected overrides.json after AddOverride: %v", err)
+	} else if !strings.Contains(string(ovrBytes), "active-ovr") {
+		t.Errorf("overrides.json = %q, want entry containing %q", string(ovrBytes), "active-ovr")
+	}
+	cfgAfterAdd, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile config.json after AddOverride: %v", err)
+	}
+	if !bytes.Equal(cfgAfterAdd, cfgBeforeAdd) {
+		t.Errorf("AddOverride mutated config.json:\nbefore: %s\nafter:  %s", cfgBeforeAdd, cfgAfterAdd)
+	}
+
+	// LoadConfig loads the active override from overrides.json.
+	loaded, err := LoadConfig(root, opts)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if len(loaded.Overrides) != 1 || loaded.Overrides[0].ID != "active-ovr" {
+		t.Errorf("LoadConfig.Overrides = %+v, want single override active-ovr", loaded.Overrides)
 	}
 
 	// Duplicate active ID rejected.
@@ -189,17 +232,36 @@ func TestWriteConfigAddOverrideAutoPruneAndClearOverride(t *testing.T) {
 	_, err = ClearOverride(root, "active-ovr")
 	assertConfigErr(t, err, "NOT_FOUND")
 
-	// Verify config.json exists and has empty overrides after clear.
-	stored, err := ReadConfigJSON(filepath.Join(root, ".delivery-gate", "config.json"), "CONFIG_ERROR")
-	if err != nil {
-		t.Fatalf("ReadConfigJSON after clear: %v", err)
+	// ClearOverride deletes overrides.json when empty and leaves config.json unchanged.
+	if _, err := os.Stat(ovrPath); !os.IsNotExist(err) {
+		t.Errorf("expected overrides.json to be deleted after clearing last override, stat err = %v", err)
 	}
-	if ovrs, ok := stored["overrides"].([]any); !ok || len(ovrs) != 0 {
-		t.Errorf("expected empty overrides on disk, got %v", stored["overrides"])
+	cfgAfterClear, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile config.json after ClearOverride: %v", err)
+	}
+	if !bytes.Equal(cfgAfterClear, cfgBeforeAdd) {
+		t.Errorf("ClearOverride mutated config.json:\nbefore: %s\nafter:  %s", cfgBeforeAdd, cfgAfterClear)
 	}
 	if _, err := os.Stat(filepath.Join(root, ".delivery-gate", ".gitignore")); err != nil {
 		t.Errorf("expected .gitignore on disk: %v", err)
 	}
+
+	// Symlinked overrides.json is rejected with CONFIG_ERROR.
+	symRoot := t.TempDir()
+	symDG := filepath.Join(symRoot, ".delivery-gate")
+	if err := os.MkdirAll(symDG, 0o755); err != nil {
+		t.Fatalf("MkdirAll symDG: %v", err)
+	}
+	targetFile := filepath.Join(t.TempDir(), "target-overrides.json")
+	if err := os.WriteFile(targetFile, []byte("[]"), 0o600); err != nil {
+		t.Fatalf("write target overrides: %v", err)
+	}
+	if err := os.Symlink(targetFile, filepath.Join(symDG, "overrides.json")); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+	_, err = checkConfigSymlinks(symRoot, "CONFIG_ERROR")
+	assertConfigErr(t, err, "CONFIG_ERROR")
 }
 
 func TestSerializersAppBindingEffectiveRolesAndConfigToDict(t *testing.T) {
