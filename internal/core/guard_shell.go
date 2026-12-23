@@ -11,14 +11,19 @@ import (
 
 // ShellToken pairs a shell token value with whether it was quoted or escaped.
 type ShellToken struct {
-	Value  string
-	Quoted bool
+	Value       string
+	Quoted      bool
+	Kind        ShellTokenKind
+	HasSubexpr  bool
+	HasBacktick bool
 }
 
 // ShellSegment holds one command segment and the operator that followed it.
 type ShellSegment struct {
 	Tokens      []ShellToken
 	JoinerAfter string
+	HasSubexpr  bool
+	HasBacktick bool
 }
 
 // MCPWrapperSpec declares an MCP wrapper tool and the argument keys carrying inner tool name and args.
