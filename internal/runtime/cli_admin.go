@@ -244,12 +244,35 @@ func resolveRootArg(flagRoot, cwd string) string {
 	return cwd
 }
 
+func adminSubcommandUsage(subcommand string) string {
+	switch subcommand {
+	case "config":
+		return "usage: delivery-gate config <get|set> [flags]"
+	case "override":
+		return "usage: delivery-gate override <add|clear|list> [flags]"
+	case "app":
+		return "usage: delivery-gate app <install|update|remove|register|list|run|source> [flags]"
+	case "preset":
+		return "usage: delivery-gate preset <import|update|list|export|remove> [flags]"
+	case "rules":
+		return "usage: delivery-gate rules sync [flags]"
+	default:
+		return ""
+	}
+}
+
 // RunAdminSubcommand dispatches config, override, app, preset, and rules CLI subcommands.
 func RunAdminSubcommand(ctx context.Context, c *CLIContext, subcommand string, args []string, inheritedFormat string) int {
 	cli := c.normalized()
 	format, rem, err := extractCLIFormat(args, inheritedFormat)
 	if err != nil {
 		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": err.Error()}, 1, "")
+	}
+	if len(rem) > 0 && (rem[0] == "--help" || rem[0] == "-h") {
+		if usage := adminSubcommandUsage(subcommand); usage != "" {
+			_, _ = fmt.Fprintln(cli.Stdout, usage)
+			return 0
+		}
 	}
 	var pay map[string]any
 	var txt string
@@ -941,7 +964,13 @@ func runPresetSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 			}
 			ps = filtered
 		}
-		return map[string]any{"ok": true, "presets": ps}, "ok", nil
+		refs := make([]string, 0, len(ps))
+		for _, p := range ps {
+			if p.Ref != "" {
+				refs = append(refs, p.Ref)
+			}
+		}
+		return map[string]any{"ok": true, "presets": ps}, firstNonEmptyRT(strings.Join(refs, "\n"), "no presets installed"), nil
 	case "import":
 		pf, err := parseSubFlags("preset import", args[1:], "name", "")
 		if err != nil || len(pf.pos) != 1 {

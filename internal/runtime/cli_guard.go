@@ -299,6 +299,10 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": firstErr(err, errors.New("guard requires action: check|stop|resolve-root")).Error()}, 1, "")
 	}
 	action := rem[0]
+	if action == "--help" || action == "-h" {
+		_, _ = fmt.Fprintln(cli.Stdout, "usage: delivery-gate guard <check|stop|resolve-root> [--stdin-json]")
+		return 0
+	}
 	if _, err := parseSubFlags("guard "+action, rem[1:], "", "stdin-json"); err != nil {
 		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": err.Error()}, 1, "")
 	}

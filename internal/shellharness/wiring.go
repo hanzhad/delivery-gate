@@ -205,6 +205,10 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 	if env.HomeDir == "" { env = rt.ResolveRuntimeEnv(nil) }
 	if len(args) == 0 { return writeErr(stdout, stderr, false, "INVALID_ARGS", "usage: delivery-gate shell-harness <install|uninstall|status|exec>") }
 	sub, rest := args[0], args[1:]
+	if sub == "--help" || sub == "-h" {
+		_, _ = fmt.Fprintln(stdout, "usage: delivery-gate shell-harness <install|uninstall|status|exec> [flags]")
+		return 0
+	}
 	if sub == "exec" {
 		if len(rest) == 0 { return writeErr(stdout, stderr, false, "INVALID_ARGS", "usage: delivery-gate shell-harness exec <tool> -- <args...>") }
 		tool, toolArgs := rest[0], rest[1:]

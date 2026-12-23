@@ -262,10 +262,16 @@ func parseHomeConfigRaw(raw map[string]any) (HomeConfig, error) {
 		}
 	}
 	if pRaw, has := raw["presets"]; has && pRaw != nil {
-		var ok bool
-		if out.Presets, ok = pRaw.([]any); !ok {
-			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid presets in config.json", nil)
+		arr, ok := pRaw.([]any)
+		if !ok {
+			return HomeConfig{}, trustErr("CONFIG_ERROR", "invalid presets in config.json: expected array of {\"app\": \"<provider>\", \"name\": \"<preset>\"} objects", nil)
 		}
+		for i, item := range arr {
+			if err := validateHomePresetRef(item, i); err != nil {
+				return HomeConfig{}, err
+			}
+		}
+		out.Presets = arr
 	}
 	if rRaw, has := raw["roles"]; has && rRaw != nil {
 		var ok bool
@@ -280,6 +286,31 @@ func parseHomeConfigRaw(raw map[string]any) (HomeConfig, error) {
 		}
 	}
 	return out, nil
+}
+
+func validateHomePresetRef(item any, idx int) error {
+	pm, ok := item.(map[string]any)
+	if !ok {
+		return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: got %T (%v), expected object {\"app\": \"<provider>\", \"name\": \"<preset>\"}", idx, item, item), nil)
+	}
+	for k := range pm {
+		if k != "app" && k != "name" {
+			return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: unexpected key %q (allowed keys: \"app\", \"name\")", idx, k), nil)
+		}
+	}
+	nm, hasName := pm["name"]
+	if !hasName || nm == nil {
+		return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: missing required \"name\" string", idx), nil)
+	}
+	if _, err := core.ValidateIdent(nm, "preset name", "CONFIG_ERROR"); err != nil {
+		return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: %s", idx, err.Error()), err)
+	}
+	if ap, hasApp := pm["app"]; hasApp && ap != nil {
+		if _, err := core.ValidateIdent(ap, "preset app", "CONFIG_ERROR"); err != nil {
+			return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: %s", idx, err.Error()), err)
+		}
+	}
+	return nil
 }
 
 func loadHomeConfigRaw(homeDir string) (map[string]any, error) {

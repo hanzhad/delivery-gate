@@ -177,10 +177,20 @@ func RunDoctorCLI(args []string, stdout, stderr io.Writer, opts SysCLIOptions) i
 	if asJSON {
 		sysWriteJSON(stdout, map[string]any{"ok": res.OK, "checks": res.Checks, "actions": res.Actions})
 	} else {
+		sevByID := make(map[string]string, len(res.Actions))
+		for _, a := range res.Actions {
+			if a.Severity != "" && sevByID[a.ID] != "error" {
+				sevByID[a.ID] = a.Severity
+			}
+		}
 		for _, c := range res.Checks {
 			state := "OK"
 			if !c.OK {
-				state = "FAIL"
+				if sevByID[c.ID] == "warn" {
+					state = "WARN"
+				} else {
+					state = "FAIL"
+				}
 			}
 			_, _ = fmt.Fprintf(stdout, "[%s] %s: %s\n", state, c.ID, c.Message)
 		}
