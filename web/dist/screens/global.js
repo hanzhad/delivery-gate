@@ -178,14 +178,10 @@ function collectGlobalGroups(data, onToggleGuard) {
     badges: [[h.global_rules_sync ? "Synced" : "Manual", h.global_rules_sync ? "primary" : "neutral"]],
   })).sort(cmp));
 
-  const installed = dedupe((data?.installed_apps || []).map((a) => {
-    const badges = [];
-    if (a.used_in_global) badges.push(["Global", "primary"]);
-    const pc = Array.isArray(a.used_in_projects) ? a.used_in_projects.length : 0;
-    if (pc > 0) badges.push([pc === 1 ? "1 project" : `${pc} projects`, "secondary"]);
+  const globalApps = dedupe((data?.installed_apps || []).filter((a) => Boolean(a?.used_in_global)).map((a) => {
+    const badges = [["Global", "primary"]];
     const missingEnv = Array.isArray(byName.get(a.name)?.missing_env_keys) ? byName.get(a.name).missing_env_keys : [];
     if (missingEnv.length > 0) badges.push([`${missingEnv.length} missing env`, "error", `Missing .env keys: ${missingEnv.join(", ")}`]);
-    if (!badges.length) badges.push(["Unused", "neutral"]);
     return {
       key: a.name,
       icon: U.ti(a.kind || "layers"),
@@ -195,20 +191,13 @@ function collectGlobalGroups(data, onToggleGuard) {
     };
   }).sort(cmp));
 
-  const presets = dedupe((data?.installed_presets || []).map((p) => {
-    const badges = [];
-    if (p.used_in_global) badges.push(["Global", "primary"]);
-    const pc = Array.isArray(p.used_in_projects) ? p.used_in_projects.length : 0;
-    if (pc > 0) badges.push([pc === 1 ? "1 project" : `${pc} projects`, "secondary"]);
-    if (!badges.length) badges.push(["Installed", "neutral"]);
-    return {
-      key: `preset:${p.ref}`,
-      icon: U.ti("preset"),
-      title: p.ref,
-      subtitle: p.version ? `v${p.version}` : (p.source || "preset"),
-      badges,
-    };
-  }).sort(cmp));
+  const presets = dedupe((data?.installed_presets || []).filter((p) => Boolean(p?.used_in_global)).map((p) => ({
+    key: `preset:${p.ref}`,
+    icon: U.ti("preset"),
+    title: p.ref,
+    subtitle: p.version ? `v${p.version}` : (p.source || "preset"),
+    badges: [["Global", "primary"]],
+  })).sort(cmp));
 
   const groups = [
     { label: "Presets", items: presets },
@@ -216,7 +205,7 @@ function collectGlobalGroups(data, onToggleGuard) {
 
     { label: "Global Guards", items: guards },
     { label: "Global Rules", items: harnesses },
-    { label: "Installed on this PC", items: installed },
+    { label: "Global Apps", items: globalApps },
   ];
   return { groups, total: seen.size };
 }
@@ -445,7 +434,7 @@ export function renderGlobal({ ctx, route, header, main }) {
 
     wb = U.splitWorkbench({
       title: "Global",
-      subtitle: `${total} installed`,
+      subtitle: `${total} global`,
       pinnedRow: {
         key: "__config__",
         icon: "sliders",

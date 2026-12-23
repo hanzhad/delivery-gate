@@ -430,7 +430,7 @@ func TestTwoStepInstallDependencyUninstallAndInstalledOnPC(t *testing.T) {
 
 	gl := readDistFile(t, "screens/global.js")
 	for _, want := range []string{
-		`"Installed on this PC"`,
+		`"Global Apps"`,
 		"installed_apps",
 		"U.addToProjectModal",
 		"U.uninstallAppModal",

@@ -29,7 +29,8 @@ func TestGlobalScreenWorkbenchAndEntityInspectorContract(t *testing.T) {
 		`"Global Skills"`,
 		`"Global Guards"`,
 		`"Global Rules"`,
-		`"Installed on this PC"`,
+		`"Global Apps"`,
+		"used_in_global",
 		"installed_apps",
 		`"System Health"`,
 		"openModal",
@@ -47,6 +48,10 @@ func TestGlobalScreenWorkbenchAndEntityInspectorContract(t *testing.T) {
 
 	if strings.Contains(src, "U.configPage(") {
 		t.Errorf("web/dist/screens/global.js must render inline U.configEditor inside SplitWorkbench instead of separate U.configPage")
+	}
+
+	if strings.Contains(src, `"Installed on this PC"`) {
+		t.Errorf(`web/dist/screens/global.js must not contain "Installed on this PC"`)
 	}
 
 	if !reGlobalSeenSet.MatchString(src) || !strings.Contains(src, "seen.has(") || !strings.Contains(src, "seen.add(") {

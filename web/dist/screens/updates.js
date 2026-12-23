@@ -252,25 +252,34 @@ export function renderUpdates({ ctx, route, header, main }) {
               catalogItems.find((x) => x.name === ent.name) || ent,
               next,
             ),
-            renderFooter: (ent, { close }) => [
-              U.btn("Open in Store", () => {
-                close();
-                ctx.navigate(`#/store/${U.enc(ent.source)}/${ent.entityType === "preset" ? "preset" : "app"}/${U.enc(ent.name)}`);
-              }, "external-link", "ghost"),
-            ],
+            renderFooter: (ent, { close }) => {
+              const target = catalogItems.find((x) => x.name === ent.name) || ent;
+              const isLocal = Boolean(target.isLocal) || ent.source === "local";
+              const isPre = Boolean(target.isPre) || ent.entityType === "preset";
+              const actBtn = isLocal
+                ? U.btn("Re-register", () => {
+                  close();
+                  ctx.ownerPost(`Re-register ${ent.name}`, "Refresh.", "/api/v1/store/register", { name: ent.name, path: target.raw?.source_path || "", force: true }, "Done.", refresh);
+                }, "refresh", "ghost")
+                : isPre
+                  ? U.btn("Update preset", () => {
+                    close();
+                    ctx.ownerPost(`Update ${ent.name}`, "Refresh.", "/api/v1/updates/presets", { ref: ent.name, source: ent.source }, "Updated.", refresh);
+                  }, "refresh", "ghost")
+                  : U.btn("Update app", () => {
+                    close();
+                    ctx.ownerPost(`Update ${ent.name}`, "Refresh.", "/api/v1/updates/apps", { name: ent.name }, "Updated.", refresh);
+                  }, "refresh", "ghost");
+              return [
+                actBtn,
+                U.btn("Open in Store", () => {
+                  close();
+                  ctx.navigate(`#/store/${U.enc(ent.source)}/${ent.entityType === "preset" ? "preset" : "app"}/${U.enc(ent.name)}`);
+                }, "external-link", "ghost"),
+              ];
+            },
           }),
-          renderGlobalToggle: (it) => U.div("dg-card-global-toggle",
-            U.el("span", { className: "dg-im" }, "Global"),
-            U.toggleSwitch({
-              checked: Boolean(it.globalEnabled),
-              label: `Toggle ${it.name} global`,
-              onToggle: (next) => toggleGlobal(it, next),
-            })),
-          renderActions: (it) => (it.isLocal
-            ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${it.name}`, "Refresh.", "/api/v1/store/register", { name: it.name, path: it.raw.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
-            : it.isPre
-              ? U.btn("Update preset", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/presets", { ref: it.name, source: it.source }, "Updated.", refresh), "refresh", "tonal")
-              : U.btn("Update app", () => ctx.ownerPost(`Update ${it.name}`, "Refresh.", "/api/v1/updates/apps", { name: it.name }, "Updated.", refresh), "refresh", "tonal")),
+          renderBadge: (it) => (it.globalEnabled ? U.bdg("Global", "primary") : null),
           emptyTitle: "No matches",
         }));
       };

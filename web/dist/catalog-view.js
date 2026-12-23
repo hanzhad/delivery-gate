@@ -90,7 +90,7 @@ function tagChip(tag, activeTag, count, onTag) {
 export function CatalogView({
   items = [], category = "all", folder = "", tag = "", query = "",
   engineVersion = "", showCompat = false, onCategory = () => {}, onFolder = () => {},
-  onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null, renderGlobalToggle = null,
+  onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null, renderBadge = null,
   emptyTitle = "No matches", searchPlaceholder = "Search catalog", showSearch = true,
 } = {}) {
   const list = Array.isArray(items) ? items : [];
@@ -148,7 +148,9 @@ export function CatalogView({
     const srcLabel = String(it?.source || "official");
     const metaText = it?.version ? `v${String(it.version).replace(/^v/i, "")} - ${srcLabel}` : srcLabel;
 
-    const toggleNode = renderGlobalToggle ? renderGlobalToggle(it) : null;
+    const badgeNode = renderBadge
+      ? renderBadge(it)
+      : (it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null);
     const onCardClick = (ev) => {
       if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("button,a,summary,details,[role=\"switch\"]")) return;
       onSelect(it);
@@ -157,14 +159,13 @@ export function CatalogView({
     return el("article", { className: "dg-catalog-card dg-catalog-card--clickable", onClick: onCardClick },
       el("div", { className: "dg-catalog-card-head" },
         el("div", { className: "dg-ii" }, Icon(it?.icon || "layers", { size: 16 })),
-        el("div", { className: "dg-it" }, el("div", { className: "dg-in", title: it?.name || "" }, it?.name || ""), el("div", { className: "dg-im" }, metaText)),
-        toggleNode || (it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null)),
+        el("div", { className: "dg-in", title: it?.name || "" }, it?.name || "")),
+      el("div", { className: "dg-catalog-card-meta" },
+        el("div", { className: "dg-im", title: metaText }, metaText),
+        badgeNode),
       it?.description ? el("div", { className: "dg-catalog-card-desc" }, it.description) : null,
       visibleTags.length > 0 ? el("div", { className: "dg-tag-list" }, visibleTags.map((t) => tagChip(t, activeTag, null, onTag))) : null,
       incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,
-      provides.length > 0 ? el("details", { className: "dg-card-tech" },
-        el("summary", { className: "dg-card-tech-summary" }, "Technical details"),
-        el("div", { className: "dg-card-tech-body" }, `provides: ${provides.join(", ")}`)) : null,
       el("div", { className: "dg-catalog-card-foot" },
         el("button", { type: "button", className: "dg-btn dg-btn--ghost", onClick: () => onSelect(it) }, "Details"),
         incompatible ? el("a", { className: "dg-btn dg-btn--tonal dg-ext", href: "#/upgrade" }, "Upgrade")
