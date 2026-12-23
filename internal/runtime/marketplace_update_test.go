@@ -416,6 +416,11 @@ func TestUpdateRollsBackPresetAndLockOnAppInstallFailure(t *testing.T) {
 	if !bytes.Equal(postLock, preLock) {
 		t.Errorf("apps.lock.json was not rolled back:\ngot:  %s\nwant: %s", postLock, preLock)
 	}
+	if info, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("stat post-failure apps.lock.json: %v", err)
+	} else if info.Mode().Perm() != 0o444 {
+		t.Errorf("apps.lock.json mode = %#o, want 0444", info.Mode().Perm())
+	}
 
 	if _, err := os.Stat(filepath.Join(home, "apps", "missing-skill")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected broken app missing-skill to be absent from apps/, got err=%v", err)

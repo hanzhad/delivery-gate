@@ -218,13 +218,14 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		if presetsExisted {
 			_, _ = backupDirContents(presetsBackupDir, presetsDir)
 		}
-		_ = os.Chmod(lockPath, 0o600)
-		if lockExisted {
-			_ = os.WriteFile(lockPath, lockBytes, 0o600)
-			_ = os.Chmod(lockPath, 0o444)
-		} else {
+		_ = withLockfileMutex(homeDir, func() error {
+			if lockExisted {
+				return atomicWriteFile(lockPath, lockBytes, 0o444)
+			}
+			_ = os.Chmod(lockPath, 0o600)
 			_ = os.Remove(lockPath)
-		}
+			return nil
+		})
 	}
 
 	updatedPresets, err := UpdatePresets(homeDir, UpdatePresetsOptions{Net: opts.Net})
