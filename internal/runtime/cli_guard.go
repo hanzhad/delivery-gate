@@ -24,7 +24,7 @@ var guardWritableRootsTimeout = 1500 * time.Millisecond
 
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string
-	execTools, sensitiveKeys, readOnlyTools, workspaceIDKeys, repoKeys []string
+	execTools, sensitiveKeys, protectedEnvVars, readOnlyTools, workspaceIDKeys, repoKeys []string
 	mcpWrappers                                                        []core.MCPWrapperSpec
 	payloadMapping, responseMapping                                    map[string]any
 }
@@ -103,6 +103,7 @@ func loadGlobalGuardMeta(homeDir string, harnessOnly bool) (guardMeta, error) {
 		addU(&gm.coordinatorBlocked, asStrSliceRT(gd["coordinator_blocked_tools"]))
 		addU(&gm.execTools, asStrSliceRT(gd["exec_tools"]))
 		addU(&gm.sensitiveKeys, asStrSliceRT(gd["sensitive_keys"]))
+		addU(&gm.protectedEnvVars, asStrSliceRT(gd["protected_env_vars"]))
 		addU(&gm.readOnlyTools, asStrSliceRT(gd["ro_tools"]))
 		addU(&gm.readOnlyTools, asStrSliceRT(gd["read_only_tools"]))
 		for _, rawW := range asAnySliceRT(gd["mcp_wrappers"]) {
@@ -414,6 +415,7 @@ type ShellGuardResult struct {
 	Reason      string
 	MatchedApps []string
 	RawAppMeta  map[string]map[string]any
+	AppMeta     map[string]GuardMetadata
 	InfraError  error
 }
 
@@ -487,13 +489,14 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 			matchedApps = append(matchedApps, app)
 		}
 	}
-	rawAppMeta, adapterRules := map[string]map[string]any{}, make([]core.CommandGuardRule, 0, len(outcomes))
+	rawAppMeta, appMeta, adapterRules := map[string]map[string]any{}, map[string]GuardMetadata{}, make([]core.CommandGuardRule, 0, len(outcomes))
 	for _, o := range outcomes {
 		dec := o.Decision
 		if dec != nil && (dec.Action == core.GuardActionAsk || dec.Action == core.GuardActionDeny) {
 			addMatched(o.App)
 			if len(o.RawDecision) > 0 {
 				rawAppMeta[o.App] = maps.Clone(o.RawDecision)
+				appMeta[o.App] = ExtractGuardMetadata(o.RawDecision, dec.Action)
 			}
 		}
 		rule := core.CommandGuardRule{Name: o.App + ":guard"}
@@ -520,7 +523,10 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 	if len(rawAppMeta) == 0 {
 		rawAppMeta = nil
 	}
-	return ShellGuardResult{Action: finalDec.Action, Reason: finalDec.Reason, MatchedApps: matchedApps, RawAppMeta: rawAppMeta}
+	if len(appMeta) == 0 {
+		appMeta = nil
+	}
+	return ShellGuardResult{Action: finalDec.Action, Reason: finalDec.Reason, MatchedApps: matchedApps, RawAppMeta: rawAppMeta, AppMeta: appMeta}
 }
 
 func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
@@ -620,14 +626,25 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	}
 	isMutCall := isMutCmd || slices.Contains(gm.mutatingTools, unwrapped.ToolName)
 	baseWSID, effSID := extractWSID(pay, ta, evalArgs, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
+	isExecTool := slices.Contains(gm.execTools, unwrapped.ToolName)
+	var execPipelines []string
+	parseAmbiguous := false
+	if isExecTool {
+		execPipelines, parseAmbiguous = core.ExtractExecPipeline(evalArgs, core.GuardContext{Cwd: cwd, IsWindows: isWin})
+	}
+	globalCtxMap := map[string]any{
+		"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
+		"project_root": "", "cwd": cwd, "repo": "",
+		"workspace_id": baseWSID, "branch": "", "task_id": strVal(pay["task_id"]),
+	}
+	if isExecTool {
+		globalCtxMap["exec_pipeline"] = execPipelines
+		globalCtxMap["parse_ambiguous"] = parseAmbiguous
+	}
 
 	globalEval, gErr := loadGlobalGuardEvaluation(ctx, cli, GuardEvalPayload{
 		ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs,
-		Context: map[string]any{
-			"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
-			"project_root": "", "cwd": cwd, "repo": "",
-			"workspace_id": baseWSID, "branch": "", "task_id": strVal(pay["task_id"]),
-		},
+		Context: globalCtxMap,
 	})
 	if gErr != nil {
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "global guard eval failed: " + gErr.Error()}, "deny"
@@ -729,6 +746,10 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				"project_root": cfg.ProjectRoot, "cwd": cwd, "repo": targetRepo,
 				"workspace_id": wsID, "branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
+			if isExecTool {
+				guardCtxMap["exec_pipeline"] = execPipelines
+				guardCtxMap["parse_ambiguous"] = parseAmbiguous
+			}
 			pBarriers, bErr := guardReg.CollectDeclarativeBarriers()
 			pAskRules, aErr := guardReg.CollectDeclarativeAskRules()
 			rules, gErr := guardReg.CollectGuardRules(ctx, GuardEvalPayload{
@@ -757,7 +778,7 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			MutatingTools: gm.mutatingTools, CoordinatorBlockedTools: gm.coordinatorBlocked,
 			ExecTools: gm.execTools, ReadOnlyTools: gm.readOnlyTools, SensitiveKeys: gm.sensitiveKeys,
 			MCPWrappers: gm.mcpWrappers, WritableRoots: wrs,
-			ProtectedEnvVars: []string{"DELIVERY_GATE_HOME", "PR_GATE_STATE_DIR"},
+			ProtectedEnvVars: mergeProtectedEnvVars(gm.protectedEnvVars),
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
 			AdapterRules: adapterRules, AskRules: askRules, Barriers: barriers, EnforceLayerB: &enforceB, DeliveryGateAction: dgAction,
