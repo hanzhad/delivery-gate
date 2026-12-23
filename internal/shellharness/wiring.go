@@ -24,7 +24,7 @@ import (
 	"github.com/hanzhad/delivery-gate/internal/shellharness/ux"
 )
 
-var malwareIDPattern = regexp.MustCompile(`\bMAL-[A-Za-z0-9-]+\b`)
+var malwareIDPattern = regexp.MustCompile(`\bMAL-\d[A-Za-z0-9-]*\b`)
 
 func firstStr(m map[string]any, keys ...string) string {
 	for _, k := range keys {
@@ -140,7 +140,7 @@ func runDispatch(ctx context.Context, tool string, args []string, env rt.Runtime
 		Guard: func(gCtx context.Context, cls argv.Classification, gCwd string, _ []string) ux.GuardVerdict {
 			return VerdictFromGuardResult(cls, rt.EvaluateShellGuard(gCtx, rt.ShellGuardRequest{Argv: cls.RawArgv, NormalizedCmd: cls.NormalizedCmd, Cwd: gCwd, Env: env}))
 		},
-		Ports: ux.ActionPorts{Trust: runtimeTrustMutator{env: env}, Quarantine: runtimeQuarantineRunner{env: env}},
+		Ports: ux.ActionPorts{Trust: runtimeTrustMutator{env: env}, Quarantine: runtimeQuarantineRunner{env: env, cls: argv.Classify(tool, args)}},
 	})
 }
 

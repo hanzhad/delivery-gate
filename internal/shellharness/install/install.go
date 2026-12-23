@@ -69,8 +69,16 @@ func (m *Manager) shimPath(dir, tool string) string { if m.isWin() { return file
 func addWarn(l []string, v string) []string { if slices.Contains(l, v) { return l }; return append(l, v) }
 func (m *Manager) loadMF() (Manifest, bool, error) { raw, err := os.ReadFile(filepath.Join(m.HomeDir, "shell-harness.json")); if os.IsNotExist(err) { return Manifest{}, false, nil }; var mf Manifest; if err != nil { return mf, false, err }; return mf, true, json.Unmarshal(raw, &mf) }
 func (m *Manager) saveMF(mf Manifest) error { _ = os.MkdirAll(m.HomeDir, 0o700); b, err := json.MarshalIndent(mf, "", "  "); if err != nil { return err }; p := filepath.Join(m.HomeDir, "shell-harness.json"); if err = os.WriteFile(p+".tmp", b, 0o600); err == nil { if err = os.Rename(p+".tmp", p); err == nil { return os.Chmod(p, 0o600) }; _ = os.Remove(p+".tmp") }; return err }
+func (m *Manager) chmodShim(p string) {
+	if !m.isWin() {
+		return
+	}
+	if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+		_ = os.Chmod(p, 0o600)
+	}
+}
 func (m *Manager) createShim(target, bin string) error {
-	_ = os.Chmod(target, 0o600)
+	m.chmodShim(target)
 	_ = os.Remove(target)
 	if !m.isWin() {
 		if os.Symlink(bin, target) == nil {
@@ -87,7 +95,7 @@ func (m *Manager) createShim(target, bin string) error {
 	}
 	return os.WriteFile(target, b, 0o755)
 }
-func (m *Manager) removeShim(dir, tool string) error { if m.Faults != nil && m.Faults.FailRemoveShim == tool { return fmt.Errorf("cannot remove shim %s", tool) }; sp := m.shimPath(dir, tool); _ = os.Chmod(sp, 0o600); if err := os.Remove(sp); err != nil && !os.IsNotExist(err) { return err }; return nil }
+func (m *Manager) removeShim(dir, tool string) error { if m.Faults != nil && m.Faults.FailRemoveShim == tool { return fmt.Errorf("cannot remove shim %s", tool) }; sp := m.shimPath(dir, tool); m.chmodShim(sp); if err := os.Remove(sp); err != nil && !os.IsNotExist(err) { return err }; return nil }
 func (m *Manager) restoreScope(scope string, bk *PathBackup) error { if m.PathStore == nil || bk == nil { return nil }; if m.Faults != nil && m.Faults.FailRemoveScope == scope { return fmt.Errorf("cannot restore %s PATH", scope) }; return m.PathStore.Write(scope, bk.Value, bk.ValueType) }
 func (m *Manager) probeShadowed() bool {
 	if !m.isWin() || m.SystemPathEntries == nil {
@@ -380,20 +388,23 @@ func (m *Manager) RefreshShims() (RefreshResult, error) {
 	for _, tool := range argv.ManagedTools() {
 		dst := m.shimPath(mf.ShimsDir, tool)
 		tmp, old := dst+".tmp", dst+".old"
-		_ = os.Chmod(dst, 0o600)
+		m.chmodShim(dst)
 		if err = m.createShim(tmp, m.BinaryPath); err != nil {
 			res.Stale, res.Warnings = append(res.Stale, tool), append(res.Warnings, fmt.Sprintf("%s: %s: %v", ErrShimInUse, tool, err))
 			continue
 		}
 		if err = rep(tmp, dst); err != nil {
-			_ = os.Chmod(old, 0o600)
+			m.chmodShim(old)
 			_ = os.Remove(old)
 			if rep(dst, old) == nil {
 				if rep(tmp, dst) == nil {
 					res.Updated = append(res.Updated, tool)
 					continue
 				}
-				_ = rep(old, dst)
+				if rerr := rep(old, dst); rerr != nil {
+					w := fmt.Sprintf("SHIM_RESTORE_FAILED:%s: %v", tool, rerr)
+					res.Warnings, mf.Warnings = addWarn(res.Warnings, w), addWarn(mf.Warnings, w)
+				}
 			}
 			_ = os.Remove(tmp)
 			res.Stale, res.Warnings = append(res.Stale, tool), append(res.Warnings, fmt.Sprintf("%s: %s: %v", ErrShimInUse, tool, err))
