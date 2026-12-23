@@ -36,6 +36,13 @@ class TestRepoConfigV4(unittest.TestCase):
         self.assertNotIn("./bin/delivery-gate diff-check", text)
         self.assertIn("delivery-gate app run diff-budget", text)
 
+    def test_repo_config_uses_strict_preset_name(self) -> None:
+        data = json.loads(REPO_CONFIG.read_text(encoding="utf-8"))
+        presets = data.get("presets", [])
+        names = {(p.get("app"), p.get("name")) for p in presets if isinstance(p, dict)}
+        self.assertIn(("delivery-gate-personal-presets", "strict"), names)
+        self.assertNotIn(("delivery-gate-personal-presets", "preset-strict"), names)
+
 
 if __name__ == "__main__":
     unittest.main()
