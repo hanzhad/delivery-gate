@@ -544,3 +544,169 @@ func TestRunGuardCrossRepoSlotPropagatesTargetRepo(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossRepoTargetConfigFromKnownProjects(t *testing.T) {
+	t.Setenv("DG_CROSS_REPO_GUARD_HELPER", "1")
+
+	cases := []struct {
+		name             string
+		setupTargetCfg   func(t *testing.T, targetRoot string)
+		branch           string
+		wantAction       string
+		wantReasonSubstr string
+	}{
+		{
+			name: "target repo config disables tracker guard",
+			setupTargetCfg: func(t *testing.T, targetRoot string) {
+				t.Helper()
+				writeTestProjectConfig(t, targetRoot, "acme/target-repo", map[string]any{
+					"fg": map[string]any{
+						"app":     "fg-app",
+						"enabled": true,
+					},
+					"ws-app": map[string]any{
+						"app":     "ws-app",
+						"enabled": true,
+						"options": map[string]any{
+							"role": "workspace",
+						},
+					},
+					"tracker-guard": map[string]any{
+						"app":     "tracker-guard",
+						"enabled": false,
+					},
+				})
+			},
+			branch:     "chore/no-issue-ref",
+			wantAction: "allow",
+		},
+		{
+			name: "target repo corrupt config fails closed",
+			setupTargetCfg: func(t *testing.T, targetRoot string) {
+				t.Helper()
+				dgDir := filepath.Join(targetRoot, ".delivery-gate")
+				if err := os.MkdirAll(dgDir, 0o755); err != nil {
+					t.Fatalf("mkdir .delivery-gate: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(dgDir, "config.json"), []byte("{invalid json"), 0o600); err != nil {
+					t.Fatalf("write corrupt config.json: %v", err)
+				}
+			},
+			branch:           "feat/104-valid-ref",
+			wantAction:       "deny",
+			wantReasonSubstr: "config",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			hostProjRoot := t.TempDir()
+			targetProjRoot := t.TempDir()
+			stateDir := filepath.Join(homeDir, "state")
+			traceFile := filepath.Join(t.TempDir(), "trace.json")
+
+			installTestApp(t, homeDir, "fg-app", []string{"forge"}, "", "")
+			installCrossRepoHelperApp(t, homeDir, "ws-app", []string{"workspace", "guard"}, map[string]any{
+				"mcp_tool_suffixes": []string{"write", "edit", "acquire", "read"},
+				"mutating_tools":    []string{"write", "edit"},
+				"mcp_wrappers": []any{
+					map[string]any{
+						"tool":      "call_mcp_tool",
+						"name_keys": []any{"ToolName", "tool_name", "name"},
+						"args_keys": []any{"Arguments", "arguments"},
+					},
+				},
+				"payload_mapping": map[string]any{
+					"workspace_id_keys": []string{"slot_id"},
+					"repo_keys":         []string{"project"},
+				},
+				"trigger_tools": []string{"write", "edit"},
+			})
+			installCrossRepoHelperApp(t, homeDir, "tracker-guard", []string{"tracker", "guard"}, map[string]any{
+				"trigger_tools": []string{"write", "edit"},
+			})
+
+			writeTestProjectConfig(t, hostProjRoot, "acme/host-repo", map[string]any{
+				"fg": map[string]any{
+					"app":     "fg-app",
+					"enabled": true,
+				},
+				"ws-app": map[string]any{
+					"app":     "ws-app",
+					"enabled": true,
+					"options": map[string]any{
+						"role": "workspace",
+					},
+				},
+				"tracker-guard": map[string]any{
+					"app":     "tracker-guard",
+					"enabled": true,
+					"options": map[string]any{
+						"repos": []string{"acme/host-repo"},
+					},
+				},
+			})
+			tc.setupTargetCfg(t, targetProjRoot)
+
+			if _, err := RecordKnownProject(stateDir, targetProjRoot, "acme/target-repo"); err != nil {
+				t.Fatalf("RecordKnownProject: %v", err)
+			}
+
+			lease := map[string]any{
+				"workspace_id": "slot-cross-cfg",
+				"project_root": targetProjRoot,
+				"holder":       "sess-1",
+				"branch":       tc.branch,
+				"state":        "active",
+				"repo":         "acme/target-repo",
+			}
+			leasesFile := filepath.Join(t.TempDir(), "leases.json")
+			leasesBytes, err := json.Marshal([]any{lease})
+			if err != nil {
+				t.Fatalf("marshal leases: %v", err)
+			}
+			if err := os.WriteFile(leasesFile, leasesBytes, 0o600); err != nil {
+				t.Fatalf("write leases: %v", err)
+			}
+			t.Setenv("DG_CROSS_REPO_TRACE_PATH", traceFile)
+			t.Setenv("DG_CROSS_REPO_LEASES_PATH", leasesFile)
+
+			payObj := map[string]any{
+				"session_id": "sess-1",
+				"tool_name":  "call_mcp_tool",
+				"args": map[string]any{
+					"ToolName": "write",
+					"Arguments": map[string]any{
+						"slot_id": "slot-cross-cfg",
+						"path":    "README.md",
+						"content": "hello\n",
+					},
+				},
+				"cwd": filepath.ToSlash(hostProjRoot),
+			}
+			payBytes, err := json.Marshal(payObj)
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+
+			cli, out, _ := newTestCLI(t, homeDir, hostProjRoot, string(payBytes))
+			if rc := RunGuardCLI(context.Background(), cli, []string{"check", "--stdin-json"}); rc != 0 {
+				t.Fatalf("RunGuardCLI rc=%d out=%s", rc, out.String())
+			}
+			res := decodeCLIJSON(t, out)
+			if got := strVal(res["action"]); got != tc.wantAction {
+				t.Errorf("action = %q, want %q (full=%v)", got, tc.wantAction, res)
+			}
+			if tc.wantReasonSubstr != "" && !strings.Contains(strings.ToLower(strVal(res["reason"])), tc.wantReasonSubstr) {
+				t.Errorf("reason = %q, want substring %q", strVal(res["reason"]), tc.wantReasonSubstr)
+			}
+			if _, err := os.Stat(traceFile); err == nil {
+				raw, _ := os.ReadFile(traceFile)
+				t.Errorf("host tracker-guard must not run for cross-repo target config case, trace=%s", string(raw))
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stat trace file: %v", err)
+			}
+		})
+	}
+}
