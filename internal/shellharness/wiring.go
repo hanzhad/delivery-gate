@@ -126,7 +126,8 @@ func buildManager(homeDir string) install.Manager {
 	binPath, _ := os.Executable()
 	ps, _ := defaultPathStore()
 	profiles, gitBash := discoverProfiles(userHome)
-	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
+	extraTools, _ := rt.DiscoverGlobalHarnessIntercepts(homeDir)
+	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, ExtraTools: extraTools, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
 }
 
 // RefreshShims refreshes installed shell harness shims after a binary upgrade.
@@ -192,22 +193,25 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 	fs := flag.NewFlagSet("shell-harness "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	var confirm, sysPath, noProfile, noUserPath *bool
+	var confirm, sysPath, elevatedPath, noProfile, noUserPath *bool
 	if sub == "install" {
 		confirm = fs.Bool("confirm-owner", false, "confirm owner opt-in")
 		sysPath = fs.Bool("system-path", false, "prepend shims to Windows HKLM PATH")
+		elevatedPath = fs.Bool("elevated-path", false, "prepend shims to Windows HKLM PATH (requires elevation)")
 		noProfile = fs.Bool("no-profile", false, "skip shell profile edits")
 		noUserPath = fs.Bool("no-user-path", false, "skip Windows HKCU PATH edit")
+	} else if sub == "uninstall" {
+		elevatedPath = fs.Bool("elevated-path", false, "restore Windows HKLM PATH (requires elevation)")
 	}
 	if err := fs.Parse(rest); err != nil { return 2 }
 	mgr := buildManager(env.HomeDir)
 	switch sub {
 	case "install":
-		mf, err := mgr.Install(install.InstallOptions{ConfirmOwner: *confirm, SystemPath: *sysPath, NoProfile: *noProfile, NoUserPath: *noUserPath})
+		mf, err := mgr.Install(install.InstallOptions{ConfirmOwner: *confirm, SystemPath: *sysPath, ElevatedPath: *elevatedPath, NoProfile: *noProfile, NoUserPath: *noUserPath})
 		if err != nil { return writeInstallErr(stdout, stderr, *asJSON, "INSTALL_FAILED", err) }
 		if *asJSON { writeJSON(stdout, map[string]any{"ok": true, "manifest": mf}) } else { _, _ = fmt.Fprintf(stdout, "installed shell harness shims in %s\n", mf.ShimsDir) }
 	case "uninstall":
-		if err := mgr.Uninstall(); err != nil { return writeInstallErr(stdout, stderr, *asJSON, "UNINSTALL_FAILED", err) }
+		if err := mgr.UninstallWithOptions(install.UninstallOptions{ElevatedPath: *elevatedPath}); err != nil { return writeInstallErr(stdout, stderr, *asJSON, "UNINSTALL_FAILED", err) }
 		if *asJSON { writeJSON(stdout, map[string]any{"ok": true}) } else { _, _ = fmt.Fprintln(stdout, "uninstalled shell harness") }
 	case "status":
 		st, err := mgr.Status()

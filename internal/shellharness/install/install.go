@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -16,9 +17,14 @@ const (
 	MarkerBegin, MarkerEnd                                  = "# >>> delivery-gate shell-harness >>>", "# <<< delivery-gate shell-harness <<<"
 	ErrOwnerConfirmationRequired, ErrProfileMarkerCorrupt   = "OWNER_CONFIRMATION_REQUIRED", "PROFILE_MARKER_CORRUPT"
 	ErrShimInUse, ErrRollbackPartial                        = "SHIM_IN_USE", "ROLLBACK_PARTIAL"
+	ErrElevationRequired                                    = "ELEVATION_REQUIRED"
+	elevatedRemediationMsg                                  = "elevated privileges required for --elevated-path; re-run from an elevated Administrator prompt (or omit --elevated-path for user-scope HKCU PATH)"
 	WarnShimsStale, WarnShadowedBySystemPath, noEOLMarker   = "SHIMS_STALE", "SHADOWED_BY_SYSTEM_PATH", "# dg-no-trailing-eol"
 )
-var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+var (
+	utf8BOM         = []byte{0xEF, 0xBB, 0xBF}
+	interceptToolRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+)
 type (
 	Error struct {
 		Code, Message string
@@ -32,7 +38,8 @@ type (
 		FailStep, FailRemoveShim, FailRemoveScope string
 		ReplaceFn                                 func(oldPath, newPath string) error
 	}
-	InstallOptions struct{ ConfirmOwner, SystemPath, NoProfile, NoUserPath bool }
+	InstallOptions   struct{ ConfirmOwner, SystemPath, ElevatedPath, NoProfile, NoUserPath bool }
+	UninstallOptions struct{ ElevatedPath bool }
 	PathBackup     struct{ Value, ValueType string }
 	Manifest       struct {
 		State, BinaryPath, ShimsDir        string
@@ -51,6 +58,8 @@ type (
 		HomeDir, UserHome, BinaryPath, GOOS string
 		ProfileTargets, GitBashProfiles     []string
 		PathStore                           PathStore
+		ExtraTools                          []string
+		IsElevated                          func() bool
 		SystemPathEntries                   func() []string
 		Faults                              *FaultInjector
 	}
@@ -65,6 +74,31 @@ func ToMSYSPath(p string) string {
 	return s
 }
 func (m *Manager) isWin() bool { return m.GOOS == "windows" || (m.GOOS == "" && goruntime.GOOS == "windows") }
+func (m *Manager) isElevated() bool { if m.IsElevated != nil { return m.IsElevated() }; return defaultIsElevated() }
+func elevationError(cause error) error { return &Error{Code: ErrElevationRequired, Message: elevatedRemediationMsg, Err: cause} }
+func isPermissionErr(err error) bool {
+	if err == nil { return false }
+	if os.IsPermission(err) { return true }
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "access is denied") || strings.Contains(msg, "permission denied")
+}
+func (m *Manager) managedTools() ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	for _, t := range argv.ManagedTools() {
+		key := strings.ToLower(t)
+		if !seen[key] { seen[key] = true; out = append(out, t) }
+	}
+	for _, raw := range m.ExtraTools {
+		if raw == "" || raw == "." || raw == ".." || !interceptToolRe.MatchString(raw) {
+			return nil, &Error{Code: "INVALID_TOOL_NAME", Message: fmt.Sprintf("invalid harness intercept tool name %q", raw)}
+		}
+		key := strings.ToLower(raw)
+		if !seen[key] { seen[key] = true; out = append(out, key) }
+	}
+	slices.Sort(out)
+	return out, nil
+}
 func (m *Manager) shimPath(dir, tool string) string { if m.isWin() { return filepath.Join(dir, tool+".exe") }; return filepath.Join(dir, tool) }
 func addWarn(l []string, v string) []string { if slices.Contains(l, v) { return l }; return append(l, v) }
 func (m *Manager) loadMF() (Manifest, bool, error) { raw, err := os.ReadFile(filepath.Join(m.HomeDir, "shell-harness.json")); if os.IsNotExist(err) { return Manifest{}, false, nil }; var mf Manifest; if err != nil { return mf, false, err }; return mf, true, json.Unmarshal(raw, &mf) }
@@ -101,8 +135,10 @@ func (m *Manager) probeShadowed() bool {
 	if !m.isWin() || m.SystemPathEntries == nil {
 		return false
 	}
+	tools, err := m.managedTools()
+	if err != nil { tools = argv.ManagedTools() }
 	for _, d := range m.SystemPathEntries() {
-		for _, tool := range argv.ManagedTools() {
+		for _, tool := range tools {
 			if _, err := os.Stat(filepath.Join(d, tool+".exe")); err == nil {
 				return true
 			}
@@ -200,6 +236,13 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 	if !opts.ConfirmOwner {
 		return Manifest{}, &Error{Code: ErrOwnerConfirmationRequired, Message: "pass --confirm-owner"}
 	}
+	if opts.ElevatedPath && !m.isElevated() {
+		return Manifest{}, elevationError(nil)
+	}
+	tools, err := m.managedTools()
+	if err != nil {
+		return Manifest{}, err
+	}
 	shimsDir, mfPath := filepath.Join(m.HomeDir, "shims"), filepath.Join(m.HomeDir, "shell-harness.json")
 	prev, _, _ := m.loadMF()
 	mf := Manifest{State: StateInstalled, BinaryPath: m.BinaryPath, ShimsDir: shimsDir}
@@ -243,7 +286,7 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 	if err := fail("shims"); err != nil {
 		return rb(err)
 	}
-	for _, tool := range argv.ManagedTools() {
+	for _, tool := range tools {
 		if err := m.createShim(m.shimPath(shimsDir, tool), m.BinaryPath); err != nil {
 			return rb(err)
 		}
@@ -288,7 +331,7 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 		n  string
 		on bool
 		d  **PathBackup
-	}{{"hkcu", !opts.NoUserPath, &mf.WindowsUserPath}, {"hklm", opts.SystemPath, &mf.WindowsSystemPath}} {
+	}{{"hkcu", !opts.NoUserPath, &mf.WindowsUserPath}, {"hklm", opts.SystemPath || opts.ElevatedPath, &mf.WindowsSystemPath}} {
 		if !m.isWin() || m.PathStore == nil || !sc.on {
 			continue
 		}
@@ -315,11 +358,14 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 			bk = prev.WindowsSystemPath
 		}
 		if err = m.PathStore.Write(n, strings.Join(parts, ";"), typ); err != nil {
+			if n == "hklm" && isPermissionErr(err) {
+				return rb(elevationError(err))
+			}
 			return rb(err)
 		}
 		*sc.d, rbs = bk, append(rbs, func() error { return m.restoreScope(n, bk) })
 	}
-	if m.probeShadowed() && !opts.SystemPath {
+	if m.probeShadowed() && !(opts.SystemPath || opts.ElevatedPath) {
 		mf.Shadowed, mf.Warnings = true, addWarn(mf.Warnings, WarnShadowedBySystemPath)
 	}
 	if err := fail("manifest"); err != nil {
@@ -330,7 +376,11 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 	}
 	return mf, nil
 }
-func (m *Manager) Uninstall() error {
+func (m *Manager) Uninstall() error { return m.UninstallWithOptions(UninstallOptions{}) }
+func (m *Manager) UninstallWithOptions(opts UninstallOptions) error {
+	if opts.ElevatedPath && !m.isElevated() {
+		return elevationError(nil)
+	}
 	mf, ok, err := m.loadMF()
 	if err != nil || !ok {
 		return err
@@ -384,8 +434,12 @@ func (m *Manager) RefreshShims() (RefreshResult, error) {
 	if m.Faults != nil && m.Faults.ReplaceFn != nil {
 		rep = m.Faults.ReplaceFn
 	}
+	tools, err := m.managedTools()
+	if err != nil {
+		return RefreshResult{}, err
+	}
 	var res RefreshResult
-	for _, tool := range argv.ManagedTools() {
+	for _, tool := range tools {
 		dst := m.shimPath(mf.ShimsDir, tool)
 		tmp, old := dst+".tmp", dst+".old"
 		m.chmodShim(dst)
