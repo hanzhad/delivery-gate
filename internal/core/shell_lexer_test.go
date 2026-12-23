@@ -488,4 +488,37 @@ func TestQuoteForJoinPSMetacharacters(t *testing.T) {
 			t.Fatalf("tokens = %+v, want [Write-Output a;b]", res.Tokens)
 		}
 	})
+
+	t.Run("hash_comment_token_preserved", func(t *testing.T) {
+		toks := ParseShell(`pwsh -NoProfile -Command Write-Output '#tag'`, ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if len(res.Diagnostics) != 0 {
+			t.Fatalf("unexpected diagnostics: %+v", res.Diagnostics)
+		}
+		if len(res.Tokens) != 2 || res.Tokens[1].Value != "#tag" {
+			t.Fatalf("tokens = %+v, want [Write-Output #tag]", res.Tokens)
+		}
+	})
+
+	t.Run("stop_parsing_token_preserved", func(t *testing.T) {
+		toks := ParseShell(`pwsh -NoProfile -Command Write-Output '--%' extra`, ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if hasDiagnostic(res.Diagnostics, AmbiguityStopParsing, "") {
+			t.Fatalf("unexpected stop_parsing diagnostic: %+v", res.Diagnostics)
+		}
+		if len(res.Tokens) != 3 || res.Tokens[1].Value != "--%" || res.Tokens[2].Value != "extra" {
+			t.Fatalf("tokens = %+v, want [Write-Output --%% extra]", res.Tokens)
+		}
+	})
+
+	t.Run("unicode_dash_token_no_diagnostic", func(t *testing.T) {
+		toks := ParseShell("pwsh -NoProfile -Command Write-Output –flag", ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if hasDiagnostic(res.Diagnostics, AmbiguityUnicodeQuoteOrDash, "") {
+			t.Fatalf("unexpected unicode_quote_or_dash diagnostic: %+v", res.Diagnostics)
+		}
+		if len(res.Tokens) != 2 || res.Tokens[1].Value != "–flag" {
+			t.Fatalf("tokens = %+v, want [Write-Output –flag]", res.Tokens)
+		}
+	})
 }
