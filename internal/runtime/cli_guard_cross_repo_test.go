@@ -551,6 +551,7 @@ func TestCrossRepoTargetConfigFromKnownProjects(t *testing.T) {
 	cases := []struct {
 		name             string
 		setupTargetCfg   func(t *testing.T, targetRoot string)
+		setupState       func(t *testing.T, stateDir string)
 		branch           string
 		wantAction       string
 		wantReasonSubstr string
@@ -590,6 +591,34 @@ func TestCrossRepoTargetConfigFromKnownProjects(t *testing.T) {
 				}
 				if err := os.WriteFile(filepath.Join(dgDir, "config.json"), []byte("{invalid json"), 0o600); err != nil {
 					t.Fatalf("write corrupt config.json: %v", err)
+				}
+			},
+			branch:           "feat/104-valid-ref",
+			wantAction:       "deny",
+			wantReasonSubstr: "config",
+		},
+		{
+			name: "invalid known-projects.json fails closed",
+			setupTargetCfg: func(t *testing.T, targetRoot string) {
+				t.Helper()
+			},
+			setupState: func(t *testing.T, stateDir string) {
+				t.Helper()
+				if err := os.WriteFile(KnownProjectsPath(stateDir), []byte("{invalid json"), 0o600); err != nil {
+					t.Fatalf("write corrupt known-projects.json: %v", err)
+				}
+			},
+			branch:           "feat/104-valid-ref",
+			wantAction:       "deny",
+			wantReasonSubstr: "config",
+		},
+		{
+			name: "target repo config.json directory fails closed",
+			setupTargetCfg: func(t *testing.T, targetRoot string) {
+				t.Helper()
+				cfgDir := filepath.Join(targetRoot, ".delivery-gate", "config.json")
+				if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+					t.Fatalf("mkdir config.json dir: %v", err)
 				}
 			},
 			branch:           "feat/104-valid-ref",
@@ -651,6 +680,9 @@ func TestCrossRepoTargetConfigFromKnownProjects(t *testing.T) {
 
 			if _, err := RecordKnownProject(stateDir, targetProjRoot, "acme/target-repo"); err != nil {
 				t.Fatalf("RecordKnownProject: %v", err)
+			}
+			if tc.setupState != nil {
+				tc.setupState(t, stateDir)
 			}
 
 			lease := map[string]any{

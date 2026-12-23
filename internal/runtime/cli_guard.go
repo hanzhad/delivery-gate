@@ -834,7 +834,10 @@ func loadCrossRepoConfig(ctx context.Context, stateDir, targetRepo string, pOpts
 	}
 	entries, err := LoadKnownProjects(stateDir)
 	if err != nil {
-		return nil, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	for _, entry := range entries {
 		if !strings.EqualFold(normalizeRepoSlug(entry.Repo), targetRepo) {
@@ -844,8 +847,15 @@ func loadCrossRepoConfig(ctx context.Context, stateDir, targetRepo string, pOpts
 			continue
 		}
 		cfgPath := filepath.Join(entry.ProjectRoot, ".delivery-gate", "config.json")
-		if info, statErr := os.Stat(cfgPath); statErr != nil || info.IsDir() {
-			continue
+		info, statErr := os.Stat(cfgPath)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, statErr
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("target config path is a directory: %s", cfgPath)
 		}
 		loaded, loadErr := core.LoadConfig(entry.ProjectRoot, pOpts)
 		if loadErr != nil {
