@@ -48,6 +48,8 @@ type UnwrapCommandResult struct {
 	DirChanged     bool
 	WrapperPrefix  []string
 	EnvAssignments []string
+	InnerDialect   ShellDialect
+	Diagnostics    []ShellParseDiagnostic
 }
 
 func wordSet(words string) map[string]bool {
@@ -67,6 +69,8 @@ var (
 	guardPosixShells        = wordSet("bash sh dash zsh")
 	guardPwshShells         = wordSet("pwsh powershell")
 	guardPwshValFlags       = wordSet("-executionpolicy -ep -windowstyle -w -workingdirectory -wd -outputformat -of -inputformat -if -configurationname -settingsfile -custompipename")
+	guardWSLValFlags        = wordSet("-d --distribution -u --user --cd --shell-type")
+	guardPwshEncFlags       = wordSet("-encodedcommand -enc -ec -e")
 	guardMutatingCmds       = wordSet("rm mv cp tee chmod chown ln touch mkdir rmdir truncate dd install patch mktemp set-content out-file add-content new-item remove-item move-item copy-item")
 	guardMutatingGit        = wordSet("add commit apply checkout switch restore reset clean rebase merge cherry-pick revert rm mv push")
 	guardGitValFlags        = wordSet("-c --git-dir --work-tree --namespace --super-prefix --exec-path")
@@ -206,112 +210,10 @@ func isASCIIAlpha(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= 'A' && b
 
 // TokenizeShell splits a shell command line into tokens with quoting metadata.
 func TokenizeShell(text string, posix bool) []ShellToken {
-	var out []ShellToken
-	var buf strings.Builder
-	quoted, winPath := false, false
-	flush := func() {
-		if buf.Len() > 0 || quoted {
-			out = append(out, ShellToken{Value: buf.String(), Quoted: quoted})
-			buf.Reset()
-			quoted, winPath = false, false
-		}
+	if posix {
+		return ParseShell(text, ShellDialectPOSIX).Tokens
 	}
-	n := len(text)
-	for i := 0; i < n; {
-		ch := text[i]
-		switch {
-		case ch == ' ' || ch == '\t' || ch == '\r':
-			flush()
-			i++
-		case ch == '\'' || ch == '"':
-			quoted = true
-			qc := ch
-			i++
-			for i < n && text[i] != qc {
-				if qc == '"' && posix && text[i] == '\\' && i+1 < n && strings.ContainsRune("\"\\$`\n", rune(text[i+1])) {
-					s := buf.String()
-					preserve := text[i+1] == '"' && ((guardWinPathQRe.MatchString(s) && strings.Contains(s, `\`)) ||
-						(strings.HasPrefix(s, "/") && (i+2 >= n || strings.ContainsRune(" \t\r\n;|&", rune(text[i+2]))) && !strings.Contains(text[i+2:], `"`)))
-					if preserve {
-						buf.WriteByte(text[i])
-						i++
-					} else {
-						buf.WriteByte(text[i+1])
-						i += 2
-					}
-				} else {
-					buf.WriteByte(text[i])
-					i++
-				}
-			}
-			if i < n {
-				i++
-			}
-		case ch == '\\' && posix && i+1 < n:
-			if !quoted && !winPath && buf.Len() == 0 && text[i+1] == '\\' && i+2 < n && !strings.ContainsRune(" \t\r\n\"';&|><$`\\", rune(text[i+2])) {
-				winPath = true
-				buf.WriteString(`\\`)
-				i += 2
-			} else if winPath || (!quoted && buf.Len() == 2 && isASCIIAlpha(buf.String()[0]) && buf.String()[1] == ':') {
-				winPath = true
-				buf.WriteByte(ch)
-				i++
-			} else if strings.ContainsRune(" \t\"';&|><$`\n\\", rune(text[i+1])) {
-				quoted = true
-				buf.WriteByte(text[i+1])
-				i += 2
-			} else {
-				buf.WriteByte(ch)
-				i++
-			}
-		case ch == '\n' || ch == ';':
-			flush()
-			out = append(out, ShellToken{Value: string(ch)})
-			i++
-		case ch == '&' || ch == '|':
-			flush()
-			op := string(ch)
-			if ch == '&' && i+1 < n && text[i+1] == '>' {
-				op = "&>"
-			} else if i+1 < n && text[i+1] == ch {
-				op = string([]byte{ch, ch})
-			}
-			out = append(out, ShellToken{Value: op})
-			i += len(op)
-		case ch == '<' || ch == '>':
-			fd := ""
-			if ch == '>' && !quoted && (buf.String() == "1" || buf.String() == "2") {
-				fd = buf.String()
-				buf.Reset()
-			} else {
-				flush()
-			}
-			if i+1 < n && text[i+1] == '&' {
-				j := i + 2
-				for j < n && text[j] >= '0' && text[j] <= '9' {
-					j++
-				}
-				out = append(out, ShellToken{Value: fd + text[i:j]})
-				i = j
-			} else {
-				op := string(ch)
-				if ch == '<' && i+2 < n && text[i+1:i+3] == "<<" {
-					op = "<<<"
-				} else if ch == '<' && i+1 < n && text[i+1] == '<' {
-					op = "<<"
-				} else if ch == '>' && i+1 < n && (text[i+1] == '>' || text[i+1] == '|') {
-					op = text[i : i+2]
-				}
-				out = append(out, ShellToken{Value: fd + op})
-				i += len(op)
-			}
-		default:
-			buf.WriteByte(ch)
-			i++
-		}
-	}
-	flush()
-	return out
+	return ParseShell(text, ShellDialectCmd).Tokens
 }
 
 // SplitShellSegments divides tokenized commands on unquoted control operators.
@@ -413,6 +315,8 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 	}
 	cd, dirChanged := baseDir, false
 	var wrapperPfx, envPfx, envAssigns []string
+	var innerDialect ShellDialect
+	var diags []ShellParseDiagnostic
 
 	for step := 0; step < 16 && len(ps) > 0; step++ {
 		tk := make([]string, len(ps))
@@ -460,13 +364,40 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		}
 
 		switch {
+		case ex == "wsl":
+			for i < n {
+				lo := strings.ToLower(tk[i])
+				if lo == "--" || lo == "-e" || lo == "--exec" {
+					i++
+					break
+				}
+				if guardWSLValFlags[lo] && !strings.ContainsAny(lo, ":=") && i+1 < n {
+					i += 2
+				} else if strings.HasPrefix(lo, "-") {
+					i++
+				} else {
+					break
+				}
+			}
+			if wrapperPfx == nil {
+				wrapperPfx = append(append([]string(nil), envPfx...), tk[:min(i, n)]...)
+			}
+			innerDialect = ShellDialectPOSIX
+			if i >= n {
+				break
+			}
+			ps = ps[i:]
+			continue
 		case guardPosixShells[ex]:
 			for i < n && tk[i] != "--" {
 				t := tk[i]
 				if t == "-o" || t == "+o" {
 					i += 2
 				} else if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t[1:], "c") && i+1 < n {
-					inline = TokenizeShell(tk[i+1], true)
+					innerDialect = ShellDialectPOSIX
+					pr := ParseShell(tk[i+1], ShellDialectPOSIX)
+					diags = append(diags, pr.Diagnostics...)
+					inline = pr.Tokens
 					break
 				} else if len(t) > 1 && (t[0] == '-' || t[0] == '+') {
 					i++
@@ -477,12 +408,24 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		case guardPwshShells[ex]:
 			for i < n && strings.HasPrefix(tk[i], "-") {
 				lo := strings.ToLower(tk[i])
+				if guardPwshEncFlags[lo] {
+					innerDialect = ShellDialectPowerShell
+					diags = append(diags, ShellParseDiagnostic{Kind: AmbiguityDynamicScript, Severity: AmbiguitySeverityOpaque, Dialect: ShellDialectPowerShell})
+					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
+				}
 				if (lo == "-command" || lo == "-c") && i+1 < n {
-					if i+2 == n {
-						inline = TokenizeShell(tk[i+1], true)
-					} else {
-						inline = TokenizeShell(quoteForJoin(tk[i+1:]), true)
+					innerDialect = ShellDialectPowerShell
+					if tk[i+1] == "-" {
+						diags = append(diags, ShellParseDiagnostic{Kind: AmbiguityDynamicScript, Severity: AmbiguitySeverityOpaque, Dialect: ShellDialectPowerShell})
+						return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
 					}
+					script := tk[i+1]
+					if i+2 != n {
+						script = quoteForJoin(tk[i+1:])
+					}
+					pr := ParseShell(script, ShellDialectPowerShell)
+					diags = append(diags, pr.Diagnostics...)
+					inline = pr.Tokens
 					break
 				}
 				if lo == "-file" || lo == "-f" {
@@ -507,8 +450,11 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 			for i < n && strings.HasPrefix(tk[i], "/") {
 				lo := strings.ToLower(tk[i])
 				if (lo == "/c" || lo == "/k") && i+1 < n {
+					innerDialect = ShellDialectCmd
 					if i+2 == n {
-						inline = TokenizeShell(tk[i+1], false)
+						pr := ParseShell(tk[i+1], ShellDialectCmd)
+						diags = append(diags, pr.Diagnostics...)
+						inline = pr.Tokens
 					} else {
 						inline = append([]ShellToken(nil), ps[i+1:]...)
 					}
@@ -522,7 +468,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				if t == "-W" || t == "-X" {
 					i += 2
 				} else if t == "-c" || t == "-m" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')) {
-					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
+					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
 				} else if strings.HasPrefix(t, "-") {
 					i++
 				} else {
@@ -530,7 +476,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 				}
 			}
 		default:
-			return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
+			return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
 		}
 
 		if inline != nil && wrapperPfx == nil && !guardPyCmdRe.MatchString(ex) {
@@ -548,7 +494,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		}
 		ps = ps[i:]
 	}
-	return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns}
+	return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
 }
 
 func parseGitSubcommand(cmdToks []string) (string, []string) {
@@ -649,35 +595,10 @@ func isPythonInlineMutating(rest []string) bool {
 	return false
 }
 
-// IsShellParseAmbiguous reports whether a raw command string has unclosed quotes or a trailing POSIX escape.
+// IsShellParseAmbiguous reports whether a raw command string has lexical errors.
 func IsShellParseAmbiguous(text string, posix bool) bool {
-	var quote byte
-	n := len(text)
-	for i := 0; i < n; i++ {
-		ch := text[i]
-		if quote != 0 {
-			if quote == '"' && posix && ch == '\\' {
-				if i+1 >= n {
-					return true
-				}
-				i++
-				continue
-			}
-			if ch == quote {
-				quote = 0
-			}
-			continue
-		}
-		if posix && ch == '\\' {
-			if i+1 >= n {
-				return true
-			}
-			i++
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			quote = ch
-		}
+	if posix {
+		return ParseShell(text, ShellDialectPOSIX).HasLexError()
 	}
-	return quote != 0
+	return ParseShell(text, ShellDialectPowerShell).HasLexError()
 }
