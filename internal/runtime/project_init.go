@@ -136,7 +136,11 @@ func detectInitRepo(ctx context.Context, root string, gitRunner GitOutputRunner)
 			return repo
 		}
 	}
-	return "local/" + sanitizeInitRepoName(filepath.Base(root))
+	repo := "local/" + sanitizeInitRepoName(filepath.Base(root))
+	if valid, err := core.ValidateSlug(repo, "repo", ""); err == nil {
+		return valid
+	}
+	return "local/project"
 }
 
 func parseRemoteRepo(raw string) string {
@@ -172,12 +176,17 @@ func parseRemoteRepo(raw string) string {
 	if owner == "" || name == "" || owner == "." || owner == ".." || name == "." || name == ".." {
 		return ""
 	}
-	return owner + "/" + name
+	candidate := owner + "/" + name
+	if _, err := core.ValidateSlug(candidate, "repo", ""); err != nil {
+		return ""
+	}
+	return candidate
 }
 
 func sanitizeInitRepoName(name string) string {
 	var b strings.Builder
 	prevDash := false
+	prevDot := false
 	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
 			if r == '-' {
@@ -185,13 +194,22 @@ func sanitizeInitRepoName(name string) string {
 					continue
 				}
 				prevDash = true
+				prevDot = false
+			} else if r == '.' {
+				if prevDot {
+					continue
+				}
+				prevDot = true
+				prevDash = false
 			} else {
 				prevDash = false
+				prevDot = false
 			}
 			b.WriteRune(r)
 		} else if !prevDash && b.Len() > 0 {
 			b.WriteByte('-')
 			prevDash = true
+			prevDot = false
 		}
 	}
 	cleaned := strings.Trim(b.String(), "-.")

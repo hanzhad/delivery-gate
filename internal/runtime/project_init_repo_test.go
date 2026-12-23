@@ -174,3 +174,57 @@ func TestInitProjectPreservesExistingConfigWithRepo(t *testing.T) {
 		t.Errorf("existing config.json was modified:\ngot:  %q\nwant: %q", string(after), string(original))
 	}
 }
+
+func TestInitProjectRepoDotDotFolderAndRemote(t *testing.T) {
+	t.Run("dot-dot folder name", func(t *testing.T) {
+		projectDir, cfgPath, env := newInitRepoTestDirs(t, "my..app")
+		res, err := InitProject(context.Background(), projectDir, InitProjectOptions{
+			Env:       &env,
+			GitRunner: fakeGitRemoteRunner("", errors.New("fatal: not a git repository")),
+		})
+		if err != nil {
+			t.Fatalf("InitProject failed: %v", err)
+		}
+		if !res.OK || !res.Created {
+			t.Fatalf("InitProject ok=%v created=%v, want true, true", res.OK, res.Created)
+		}
+		wantRepo := "local/my.app"
+		if got := readConfigRepoField(t, cfgPath); got != wantRepo {
+			t.Errorf("config.json repo = %q, want %q", got, wantRepo)
+		}
+		cfg, err := core.LoadConfig(projectDir, core.ParseOptions{})
+		if err != nil {
+			t.Fatalf("core.LoadConfig failed: %v", err)
+		}
+		if cfg.Repo != wantRepo {
+			t.Errorf("loaded cfg.Repo = %q, want %q", cfg.Repo, wantRepo)
+		}
+		assertNoRepoWarnings(t, res.Sync.Warnings)
+	})
+
+	t.Run("dot-dot remote segment", func(t *testing.T) {
+		projectDir, cfgPath, env := newInitRepoTestDirs(t, "safe-app")
+		res, err := InitProject(context.Background(), projectDir, InitProjectOptions{
+			Env:       &env,
+			GitRunner: fakeGitRemoteRunner("https://github.com/acme/my..repo.git", nil),
+		})
+		if err != nil {
+			t.Fatalf("InitProject failed: %v", err)
+		}
+		if !res.OK || !res.Created {
+			t.Fatalf("InitProject ok=%v created=%v, want true, true", res.OK, res.Created)
+		}
+		wantRepo := "local/safe-app"
+		if got := readConfigRepoField(t, cfgPath); got != wantRepo {
+			t.Errorf("config.json repo = %q, want %q", got, wantRepo)
+		}
+		cfg, err := core.LoadConfig(projectDir, core.ParseOptions{})
+		if err != nil {
+			t.Fatalf("core.LoadConfig failed: %v", err)
+		}
+		if cfg.Repo != wantRepo {
+			t.Errorf("loaded cfg.Repo = %q, want %q", cfg.Repo, wantRepo)
+		}
+		assertNoRepoWarnings(t, res.Sync.Warnings)
+	})
+}
