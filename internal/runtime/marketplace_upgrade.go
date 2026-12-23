@@ -194,9 +194,11 @@ func restoreUpgradeBackup(homeDir, binDir, backupDir string, binExisted bool, lo
 		_ = replaceFileWindowsSafe(desktopBackup, desktopTarget, replaceFn)
 	}
 	lockPath := filepath.Join(homeDir, "apps.lock.json")
-	if lockExisted {
-		_ = os.WriteFile(lockPath, lockBytes, 0o600)
-	} else {
+	_ = withLockfileMutex(homeDir, func() error {
+		if lockExisted {
+			return atomicWriteFile(lockPath, lockBytes, 0o444)
+		}
 		_ = os.Remove(lockPath)
-	}
+		return nil
+	})
 }

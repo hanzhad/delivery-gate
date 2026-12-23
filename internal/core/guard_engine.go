@@ -854,6 +854,18 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkProtectedEnvMap(uArgs))
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
+	isExec := toSet(ctx.ExecTools, false)[ts]
+	if isExec || len(segs) > 0 {
+		for _, raw := range extractRawCommandStrings(uArgs) {
+			if IsShellParseAmbiguous(raw, !ctx.IsWindows) {
+				dec = pickDecision(dec, &GuardDecision{
+					Action: GuardActionAsk,
+					Reason: "ambiguous shell quoting or escape requires owner confirmation",
+				})
+				break
+			}
+		}
+	}
 	var views, allRedirs, pipelines, stack []string
 	seenViews, seenRedirs, seenPipes, cdir := map[string]bool{}, map[string]bool{}, map[string]bool{}, ctx.Cwd
 	prevPipeCmd := ""
@@ -949,8 +961,12 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
 		if rule.Matcher != nil {
-			for _, v := range views {
-				dec = mergeDecision(dec, rule.Matcher(v, uArgs), rwa)
+			if len(views) == 0 && isExec {
+				dec = mergeDecision(dec, rule.Matcher("", uArgs), rwa)
+			} else {
+				for _, v := range views {
+					dec = mergeDecision(dec, rule.Matcher(v, uArgs), rwa)
+				}
 			}
 		}
 		if runMCP && rule.MCPMatcher != nil && uArgs != nil {
@@ -998,7 +1014,7 @@ func extractRawCommandStrings(u map[string]any) []string {
 			}
 		}
 	}
-	for _, k := range []string{"command", "cmd"} {
+	for _, k := range []string{"command", "cmd", "script"} {
 		addStr(u[k])
 	}
 	for uk, uv := range u {

@@ -318,7 +318,11 @@ func UpdateApps(homeDir string, opts UpdateAppsOptions) (UpdateAppsResult, error
 	var names []string
 	var res UpdateAppsResult
 	if tgt := strings.TrimSpace(opts.Name); tgt != "" {
-		if cur, ok := apps[tgt].(map[string]any); ok && strVal(cur["source"]) == "local" {
+		cur, ok := apps[tgt].(map[string]any)
+		if !ok {
+			return res, mktErr("NOT_FOUND", fmt.Sprintf("app '%s' is not installed", tgt), nil)
+		}
+		if strVal(cur["source"]) == "local" {
 			return res, mktErr("CONFIG_ERROR", fmt.Sprintf("local app '%s' must be updated via 'delivery-gate app register <path> --confirm-owner'", tgt), nil)
 		}
 		names = []string{tgt}

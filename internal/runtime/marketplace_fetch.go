@@ -834,9 +834,6 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	if err := swapInstalledDir(stg, filepath.Join(homeDir, "apps", cn)); err != nil {
-		return nil, err
-	}
 	srcName, srcURL := "official", ""
 	if so != nil {
 		srcName, srcURL = strVal(so["name"]), strVal(so["url"])
@@ -848,7 +845,13 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		"source": srcName, "source_url": srcURL, "kind": kind, "platform": plat,
 		"entrypoint": ep, "files": fmap, "installed_at": time.Now().UTC().Format(time.RFC3339),
 	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error { d["apps"].(map[string]any)[cn] = le; return nil }); err != nil {
+	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+		if err := swapInstalledDir(stg, filepath.Join(homeDir, "apps", cn)); err != nil {
+			return err
+		}
+		d["apps"].(map[string]any)[cn] = le
+		return nil
+	}); err != nil {
 		return nil, mktFromTrust(err)
 	}
 	out := maps.Clone(le)
