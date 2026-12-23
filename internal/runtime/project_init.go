@@ -2,16 +2,16 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
-
-const defaultInitConfigJSON = "{\"version\": 4, \"presets\": [], \"apps\": {}}\n"
 
 // InitProjectOptions configures InitProject.
 type InitProjectOptions struct {
@@ -68,7 +68,18 @@ func InitProject(ctx context.Context, projectRoot string, opts InitProjectOption
 		if mkErr := os.MkdirAll(dgDir, 0o700); mkErr != nil {
 			return InitProjectResult{}, fmt.Errorf("create %s: %w", dgDir, mkErr)
 		}
-		if wrErr := os.WriteFile(cfgPath, []byte(defaultInitConfigJSON), 0o600); wrErr != nil {
+		repo := detectInitRepo(ctx, resolved, opts.GitRunner)
+		data, mErr := json.MarshalIndent(map[string]any{
+			"version": 4,
+			"repo":    repo,
+			"presets": []any{},
+			"apps":    map[string]any{},
+		}, "", "  ")
+		if mErr != nil {
+			return InitProjectResult{}, fmt.Errorf("marshal %s: %w", cfgPath, mErr)
+		}
+		data = append(data, '\n')
+		if wrErr := os.WriteFile(cfgPath, data, 0o600); wrErr != nil {
 			return InitProjectResult{}, fmt.Errorf("write %s: %w", cfgPath, wrErr)
 		}
 		created = true
@@ -114,6 +125,98 @@ func InitProject(ctx context.Context, projectRoot string, opts InitProjectOption
 		AlreadyInitialized: alreadyInitialized,
 		Sync:               syncRes,
 	}, nil
+}
+
+func detectInitRepo(ctx context.Context, root string, gitRunner GitOutputRunner) string {
+	if gitRunner == nil {
+		gitRunner = defaultRulesGitRunner
+	}
+	if out, err := gitRunner(ctx, root, "remote", "get-url", "origin"); err == nil {
+		if repo := parseRemoteRepo(strings.TrimSpace(out)); repo != "" {
+			return repo
+		}
+	}
+	repo := "local/" + sanitizeInitRepoName(filepath.Base(root))
+	if valid, err := core.ValidateSlug(repo, "repo", ""); err == nil {
+		return valid
+	}
+	return "local/project"
+}
+
+func parseRemoteRepo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var pathPart string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+		pathPart = u.Path
+	} else if at := strings.Index(raw, "@"); at >= 0 {
+		rest := raw[at+1:]
+		colon := strings.Index(rest, ":")
+		if colon <= 0 {
+			return ""
+		}
+		pathPart = rest[colon+1:]
+	} else {
+		return ""
+	}
+	pathPart = strings.Trim(pathPart, "/")
+	pathPart = strings.TrimSuffix(pathPart, ".git")
+	pathPart = strings.Trim(pathPart, "/")
+	parts := strings.Split(pathPart, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	owner, name := strings.TrimSpace(parts[len(parts)-2]), strings.TrimSpace(parts[len(parts)-1])
+	if owner == "" || name == "" || owner == "." || owner == ".." || name == "." || name == ".." {
+		return ""
+	}
+	candidate := owner + "/" + name
+	if _, err := core.ValidateSlug(candidate, "repo", ""); err != nil {
+		return ""
+	}
+	return candidate
+}
+
+func sanitizeInitRepoName(name string) string {
+	var b strings.Builder
+	prevDash := false
+	prevDot := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			if r == '-' {
+				if prevDash {
+					continue
+				}
+				prevDash = true
+				prevDot = false
+			} else if r == '.' {
+				if prevDot {
+					continue
+				}
+				prevDot = true
+				prevDash = false
+			} else {
+				prevDash = false
+				prevDot = false
+			}
+			b.WriteRune(r)
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+			prevDot = false
+		}
+	}
+	cleaned := strings.Trim(b.String(), "-.")
+	if cleaned == "" {
+		return "project"
+	}
+	return cleaned
 }
 
 // RunInitCLI implements the `delivery-gate init [dir]` CLI subcommand.
