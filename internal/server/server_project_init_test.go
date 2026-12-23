@@ -188,3 +188,34 @@ func TestProjectsInitEndpoint(t *testing.T) {
 		t.Errorf("GET /api/v1/projects did not include slug %q: %#v", slug, items)
 	}
 }
+
+func TestProjectsInspectorCleanAfterInit(t *testing.T) {
+	srv, _, _ := newProjectInitTestServer(t, nil)
+	projDir := filepath.Join(t.TempDir(), "my-app")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+
+	httpCode, initBody := doInitJSONReq(t, srv, http.MethodPost, "/api/v1/projects/init", map[string]any{
+		"path":          projDir,
+		"confirm_owner": true,
+	})
+	if httpCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/projects/init status = %d, want 200: %#v", httpCode, initBody)
+	}
+	slug, _ := initBody["project_slug"].(string)
+	if strings.TrimSpace(slug) == "" {
+		t.Fatalf("init project_slug is empty: %#v", initBody)
+	}
+
+	insCode, insBody := doInitJSONReq(t, srv, http.MethodGet, "/api/v1/projects/"+slug+"/inspector", nil)
+	if insCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects/%s/inspector status = %d, want 200: %#v", slug, insCode, insBody)
+	}
+	if ok, _ := insBody["ok"].(bool); !ok {
+		t.Errorf("inspector ok = %#v, want true: %#v", insBody["ok"], insBody)
+	}
+	if cfgErr, _ := insBody["config_error"].(string); strings.TrimSpace(cfgErr) != "" {
+		t.Errorf("inspector config_error = %q, want empty after init", cfgErr)
+	}
+}
