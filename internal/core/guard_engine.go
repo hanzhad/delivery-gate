@@ -66,9 +66,9 @@ var (
 	guardPwshWriteCmds    = wordSet("set-content out-file add-content new-item remove-item move-item copy-item")
 	guardPwshPathFlags    = wordSet("-path -literalpath -filepath -destination")
 	guardPwshNonPathFlags      = wordSet("-value -encoding -itemtype -width -delimiter -stream -credential -filter -include -exclude -name")
-	guardProtectedControlEnvRe = regexp.MustCompile(`(?i)\b(DELIVERY_GATE_(?:BYPASS|GUARDED))\b`)
-	guardProtectedEnvAssignRe  = regexp.MustCompile(`(?i)^\$?(?:env:)?(DELIVERY_GATE_(?:BYPASS|GUARDED))(?:=|$)`)
-	guardProtectedPwshEnvRe    = regexp.MustCompile(`(?i)\$\{?env:(DELIVERY_GATE_(?:BYPASS|GUARDED))\}?`)
+	guardProtectedControlEnvRe = regexp.MustCompile(`(?i)\b(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))\b`)
+	guardProtectedEnvAssignRe  = regexp.MustCompile(`(?i)^\$?(?:env:)?(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))(?:=|$)`)
+	guardProtectedPwshEnvRe    = regexp.MustCompile(`(?i)\$\{?env:(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))\}?`)
 	guardEnvMutateBuiltins     = wordSet("export declare typeset set setx unset set-item remove-item")
 )
 
@@ -431,8 +431,14 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 	if len(pos) == 0 {
 		return nil
 	}
-	if pos[0] == "update" || pos[0] == "upgrade" {
-		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate " + pos[0] + " requires owner confirmation"}
+	if pos[0] == "upgrade" {
+		if isReadOnlyUpgradeCheck(cmdToks[1:]) {
+			return nil
+		}
+		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate upgrade requires owner confirmation"}
+	}
+	if pos[0] == "update" {
+		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate update requires owner confirmation"}
 	}
 	if len(pos) < 2 {
 		return nil
@@ -449,6 +455,38 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 		return &GuardDecision{Action: GuardActionAsk, Reason: "delivery-gate " + sub + " requires owner confirmation"}
 	}
 	return nil
+}
+func isReadOnlyUpgradeCheck(args []string) bool {
+	sawUpgrade := false
+	hasCheck := false
+	for i := 0; i < len(args); i++ {
+		t := args[i]
+		switch {
+		case t == "--":
+			if i+1 < len(args) {
+				return false
+			}
+		case t == "--check", t == "-check", t == "--check=true", t == "-check=true":
+			hasCheck = true
+		case t == "--json", t == "-json", t == "--json=true", t == "--json=false",
+			t == "--offline", t == "-offline", t == "--offline=true", t == "--offline=false":
+		case t == "--format", t == "-format":
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "-") {
+				return false
+			}
+			i++
+		case strings.HasPrefix(t, "--format="), strings.HasPrefix(t, "-format="):
+			val := t[strings.IndexByte(t, '=')+1:]
+			if val == "" || strings.HasPrefix(val, "-") {
+				return false
+			}
+		case !strings.HasPrefix(t, "-") && !sawUpgrade && strings.ToLower(t) == "upgrade":
+			sawUpgrade = true
+		default:
+			return false
+		}
+	}
+	return sawUpgrade && hasCheck
 }
 func isSecretDGFile(sub string) bool {
 	bn := path.Base(sub)
