@@ -466,6 +466,19 @@ func (m *Manager) RefreshShims() (RefreshResult, error) {
 		}
 		res.Updated = append(res.Updated, tool)
 	}
+	kept := slices.Clone(tools)
+	for _, prev := range mf.Shims {
+		if slices.Contains(tools, prev) {
+			continue
+		}
+		if rerr := m.removeShim(mf.ShimsDir, prev); rerr != nil {
+			kept = append(kept, prev)
+			res.Stale = append(res.Stale, prev)
+			res.Warnings = addWarn(res.Warnings, fmt.Sprintf("%s: %s: %v", ErrShimInUse, prev, rerr))
+		}
+	}
+	slices.Sort(kept)
+	mf.Shims = kept
 	if mf.Stale = len(res.Stale) > 0; mf.Stale {
 		mf.Warnings = addWarn(mf.Warnings, WarnShimsStale)
 	} else {

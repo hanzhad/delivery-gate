@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 
 	rt "github.com/hanzhad/delivery-gate/internal/runtime"
@@ -38,5 +39,34 @@ func TestRunShellHarnessCLIElevatedPathFlags(t *testing.T) {
 				t.Fatalf("expected ELEVATION_REQUIRED, got %v", resp)
 			}
 		})
+	}
+}
+
+func TestRunShellHarnessCLIPropagatesInterceptDiscoveryError(t *testing.T) {
+	homeDir := t.TempDir()
+	lockPath := filepath.Join(homeDir, "apps.lock.json")
+	if err := os.WriteFile(lockPath, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt lockfile: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := RunShellHarnessCLI(context.Background(), &rt.CLIContext{
+		Env:    rt.RuntimeEnv{HomeDir: homeDir, StateDir: t.TempDir()},
+		Cwd:    t.TempDir(),
+		Stdout: &out,
+		Stderr: &errBuf,
+	}, []string{"install", "--confirm-owner", "--no-profile", "--json"})
+	if code == 0 {
+		t.Fatalf("expected install to fail closed on corrupt lockfile")
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid JSON response %q (stderr=%q): %v", out.String(), errBuf.String(), err)
+	}
+	if resp["ok"] != false || resp["code"] != "INSTALL_FAILED" {
+		t.Fatalf("expected ok=false code=INSTALL_FAILED, got %v", resp)
+	}
+	if err := RefreshShims(homeDir); err == nil {
+		t.Fatalf("expected RefreshShims to fail closed on corrupt lockfile")
 	}
 }

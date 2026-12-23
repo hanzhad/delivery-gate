@@ -121,17 +121,25 @@ func discoverProfiles(userHome string) (profiles, gitBash []string) {
 	return profiles, nil
 }
 
-func buildManager(homeDir string) install.Manager {
+func buildManager(homeDir string, strictIntercepts bool) (install.Manager, error) {
 	userHome, _ := os.UserHomeDir()
 	binPath, _ := os.Executable()
 	ps, _ := defaultPathStore()
 	profiles, gitBash := discoverProfiles(userHome)
-	extraTools, _ := rt.DiscoverGlobalHarnessIntercepts(homeDir)
-	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, ExtraTools: extraTools, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
+	extraTools, err := rt.DiscoverGlobalHarnessIntercepts(homeDir)
+	if err != nil && strictIntercepts {
+		return install.Manager{}, err
+	}
+	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, ExtraTools: extraTools, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}, nil
 }
 
 // RefreshShims refreshes installed shell harness shims after a binary upgrade.
-func RefreshShims(homeDir string) error { mgr := buildManager(homeDir); _, err := mgr.RefreshShims(); return err }
+func RefreshShims(homeDir string) error {
+	mgr, err := buildManager(homeDir, true)
+	if err != nil { return err }
+	_, err = mgr.RefreshShims()
+	return err
+}
 
 func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
 	selfPath, _ := os.Executable()
@@ -204,7 +212,8 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 		elevatedPath = fs.Bool("elevated-path", false, "restore Windows HKLM PATH (requires elevation)")
 	}
 	if err := fs.Parse(rest); err != nil { return 2 }
-	mgr := buildManager(env.HomeDir)
+	mgr, err := buildManager(env.HomeDir, sub == "install")
+	if err != nil { return writeInstallErr(stdout, stderr, *asJSON, "INSTALL_FAILED", err) }
 	switch sub {
 	case "install":
 		mf, err := mgr.Install(install.InstallOptions{ConfirmOwner: *confirm, SystemPath: *sysPath, ElevatedPath: *elevatedPath, NoProfile: *noProfile, NoUserPath: *noUserPath})

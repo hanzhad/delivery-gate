@@ -182,3 +182,42 @@ func TestInstallElevatedPathOptInAndNonElevatedFailure(t *testing.T) {
 		t.Fatalf("expected %s on permission error writing hklm, got: %v", ErrElevationRequired, err)
 	}
 }
+
+func TestRefreshShimsSyncsExtraToolsManifest(t *testing.T) {
+	mgr, _ := newE2TestManager(t, "linux", nil)
+	mgr.ExtraTools = []string{"unzip", "tar"}
+
+	mf, err := mgr.Install(InstallOptions{ConfirmOwner: true, NoProfile: true})
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+	if !slices.Contains(mf.Shims, "unzip") || !slices.Contains(mf.Shims, "tar") {
+		t.Fatalf("expected initial manifest to include unzip and tar, got %v", mf.Shims)
+	}
+
+	// Add 7z and remove tar; RefreshShims must sync mf.Shims and remove stale tar shim.
+	mgr.ExtraTools = []string{"unzip", "7z"}
+	ref, err := mgr.RefreshShims()
+	if err != nil {
+		t.Fatalf("RefreshShims failed: %v", err)
+	}
+	if !slices.Contains(ref.Updated, "7z") || !slices.Contains(ref.Updated, "unzip") {
+		t.Fatalf("expected RefreshShims to update 7z and unzip, got %v", ref.Updated)
+	}
+	if _, err := os.Lstat(filepath.Join(mf.ShimsDir, "tar")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale shim tar to be removed, stat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(mf.ShimsDir, "7z")); err != nil {
+		t.Fatalf("expected new shim 7z to exist: %v", err)
+	}
+	st, err := mgr.Status()
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if slices.Contains(st.Shims, "tar") {
+		t.Fatalf("expected stale tool tar removed from manifest shims, got %v", st.Shims)
+	}
+	if !slices.Contains(st.Shims, "7z") || !slices.Contains(st.Shims, "unzip") {
+		t.Fatalf("expected manifest shims to include 7z and unzip, got %v", st.Shims)
+	}
+}
