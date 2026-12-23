@@ -1,3 +1,4 @@
+param([switch]$NoSetup)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $HomeDir = if ($env:DELIVERY_GATE_HOME) { $env:DELIVERY_GATE_HOME } else { Join-Path $HOME ".delivery-gate" }
@@ -49,7 +50,13 @@ try {
     [Environment]::SetEnvironmentVariable("Path", (($Parts + $BinDir) -join ';'), "User")
   }
   if (($env:Path -split ';') -notcontains $BinDir) { $env:Path = "$BinDir;$env:Path" }
-  Write-Output "Installed delivery-gate into $BinDir. Run: delivery-gate doctor --json"
+  if ((-not $NoSetup) -and ($env:DELIVERY_GATE_NO_SETUP -ne "1")) {
+    & (Join-Path $BinDir "delivery-gate.exe") setup
+    if ($LASTEXITCODE -ne 0) { throw "delivery-gate setup failed with exit code $LASTEXITCODE" }
+    Write-Output "Installed and configured delivery-gate in $BinDir."
+  } else {
+    Write-Output "Installed delivery-gate into $BinDir. Run: delivery-gate setup"
+  }
 } finally {
   Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
