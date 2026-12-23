@@ -141,11 +141,20 @@ func RefreshShims(homeDir string) error {
 	return err
 }
 
-func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+func isDeclaredInterceptTool(homeDir, base string) bool {
+	if base == "" || homeDir == "" { return false }
+	extras, err := rt.DiscoverGlobalHarnessIntercepts(homeDir)
+	if err == nil { return slices.Contains(extras, base) }
+	mgr := install.Manager{HomeDir: homeDir}
+	st, stErr := mgr.Status()
+	return stErr == nil && slices.Contains(st.Shims, base)
+}
+
+func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer, forceGuard bool) int {
 	selfPath, _ := os.Executable()
 	return dispatch.Dispatch(ctx, tool, args, dispatch.Options{
 		ShimDir: filepath.Join(env.HomeDir, "shims"), SelfPath: selfPath, PathEnv: os.Getenv("PATH"), Cwd: cwd, Env: os.Environ(),
-		Stdin: stdin, Stdout: stdout, Stderr: stderr,
+		Stdin: stdin, Stdout: stdout, Stderr: stderr, ForceGuard: forceGuard,
 		Guard: func(gCtx context.Context, cls argv.Classification, gCwd string, _ []string) ux.GuardVerdict {
 			return VerdictFromGuardResult(cls, rt.EvaluateShellGuard(gCtx, rt.ShellGuardRequest{Argv: cls.RawArgv, NormalizedCmd: cls.NormalizedCmd, Cwd: gCwd, Env: env}))
 		},
@@ -153,12 +162,19 @@ func runDispatch(ctx context.Context, tool string, args []string, env rt.Runtime
 	})
 }
 
-// TryMulticall dispatches argv0 when it matches a managed tool shim name.
+// TryMulticall dispatches argv0 when it matches a managed MVP or declared harness.intercept tool shim.
 func TryMulticall(argv0 string, args []string) (int, bool) {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")
-	if _, ok := argv.ShimSpec(base); !ok { return 0, false }
-	cwd, _ := os.Getwd()
-	return runDispatch(context.Background(), base, args, rt.ResolveRuntimeEnv(nil), cwd, os.Stdin, os.Stdout, os.Stderr), true
+	if _, ok := argv.ShimSpec(base); ok {
+		cwd, _ := os.Getwd()
+		return runDispatch(context.Background(), base, args, rt.ResolveRuntimeEnv(nil), cwd, os.Stdin, os.Stdout, os.Stderr, false), true
+	}
+	env := rt.ResolveRuntimeEnv(nil)
+	if isDeclaredInterceptTool(env.HomeDir, base) {
+		cwd, _ := os.Getwd()
+		return runDispatch(context.Background(), base, args, env, cwd, os.Stdin, os.Stdout, os.Stderr, true), true
+	}
+	return 0, false
 }
 
 func writeJSON(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
@@ -193,7 +209,8 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 		if len(rest) == 0 { return writeErr(stdout, stderr, false, "INVALID_ARGS", "usage: delivery-gate shell-harness exec <tool> -- <args...>") }
 		tool, toolArgs := rest[0], rest[1:]
 		if len(toolArgs) > 0 && toolArgs[0] == "--" { toolArgs = toolArgs[1:] }
-		return runDispatch(ctx, tool, toolArgs, env, cwd, stdin, stdout, stderr)
+		_, isMVP := argv.ShimSpec(strings.ToLower(strings.TrimSuffix(filepath.Base(tool), ".exe")))
+		return runDispatch(ctx, tool, toolArgs, env, cwd, stdin, stdout, stderr, !isMVP)
 	}
 	if sub != "install" && sub != "uninstall" && sub != "status" {
 		return writeErr(stdout, stderr, false, "INVALID_ARGS", fmt.Sprintf("unknown shell-harness subcommand %q", sub))
