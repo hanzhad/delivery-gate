@@ -163,3 +163,25 @@ func TestParseShellPowerShellUnicodeQuoteOrDashScope(t *testing.T) {
 		})
 	}
 }
+
+func TestParseShellCmdFDDuplication(t *testing.T) {
+	res := ParseShell("dir 2>&1", ShellDialectCmd)
+	if res.HasLexError() {
+		t.Fatalf("unexpected lex error: %+v", res.Diagnostics)
+	}
+	if len(res.Segments) != 1 {
+		t.Fatalf("len(Segments) = %d, want 1 (%+v)", len(res.Segments), res.Segments)
+	}
+	found := false
+	for _, tok := range res.Tokens {
+		if tok.Kind == TokenOperator && tok.Value == "&" {
+			t.Fatalf("unexpected TokenOperator(&) in %+v", res.Tokens)
+		}
+		if tok.Kind == TokenRedir && tok.Value == "2>&1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected TokenRedir(2>&1), got %+v", res.Tokens)
+	}
+}

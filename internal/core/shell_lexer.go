@@ -250,12 +250,21 @@ func parseShellCmd(text string) ShellParseResult {
 			if fd == "" {
 				flush()
 			}
-			op := string(ch)
-			if ch == '>' && i+1 < n && text[i+1] == '>' {
-				op = ">>"
+			if i+1 < n && text[i+1] == '&' {
+				j := i + 2
+				for j < n && text[j] >= '0' && text[j] <= '9' {
+					j++
+				}
+				res.Tokens = append(res.Tokens, ShellToken{Value: fd + text[i:j], Kind: TokenRedir})
+				i = j
+			} else {
+				op := string(ch)
+				if ch == '>' && i+1 < n && text[i+1] == '>' {
+					op = ">>"
+				}
+				res.Tokens = append(res.Tokens, ShellToken{Value: fd + op, Kind: TokenRedir})
+				i += len(op)
 			}
-			res.Tokens = append(res.Tokens, ShellToken{Value: fd + op, Kind: TokenRedir})
-			i += len(op)
 		default:
 			buf.WriteByte(ch)
 			i++
