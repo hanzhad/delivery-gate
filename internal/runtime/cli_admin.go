@@ -30,7 +30,9 @@ type CLIContext struct {
 	Net            MarketplaceNet
 	Now            *time.Time
 	HarnessSync    HarnessSyncFunc
-	UIServer       func(ctx context.Context, c *CLIContext, args []string) int
+	UIServer         func(ctx context.Context, c *CLIContext, args []string) int
+	ShellHarness     func(ctx context.Context, c *CLIContext, args []string) int
+	OnBinaryUpgraded func(homeDir string) error
 }
 
 func (c CLIContext) harnessSync() HarnessSyncFunc {
