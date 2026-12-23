@@ -25,7 +25,7 @@ var (
 	trustAskRuleTargets = rtSet("all_args paths_and_exec exec")
 	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
 	trustMCPWrapperKeys = rtSet("tool name_keys args_keys")
-	trustHarnessKeys    = rtSet("intercept")
+	trustHarnessKeys    = rtSet("intercept bundle_dir")
 	trustHarnessToolRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 	trustGuardBarriers  = rtSet("host_checkout_write coordinator_mutating_tools engine_perimeter")
 	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "protected_env_vars", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
@@ -541,6 +541,21 @@ func validateManifestHarness(raw any, l string) error {
 	}
 	if err := checkKeys(hm, trustHarnessKeys, nil, l+"bad harness"); err != nil {
 		return err
+	}
+	if rawDir, has := hm["bundle_dir"]; has {
+		bd, ok := rawDir.(string)
+		if !ok || strings.TrimSpace(bd) == "" || strings.ContainsRune(bd, '\x00') {
+			return trustErr("TRUST_ERROR", l+"bad harness.bundle_dir", nil)
+		}
+		norm := strings.ReplaceAll(bd, "\\", "/")
+		if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {
+			return trustErr("TRUST_ERROR", l+"bad harness.bundle_dir", nil)
+		}
+		for _, seg := range strings.Split(norm, "/") {
+			if seg == ".." {
+				return trustErr("TRUST_ERROR", l+"bad harness.bundle_dir", nil)
+			}
+		}
 	}
 	if rawList, has := hm["intercept"]; has {
 		sq, ok := rawList.([]any)
