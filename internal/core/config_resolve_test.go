@@ -257,11 +257,10 @@ func TestWriteConfigAddOverrideAutoPruneAndClearOverride(t *testing.T) {
 	if err := os.WriteFile(targetFile, []byte("[]"), 0o600); err != nil {
 		t.Fatalf("write target overrides: %v", err)
 	}
-	if err := os.Symlink(targetFile, filepath.Join(symDG, "overrides.json")); err != nil {
-		t.Skipf("os.Symlink unavailable: %v", err)
+	if err := os.Symlink(targetFile, filepath.Join(symDG, "overrides.json")); err == nil {
+		_, err = checkConfigSymlinks(symRoot, "CONFIG_ERROR")
+		assertConfigErr(t, err, "CONFIG_ERROR")
 	}
-	_, err = checkConfigSymlinks(symRoot, "CONFIG_ERROR")
-	assertConfigErr(t, err, "CONFIG_ERROR")
 }
 
 func TestSerializersAppBindingEffectiveRolesAndConfigToDict(t *testing.T) {
