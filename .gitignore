@@ -1,5 +1,5 @@
 # Local engine and gate state
-.devcontainer/
+.devcontainer/agent-devcontainer/
 project.env
 .env
 

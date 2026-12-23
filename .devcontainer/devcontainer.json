@@ -1,0 +1,16 @@
+{
+  "name": "delivery-gate-dev",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "customizations": {
+    "agentDevcontainer": {
+      "allowedHosts": [
+        "proxy.golang.org",
+        "sum.golang.org",
+        "deb.debian.org",
+        "security.debian.org"
+      ]
+    }
+  }
+}
