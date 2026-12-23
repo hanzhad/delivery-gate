@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -153,6 +154,23 @@ func newUpgradeTestServer(t *testing.T, releaseURL string, relaunchFn func() err
 		Token:          "test-token-upgrade",
 		CoreReleaseURL: releaseURL,
 		RelaunchFn:     relaunchFn,
+		Net: runtime.MarketplaceNet{
+			OfficialIndexURL: "https://cdn.example.test/index.json",
+			HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+				if rawURL == "https://cdn.example.test/index.json" {
+					return []byte(`{"schema":1,"apps":{},"presets":{}}`), nil
+				}
+				resp, err := http.Get(rawURL)
+				if err != nil {
+					return nil, err
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode >= 400 {
+					return nil, os.ErrNotExist
+				}
+				return io.ReadAll(resp.Body)
+			},
+		},
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)

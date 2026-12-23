@@ -44,6 +44,7 @@ func TestUpgradeReportsMonotonicProgressAndDesktopUpgraded(t *testing.T) {
 		CurrentVersion: "3.0.0",
 		CoreReleaseURL: srv.server.URL + "/latest",
 		DesktopBinPath: desktopBin,
+		Net:            emptyOfficialNet(),
 		OnProgress: func(stage, message string, percent int) {
 			events = append(events, upgradeProgressEvent{stage: stage, message: message, percent: percent})
 		},
@@ -98,6 +99,7 @@ func TestUpgradeDesktopUpgradedFalseWhenDesktopAbsent(t *testing.T) {
 		CurrentVersion: "3.0.0",
 		CoreReleaseURL: srv.server.URL + "/latest",
 		DesktopBinPath: filepath.Join(tmp, "missing", "delivery-gate-desktop.exe"),
+		Net:            emptyOfficialNet(),
 		OnProgress: func(stage, message string, percent int) {
 			count++
 			last = upgradeProgressEvent{stage: stage, message: message, percent: percent}

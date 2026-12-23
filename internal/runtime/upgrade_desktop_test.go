@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,28 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
+
+func emptyOfficialNet() MarketplaceNet {
+	return MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if rawURL == "https://cdn.example.test/index.json" {
+				return []byte(`{"schema":1,"apps":{},"presets":{}}`), nil
+			}
+			resp, err := http.Get(rawURL)
+			if err != nil {
+				return nil, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return nil, os.ErrNotExist
+			}
+			return io.ReadAll(resp.Body)
+		},
+	}
+}
 
 func buildTestZipArchive(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()
@@ -164,6 +186,7 @@ func TestSelectCLIReleaseAssetPrefersExactCLIArchive(t *testing.T) {
 		CurrentVersion: "3.0.0",
 		CoreReleaseURL: srv.server.URL + "/latest",
 		DesktopBinPath: filepath.Join(tmp, "missing", "delivery-gate-desktop.exe"),
+		Net:            emptyOfficialNet(),
 	})
 	if err != nil || !res.OK {
 		t.Fatalf("Upgrade = (%#v, %v), want OK", res, err)
@@ -216,6 +239,7 @@ func TestUpgradeReplacesInstalledDesktopBinaryAndRejectsTamperedSHA(t *testing.T
 			CurrentVersion: "3.0.0",
 			CoreReleaseURL: srv.server.URL + "/latest",
 			DesktopBinPath: desktopBin,
+			Net:            emptyOfficialNet(),
 			ReplaceFn: func(oldPath, newPath string) error {
 				if firstDesktopReplace && filepath.Base(newPath) == "delivery-gate-desktop.exe" {
 					firstDesktopReplace = false
@@ -299,6 +323,7 @@ func TestUpgradeSkipsDesktopDownloadWhenNotInstalled(t *testing.T) {
 		CurrentVersion: "3.0.0",
 		CoreReleaseURL: srv.server.URL + "/latest",
 		DesktopBinPath: missingDesktop,
+		Net:            emptyOfficialNet(),
 	})
 	if err != nil || !res.OK {
 		t.Fatalf("Upgrade without installed desktop = (%#v, %v), want OK", res, err)

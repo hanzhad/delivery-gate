@@ -33,17 +33,18 @@ type UpdateOptions struct {
 
 // UpdateResult summarizes preset updates, preset app installs, app updates, skips, and rule syncs.
 type UpdateResult struct {
-	OK                  bool                  `json:"ok"`
-	UpdatedPresets      []InstalledPresetInfo `json:"updated_presets"`
-	InstalledApps       []string              `json:"installed_apps"`
-	UpdatedApps         []map[string]any      `json:"updated_apps"`
-	UnchangedApps       []string              `json:"unchanged_apps"`
-	SkippedLocal        []string              `json:"skipped_local"`
-	SkippedIncompatible []IncompatibleApp     `json:"skipped_incompatible"`
-	SyncedGlobal        bool                  `json:"synced_global"`
-	SyncedProjects      int                   `json:"synced_projects"`
-	Warnings            []string              `json:"warnings,omitempty"`
-	Advice              string                `json:"advice,omitempty"`
+	OK                     bool                  `json:"ok"`
+	UpdatedPresets         []InstalledPresetInfo `json:"updated_presets"`
+	ActivatedGlobalPresets []string              `json:"activated_global_presets,omitempty"`
+	InstalledApps          []string              `json:"installed_apps"`
+	UpdatedApps            []map[string]any      `json:"updated_apps"`
+	UnchangedApps          []string              `json:"unchanged_apps"`
+	SkippedLocal           []string              `json:"skipped_local"`
+	SkippedIncompatible    []IncompatibleApp     `json:"skipped_incompatible"`
+	SyncedGlobal           bool                  `json:"synced_global"`
+	SyncedProjects         int                   `json:"synced_projects"`
+	Warnings               []string              `json:"warnings,omitempty"`
+	Advice                 string                `json:"advice,omitempty"`
 }
 
 type parsedSemver struct {
@@ -189,6 +190,17 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		SkippedIncompatible: []IncompatibleApp{},
 	}
 
+	preLock, err := ReadAppsLock(homeDir)
+	if err != nil {
+		return UpdateResult{}, mktFromTrust(err)
+	}
+	preInstalledPresets := map[string]bool{}
+	if pMap, ok := preLock["presets"].(map[string]any); ok {
+		for k := range pMap {
+			preInstalledPresets[k] = true
+		}
+	}
+
 	presetsDir := filepath.Join(homeDir, "presets")
 	backupDir, err := os.MkdirTemp("", "dg-update-backup-*")
 	if err != nil {
@@ -205,6 +217,12 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 	lockExisted := lockReadErr == nil
 	if lockReadErr != nil && !os.IsNotExist(lockReadErr) {
 		return UpdateResult{}, lockReadErr
+	}
+	cfgPath := filepath.Join(homeDir, "config.json")
+	cfgBytes, cfgReadErr := os.ReadFile(cfgPath)
+	cfgExisted := cfgReadErr == nil
+	if cfgReadErr != nil && !os.IsNotExist(cfgReadErr) {
+		return UpdateResult{}, cfgReadErr
 	}
 
 	rollbackUpdate := func() {
@@ -226,6 +244,11 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 			_ = os.Remove(lockPath)
 			return nil
 		})
+		if cfgExisted {
+			_ = atomicWriteFile(cfgPath, cfgBytes, 0o600)
+		} else {
+			_ = os.Remove(cfgPath)
+		}
 	}
 
 	updatedPresets, err := UpdatePresets(homeDir, UpdatePresetsOptions{Net: opts.Net})
@@ -234,13 +257,64 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 	}
 	res.UpdatedPresets = updatedPresets
 
+	sources, err := LoadSources(homeDir)
+	if err != nil {
+		rollbackUpdate()
+		return UpdateResult{}, mktFromTrust(err)
+	}
+	type srcEntry struct {
+		name string
+		obj  map[string]any
+		idx  map[string]any
+	}
+	var catalogs []srcEntry
+	if offIdx, lerr := loadSourceIndex(nil, opts.Net); lerr == nil {
+		catalogs = append(catalogs, srcEntry{name: "official", obj: nil, idx: offIdx})
+	}
+	sortedSrcs := slices.Clone(sources)
+	sort.Slice(sortedSrcs, func(i, j int) bool {
+		return strVal(sortedSrcs[i]["name"]) < strVal(sortedSrcs[j]["name"])
+	})
+	for _, s := range sortedSrcs {
+		sn := strVal(s["name"])
+		if sn == "" {
+			continue
+		}
+		if sIdx, lerr := loadSourceIndex(s, opts.Net); lerr == nil {
+			catalogs = append(catalogs, srcEntry{name: sn, obj: s, idx: sIdx})
+		}
+	}
+
+	var newDefaultGlobalRefs []core.PresetRef
+	for _, cat := range catalogs {
+		pMap, _ := cat.idx["presets"].(map[string]any)
+		for _, pn := range defaultGlobalPresetsFromIndex(cat.idx) {
+			refKey := cat.name + "/" + pn
+			if preInstalledPresets[refKey] {
+				continue
+			}
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			info, iErr := installPresetFromMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net)
+			if iErr != nil {
+				rollbackUpdate()
+				return UpdateResult{}, iErr
+			}
+			res.UpdatedPresets = append(res.UpdatedPresets, info)
+			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn})
+		}
+	}
+
 	lock, err := ReadAppsLock(homeDir)
 	if err != nil {
+		rollbackUpdate()
 		return UpdateResult{}, mktFromTrust(err)
 	}
 	installedAppsMap, _ := lock["apps"].(map[string]any)
 
-	activeRefs := collectActivePresetRefs(homeDir, opts.StateDir)
+	activeRefs := append(collectActivePresetRefs(homeDir, opts.StateDir), newDefaultGlobalRefs...)
 	var missingApps []string
 	seenMissing := map[string]bool{}
 	for _, ref := range activeRefs {
@@ -258,55 +332,59 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 	}
 	sort.Strings(missingApps)
 
-	if len(missingApps) > 0 {
-		sources, err := LoadSources(homeDir)
-		if err != nil {
-			return UpdateResult{}, mktFromTrust(err)
-		}
-		type srcEntry struct {
-			name string
-			obj  map[string]any
-			idx  map[string]any
-		}
-		var catalogs []srcEntry
-		if offIdx, lerr := loadSourceIndex(nil, opts.Net); lerr == nil {
-			catalogs = append(catalogs, srcEntry{name: "official", obj: nil, idx: offIdx})
-		}
-		sortedSrcs := slices.Clone(sources)
-		sort.Slice(sortedSrcs, func(i, j int) bool {
-			return strVal(sortedSrcs[i]["name"]) < strVal(sortedSrcs[j]["name"])
-		})
-		for _, s := range sortedSrcs {
-			sn := strVal(s["name"])
-			if sn == "" {
+	for _, nm := range missingApps {
+		for _, cat := range catalogs {
+			canon, im, found := lookupIndexApp(cat.idx, nm)
+			if !found {
 				continue
 			}
-			if sIdx, lerr := loadSourceIndex(s, opts.Net); lerr == nil {
-				catalogs = append(catalogs, srcEntry{name: sn, obj: s, idx: sIdx})
-			}
-		}
-		for _, nm := range missingApps {
-			for _, cat := range catalogs {
-				canon, im, found := lookupIndexApp(cat.idx, nm)
-				if !found {
-					continue
-				}
-				if compat, info := checkCatalogAppCompat(canon, cat.name, im, currentVer); !compat {
-					res.SkippedIncompatible = append(res.SkippedIncompatible, info)
-					break
-				}
-				srcOpt := ""
-				if cat.name != "official" {
-					srcOpt = cat.name
-				}
-				if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
-					rollbackUpdate()
-					return UpdateResult{}, iErr
-				}
-				res.InstalledApps = append(res.InstalledApps, canon)
+			if compat, info := checkCatalogAppCompat(canon, cat.name, im, currentVer); !compat {
+				res.SkippedIncompatible = append(res.SkippedIncompatible, info)
 				break
 			}
+			srcOpt := ""
+			if cat.name != "official" {
+				srcOpt = cat.name
+			}
+			if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
+				rollbackUpdate()
+				return UpdateResult{}, iErr
+			}
+			res.InstalledApps = append(res.InstalledApps, canon)
+			break
 		}
+	}
+
+	if len(newDefaultGlobalRefs) > 0 {
+		postLock, err := ReadAppsLock(homeDir)
+		if err != nil {
+			rollbackUpdate()
+			return UpdateResult{}, mktFromTrust(err)
+		}
+		postAppsMap, _ := postLock["apps"].(map[string]any)
+		var activatableRefs []core.PresetRef
+		for _, ref := range newDefaultGlobalRefs {
+			reqApps, rErr := collectPresetAppRefs(homeDir, ref.App, ref.Name, postLock)
+			if rErr != nil {
+				continue
+			}
+			allPresent := true
+			for _, nm := range reqApps {
+				if _, exists := postAppsMap[nm]; !exists {
+					allPresent = false
+					break
+				}
+			}
+			if allPresent {
+				activatableRefs = append(activatableRefs, ref)
+			}
+		}
+		activated, aErr := autoActivateDefaultGlobalPresets(homeDir, activatableRefs)
+		if aErr != nil {
+			rollbackUpdate()
+			return UpdateResult{}, aErr
+		}
+		res.ActivatedGlobalPresets = activated
 	}
 
 	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{CurrentVersion: currentVer, Net: opts.Net})
