@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -424,5 +425,243 @@ func TestUpdateRollsBackPresetAndLockOnAppInstallFailure(t *testing.T) {
 
 	if _, err := os.Stat(filepath.Join(home, "apps", "missing-skill")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected broken app missing-skill to be absent from apps/, got err=%v", err)
+	}
+}
+
+func readUpdateActivatedGlobalPresets(t *testing.T, res UpdateResult) []string {
+	t.Helper()
+	v := reflect.ValueOf(res).FieldByName("ActivatedGlobalPresets")
+	if !v.IsValid() {
+		t.Fatalf("UpdateResult missing ActivatedGlobalPresets field")
+	}
+	got, ok := v.Interface().([]string)
+	if !ok {
+		t.Fatalf("UpdateResult.ActivatedGlobalPresets has type %T, want []string", v.Interface())
+	}
+	return got
+}
+
+func addDefaultGlobalPresetToV2Catalog(t *testing.T, urls map[string][]byte, presetName, appName string) {
+	t.Helper()
+	var idx map[string]any
+	if err := json.Unmarshal(urls["https://cdn.example.test/index.json"], &idx); err != nil {
+		t.Fatalf("unmarshal v2 index: %v", err)
+	}
+
+	appMD := []byte("# Default Global Skill\nAuto-activated on update.\n")
+	appMf, err := json.Marshal(map[string]any{
+		"schema": 1, "api_version": 1, "name": appName, "version": "1.0.0",
+		"provides": []any{"skill"}, "scopes": []any{"global", "project"},
+		"files": map[string]any{"SKILL.md": shaHex(appMD)},
+	})
+	if err != nil {
+		t.Fatalf("marshal %s manifest: %v", appName, err)
+	}
+	presetBytes, err := json.Marshal(map[string]any{
+		"version":       4,
+		"roles":         map[string]any{},
+		"requires_apps": []any{appName},
+	})
+	if err != nil {
+		t.Fatalf("marshal preset %s: %v", presetName, err)
+	}
+
+	appsMap := idx["apps"].(map[string]any)
+	appsMap[appName] = map[string]any{
+		"version":         "1.0.0",
+		"api_version":     1,
+		"manifest_url":    "https://cdn.example.test/apps/" + appName + "/app.json",
+		"manifest_sha256": shaHex(appMf),
+	}
+	presetsMap := idx["presets"].(map[string]any)
+	presetsMap[presetName] = map[string]any{
+		"version":        "1.0.0",
+		"url":            "presets/" + presetName + ".json",
+		"sha256":         shaHex(presetBytes),
+		"default_global": true,
+	}
+
+	updatedIdx, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatalf("marshal updated v2 index: %v", err)
+	}
+	urls["https://cdn.example.test/index.json"] = updatedIdx
+	urls["https://cdn.example.test/apps/"+appName+"/app.json"] = appMf
+	urls["https://cdn.example.test/apps/"+appName+"/SKILL.md"] = appMD
+	urls["https://cdn.example.test/presets/"+presetName+".json"] = presetBytes
+}
+
+func homeConfigHasPreset(t *testing.T, home, app, name string) bool {
+	t.Helper()
+	rawHC, err := loadHomeConfigRaw(home)
+	if err != nil {
+		t.Fatalf("loadHomeConfigRaw: %v", err)
+	}
+	items, _ := rawHC["presets"].([]any)
+	for _, item := range items {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strVal(pm["app"]) == app && strVal(pm["name"]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUpdateActivatesNewDefaultGlobalPreset(t *testing.T) {
+	home, stateDir, _, netCfg, urls, _, _, _, _ := setupUpdateTestEnv(t)
+	addDefaultGlobalPresetToV2Catalog(t, urls, "global-new", "dg-new-skill")
+
+	res, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: netCfg})
+	if err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+
+	presets, err := ListPresets(home)
+	if err != nil {
+		t.Fatalf("ListPresets: %v", err)
+	}
+	foundPreset := false
+	for _, p := range presets {
+		if p.Ref == "official/global-new" {
+			foundPreset = true
+			break
+		}
+	}
+	if !foundPreset {
+		t.Errorf("expected official/global-new to be installed, got %+v", presets)
+	}
+
+	lock, err := ReadAppsLock(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLock: %v", err)
+	}
+	apps := lock["apps"].(map[string]any)
+	if _, ok := apps["dg-new-skill"]; !ok {
+		t.Errorf("expected dg-new-skill to be installed in apps.lock.json")
+	} else if _, err := VerifyInstalledApp(home, "dg-new-skill", lock); err != nil {
+		t.Errorf("VerifyInstalledApp dg-new-skill: %v", err)
+	}
+	if !slices.Contains(res.InstalledApps, "dg-new-skill") {
+		t.Errorf("InstalledApps = %v, want dg-new-skill", res.InstalledApps)
+	}
+
+	if !homeConfigHasPreset(t, home, "official", "global-new") {
+		t.Errorf("expected official/global-new to be activated in config.json")
+	}
+
+	activated := readUpdateActivatedGlobalPresets(t, res)
+	if !slices.Contains(activated, "official/global-new") {
+		t.Errorf("ActivatedGlobalPresets = %v, want official/global-new", activated)
+	}
+}
+
+func TestUpdateDoesNotReactivatePreviouslyInstalledDefaultGlobalPreset(t *testing.T) {
+	home, stateDir, _, netCfg, urls, _, _, _, _ := setupUpdateTestEnv(t)
+
+	// Mark already-installed official/base as default_global in the v2 catalog.
+	var idx map[string]any
+	if err := json.Unmarshal(urls["https://cdn.example.test/index.json"], &idx); err != nil {
+		t.Fatalf("unmarshal v2 index: %v", err)
+	}
+	presetsMap := idx["presets"].(map[string]any)
+	baseMeta := presetsMap["base"].(map[string]any)
+	baseMeta["default_global"] = true
+	updatedIdx, err := json.Marshal(idx)
+	if err != nil {
+		t.Fatalf("marshal updated v2 index: %v", err)
+	}
+	urls["https://cdn.example.test/index.json"] = updatedIdx
+
+	// Simulate a user who previously removed official/base from config.json
+	// while it remains recorded in pre-update apps.lock.json.
+	if _, _, err := SaveHomeConfig(home, map[string]any{
+		"version": 4,
+		"presets": []any{},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	res, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: netCfg})
+	if err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+
+	if homeConfigHasPreset(t, home, "official", "base") {
+		t.Errorf("Update re-activated previously installed official/base in config.json")
+	}
+	activated := readUpdateActivatedGlobalPresets(t, res)
+	if slices.Contains(activated, "official/base") {
+		t.Errorf("ActivatedGlobalPresets unexpectedly contains official/base: %v", activated)
+	}
+}
+
+func TestUpdateRollsBackOnNewDefaultGlobalPresetAppInstallFailure(t *testing.T) {
+	home, stateDir, _, netCfg, urls, _, _, _, _ := setupUpdateTestEnv(t)
+	addDefaultGlobalPresetToV2Catalog(t, urls, "global-new", "dg-new-skill")
+
+	// Corrupt the new default_global preset's required app so InstallApp fails with sha256 mismatch.
+	urls["https://cdn.example.test/apps/dg-new-skill/SKILL.md"] = []byte("corrupted payload\n")
+
+	basePresetPath := filepath.Join(home, "presets", "official", "base.json")
+	newPresetPath := filepath.Join(home, "presets", "official", "global-new.json")
+	lockPath := filepath.Join(home, "apps.lock.json")
+	cfgPath := filepath.Join(home, "config.json")
+
+	preBasePreset, err := os.ReadFile(basePresetPath)
+	if err != nil {
+		t.Fatalf("read pre-update base preset: %v", err)
+	}
+	preLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read pre-update apps.lock.json: %v", err)
+	}
+	preCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read pre-update config.json: %v", err)
+	}
+
+	if _, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: netCfg}); err == nil {
+		t.Fatalf("expected Update to fail when dg-new-skill download has sha256 mismatch")
+	}
+
+	postBasePreset, err := os.ReadFile(basePresetPath)
+	if err != nil {
+		t.Fatalf("read post-failure base preset: %v", err)
+	}
+	if !bytes.Equal(postBasePreset, preBasePreset) {
+		t.Errorf("base preset was not rolled back:\ngot:  %q\nwant: %q", postBasePreset, preBasePreset)
+	}
+	if _, err := os.Stat(newPresetPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected new preset global-new.json to be absent after rollback, got err=%v", err)
+	}
+
+	postLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read post-failure apps.lock.json: %v", err)
+	}
+	if !bytes.Equal(postLock, preLock) {
+		t.Errorf("apps.lock.json was not rolled back:\ngot:  %s\nwant: %s", postLock, preLock)
+	}
+	if info, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("stat post-failure apps.lock.json: %v", err)
+	} else if info.Mode().Perm() != 0o444 {
+		t.Errorf("apps.lock.json mode = %#o, want 0444", info.Mode().Perm())
+	}
+
+	postCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read post-failure config.json: %v", err)
+	}
+	if !bytes.Equal(postCfg, preCfg) {
+		t.Errorf("config.json was not rolled back:\ngot:  %s\nwant: %s", postCfg, preCfg)
+	}
+
+	for _, appName := range []string{"dg-new-skill", "missing-skill"} {
+		if _, err := os.Stat(filepath.Join(home, "apps", appName)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected app %s to be absent from apps/ after rollback, got err=%v", appName, err)
+		}
 	}
 }
