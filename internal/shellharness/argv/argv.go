@@ -257,8 +257,15 @@ func classifyNPM(res Classification, args []string) Classification {
 		"add", "ci", "clean-install", "install-ci-test", "cit",
 		"install-test", "it", "update", "up", "upgrade":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionInstall
-	case "exec", "x":
+	case "exec", "x", "create":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionExec
+	case "init":
+		for _, a := range rest[1:] {
+			if a != "--" && !strings.HasPrefix(a, "-") {
+				res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionExec
+				break
+			}
+		}
 	}
 	return res
 }
@@ -282,7 +289,7 @@ func classifyPNPM(res Classification, args []string) Classification {
 	switch rest[0] {
 	case "install", "i", "add", "update", "up", "upgrade":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionInstall
-	case "dlx", "exec":
+	case "dlx", "exec", "create":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionExec
 	}
 	return res
@@ -310,7 +317,7 @@ func classifyYarn(res Classification, args []string) Classification {
 	switch rest[0] {
 	case "install", "add", "up", "upgrade":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionInstall
-	case "dlx", "exec":
+	case "dlx", "exec", "create":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionExec
 	}
 	return res
@@ -334,7 +341,7 @@ func classifyBun(res Classification, args []string) Classification {
 	switch rest[0] {
 	case "install", "i", "add", "a", "update", "up":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionInstall
-	case "x", "exec":
+	case "x", "exec", "create":
 		res.Guarded, res.Subcommand, res.ActionKind = true, rest[0], ActionExec
 	}
 	return res
