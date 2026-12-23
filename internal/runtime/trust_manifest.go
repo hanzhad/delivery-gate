@@ -25,6 +25,8 @@ var (
 	trustAskRuleTargets = rtSet("all_args paths_and_exec exec")
 	trustAskRuleKeys    = rtSet("pattern regex command_regex action reason exec_only target tools")
 	trustMCPWrapperKeys = rtSet("tool name_keys args_keys")
+	trustHarnessKeys    = rtSet("intercept")
+	trustHarnessToolRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 	trustGuardBarriers  = rtSet("host_checkout_write coordinator_mutating_tools engine_perimeter")
 	trustGuardListKeys  = []string{"protected_paths", "mcp_tool_suffixes", "mutating_tools", "coordinator_blocked_tools", "exec_tools", "sensitive_keys", "protected_env_vars", "ro_tools", "read_only_tools", "trigger_tools", "trigger_commands"}
 )
@@ -205,6 +207,7 @@ func ValidateAppManifest(manifest any, appName string) (map[string]any, error) {
 		{"capabilities", func(v any, p string) error { return validateCapabilityList(v, p+"bad capabilities") }},
 		{"requires_capabilities", func(v any, p string) error { return validateCapabilityList(v, p+"bad requires_capabilities") }},
 		{"migration", validateManifestMigration},
+		{"harness", validateManifestHarness},
 	} {
 		if raw, has := m[chk.k]; has {
 			if err := chk.fn(raw, l); err != nil {
@@ -518,6 +521,46 @@ func validateManifestMigration(raw any, l string) error {
 			if err := checkNonEmptyStrList(fv, l+"bad migration.flag_disables"); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateHarnessToolName validates a declarative harness.intercept tool name.
+func ValidateHarnessToolName(name string) error {
+	if name == "" || name == "." || name == ".." || !trustHarnessToolRe.MatchString(name) {
+		return trustErr("TRUST_ERROR", fmt.Sprintf("bad harness.intercept tool name:%q", name), nil)
+	}
+	return nil
+}
+
+func validateManifestHarness(raw any, l string) error {
+	hm, ok := raw.(map[string]any)
+	if !ok {
+		return trustErr("TRUST_ERROR", l+"bad harness", nil)
+	}
+	if err := checkKeys(hm, trustHarnessKeys, nil, l+"bad harness"); err != nil {
+		return err
+	}
+	if rawList, has := hm["intercept"]; has {
+		sq, ok := rawList.([]any)
+		if !ok {
+			return trustErr("TRUST_ERROR", l+"bad harness.intercept", nil)
+		}
+		seen := map[string]bool{}
+		for _, item := range sq {
+			s, ok := item.(string)
+			if !ok {
+				return trustErr("TRUST_ERROR", l+"bad harness.intercept", nil)
+			}
+			if err := ValidateHarnessToolName(s); err != nil {
+				return trustErr("TRUST_ERROR", l+err.Error(), err)
+			}
+			key := strings.ToLower(s)
+			if seen[key] {
+				return trustErr("TRUST_ERROR", fmt.Sprintf("%sduplicate harness.intercept tool:%q", l, s), nil)
+			}
+			seen[key] = true
 		}
 	}
 	return nil

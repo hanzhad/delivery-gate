@@ -121,22 +121,40 @@ func discoverProfiles(userHome string) (profiles, gitBash []string) {
 	return profiles, nil
 }
 
-func buildManager(homeDir string) install.Manager {
+func buildManager(homeDir string, strictIntercepts bool) (install.Manager, error) {
 	userHome, _ := os.UserHomeDir()
 	binPath, _ := os.Executable()
 	ps, _ := defaultPathStore()
 	profiles, gitBash := discoverProfiles(userHome)
-	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
+	extraTools, err := rt.DiscoverGlobalHarnessIntercepts(homeDir)
+	if err != nil && strictIntercepts {
+		return install.Manager{}, err
+	}
+	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, ExtraTools: extraTools, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}, nil
 }
 
 // RefreshShims refreshes installed shell harness shims after a binary upgrade.
-func RefreshShims(homeDir string) error { mgr := buildManager(homeDir); _, err := mgr.RefreshShims(); return err }
+func RefreshShims(homeDir string) error {
+	mgr, err := buildManager(homeDir, true)
+	if err != nil { return err }
+	_, err = mgr.RefreshShims()
+	return err
+}
 
-func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
+func isDeclaredInterceptTool(homeDir, base string) bool {
+	if base == "" || homeDir == "" { return false }
+	extras, err := rt.DiscoverGlobalHarnessIntercepts(homeDir)
+	if err == nil { return slices.Contains(extras, base) }
+	mgr := install.Manager{HomeDir: homeDir}
+	st, stErr := mgr.Status()
+	return stErr == nil && slices.Contains(st.Shims, base)
+}
+
+func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer, forceGuard bool) int {
 	selfPath, _ := os.Executable()
 	return dispatch.Dispatch(ctx, tool, args, dispatch.Options{
 		ShimDir: filepath.Join(env.HomeDir, "shims"), SelfPath: selfPath, PathEnv: os.Getenv("PATH"), Cwd: cwd, Env: os.Environ(),
-		Stdin: stdin, Stdout: stdout, Stderr: stderr,
+		Stdin: stdin, Stdout: stdout, Stderr: stderr, ForceGuard: forceGuard,
 		Guard: func(gCtx context.Context, cls argv.Classification, gCwd string, _ []string) ux.GuardVerdict {
 			return VerdictFromGuardResult(cls, rt.EvaluateShellGuard(gCtx, rt.ShellGuardRequest{Argv: cls.RawArgv, NormalizedCmd: cls.NormalizedCmd, Cwd: gCwd, Env: env}))
 		},
@@ -144,12 +162,19 @@ func runDispatch(ctx context.Context, tool string, args []string, env rt.Runtime
 	})
 }
 
-// TryMulticall dispatches argv0 when it matches a managed tool shim name.
+// TryMulticall dispatches argv0 when it matches a managed MVP or declared harness.intercept tool shim.
 func TryMulticall(argv0 string, args []string) (int, bool) {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(argv0)), ".exe")
-	if _, ok := argv.ShimSpec(base); !ok { return 0, false }
-	cwd, _ := os.Getwd()
-	return runDispatch(context.Background(), base, args, rt.ResolveRuntimeEnv(nil), cwd, os.Stdin, os.Stdout, os.Stderr), true
+	if _, ok := argv.ShimSpec(base); ok {
+		cwd, _ := os.Getwd()
+		return runDispatch(context.Background(), base, args, rt.ResolveRuntimeEnv(nil), cwd, os.Stdin, os.Stdout, os.Stderr, false), true
+	}
+	env := rt.ResolveRuntimeEnv(nil)
+	if isDeclaredInterceptTool(env.HomeDir, base) {
+		cwd, _ := os.Getwd()
+		return runDispatch(context.Background(), base, args, env, cwd, os.Stdin, os.Stdout, os.Stderr, true), true
+	}
+	return 0, false
 }
 
 func writeJSON(w io.Writer, v any) { _ = json.NewEncoder(w).Encode(v) }
@@ -184,7 +209,8 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 		if len(rest) == 0 { return writeErr(stdout, stderr, false, "INVALID_ARGS", "usage: delivery-gate shell-harness exec <tool> -- <args...>") }
 		tool, toolArgs := rest[0], rest[1:]
 		if len(toolArgs) > 0 && toolArgs[0] == "--" { toolArgs = toolArgs[1:] }
-		return runDispatch(ctx, tool, toolArgs, env, cwd, stdin, stdout, stderr)
+		_, isMVP := argv.ShimSpec(strings.ToLower(strings.TrimSuffix(filepath.Base(tool), ".exe")))
+		return runDispatch(ctx, tool, toolArgs, env, cwd, stdin, stdout, stderr, !isMVP)
 	}
 	if sub != "install" && sub != "uninstall" && sub != "status" {
 		return writeErr(stdout, stderr, false, "INVALID_ARGS", fmt.Sprintf("unknown shell-harness subcommand %q", sub))
@@ -192,22 +218,26 @@ func RunShellHarnessCLI(ctx context.Context, c *rt.CLIContext, args []string) in
 	fs := flag.NewFlagSet("shell-harness "+sub, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "emit JSON output")
-	var confirm, sysPath, noProfile, noUserPath *bool
+	var confirm, sysPath, elevatedPath, noProfile, noUserPath *bool
 	if sub == "install" {
 		confirm = fs.Bool("confirm-owner", false, "confirm owner opt-in")
 		sysPath = fs.Bool("system-path", false, "prepend shims to Windows HKLM PATH")
+		elevatedPath = fs.Bool("elevated-path", false, "prepend shims to Windows HKLM PATH (requires elevation)")
 		noProfile = fs.Bool("no-profile", false, "skip shell profile edits")
 		noUserPath = fs.Bool("no-user-path", false, "skip Windows HKCU PATH edit")
+	} else if sub == "uninstall" {
+		elevatedPath = fs.Bool("elevated-path", false, "restore Windows HKLM PATH (requires elevation)")
 	}
 	if err := fs.Parse(rest); err != nil { return 2 }
-	mgr := buildManager(env.HomeDir)
+	mgr, err := buildManager(env.HomeDir, sub == "install")
+	if err != nil { return writeInstallErr(stdout, stderr, *asJSON, "INSTALL_FAILED", err) }
 	switch sub {
 	case "install":
-		mf, err := mgr.Install(install.InstallOptions{ConfirmOwner: *confirm, SystemPath: *sysPath, NoProfile: *noProfile, NoUserPath: *noUserPath})
+		mf, err := mgr.Install(install.InstallOptions{ConfirmOwner: *confirm, SystemPath: *sysPath, ElevatedPath: *elevatedPath, NoProfile: *noProfile, NoUserPath: *noUserPath})
 		if err != nil { return writeInstallErr(stdout, stderr, *asJSON, "INSTALL_FAILED", err) }
 		if *asJSON { writeJSON(stdout, map[string]any{"ok": true, "manifest": mf}) } else { _, _ = fmt.Fprintf(stdout, "installed shell harness shims in %s\n", mf.ShimsDir) }
 	case "uninstall":
-		if err := mgr.Uninstall(); err != nil { return writeInstallErr(stdout, stderr, *asJSON, "UNINSTALL_FAILED", err) }
+		if err := mgr.UninstallWithOptions(install.UninstallOptions{ElevatedPath: *elevatedPath}); err != nil { return writeInstallErr(stdout, stderr, *asJSON, "UNINSTALL_FAILED", err) }
 		if *asJSON { writeJSON(stdout, map[string]any{"ok": true}) } else { _, _ = fmt.Fprintln(stdout, "uninstalled shell harness") }
 	case "status":
 		st, err := mgr.Status()

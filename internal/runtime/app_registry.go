@@ -705,3 +705,78 @@ func (r *AppRegistry) CollectGuardRules(ctx context.Context, payload GuardEvalPa
 	}
 	return rules, nil
 }
+
+// CollectDeclarativeHarnessIntercepts collects validated harness.intercept tool names from active guard apps without launching subprocesses.
+func (r *AppRegistry) CollectDeclarativeHarnessIntercepts() ([]string, error) {
+	lockData, err := ReadAppsLock(r.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	am := r.aliasMap(lockData)
+	seen := map[string]bool{}
+	var out []string
+	for _, b := range r.apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "guard") {
+			continue
+		}
+		canon := firstNonEmptyRT(am[b.App], b.App)
+		mf, err := r.loadManifest(canon, lockData)
+		if err != nil {
+			return nil, err
+		}
+		rawHarness, has := mf["harness"]
+		if !has {
+			continue
+		}
+		if err := validateManifestHarness(rawHarness, canon+":"); err != nil {
+			return nil, err
+		}
+		hm, _ := rawHarness.(map[string]any)
+		rawList, _ := hm["intercept"].([]any)
+		for _, item := range rawList {
+			s, _ := item.(string)
+			key := strings.ToLower(s)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// DiscoverGlobalHarnessIntercepts reads enabled global guard apps and returns merged harness.intercept tool names.
+func DiscoverGlobalHarnessIntercepts(homeDir string) ([]string, error) {
+	if strings.TrimSpace(homeDir) == "" {
+		return nil, nil
+	}
+	lk, err := ReadAppsLock(homeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true})
+	aliasMap := metaReg.aliasMap(lk)
+	metaReg.Close()
+	_, globalCfg, err := ResolveGlobalConfig(homeDir, nil)
+	if err != nil {
+		return nil, err
+	}
+	seen, guardApps := map[string]bool{}, []core.AppBinding(nil)
+	for _, b := range globalCfg.Apps {
+		if b.Enabled && slices.Contains(b.Provides, "guard") {
+			if canon := canonicalGuardApp(b.App, aliasMap); canon != "" && !seen[canon] {
+				seen[canon], guardApps = true, append(guardApps, b)
+			}
+		}
+	}
+	if len(guardApps) == 0 {
+		return nil, nil
+	}
+	reg := NewAppRegistry(AppRegistryOptions{HomeDir: homeDir, GuardOnly: true, Apps: guardApps})
+	defer reg.Close()
+	return reg.CollectDeclarativeHarnessIntercepts()
+}

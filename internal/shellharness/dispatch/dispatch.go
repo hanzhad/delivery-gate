@@ -36,6 +36,7 @@ type (
 		Stdin                           io.Reader
 		Stdout, Stderr                  io.Writer
 		ForceNonInteractive             bool
+		ForceGuard                      bool
 		Guard                           func(ctx context.Context, cls argv.Classification, cwd string, env []string) ux.GuardVerdict
 		Exec                            func(opts ExecOptions) int
 		Ports                           ux.ActionPorts
@@ -168,6 +169,10 @@ func Dispatch(ctx context.Context, tool string, args []string, opts Options) int
 	}
 	if lookupEnv(env, EnvGuarded) == "1" || lookupEnv(env, EnvBypass) == "1" { return run(childEnv) }
 	cls := argv.Classify(tool, args)
+	if opts.ForceGuard && !cls.Guarded {
+		cls.Guarded, cls.ActionKind = true, argv.ActionExec
+		if len(cls.NormalizedCmd) == 0 { cls.NormalizedCmd = cls.RawArgv }
+	}
 	if !cls.Guarded { return run(childEnv) }
 	if opts.Guard == nil { _, _ = fmt.Fprintln(stderr, "delivery-gate: guard evaluator unavailable"); return ux.ExitBlockedInfra }
 	if ctx == nil { ctx = context.Background() }
