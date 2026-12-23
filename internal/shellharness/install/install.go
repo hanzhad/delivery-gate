@@ -193,6 +193,7 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 		return Manifest{}, &Error{Code: ErrOwnerConfirmationRequired, Message: "pass --confirm-owner"}
 	}
 	shimsDir, mfPath := filepath.Join(m.HomeDir, "shims"), filepath.Join(m.HomeDir, "shell-harness.json")
+	prev, _, _ := m.loadMF()
 	mf := Manifest{State: StateInstalled, BinaryPath: m.BinaryPath, ShimsDir: shimsDir}
 	if !opts.NoProfile {
 		targets := m.ProfileTargets
@@ -300,6 +301,11 @@ func (m *Manager) Install(opts InstallOptions) (Manifest, error) {
 			}
 		}
 		bk, n := &PathBackup{Value: cur, ValueType: typ}, sc.n
+		if n == "hkcu" && prev.WindowsUserPath != nil {
+			bk = prev.WindowsUserPath
+		} else if n == "hklm" && prev.WindowsSystemPath != nil {
+			bk = prev.WindowsSystemPath
+		}
 		if err = m.PathStore.Write(n, strings.Join(parts, ";"), typ); err != nil {
 			return rb(err)
 		}
@@ -382,16 +388,23 @@ func (m *Manager) RefreshShims() (RefreshResult, error) {
 		if err = rep(tmp, dst); err != nil {
 			_ = os.Chmod(old, 0o600)
 			_ = os.Remove(old)
-			if rep(dst, old) != nil || rep(tmp, dst) != nil {
-				_ = os.Remove(tmp)
-				res.Stale, res.Warnings = append(res.Stale, tool), append(res.Warnings, fmt.Sprintf("%s: %s: %v", ErrShimInUse, tool, err))
-				continue
+			if rep(dst, old) == nil {
+				if rep(tmp, dst) == nil {
+					res.Updated = append(res.Updated, tool)
+					continue
+				}
+				_ = rep(old, dst)
 			}
+			_ = os.Remove(tmp)
+			res.Stale, res.Warnings = append(res.Stale, tool), append(res.Warnings, fmt.Sprintf("%s: %s: %v", ErrShimInUse, tool, err))
+			continue
 		}
 		res.Updated = append(res.Updated, tool)
 	}
 	if mf.Stale = len(res.Stale) > 0; mf.Stale {
 		mf.Warnings = addWarn(mf.Warnings, WarnShimsStale)
+	} else {
+		mf.Warnings = slices.DeleteFunc(mf.Warnings, func(w string) bool { return w == WarnShimsStale })
 	}
 	_ = m.saveMF(mf)
 	return res, nil
