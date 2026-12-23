@@ -60,7 +60,8 @@ type UpgradeOptions struct {
 	CheckOnly                      bool
 	BinaryOnly                     bool
 	Net                            MarketplaceNet
-	ReplaceFn                      func(oldPath, newPath string) error
+	ReplaceFn        func(oldPath, newPath string) error
+	OnBinaryUpgraded func(homeDir string) error
 }
 
 // UpgradeResult summarizes a core upgrade or read-only version check.
@@ -74,6 +75,7 @@ type UpgradeResult struct {
 	AutoUpgradeApps                         []string
 	BlockingApps                            []IncompatibleApp
 	Advice                                  string
+	Warnings                                []string
 }
 
 // ResolveCoreReleaseURL resolves the core release API URL with optional environment override.
@@ -939,7 +941,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if opts.BinaryOnly {
 		return UpgradeResult{
 			OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-			Platform: plat, BinaryOnly: true, AutoUpgradeApps: autoUp,
+			Platform: plat, BinaryOnly: true, AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
 		}, nil
 	}
 	upRes, err := Update(homeDir, UpdateOptions{CurrentVersion: latest, StateDir: opts.StateDir, Net: opts.Net})
@@ -961,6 +963,16 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	}
 	return UpgradeResult{
 		OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-		Platform: plat, UpgradedApps: upgraded, AutoUpgradeApps: autoUp,
+		Platform: plat, UpgradedApps: upgraded, AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
 	}, nil
+}
+
+func runUpgradeHook(fn func(string) error, homeDir string) []string {
+	if fn == nil {
+		return nil
+	}
+	if err := fn(homeDir); err != nil {
+		return []string{err.Error()}
+	}
+	return nil
 }
