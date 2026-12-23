@@ -113,7 +113,7 @@ func buildManager(homeDir string) install.Manager {
 }
 
 // RefreshShims refreshes installed shell harness shims after a binary upgrade.
-func RefreshShims(homeDir string) error { _, err := buildManager(homeDir).RefreshShims(); return err }
+func RefreshShims(homeDir string) error { mgr := buildManager(homeDir); _, err := mgr.RefreshShims(); return err }
 
 func runDispatch(ctx context.Context, tool string, args []string, env rt.RuntimeEnv, cwd string, stdin io.Reader, stdout, stderr io.Writer) int {
 	selfPath, _ := os.Executable()
