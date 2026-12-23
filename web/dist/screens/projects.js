@@ -15,7 +15,82 @@ export function renderProjects({ ctx, route, header, main }) {
 
 function list(ctx, header, main) {
   let l = true, s = false, rows = [], err = "";
-  const open = () => ctx.openModal({ title: "Connect project", subtitle: "Run in repo root.", body: CodeWell({ code: "delivery-gate init", language: "bash" }), footer: [U.btn("Close", () => ctx.closeModal(), null, "ghost"), U.btn("Refresh", () => { ctx.closeModal(); load(); }, "refresh")] });
+  const openPathModal = () => {
+    const input = U.el("input", {
+      id: "dg-init-path",
+      className: "dg-input",
+      type: "text",
+      placeholder: "/path/to/project",
+      autocomplete: "off",
+      "aria-label": "Project directory path",
+    });
+    const connectBtn = Button({
+      label: "Connect",
+      variant: "primary",
+      onClick: async () => {
+        const path = input.value.trim();
+        if (!path) {
+          ctx.toast("Enter a project directory path.");
+          input.focus();
+          return;
+        }
+        connectBtn.disabled = true;
+        try {
+          const initRes = await ctx.api("/api/v1/projects/init", {
+            method: "POST",
+            body: { path, confirm_owner: true },
+          });
+          ctx.closeModal();
+          ctx.toast("Project connected.");
+          await load();
+          if (initRes?.project_slug) ctx.navigate(`#/projects/${U.enc(initRes.project_slug)}`);
+        } catch (x) {
+          ctx.toast(x.message);
+        } finally {
+          connectBtn.disabled = false;
+        }
+      },
+    });
+    const body = U.stk(
+      U.fld("dg-init-path", "Project folder path", input),
+      U.sub("Or run in your repository root:"),
+      CodeWell({ code: "delivery-gate init", language: "bash" }),
+    );
+    ctx.openModal({
+      title: "Connect project",
+      subtitle: "Enter a local repository path to initialize and connect.",
+      body,
+      footer: [U.btn("Close", () => ctx.closeModal(), null, "ghost"), connectBtn],
+    });
+  };
+  const open = async () => {
+    let caps = {};
+    try {
+      caps = await ctx.getCapabilities();
+    } catch (_) {
+      caps = {};
+    }
+    if (caps?.pick_directory) {
+      try {
+        const pickRes = await ctx.api("/api/v1/projects/pick", {
+          method: "POST",
+          body: { confirm_owner: true },
+        });
+        if (pickRes?.cancelled || !pickRes?.path) return;
+        const initRes = await ctx.api("/api/v1/projects/init", {
+          method: "POST",
+          body: { path: pickRes.path, confirm_owner: true },
+        });
+        ctx.toast("Project connected.");
+        await load();
+        if (initRes?.project_slug) ctx.navigate(`#/projects/${U.enc(initRes.project_slug)}`);
+      } catch (x) {
+        ctx.toast(x.message);
+      }
+      return;
+    }
+    openPathModal();
+  };
   const draw = () => {
     U.set(header, U.h1("Projects"), Button({ label: "Connect project", variant: "primary", icon: "plus", onClick: open }));
     U.set(main, err ? U.Err(err) : null, U.div("dg-scroll-list dg-scroll-list--full", U.listState(l, s, rows, { icon: "layers", title: "No projects" }, (p) => U.itemRow("layers", U.projName(p.project_slug, p.project_root), p.project_root, [["Connected", "primary", "Active delivery-gate project"]], () => ctx.navigate(`#/projects/${U.enc(p.project_slug)}`), p.project_slug || p.project_root))));

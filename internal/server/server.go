@@ -43,6 +43,7 @@ type Options struct {
 	Version, Token, CoreReleaseURL string
 	StaticFS                       fs.FS
 	HarnessSync                    runtime.HarnessSyncFunc
+	PickDirectory                  func(ctx context.Context) (string, error)
 	ReplaceFn                      func(oldPath, newPath string) error
 }
 
@@ -243,7 +244,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	}
 	switch key {
 	case "GET health":
-		out := M{"ok": true, "api_version": 1, "version": s.Version, "home_dir": s.Env.HomeDir, "state_dir": s.Env.StateDir, "platform": runtime.CurrentPlatform("", "")}
+		out := M{"ok": true, "api_version": 1, "version": s.Version, "home_dir": s.Env.HomeDir, "state_dir": s.Env.StateDir, "platform": runtime.CurrentPlatform("", ""), "capabilities": M{"pick_directory": s.PickDirectory != nil}}
 		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 			out["session_token"] = s.Options.Token
 		}
@@ -300,7 +301,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
 		}
 		return resp, nil
-	case "PUT global/config", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
+	case "PUT global/config", "POST projects/pick", "POST projects/init", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade":
 		b, err := decodeBody(r, true)
 		if err != nil {
 			return nil, err
@@ -313,6 +314,22 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 				saved, _, err := runtime.SaveHomeConfig(s.Env.HomeDir, rawCfg)
 				return M{"ok": true, "config": saved}, err
 			}
+		case "POST projects/pick":
+			if s.PickDirectory == nil {
+				return nil, core.NewConfigError("UNSUPPORTED", "native folder picker requires the desktop app")
+			}
+			picked, err := s.PickDirectory(r.Context())
+			if err != nil {
+				return nil, err
+			}
+			trimmed := strings.TrimSpace(picked)
+			return M{"ok": true, "cancelled": trimmed == "", "path": trimmed}, nil
+		case "POST projects/init":
+			res, err := runtime.InitProject(r.Context(), strF(b, "path"), runtime.InitProjectOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+			if err != nil {
+				return nil, err
+			}
+			return M{"ok": true, "project_root": res.ProjectRoot, "project_slug": res.ProjectSlug, "config_path": res.ConfigPath, "created": res.Created, "already_initialized": res.AlreadyInitialized}, nil
 		case "POST store/install":
 			res, err := runtime.InstallApp(s.Env.HomeDir, strF(b, "name"), runtime.InstallAppOptions{SourceName: strF(b, "source"), Version: strF(b, "version"), Net: s.Net})
 			return M{"ok": true, "app": res}, err
