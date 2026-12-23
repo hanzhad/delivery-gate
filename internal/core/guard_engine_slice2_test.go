@@ -1,9 +1,12 @@
 package core
 
-import "testing"
+import (
+	"regexp"
+	"testing"
+)
 
 func TestEvaluatePreToolAmbiguousExecFailsClosed(t *testing.T) {
-	ctx := GuardContext{
+	baseCtx := GuardContext{
 		Cwd:       "/tmp/work",
 		ExecTools: []string{"run_command"},
 	}
@@ -15,35 +18,35 @@ func TestEvaluatePreToolAmbiguousExecFailsClosed(t *testing.T) {
 		want      GuardAction
 	}{
 		{
-			name: "command_line_unclosed_single_quote",
+			name: "command_line_unclosed_single_quote_unscoped_allows",
 			tool: "run_command",
 			args: map[string]any{"CommandLine": "echo 'unclosed"},
-			want: GuardActionAsk,
+			want: GuardActionAllow,
 		},
 		{
-			name: "command_unclosed_single_quote",
+			name: "command_unclosed_single_quote_unscoped_allows",
 			tool: "run_command",
 			args: map[string]any{"command": "echo 'unclosed"},
-			want: GuardActionAsk,
+			want: GuardActionAllow,
 		},
 		{
-			name: "cmd_unclosed_double_quote",
+			name: "cmd_unclosed_double_quote_unscoped_allows",
 			tool: "run_command",
 			args: map[string]any{"cmd": `echo "unclosed`},
-			want: GuardActionAsk,
+			want: GuardActionAllow,
 		},
 		{
-			name: "script_unclosed_single_quote",
+			name: "script_unclosed_single_quote_unscoped_allows",
 			tool: "run_command",
 			args: map[string]any{"script": "echo 'unclosed"},
-			want: GuardActionAsk,
+			want: GuardActionAllow,
 		},
 		{
-			name:      "posix_trailing_backslash",
+			name:      "posix_trailing_backslash_unscoped_allows",
 			tool:      "run_command",
 			args:      map[string]any{"CommandLine": `echo trailing\`},
 			isWindows: false,
-			want:      GuardActionAsk,
+			want:      GuardActionAllow,
 		},
 		{
 			name: "argv_excluded_from_parse_ambiguous",
@@ -60,11 +63,142 @@ func TestEvaluatePreToolAmbiguousExecFailsClosed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := ctx
+			c := baseCtx
 			c.IsWindows = tc.isWindows
 			dec := EvaluatePreTool(tc.tool, tc.args, c, PreToolOptions{})
 			if dec.Action != tc.want {
 				t.Fatalf("EvaluatePreTool(%q, %v) action = %q (reason=%q), want %q", tc.tool, tc.args, dec.Action, dec.Reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluatePreToolAmbiguousScopedEnginePerimeter(t *testing.T) {
+	ctx := GuardContext{
+		Cwd:       "/tmp/work",
+		HomeDir:   "/tmp/dg-home",
+		StateDir:  "/tmp/dg-state",
+		ExecTools: []string{"run_command"},
+	}
+	opts := PreToolOptions{
+		Barriers: GuardBarriers{EnginePerimeter: true},
+	}
+	cases := []struct {
+		name string
+		cmd  string
+		want GuardAction
+	}{
+		{name: "benign_ambiguous_allows", cmd: "echo 'unclosed", want: GuardActionAllow},
+		{name: "refs_delivery_gate_cli_asks", cmd: "echo 'unclosed && delivery-gate config set", want: GuardActionAsk},
+		{name: "refs_delivery_gate_env_read_asks", cmd: "echo $DELIVERY_GATE_HOME 'unclosed", want: GuardActionAsk},
+		{name: "mutates_delivery_gate_env_denies", cmd: "export DELIVERY_GATE_HOME=/tmp/x 'unclosed", want: GuardActionDeny},
+		{name: "refs_dot_delivery_gate_dir_asks", cmd: "cat .delivery-gate/config.json 'unclosed", want: GuardActionAsk},
+		{name: "refs_dot_delivery_gate_env_secret_denies", cmd: "cat .delivery-gate/.env 'unclosed", want: GuardActionDeny},
+		{name: "refs_home_dir_asks", cmd: "ls /tmp/dg-home/apps 'unclosed", want: GuardActionAsk},
+		{name: "refs_state_dir_asks", cmd: "ls /tmp/dg-state/receipts 'unclosed", want: GuardActionAsk},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": tc.cmd}, ctx, opts)
+			if dec.Action != tc.want {
+				t.Fatalf("EvaluatePreTool(%q) action = %q (reason=%q), want %q", tc.cmd, dec.Action, dec.Reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluatePreToolAmbiguousScopedHostCheckoutWrite(t *testing.T) {
+	enforceB := true
+	opts := PreToolOptions{
+		Barriers:      GuardBarriers{HostCheckoutWrite: true},
+		EnforceLayerB: &enforceB,
+	}
+	cases := []struct {
+		name string
+		ctx  GuardContext
+		cmd  string
+		want GuardAction
+	}{
+		{
+			name: "cwd_in_host_checkout_outside_writable_roots_asks",
+			ctx: GuardContext{
+				Cwd:           "/tmp/host-repo",
+				ProjectRoot:   "/tmp/host-repo",
+				WritableRoots: []string{"/tmp/slot-work"},
+				ExecTools:     []string{"run_command"},
+			},
+			cmd:  "echo 'unclosed",
+			want: GuardActionAsk,
+		},
+		{
+			name: "cwd_in_writable_root_referencing_project_root_asks",
+			ctx: GuardContext{
+				Cwd:           "/tmp/slot-work",
+				ProjectRoot:   "/tmp/host-repo",
+				WritableRoots: []string{"/tmp/slot-work"},
+				ExecTools:     []string{"run_command"},
+			},
+			cmd:  "cat /tmp/host-repo/README.md 'unclosed",
+			want: GuardActionAsk,
+		},
+		{
+			name: "cwd_in_writable_root_without_project_root_ref_allows",
+			ctx: GuardContext{
+				Cwd:           "/tmp/slot-work",
+				ProjectRoot:   "/tmp/host-repo",
+				WritableRoots: []string{"/tmp/slot-work"},
+				ExecTools:     []string{"run_command"},
+			},
+			cmd:  "echo 'unclosed",
+			want: GuardActionAllow,
+		},
+		{
+			name: "cwd_outside_host_checkout_without_ref_allows",
+			ctx: GuardContext{
+				Cwd:           "/tmp/other",
+				ProjectRoot:   "/tmp/host-repo",
+				WritableRoots: []string{"/tmp/slot-work"},
+				ExecTools:     []string{"run_command"},
+			},
+			cmd:  "echo 'unclosed",
+			want: GuardActionAllow,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": tc.cmd}, tc.ctx, opts)
+			if dec.Action != tc.want {
+				t.Fatalf("EvaluatePreTool(%q, cwd=%q) action = %q (reason=%q), want %q", tc.cmd, tc.ctx.Cwd, dec.Action, dec.Reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluatePreToolAmbiguousAskRuleMatchesRawCommand(t *testing.T) {
+	ctx := GuardContext{
+		Cwd:       "/tmp/work",
+		ExecTools: []string{"run_command"},
+	}
+	opts := PreToolOptions{
+		AskRules: []AskRule{
+			{Name: "deny-curl", Regex: regexp.MustCompile(`curl`), Target: AskRuleTargetExec, Action: GuardActionDeny, Reason: "blocked curl"},
+			{Name: "ask-rm", Regex: regexp.MustCompile(`rm\s+-rf`), Target: AskRuleTargetExec, Action: GuardActionAsk, Reason: "confirm rm"},
+		},
+	}
+	cases := []struct {
+		name string
+		cmd  string
+		want GuardAction
+	}{
+		{name: "deny_rule_matches_raw_ambiguous", cmd: "echo 'unclosed && curl https://example.com", want: GuardActionDeny},
+		{name: "ask_rule_matches_raw_ambiguous", cmd: "echo 'unclosed && rm -rf /tmp/foo", want: GuardActionAsk},
+		{name: "non_matching_ambiguous_allows", cmd: "echo 'unclosed", want: GuardActionAllow},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := EvaluatePreTool("run_command", map[string]any{"CommandLine": tc.cmd}, ctx, opts)
+			if dec.Action != tc.want {
+				t.Fatalf("EvaluatePreTool(%q) action = %q (reason=%q), want %q", tc.cmd, dec.Action, dec.Reason, tc.want)
 			}
 		})
 	}
