@@ -432,3 +432,39 @@ func TestExtractExecAnalysisContract(t *testing.T) {
 		}
 	})
 }
+
+func TestSlice1bAutoReviewRegressions(t *testing.T) {
+	t.Run("pwsh_multi_token_command_preserves_single_quote", func(t *testing.T) {
+		toks := ParseShell(`pwsh -NoProfile -Command Write-Output "it's ok"`, ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if res.InnerDialect != ShellDialectPowerShell {
+			t.Fatalf("InnerDialect = %q, want powershell", res.InnerDialect)
+		}
+		if len(res.Tokens) < 2 || res.Tokens[1].Value != "it's ok" {
+			t.Fatalf("tokens = %+v, want second token %q", res.Tokens, "it's ok")
+		}
+	})
+
+	t.Run("pwsh_attached_encoded_command_opaque", func(t *testing.T) {
+		for _, cmd := range []string{`pwsh -EncodedCommand:ZQBjAGgAbwA=`, `pwsh -enc=ZQBjAGgAbwA=`} {
+			toks := ParseShell(cmd, ShellDialectPowerShell).Tokens
+			res := UnwrapCommand(toks, nil, "")
+			if !hasDiagnostic(res.Diagnostics, AmbiguityDynamicScript, AmbiguitySeverityOpaque) {
+				t.Fatalf("%s: expected dynamic_script opaque diagnostic, got %+v", cmd, res.Diagnostics)
+			}
+		}
+	})
+
+	t.Run("exec_analysis_propagates_wrapper_prefix_across_pipe", func(t *testing.T) {
+		ctx := GuardContext{Cwd: "/tmp", ExecTools: []string{"run_command"}}
+		an := ExtractExecAnalysis(map[string]any{"command": `wsl -u root -- bash -c "echo hi | cat"`}, ctx)
+		if len(an.Segments) != 2 {
+			t.Fatalf("len(Segments) = %d, want 2 (%+v)", len(an.Segments), an.Segments)
+		}
+		for i, seg := range an.Segments {
+			if !slices.Equal(seg.WrapperPrefix, []string{"wsl", "-u", "root", "--"}) {
+				t.Fatalf("Segments[%d].WrapperPrefix = %v, want [wsl -u root --]", i, seg.WrapperPrefix)
+			}
+		}
+	})
+}

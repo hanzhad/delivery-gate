@@ -292,11 +292,11 @@ func resolveDir(base, raw string) string {
 	return filepath.Clean(filepath.Join(base, s))
 }
 
-func quoteForJoin(parts []string) string {
+func quoteForJoinPS(parts []string) string {
 	out := make([]string, len(parts))
 	for i, p := range parts {
 		if strings.ContainsAny(p, " \t") {
-			out[i] = "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+			out[i] = "'" + strings.ReplaceAll(p, "'", "''") + "'"
 		} else {
 			out[i] = p
 		}
@@ -408,7 +408,11 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 		case guardPwshShells[ex]:
 			for i < n && strings.HasPrefix(tk[i], "-") {
 				lo := strings.ToLower(tk[i])
-				if guardPwshEncFlags[lo] {
+				loFlag := lo
+				if sep := strings.IndexAny(lo, ":="); sep >= 0 {
+					loFlag = lo[:sep]
+				}
+				if guardPwshEncFlags[loFlag] {
 					innerDialect = ShellDialectPowerShell
 					diags = append(diags, ShellParseDiagnostic{Kind: AmbiguityDynamicScript, Severity: AmbiguitySeverityOpaque, Dialect: ShellDialectPowerShell})
 					return UnwrapCommandResult{Tokens: ps, Dir: cd, DirChanged: dirChanged, WrapperPrefix: wrapperPfx, EnvAssignments: envAssigns, InnerDialect: innerDialect, Diagnostics: diags}
@@ -421,7 +425,7 @@ func UnwrapCommand(tokens []ShellToken, cliModuleAliases []string, baseDir strin
 					}
 					script := tk[i+1]
 					if i+2 != n {
-						script = quoteForJoin(tk[i+1:])
+						script = quoteForJoinPS(tk[i+1:])
 					}
 					pr := ParseShell(script, ShellDialectPowerShell)
 					diags = append(diags, pr.Diagnostics...)

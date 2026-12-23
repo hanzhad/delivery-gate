@@ -336,14 +336,16 @@ func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
 		allSegs = splitShellSegmentsFiltered(extractRawCommandTokensWithDialect(argMap, dialect))
 	}
 	seenPipe, prevPipe := map[string]bool{}, ""
-	var walk func(seg ShellSegment, dir, jn string, sd ShellDialect)
-	walk = func(seg ShellSegment, dir, jn string, sd ShellDialect) {
+	var walk func(seg ShellSegment, dir, jn string, sd ShellDialect, pfx, envs []string)
+	walk = func(seg ShellSegment, dir, jn string, sd ShellDialect, pfx, envs []string) {
 		un := UnwrapCommand(seg.Tokens, ctx.CLIModuleAliases, dir)
 		an.Diagnostics = append(an.Diagnostics, un.Diagnostics...)
 		effD := sd
 		if un.InnerDialect != "" {
 			effD = un.InnerDialect
 		}
+		effPfx := append(append([]string(nil), pfx...), un.WrapperPrefix...)
+		effEnv := append(append([]string(nil), envs...), un.EnvAssignments...)
 		if hasControlOp(un.Tokens) {
 			subs := splitShellSegmentsFiltered(un.Tokens)
 			for idx, sub := range subs {
@@ -351,7 +353,7 @@ func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
 				if idx == len(subs)-1 && ej == "" {
 					ej = jn
 				}
-				walk(sub, un.Dir, ej, effD)
+				walk(sub, un.Dir, ej, effD, effPfx, effEnv)
 			}
 			return
 		}
@@ -370,12 +372,12 @@ func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
 		an.Segments = append(an.Segments, GuardCommandSegment{
 			Tokens: cmdToks, RawTokens: shellTokenValues(seg.Tokens), JoinerAfter: jn,
 			HasRedirect: len(redirs) > 0, HasSubexpr: seg.HasSubexpr, HasBacktick: seg.HasBacktick,
-			Redirections: redirs, WrapperPrefix: un.WrapperPrefix, EnvAssignments: un.EnvAssignments,
+			Redirections: redirs, WrapperPrefix: effPfx, EnvAssignments: effEnv,
 			Cwd: un.Dir, Dialect: effD, ParseAmbiguous: len(un.Diagnostics) > 0,
 		})
 	}
 	for _, seg := range allSegs {
-		walk(seg, guardBaseDir(ctx), seg.JoinerAfter, dialect)
+		walk(seg, guardBaseDir(ctx), seg.JoinerAfter, dialect, nil, nil)
 	}
 	seenReason := map[string]bool{}
 	for _, d := range an.Diagnostics {
