@@ -295,7 +295,7 @@ func resolveDir(base, raw string) string {
 func quoteForJoinPS(parts []string) string {
 	out := make([]string, len(parts))
 	for i, p := range parts {
-		if strings.ContainsAny(p, " \t") {
+		if strings.ContainsAny(p, " \t\r\n'\"`;|&<>$") {
 			out[i] = "'" + strings.ReplaceAll(p, "'", "''") + "'"
 		} else {
 			out[i] = p

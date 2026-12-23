@@ -468,3 +468,24 @@ func TestSlice1bAutoReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestQuoteForJoinPSMetacharacters(t *testing.T) {
+	t.Run("single_quote_without_spaces", func(t *testing.T) {
+		toks := ParseShell(`pwsh -NoProfile -Command Write-Output "don't"`, ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if hasDiagnostic(res.Diagnostics, AmbiguityUnclosedQuote, "") {
+			t.Fatalf("unexpected unclosed_quote diagnostic: %+v", res.Diagnostics)
+		}
+		if len(res.Tokens) < 2 || res.Tokens[1].Value != "don't" {
+			t.Fatalf("tokens = %+v, want second token %q", res.Tokens, "don't")
+		}
+	})
+
+	t.Run("semicolon_without_spaces_stays_single_token", func(t *testing.T) {
+		toks := ParseShell(`pwsh -NoProfile -Command Write-Output "a;b"`, ShellDialectPOSIX).Tokens
+		res := UnwrapCommand(toks, nil, "")
+		if len(res.Tokens) != 2 || res.Tokens[1].Value != "a;b" {
+			t.Fatalf("tokens = %+v, want [Write-Output a;b]", res.Tokens)
+		}
+	})
+}
