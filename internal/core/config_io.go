@@ -18,7 +18,7 @@ func isPathLink(path string) bool {
 func checkConfigSymlinks(root, code string) (string, error) {
 	dgDir := filepath.Join(root, ".delivery-gate")
 	cfgPath := filepath.Join(dgDir, "config.json")
-	for _, p := range []string{root, dgDir, cfgPath, filepath.Join(dgDir, "config.local.json"), filepath.Join(dgDir, ".gitignore")} {
+	for _, p := range []string{root, dgDir, cfgPath, filepath.Join(dgDir, "config.local.json"), filepath.Join(dgDir, "overrides.json"), filepath.Join(dgDir, ".gitignore")} {
 		if isPathLink(p) {
 			return "", NewConfigError(code, "symlink: "+p)
 		}
@@ -170,7 +170,71 @@ func SaveConfigJSON(root string, data map[string]any) error {
 		return NewConfigError("CONFIG_ERROR", fmt.Sprintf("encode config JSON: %v", err))
 	}
 	return firstErr(
-		atomicWriteFile(dgDir, ".gitignore", []byte("*\nconfig.local.json\n")),
+		atomicWriteFile(dgDir, ".gitignore", []byte("*\nconfig.local.json\noverrides.json\n")),
 		atomicWriteFile(dgDir, "config.json", buf.Bytes()),
+	)
+}
+
+// ReadOverridesJSON reads and validates .delivery-gate/overrides.json.
+func ReadOverridesJSON(path string) ([]any, bool, error) {
+	if _, err := os.Lstat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, NewConfigError("CONFIG_ERROR", fmt.Sprintf("stat overrides: %v", err))
+	}
+	if isPathLink(path) {
+		return nil, false, NewConfigError("CONFIG_ERROR", "symlink: "+path)
+	}
+	raw, err := ReadConfigJSON(path, "CONFIG_ERROR")
+	if err != nil {
+		return nil, false, err
+	}
+	for k := range raw {
+		if k != "overrides" {
+			return nil, false, NewConfigError("CONFIG_ERROR", fmt.Sprintf("overrides file contains unknown key %q", k))
+		}
+	}
+	rawOvrs, exists := raw["overrides"]
+	if !exists {
+		return nil, true, nil
+	}
+	items, ok := asAnySlice(rawOvrs)
+	if !ok {
+		return nil, false, NewConfigError("CONFIG_ERROR", "overrides field must be a JSON array")
+	}
+	return items, true, nil
+}
+
+// SaveOverridesJSON atomically writes .delivery-gate/.gitignore and .delivery-gate/overrides.json.
+// When overrides is empty, it removes .delivery-gate/overrides.json if present.
+func SaveOverridesJSON(root string, overrides []any) error {
+	if _, err := checkConfigSymlinks(root, "CONFIG_ERROR"); err != nil {
+		return err
+	}
+	dgDir := filepath.Join(root, ".delivery-gate")
+	if len(overrides) == 0 {
+		ovrPath := filepath.Join(dgDir, "overrides.json")
+		if err := os.Remove(ovrPath); err != nil && !os.IsNotExist(err) {
+			return NewConfigError("CONFIG_ERROR", fmt.Sprintf("remove overrides file: %v", err))
+		}
+		return nil
+	}
+	if err := os.Mkdir(dgDir, 0o755); err != nil && !os.IsExist(err) {
+		return NewConfigError("CONFIG_ERROR", fmt.Sprintf("create config dir: %v", err))
+	}
+	if _, err := checkConfigSymlinks(root, "CONFIG_ERROR"); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(map[string]any{"overrides": overrides}); err != nil {
+		return NewConfigError("CONFIG_ERROR", fmt.Sprintf("encode overrides JSON: %v", err))
+	}
+	return firstErr(
+		atomicWriteFile(dgDir, ".gitignore", []byte("*\nconfig.local.json\noverrides.json\n")),
+		atomicWriteFile(dgDir, "overrides.json", buf.Bytes()),
 	)
 }
