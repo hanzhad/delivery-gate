@@ -62,6 +62,7 @@ type UpgradeOptions struct {
 	Net                            MarketplaceNet
 	ReplaceFn        func(oldPath, newPath string) error
 	OnBinaryUpgraded func(homeDir string) error
+	OnProgress       func(stage, message string, percent int)
 }
 
 // UpgradeResult summarizes a core upgrade or read-only version check.
@@ -70,6 +71,7 @@ type UpgradeResult struct {
 	CurrentVersion, LatestVersion, Platform string
 	UpdateAvailable                         bool
 	BinaryOnly                              bool
+	DesktopUpgraded                         bool
 	RolledBack                              bool
 	UpgradedApps                            []string
 	AutoUpgradeApps                         []string
@@ -814,6 +816,7 @@ func stageInstalledDesktopBinary(desktopPath, tmpDir string, assets map[string]m
 
 // Upgrade checks for or installs a verified core release archive and updates non-local installed apps.
 func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
+	reportUpgradeProgress(opts.OnProgress, "checking", "Checking latest release...", 10)
 	relURL, err := ResolveCoreReleaseURL(opts.CoreReleaseURL, nil)
 	if err != nil {
 		return UpgradeResult{}, err
@@ -828,6 +831,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	}
 	latest := strings.TrimPrefix(strings.TrimSpace(strVal(rel["tag_name"])), "v")
 	plat := CurrentPlatform("", "")
+	reportUpgradeProgress(opts.OnProgress, "preflight", "Checking compatibility...", 20)
 	autoUp, blocking, advice := preflightUpgradeCompat(homeDir, latest, opts.Net)
 	if opts.CheckOnly {
 		return UpgradeResult{
@@ -885,6 +889,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if sname == "" {
 		return UpgradeResult{}, mktErr("TAMPER_DETECTED", "missing sha256 asset", nil)
 	}
+	reportUpgradeProgress(opts.OnProgress, "downloading", "Downloading release...", 35)
 	sBytes, err := mktHTTPGet(strVal(assets[sname]["browser_download_url"]), opts.Net, 30*time.Second)
 	if err != nil {
 		return UpgradeResult{}, err
@@ -894,6 +899,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if err != nil {
 		return UpgradeResult{}, err
 	}
+	reportUpgradeProgress(opts.OnProgress, "verifying", "Verifying checksum...", 55)
 	if _, err := verifyDataSHA256(ab, exp, aname); err != nil {
 		return UpgradeResult{}, err
 	}
@@ -906,6 +912,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	if err := os.WriteFile(arc, ab, 0o600); err != nil {
 		return UpgradeResult{}, err
 	}
+	reportUpgradeProgress(opts.OnProgress, "extracting", "Extracting release...", 65)
 	if _, err := SafeExtractArchive(arc, stg); err != nil {
 		return UpgradeResult{}, mktFromTrust(err)
 	}
@@ -929,6 +936,7 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 			desktopBackup = ""
 		}
 	}
+	reportUpgradeProgress(opts.OnProgress, "installing", "Installing binaries...", 80)
 	if err := ReplaceTreeWindowsSafe(stg, binDir, opts.ReplaceFn); err != nil {
 		return UpgradeResult{}, err
 	}
@@ -939,11 +947,13 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 		}
 	}
 	if opts.BinaryOnly {
+		reportUpgradeProgress(opts.OnProgress, "done", "Upgrade complete.", 100)
 		return UpgradeResult{
 			OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-			Platform: plat, BinaryOnly: true, AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
+			Platform: plat, BinaryOnly: true, DesktopUpgraded: stagedDesktop != "", AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
 		}, nil
 	}
+	reportUpgradeProgress(opts.OnProgress, "updating_apps", "Updating installed apps...", 90)
 	upRes, err := Update(homeDir, UpdateOptions{CurrentVersion: latest, StateDir: opts.StateDir, Net: opts.Net})
 	if err != nil {
 		restoreUpgradeBackup(homeDir, binDir, backupDir, binExisted, lockBytes, lockExisted, desktopTarget, desktopBackup, opts.ReplaceFn)
@@ -961,10 +971,17 @@ func Upgrade(homeDir string, opts UpgradeOptions) (UpgradeResult, error) {
 	for _, u := range upRes.UpdatedApps {
 		upgraded = append(upgraded, strVal(u["name"]))
 	}
+	reportUpgradeProgress(opts.OnProgress, "done", "Upgrade complete.", 100)
 	return UpgradeResult{
 		OK: true, CurrentVersion: opts.CurrentVersion, LatestVersion: latest,
-		Platform: plat, UpgradedApps: upgraded, AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
+		Platform: plat, DesktopUpgraded: stagedDesktop != "", UpgradedApps: upgraded, AutoUpgradeApps: autoUp, Warnings: runUpgradeHook(opts.OnBinaryUpgraded, homeDir),
 	}, nil
+}
+
+func reportUpgradeProgress(fn func(stage, message string, percent int), stage, msg string, pct int) {
+	if fn != nil {
+		fn(stage, msg, pct)
+	}
 }
 
 func runUpgradeHook(fn func(string) error, homeDir string) []string {

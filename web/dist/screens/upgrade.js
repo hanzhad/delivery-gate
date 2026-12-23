@@ -6,9 +6,20 @@ import { U } from "../app.js";
 let upgradeCache = null;
 
 export function renderUpgrade({ ctx, header, main }) {
-  let l = !upgradeCache, s = false, d = upgradeCache, err = "", loadSeq = 0;
+  let l = !upgradeCache, d = upgradeCache, err = "", loadSeq = 0;
+  let job = null, pollTimer = null, relaunching = false;
+
+  const stopPoll = () => {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  };
 
   const refresh = () => {
+    stopPoll();
+    job = null;
+    relaunching = false;
     upgradeCache = null;
     d = null;
     load(true);
@@ -21,12 +32,113 @@ export function renderUpgrade({ ctx, header, main }) {
     return U.el("span", { className: `dg-badge dg-bump-badge dg-bump--${bump} dg-badge--${tone}` }, label);
   };
 
+  const schedulePoll = () => {
+    stopPoll();
+    pollTimer = setTimeout(pollStatus, 300);
+  };
+
+  const pollStatus = async () => {
+    if (!main.isConnected) {
+      stopPoll();
+      return;
+    }
+    try {
+      const st = await ctx.api("/api/v1/updates/upgrade/status");
+      if (!main.isConnected) return;
+      job = st;
+      draw();
+      if (st.state === "running") {
+        schedulePoll();
+        return;
+      }
+      if (st.state === "done") {
+        const ver = st.latest_version || d?.upgrade?.latest_version || "";
+        const caps = await ctx.getCapabilities().catch(() => ({}));
+        if (!main.isConnected) return;
+        if (caps?.relaunch) {
+          relaunching = true;
+          job = { ...st, percent: 100, message: "Restarting Delivery Gate..." };
+          draw();
+          await new Promise((r) => setTimeout(r, 600));
+          if (!main.isConnected) return;
+          try {
+            await ctx.api("/api/v1/app/relaunch", { method: "POST", body: { confirm_owner: true } });
+          } catch (e) {
+            relaunching = false;
+            job = { ...st, state: "error", error: e.message };
+            draw();
+          }
+          return;
+        }
+        ctx.toast(ver ? `Upgraded to v${ver}.` : "Upgrade complete.");
+        refresh();
+      }
+    } catch (e) {
+      if (!main.isConnected) return;
+      job = { state: "error", error: e.message };
+      draw();
+    }
+  };
+
+  const startUpgrade = () => {
+    ctx.confirmOwner({
+      title: "Upgrade",
+      subtitle: "Install release.",
+      confirmLabel: "Upgrade",
+      onConfirm: async () => {
+        try {
+          let st;
+          try {
+            st = await ctx.api("/api/v1/updates/upgrade/start", {
+              method: "POST",
+              body: { confirm_owner: true },
+            });
+          } catch (startErr) {
+            if (!String(startErr?.message || "").includes("404")) throw startErr;
+            st = await ctx.api("/api/v1/updates/upgrade", {
+              method: "POST",
+              body: { confirm_owner: true },
+            });
+            refresh();
+            return;
+          }
+          job = st.status || st;
+          draw();
+          if (job.state === "running") schedulePoll();
+          else if (job.state === "done") pollStatus();
+        } catch (e) {
+          job = { state: "error", error: e.message };
+          draw();
+        }
+      },
+    });
+  };
+
+  const drawProgress = () => {
+    if (!job || (job.state !== "running" && job.state !== "done" && !relaunching)) return null;
+    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+    const ver = job.latest_version || d?.upgrade?.latest_version || "";
+    const msg = relaunching
+      ? "Restarting Delivery Gate..."
+      : job.state === "done"
+        ? (ver ? `Upgraded to v${ver}.` : "Upgrade complete.")
+        : (job.message || "Upgrading...");
+    return U.el("div", { className: "dg-progress-wrap" },
+      U.el("div", { className: "dg-progress-meta" },
+        U.el("span", {}, msg),
+        U.bdg(`${Math.round(pct)}%`, "neutral"),
+      ),
+      U.el("progress", { className: "dg-progress", max: 100, value: pct }),
+    );
+  };
+
   const draw = () => {
     const up = d?.upgrade || {};
     const hasUpgrade = Boolean(d?.upgrade);
     const curVer = up.current_version || "dev";
     const latestVer = up.latest_version || "";
     const bump = up.update_available ? semverBump(curVer, latestVer) : "none";
+    const busy = Boolean(relaunching || job?.state === "running");
 
     U.set(header, U.row(
       U.h1("Upgrade"),
@@ -35,17 +147,17 @@ export function renderUpgrade({ ctx, header, main }) {
       bumpBadge(bump),
       up.platform ? U.bdg(up.platform) : null,
     ), U.row(
-      U.btn("Check again", refresh, "refresh", "tonal"),
+      Button({ label: "Check again", variant: "tonal", icon: "refresh", disabled: busy, onClick: refresh }),
       Button({
         label: up.update_available ? `Upgrade ${latestVer}` : "Upgrade",
         variant: "primary",
         icon: "arrow-up-circle",
-        disabled: l || s,
-        onClick: () => ctx.ownerPost("Upgrade", "Install release.", "/api/v1/updates/upgrade", {}, "Upgraded.", refresh),
+        disabled: l || busy,
+        onClick: startUpgrade,
       }),
     ));
 
-    if (l || s) {
+    if (l) {
       U.set(main, Skeleton({ lines: 4 }));
       return;
     }
@@ -67,6 +179,7 @@ export function renderUpgrade({ ctx, header, main }) {
           latestVer ? U.bdg(`Latest: ${latestVer}`, "neutral") : null,
         ),
         up.platform ? U.sub(`Platform: ${up.platform}`) : null,
+        drawProgress(),
       ))
       : EmptyState({
         icon: "arrow-up-circle",
@@ -74,7 +187,8 @@ export function renderUpgrade({ ctx, header, main }) {
         description: "Run Check again to inspect the latest core release.",
       });
 
-    U.set(main, d?.upgrade_error ? U.Err(d.upgrade_error) : null, body);
+    const jobErr = job?.state === "error" && job?.error ? U.Err(job.error) : null;
+    U.set(main, d?.upgrade_error ? U.Err(d.upgrade_error) : null, jobErr, body);
   };
 
   const load = async (force = false) => {
