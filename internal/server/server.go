@@ -252,7 +252,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		}
 		return out, nil
 	case "GET projects":
-		projs, err := runtime.LoadKnownProjects(s.Env.StateDir)
+		projs, _, err := runtime.PruneMissingKnownProjects(s.Env.StateDir)
 		return M{"ok": true, "projects": slices.Clone(projs)}, err
 	case "GET global":
 		return s.handleGlobalGet()
@@ -623,6 +623,26 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		return s.handleProjectEnvPut(r, kp, lock)
 	case "POST rules-sync":
 		return runtime.SyncProjectRules(r.Context(), kp.ProjectRoot, runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+	case "POST remove":
+		body, err := decodeBody(r, true)
+		if err != nil {
+			return nil, err
+		}
+		deleted := false
+		if delCfg, _ := body["delete_config"].(bool); delCfg {
+			dgDir := filepath.Join(kp.ProjectRoot, ".delivery-gate")
+			if core.IsPathLink(dgDir) {
+				return nil, core.NewConfigError("TAMPER_DETECTED", "symlinked .delivery-gate directory refused")
+			}
+			if err := os.RemoveAll(dgDir); err != nil {
+				return nil, core.NewConfigError("BLOCKED_INFRA", "remove .delivery-gate failed: "+err.Error())
+			}
+			deleted = true
+		}
+		if _, _, err := runtime.RemoveKnownProject(s.Env.StateDir, kp.ProjectSlug); err != nil {
+			return nil, err
+		}
+		return M{"ok": true, "removed": kp.ProjectSlug, "project_root": kp.ProjectRoot, "deleted_config": deleted}, nil
 	}
 	if strings.HasPrefix(route, "POST apps/") && strings.HasSuffix(route, "/toggle") {
 		name := strings.TrimSuffix(strings.TrimPrefix(route, "POST apps/"), "/toggle")

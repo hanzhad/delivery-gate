@@ -749,6 +749,72 @@ func LoadKnownProjects(stateDir string) ([]KnownProject, error) {
 	return out, nil
 }
 
+// RemoveKnownProject deletes a known-project entry matching target by slug or canonical root.
+func RemoveKnownProject(stateDir, target string) (KnownProject, bool, error) {
+	projects, err := readKnownProjectsMap(stateDir)
+	if err != nil {
+		return KnownProject{}, false, err
+	}
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return KnownProject{}, false, nil
+	}
+	var matchKey string
+	var removed KnownProject
+	for k, entry := range projects {
+		if entry.ProjectSlug == trimmed {
+			matchKey, removed = k, entry
+			break
+		}
+	}
+	if matchKey == "" {
+		canonTarget := canonicalProjectRoot(trimmed)
+		if entry, ok := projects[canonTarget]; ok {
+			matchKey, removed = canonTarget, entry
+		}
+	}
+	if matchKey == "" {
+		return KnownProject{}, false, nil
+	}
+	delete(projects, matchKey)
+	if _, err := writeKnownProjectsMap(stateDir, projects); err != nil {
+		return KnownProject{}, false, err
+	}
+	return removed, true, nil
+}
+
+// PruneMissingKnownProjects removes known-project entries whose config.json is missing.
+func PruneMissingKnownProjects(stateDir string) ([]KnownProject, []KnownProject, error) {
+	projects, err := readKnownProjectsMap(stateDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys := make([]string, 0, len(projects))
+	for k := range projects {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	remaining := make([]KnownProject, 0, len(keys))
+	pruned := []KnownProject{}
+	for _, k := range keys {
+		entry := projects[k]
+		dgDir := filepath.Join(entry.ProjectRoot, ".delivery-gate")
+		cfgPath := filepath.Join(dgDir, "config.json")
+		if core.IsPathLink(dgDir) || core.IsPathLink(cfgPath) || pathExists(cfgPath) {
+			remaining = append(remaining, entry)
+			continue
+		}
+		delete(projects, k)
+		pruned = append(pruned, entry)
+	}
+	if len(pruned) > 0 {
+		if _, err := writeKnownProjectsMap(stateDir, projects); err != nil {
+			return nil, nil, err
+		}
+	}
+	return remaining, pruned, nil
+}
+
 // RecordKnownProject persists a synced project root in known-projects.json.
 func RecordKnownProject(stateDir, projectRoot, repo string) (string, error) {
 	resolved := canonicalProjectRoot(projectRoot)
