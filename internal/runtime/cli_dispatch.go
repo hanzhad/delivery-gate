@@ -160,7 +160,11 @@ dispatch:
 		return RunHarnessCLI(context.Background(), &nc, sysArgs)
 	case "shell-harness":
 		if nc.ShellHarness != nil {
-			return nc.ShellHarness(context.Background(), &nc, sysArgs)
+			shArgs := sysArgs
+			if len(rest) > 0 && rest[0] == "exec" {
+				shArgs = rest
+			}
+			return nc.ShellHarness(context.Background(), &nc, shArgs)
 		}
 		return 2
 	case "mcp":

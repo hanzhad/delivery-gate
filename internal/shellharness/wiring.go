@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strings"
 
@@ -105,11 +106,27 @@ func (r runtimeQuarantineRunner) RunQuarantineClone(ctx context.Context, req ux.
 	return ParseQuarantineResult(exitCode, raw), nil
 }
 
+func discoverProfiles(userHome string) (profiles, gitBash []string) {
+	if userHome == "" { return nil, nil }
+	if goruntime.GOOS == "windows" {
+		for _, n := range []string{".profile", ".bashrc", ".bash_profile"} {
+			if p := filepath.Join(userHome, n); func() bool { _, err := os.Stat(p); return err == nil }() { gitBash = append(gitBash, p) }
+		}
+		return nil, gitBash
+	}
+	for _, n := range []string{".profile", ".bashrc", ".zshrc"} {
+		if p := filepath.Join(userHome, n); func() bool { _, err := os.Stat(p); return err == nil }() { profiles = append(profiles, p) }
+	}
+	if len(profiles) == 0 { profiles = []string{filepath.Join(userHome, ".profile")} }
+	return profiles, nil
+}
+
 func buildManager(homeDir string) install.Manager {
 	userHome, _ := os.UserHomeDir()
 	binPath, _ := os.Executable()
 	ps, _ := defaultPathStore()
-	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
+	profiles, gitBash := discoverProfiles(userHome)
+	return install.Manager{HomeDir: homeDir, UserHome: userHome, BinaryPath: binPath, ProfileTargets: profiles, GitBashProfiles: gitBash, PathStore: ps, SystemPathEntries: defaultSystemPathEntries}
 }
 
 // RefreshShims refreshes installed shell harness shims after a binary upgrade.
