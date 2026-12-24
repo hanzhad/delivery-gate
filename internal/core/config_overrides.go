@@ -495,9 +495,10 @@ func resolveRawConfigWithLocal(projectRoot string, raw, localRaw map[string]any,
 	var guidance []PresetRef
 	var dependents map[string][]string
 	var warnings []string
+	disabled := map[string]bool{}
 	for _, src := range []map[string]any{parent, ent, m} {
 		if rawP, exists := src["presets"]; exists {
-			sl, sr, sg, sd, sw, err := expandPresetsResolved(rawP, opts.PresetLoader, 1, nil)
+			sl, sr, sg, sd, sw, err := expandPresetsResolved(rawP, opts.PresetLoader, 1, nil, disabled)
 			if err != nil {
 				return ProjectConfig{}, err
 			}
@@ -514,7 +515,7 @@ func resolveRawConfigWithLocal(projectRoot string, raw, localRaw map[string]any,
 	)
 	var localDeps map[string][]string
 	var localWarns []string
-	layers, refs, guidance, localDeps, localWarns, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts)
+	layers, refs, guidance, localDeps, localWarns, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts, disabled)
 	if err != nil {
 		return ProjectConfig{}, err
 	}

@@ -657,3 +657,56 @@ func TestPresetEnabledInvalidTypeRejected(t *testing.T) {
 	_, err := ParseConfig(raw, root, opts)
 	assertConfigErr(t, err, "CONFIG_ERROR")
 }
+
+func TestPresetDisabledPropagatesAcrossLayers(t *testing.T) {
+	root := t.TempDir()
+	presets := map[string]map[string]any{
+		"org/a": {
+			"version": 4,
+			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app"}},
+		},
+		"org/b": {
+			"version": 4,
+			"presets": []any{map[string]any{"app": "org", "name": "a"}},
+			"apps":    map[string]any{"hk": map[string]any{"app": "hook-app"}},
+		},
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
+	}
+	baseRaw := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"repo":    "acme/ex",
+		"presets": []any{
+			map[string]any{"app": "org", "name": "a", "enabled": false},
+		},
+	}
+	localRaw := map[string]any{
+		"presets": []any{
+			map[string]any{"app": "org", "name": "b"},
+		},
+	}
+	cfg, err := parseConfigWithLocal(baseRaw, localRaw, true, root, opts)
+	if err != nil {
+		t.Fatalf("parseConfigWithLocal failed: %v", err)
+	}
+	pb, ok := findPresetRef(cfg.Presets, "org", "b")
+	if !ok {
+		t.Fatalf("expected org/b in cfg.Presets, got %+v", cfg.Presets)
+	}
+	if pb.IsEnabled() {
+		t.Fatalf("org/b IsEnabled() = true, want false")
+	}
+	if len(cfg.Apps) != 0 {
+		t.Errorf("cfg.Apps = %+v, want empty", cfg.Apps)
+	}
+	if len(cfg.GuidancePresets) != 0 {
+		t.Errorf("cfg.GuidancePresets = %+v, want empty", cfg.GuidancePresets)
+	}
+	wantWarn := "preset org/b disabled because dependency org/a is disabled"
+	if !slices.Contains(cfg.PresetWarnings, wantWarn) {
+		t.Errorf("PresetWarnings = %v, want %q", cfg.PresetWarnings, wantWarn)
+	}
+}

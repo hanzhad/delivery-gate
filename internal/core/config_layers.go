@@ -372,11 +372,11 @@ func collectTransitivePresetDeps(pd map[string]any, ldr PresetLoader, depth int,
 }
 
 func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, []PresetRef, error) {
-	layers, refs, guidance, _, _, err := expandPresetsResolved(rawP, ldr, depth, stack)
+	layers, refs, guidance, _, _, err := expandPresetsResolved(rawP, ldr, depth, stack, nil)
 	return layers, refs, guidance, err
 }
 
-func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, []PresetRef, map[string][]string, []string, error) {
+func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []PresetRef, inheritedDisabled map[string]bool) ([]configLayer, []PresetRef, []PresetRef, map[string][]string, []string, error) {
 	items, ok := asAnySlice(rawP)
 	if !ok {
 		return nil, nil, nil, nil, nil, NewConfigError("", "presets")
@@ -386,7 +386,12 @@ func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []Preset
 	}
 	v3, presetRefKeys := ConfigVersion, keySet("app name enabled")
 	parsed := make([]PresetRef, 0, len(items))
-	disabledSet := map[string]bool{}
+	disabledSet := make(map[string]bool, len(inheritedDisabled))
+	for k, v := range inheritedDisabled {
+		if v {
+			disabledSet[k] = true
+		}
+	}
 	for _, it := range items {
 		ref, err := parsePresetRefItem(it, presetRefKeys)
 		if err != nil {
@@ -458,13 +463,14 @@ func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []Preset
 		}
 		if disabledDep != "" {
 			falseVal := false
+			disabledSet[key] = true
 			refs = append(refs, PresetRef{App: ap, Name: nm, Enabled: &falseVal})
 			warnings = append(warnings, fmt.Sprintf("preset %s disabled because dependency %s is disabled", key, disabledDep))
 			continue
 		}
 		var branchGuidance []PresetRef
 		if subP, exists := pd["presets"]; exists {
-			sl, sr, sg, sd, sw, err := expandPresetsResolved(subP, ldr, depth+1, nextStack)
+			sl, sr, sg, sd, sw, err := expandPresetsResolved(subP, ldr, depth+1, nextStack, disabledSet)
 			if err != nil {
 				return nil, nil, nil, nil, nil, err
 			}
@@ -492,6 +498,13 @@ func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []Preset
 		layers = append(layers, configLayer{data: excludeKeys(pd, "version", "presets", "tags", "replaces_guidance", "suppress_guidance", "preset_type", "folder"), inPreset: true})
 		refs = append(refs, ref)
 		guidance = appendPresetRefDedup(guidance, ref)
+	}
+	if inheritedDisabled != nil {
+		for k, v := range disabledSet {
+			if v {
+				inheritedDisabled[k] = true
+			}
+		}
 	}
 	return layers, refs, guidance, dependents, warnings, nil
 }
