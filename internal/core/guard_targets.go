@@ -42,15 +42,15 @@ type GuardTargetOptions struct {
 
 var (
 	guardTargetPathKeys = []string{"path", "project_root", "source", "destination"}
-	guardDirChangeCmds = wordSet("cd pushd popd set-location sl push-location pop-location")
-	guardCDFlags       = wordSet("-l -p -e -@ /d -path -literalpath -passthru")
-	guardPatternCmds   = wordSet("grep rg egrep fgrep sed awk perl")
-	guardRecursiveCmds = wordSet("grep rg egrep fgrep rm cp chmod chown ls")
-	guardFilePosCmds   = wordSet("cat head tail ls stat readlink realpath pytest bash sh dash zsh")
-	guardNonPathFlags  = wordSet("-m --message -o --push-option --repo --head --base -e --expression --regexp -k --branch --tag --title --body --format --remote --ref --version --name --holder --session --workspace-id")
-	guardGitSkipFlags  = wordSet("-c --git-dir --namespace --super-prefix --exec-path")
-	guardGitPathCmds   = wordSet("apply add rm mv restore")
-	guardGitCmdSkip    = wordSet("-c --git-dir --namespace --super-prefix --exec-path -m --message -o --push-option --repo --head --base --receive-pack --exec -b -B")
+	guardDirChangeCmds  = wordSet("cd pushd popd set-location sl push-location pop-location")
+	guardCDFlags        = wordSet("-l -p -e -@ /d -path -literalpath -passthru")
+	guardPatternCmds    = wordSet("grep rg egrep fgrep sed awk perl")
+	guardRecursiveCmds  = wordSet("grep rg egrep fgrep rm cp chmod chown ls")
+	guardFilePosCmds    = wordSet("cat head tail ls stat readlink realpath pytest bash sh dash zsh")
+	guardNonPathFlags   = wordSet("-m --message -o --push-option --repo --head --base -e --expression --regexp -k --branch --tag --title --body --format --remote --ref --version --name --holder --session --workspace-id")
+	guardGitSkipFlags   = wordSet("-c --git-dir --namespace --super-prefix --exec-path")
+	guardGitPathCmds    = wordSet("apply add rm mv restore")
+	guardGitCmdSkip     = wordSet("-c --git-dir --namespace --super-prefix --exec-path -m --message -o --push-option --repo --head --base --receive-pack --exec -b -B")
 
 	guardURLSchemeRe  = regexp.MustCompile(`(?i)(?:https?|ssh|git|file)://`)
 	guardWinAbsRe     = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
@@ -219,6 +219,10 @@ func extractMapPaths(u map[string]any) []string {
 }
 
 func extractRawCommandTokens(u map[string]any) []ShellToken {
+	return extractRawCommandTokensWithDialect(u, ShellDialectPOSIX)
+}
+
+func extractRawCommandTokensWithDialect(u map[string]any, dialect ShellDialect) []ShellToken {
 	if u == nil {
 		return nil
 	}
@@ -238,7 +242,7 @@ func extractRawCommandTokens(u map[string]any) []ShellToken {
 		switch seq := v.(type) {
 		case string:
 			if s := strings.TrimSpace(seq); s != "" {
-				appendToks("s:"+s, TokenizeShell(s, true))
+				appendToks("s:"+s, ParseShell(s, dialect).Tokens)
 			}
 		case []string:
 			if len(seq) == 0 {
@@ -265,7 +269,7 @@ func extractRawCommandTokens(u map[string]any) []ShellToken {
 			appendToks("a:"+strings.Join(parts, "\x00"), toks)
 		}
 	}
-	for _, k := range []string{"argv", "command", "cmd"} {
+	for _, k := range []string{"argv", "command", "cmd", "script"} {
 		addVal(u[k])
 	}
 	for uk, uv := range u {
@@ -536,7 +540,7 @@ func ExtractGuardTargets(toolName string, args any, opts GuardTargetOptions) Gua
 		}
 	}
 	var segments []ExtractedCommandSegment
-	if rawToks := extractRawCommandTokens(unwrapped.Args); len(rawToks) > 0 {
+	if rawToks := extractRawCommandTokensWithDialect(unwrapped.Args, defaultShellDialect(opts.IsWindows)); len(rawToks) > 0 {
 		var process func(sp []ShellToken, jn, cd string, sk *[]string, sub, pdc bool) string
 		process = func(sp []ShellToken, jn, cd string, sk *[]string, sub, pdc bool) string {
 			uw := UnwrapCommand(sp, opts.CLIModuleAliases, cd)

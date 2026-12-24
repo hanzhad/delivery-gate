@@ -81,6 +81,29 @@ func (r ShellParseResult) HasLexError() bool { return r.hasSev(AmbiguitySeverity
 // HasOpaqueConstruct reports whether any diagnostic marks a statically opaque construct.
 func (r ShellParseResult) HasOpaqueConstruct() bool { return r.hasSev(AmbiguitySeverityOpaque) }
 
+// GuardCommandSegment is the serializable segment summary shared across guard boundaries.
+type GuardCommandSegment struct {
+	Tokens, RawTokens, Redirections []string
+	WrapperPrefix, EnvAssignments   []string
+	JoinerAfter, Cwd                string
+	HasRedirect, HasSubexpr         bool
+	HasBacktick, ParseAmbiguous     bool
+	Dialect                         ShellDialect
+}
+
+// ExecParseAnalysis is the unified parse and unwrap analysis for an exec tool call.
+type ExecParseAnalysis struct {
+	Dialect                                ShellDialect           `json:"shell_dialect"`
+	Pipelines                              []string               `json:"exec_pipeline,omitempty"`
+	RawCommands                            []string               `json:"raw_commands,omitempty"`
+	Segments                               []GuardCommandSegment  `json:"command_segments,omitempty"`
+	Diagnostics                            []ShellParseDiagnostic `json:"parse_diagnostics,omitempty"`
+	ParseReasons                           []string               `json:"parse_reasons,omitempty"`
+	ParseStatus                            string                 `json:"parse_status"`
+	ParseAmbiguous, HasLexError, HasOpaque bool
+	HasSubexpr, HasBacktick                bool
+}
+
 const shellMaxNestDepth = 16
 
 // ParseShell lexes a command string using the specified shell dialect.
@@ -93,6 +116,24 @@ func ParseShell(text string, dialect ShellDialect) ShellParseResult {
 	default:
 		return parseShellPOSIX(text)
 	}
+}
+
+func defaultShellDialect(isWindows bool) ShellDialect {
+	if isWindows {
+		return ShellDialectPowerShell
+	}
+	return ShellDialectPOSIX
+}
+
+func shellTokenValues(tokens []ShellToken) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	out := make([]string, len(tokens))
+	for i, t := range tokens {
+		out[i] = t.Value
+	}
+	return out
 }
 
 func splitShellSegmentsFiltered(tokens []ShellToken) []ShellSegment {
@@ -275,11 +316,82 @@ func parseShellCmd(text string) ShellParseResult {
 	return res
 }
 
-func parseShellPOSIX(text string) ShellParseResult {
-	toks := TokenizeShell(text, true)
-	return ShellParseResult{
-		Dialect:  ShellDialectPOSIX,
-		Tokens:   toks,
-		Segments: splitShellSegmentsFiltered(toks),
+// ExtractExecAnalysis performs a single dialect-aware parse and unwrap analysis for exec args.
+func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
+	dialect := defaultShellDialect(ctx.IsWindows)
+	an := ExecParseAnalysis{Dialect: dialect, ParseStatus: "ok"}
+	argMap, _ := args.(map[string]any)
+	if argMap == nil {
+		return an
 	}
+	an.RawCommands = extractRawCommandStrings(argMap)
+	var allSegs []ShellSegment
+	for _, raw := range an.RawCommands {
+		pr := ParseShell(raw, dialect)
+		an.Diagnostics = append(an.Diagnostics, pr.Diagnostics...)
+		an.HasSubexpr, an.HasBacktick = an.HasSubexpr || pr.HasSubexpr, an.HasBacktick || pr.HasBacktick
+		allSegs = append(allSegs, pr.Segments...)
+	}
+	if len(allSegs) == 0 {
+		allSegs = splitShellSegmentsFiltered(extractRawCommandTokensWithDialect(argMap, dialect))
+	}
+	seenPipe, prevPipe := map[string]bool{}, ""
+	var walk func(seg ShellSegment, dir, jn string, sd ShellDialect, pfx, envs []string)
+	walk = func(seg ShellSegment, dir, jn string, sd ShellDialect, pfx, envs []string) {
+		un := UnwrapCommand(seg.Tokens, ctx.CLIModuleAliases, dir)
+		an.Diagnostics = append(an.Diagnostics, un.Diagnostics...)
+		effD := sd
+		if un.InnerDialect != "" {
+			effD = un.InnerDialect
+		}
+		effPfx := append(append([]string(nil), pfx...), un.WrapperPrefix...)
+		effEnv := append(append([]string(nil), envs...), un.EnvAssignments...)
+		if hasControlOp(un.Tokens) {
+			subs := splitShellSegmentsFiltered(un.Tokens)
+			for idx, sub := range subs {
+				ej := sub.JoinerAfter
+				if idx == len(subs)-1 && ej == "" {
+					ej = jn
+				}
+				walk(sub, un.Dir, ej, effD, effPfx, effEnv)
+			}
+			return
+		}
+		cmdToks, redirs := SplitRedirections(un.Tokens, ctx.IsWindows)
+		cmdView := strings.Join(cmdToks, " ")
+		if prevPipe != "" && cmdView != "" {
+			if pair := prevPipe + " | " + cmdView; !seenPipe[pair] {
+				seenPipe[pair], an.Pipelines = true, append(an.Pipelines, pair)
+			}
+		}
+		if jn == "|" && cmdView != "" {
+			prevPipe = cmdView
+		} else {
+			prevPipe = ""
+		}
+		an.Segments = append(an.Segments, GuardCommandSegment{
+			Tokens: cmdToks, RawTokens: shellTokenValues(seg.Tokens), JoinerAfter: jn,
+			HasRedirect: len(redirs) > 0, HasSubexpr: seg.HasSubexpr, HasBacktick: seg.HasBacktick,
+			Redirections: redirs, WrapperPrefix: effPfx, EnvAssignments: effEnv,
+			Cwd: un.Dir, Dialect: effD, ParseAmbiguous: len(un.Diagnostics) > 0,
+		})
+	}
+	for _, seg := range allSegs {
+		walk(seg, guardBaseDir(ctx), seg.JoinerAfter, dialect, nil, nil)
+	}
+	seenReason := map[string]bool{}
+	for _, d := range an.Diagnostics {
+		an.HasLexError = an.HasLexError || d.Severity == AmbiguitySeverityError
+		an.HasOpaque = an.HasOpaque || d.Severity == AmbiguitySeverityOpaque
+		if k := string(d.Kind); k != "" && !seenReason[k] {
+			seenReason[k], an.ParseReasons = true, append(an.ParseReasons, k)
+		}
+	}
+	an.ParseAmbiguous = an.HasLexError || an.HasOpaque
+	if an.HasLexError {
+		an.ParseStatus = "ambiguous"
+	} else if an.HasOpaque {
+		an.ParseStatus = "opaque"
+	}
+	return an
 }
