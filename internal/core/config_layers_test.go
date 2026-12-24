@@ -1,6 +1,8 @@
 package core
 
 import (
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -433,4 +435,225 @@ func TestPresetGuidanceResolutionMatrix(t *testing.T) {
 			t.Errorf("ValidatePresetRefString(%v) succeeded, want error", bad)
 		}
 	}
+}
+
+func findPresetRef(presets []PresetRef, app, name string) (PresetRef, bool) {
+	for _, p := range presets {
+		if p.App == app && p.Name == name {
+			return p, true
+		}
+	}
+	return PresetRef{}, false
+}
+
+func TestPresetEnabledFalseSkipsContributions(t *testing.T) {
+	root := t.TempDir()
+	presets := map[string]map[string]any{
+		"org/a": {
+			"version": 4,
+			"apps": map[string]any{
+				"forge": map[string]any{"app": "forge-app"},
+			},
+			"roles": map[string]any{
+				"reviewer": map[string]any{"enabled": false},
+			},
+			"path_rules": []any{
+				map[string]any{
+					"name":                 "docs",
+					"when_all_files_match": []any{"docs/**"},
+					"apps":                 map[string]any{"forge": map[string]any{"enabled": false}},
+				},
+			},
+		},
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
+	}
+	raw := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"repo":    "acme/ex",
+		"presets": []any{
+			map[string]any{"app": "org", "name": "a", "enabled": false},
+		},
+	}
+	cfg, err := ParseConfig(raw, root, opts)
+	if err != nil {
+		t.Fatalf("ParseConfig failed: %v", err)
+	}
+	p, ok := findPresetRef(cfg.Presets, "org", "a")
+	if !ok {
+		t.Fatalf("expected org/a preserved in cfg.Presets, got %+v", cfg.Presets)
+	}
+	if p.Enabled == nil || *p.Enabled {
+		t.Fatalf("org/a Enabled = %v, want *false", p.Enabled)
+	}
+	if p.IsEnabled() {
+		t.Fatalf("org/a IsEnabled() = true, want false")
+	}
+	if len(cfg.Apps) != 0 {
+		t.Errorf("cfg.Apps = %+v, want empty", cfg.Apps)
+	}
+	if len(cfg.Roles) != 0 {
+		t.Errorf("cfg.Roles = %+v, want empty", cfg.Roles)
+	}
+	if len(cfg.PathRules) != 0 {
+		t.Errorf("cfg.PathRules = %+v, want empty", cfg.PathRules)
+	}
+	if len(cfg.GuidancePresets) != 0 {
+		t.Errorf("cfg.GuidancePresets = %+v, want empty", cfg.GuidancePresets)
+	}
+}
+
+func TestPresetDisabledDependencyCascade(t *testing.T) {
+	root := t.TempDir()
+	presets := map[string]map[string]any{
+		"org/a": {
+			"version": 4,
+			"apps":    map[string]any{"forge": map[string]any{"app": "forge-app"}},
+		},
+		"org/b": {
+			"version": 4,
+			"presets": []any{map[string]any{"app": "org", "name": "a"}},
+			"apps":    map[string]any{"hk": map[string]any{"app": "hook-app"}},
+		},
+		"org/c": {
+			"version": 4,
+			"presets": []any{map[string]any{"app": "org", "name": "b"}},
+			"apps":    map[string]any{"ci": map[string]any{"app": "check-app"}},
+		},
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader:      func(a, n string) (map[string]any, error) { return presets[a+"/"+n], nil },
+	}
+
+	t.Run("direct dependent disabled with warning", func(t *testing.T) {
+		raw := map[string]any{
+			"version": 4,
+			"kind":    "repo",
+			"repo":    "acme/ex",
+			"presets": []any{
+				map[string]any{"app": "org", "name": "a", "enabled": false},
+				map[string]any{"app": "org", "name": "b"},
+			},
+		}
+		cfg, err := ParseConfig(raw, root, opts)
+		if err != nil {
+			t.Fatalf("ParseConfig failed: %v", err)
+		}
+		pb, ok := findPresetRef(cfg.Presets, "org", "b")
+		if !ok {
+			t.Fatalf("expected org/b in cfg.Presets, got %+v", cfg.Presets)
+		}
+		if pb.Enabled == nil || *pb.Enabled || pb.IsEnabled() {
+			t.Fatalf("org/b Enabled=%v IsEnabled=%v, want disabled", pb.Enabled, pb.IsEnabled())
+		}
+		if len(cfg.Apps) != 0 {
+			t.Errorf("cfg.Apps = %+v, want empty", cfg.Apps)
+		}
+		if len(cfg.GuidancePresets) != 0 {
+			t.Errorf("cfg.GuidancePresets = %+v, want empty", cfg.GuidancePresets)
+		}
+		if !slices.Contains(cfg.PresetDependents["org/a"], "org/b") {
+			t.Errorf("PresetDependents[org/a] = %v, want to contain org/b", cfg.PresetDependents["org/a"])
+		}
+		wantWarn := "preset org/b disabled because dependency org/a is disabled"
+		if !slices.Contains(cfg.PresetWarnings, wantWarn) {
+			t.Errorf("PresetWarnings = %v, want %q", cfg.PresetWarnings, wantWarn)
+		}
+	})
+
+	t.Run("transitive 3-level chain disabled", func(t *testing.T) {
+		raw := map[string]any{
+			"version": 4,
+			"kind":    "repo",
+			"repo":    "acme/ex",
+			"presets": []any{
+				map[string]any{"app": "org", "name": "a", "enabled": false},
+				map[string]any{"app": "org", "name": "b"},
+				map[string]any{"app": "org", "name": "c"},
+			},
+		}
+		cfg, err := ParseConfig(raw, root, opts)
+		if err != nil {
+			t.Fatalf("ParseConfig failed: %v", err)
+		}
+		for _, nm := range []string{"a", "b", "c"} {
+			p, ok := findPresetRef(cfg.Presets, "org", nm)
+			if !ok {
+				t.Fatalf("expected org/%s in cfg.Presets, got %+v", nm, cfg.Presets)
+			}
+			if p.Enabled == nil || *p.Enabled || p.IsEnabled() {
+				t.Errorf("org/%s Enabled=%v IsEnabled=%v, want disabled", nm, p.Enabled, p.IsEnabled())
+			}
+		}
+		if len(cfg.Apps) != 0 {
+			t.Errorf("cfg.Apps = %+v, want empty", cfg.Apps)
+		}
+		if len(cfg.GuidancePresets) != 0 {
+			t.Errorf("cfg.GuidancePresets = %+v, want empty", cfg.GuidancePresets)
+		}
+		deps := cfg.PresetDependents["org/a"]
+		if !slices.Contains(deps, "org/b") || !slices.Contains(deps, "org/c") {
+			t.Errorf("PresetDependents[org/a] = %v, want to contain org/b and org/c", deps)
+		}
+		var sawB, sawC bool
+		for _, w := range cfg.PresetWarnings {
+			if strings.Contains(w, "preset org/b disabled because dependency") {
+				sawB = true
+			}
+			if strings.Contains(w, "preset org/c disabled because dependency") {
+				sawC = true
+			}
+		}
+		if !sawB || !sawC {
+			t.Errorf("PresetWarnings = %v, want warnings for both org/b and org/c", cfg.PresetWarnings)
+		}
+	})
+
+	t.Run("backwards compatible expansion when parent omitted", func(t *testing.T) {
+		raw := map[string]any{
+			"version": 4,
+			"kind":    "repo",
+			"repo":    "acme/ex",
+			"presets": []any{
+				map[string]any{"app": "org", "name": "b"},
+			},
+		}
+		cfg, err := ParseConfig(raw, root, opts)
+		if err != nil {
+			t.Fatalf("ParseConfig failed: %v", err)
+		}
+		if len(cfg.PresetWarnings) != 0 {
+			t.Errorf("PresetWarnings = %v, want empty", cfg.PresetWarnings)
+		}
+		if _, ok := findPresetRef(cfg.Presets, "org", "a"); !ok {
+			t.Errorf("expected org/a expanded in cfg.Presets, got %+v", cfg.Presets)
+		}
+		if len(cfg.Apps) != 2 {
+			t.Errorf("len(cfg.Apps) = %d (%+v), want 2", len(cfg.Apps), cfg.Apps)
+		}
+	})
+}
+
+func TestPresetEnabledInvalidTypeRejected(t *testing.T) {
+	root := t.TempDir()
+	opts := ParseOptions{
+		AppManifestLoader: testManifestsWithHooks,
+		PresetLoader: func(a, n string) (map[string]any, error) {
+			return map[string]any{"version": 4, "apps": map[string]any{}}, nil
+		},
+	}
+	raw := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"repo":    "acme/ex",
+		"presets": []any{
+			map[string]any{"app": "org", "name": "a", "enabled": "no"},
+		},
+	}
+	_, err := ParseConfig(raw, root, opts)
+	assertConfigErr(t, err, "CONFIG_ERROR")
 }

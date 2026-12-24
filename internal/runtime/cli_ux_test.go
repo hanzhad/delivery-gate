@@ -3,8 +3,11 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -150,4 +153,75 @@ func TestConfigSetGlobalInvalidPresetRefReadableError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateHomePresetRefEnabled(t *testing.T) {
+	if err := validateHomePresetRef(map[string]any{"app": "org", "name": "a", "enabled": false}, 0); err != nil {
+		t.Fatalf("expected enabled=false to be valid, got %v", err)
+	}
+	if err := validateHomePresetRef(map[string]any{"app": "org", "name": "a", "enabled": true}, 0); err != nil {
+		t.Fatalf("expected enabled=true to be valid, got %v", err)
+	}
+	err := validateHomePresetRef(map[string]any{"app": "org", "name": "a", "enabled": "no"}, 0)
+	if err == nil {
+		t.Fatalf("expected non-boolean enabled to fail, got nil")
+	}
+	var te *TrustError
+	if !errors.As(err, &te) || te.Code != "CONFIG_ERROR" {
+		t.Fatalf("expected CONFIG_ERROR TrustError, got %T (%v)", err, err)
+	}
+}
+
+func TestConfigGlobalPresetDependentsAndWarnings(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "dg-home")
+	proj := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	pA := filepath.Join(t.TempDir(), "a.json")
+	pB := filepath.Join(t.TempDir(), "b.json")
+	if err := os.WriteFile(pA, []byte(`{"version":4,"apps":{}}`), 0o600); err != nil {
+		t.Fatalf("write preset a: %v", err)
+	}
+	if err := os.WriteFile(pB, []byte(`{"version":4,"presets":[{"app":"local","name":"a"}],"apps":{}}`), 0o600); err != nil {
+		t.Fatalf("write preset b: %v", err)
+	}
+	if _, err := ImportLocalPreset(home, pA, "a"); err != nil {
+		t.Fatalf("ImportLocalPreset a: %v", err)
+	}
+	if _, err := ImportLocalPreset(home, pB, "b"); err != nil {
+		t.Fatalf("ImportLocalPreset b: %v", err)
+	}
+
+	wantWarn := "preset local/b disabled because dependency local/a is disabled"
+	checkResp := func(label string, stdout string) {
+		t.Helper()
+		var pay struct {
+			PresetDependents map[string][]string `json:"preset_dependents"`
+			Warnings         []string            `json:"warnings"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &pay); err != nil {
+			t.Fatalf("%s decode json failed: %v (stdout=%q)", label, err, stdout)
+		}
+		if !slices.Contains(pay.PresetDependents["local/a"], "local/b") {
+			t.Errorf("%s preset_dependents[local/a] = %v, want to contain local/b", label, pay.PresetDependents["local/a"])
+		}
+		if !slices.Contains(pay.Warnings, wantWarn) {
+			t.Errorf("%s warnings = %v, want %q", label, pay.Warnings, wantWarn)
+		}
+	}
+
+	stdin := `{"version":4,"presets":[{"app":"local","name":"a","enabled":false},{"app":"local","name":"b"}]}`
+	cli, out, errBuf := newTestCLI(t, home, proj, stdin)
+	if rc := RunCLI(cli, []string{"config", "set", "--global", "--stdin-json", "--json"}); rc != 0 {
+		t.Fatalf("config set --global rc=%d stdout=%q stderr=%q", rc, out.String(), errBuf.String())
+	}
+	checkResp("config set --global", out.String())
+
+	cli, out, errBuf = newTestCLI(t, home, proj, "")
+	if rc := RunCLI(cli, []string{"config", "get", "--global", "--json"}); rc != 0 {
+		t.Fatalf("config get --global rc=%d stdout=%q stderr=%q", rc, out.String(), errBuf.String())
+	}
+	checkResp("config get --global", out.String())
 }
