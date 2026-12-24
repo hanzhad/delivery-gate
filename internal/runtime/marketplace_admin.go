@@ -308,13 +308,37 @@ func defaultGlobalPresetsFromIndex(idx map[string]any) []string {
 	return out
 }
 
+func defaultGlobalDisabledPresetsFromIndex(idx map[string]any) []string {
+	pMap, _ := idx["presets"].(map[string]any)
+	if len(pMap) == 0 {
+		return nil
+	}
+	var out []string
+	for _, pn := range slices.Sorted(maps.Keys(pMap)) {
+		meta, ok := pMap[pn].(map[string]any)
+		if !ok {
+			continue
+		}
+		if dg, ok := meta["default_global"].(bool); ok && dg {
+			continue
+		}
+		dgd, ok := meta["default_global_disabled"].(bool)
+		if ok && dgd {
+			if name := strings.TrimSpace(pn); name != "" {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
 func collectPresetAppRefs(homeDir, prov, pn string, lockData map[string]any) ([]string, error) {
 	var collected []string
 	seenApps := map[string]bool{}
 	var walk func(ap, nm string, depth int, stack []core.PresetRef) error
 	walk = func(ap, nm string, depth int, stack []core.PresetRef) error {
 		ref := core.PresetRef{App: ap, Name: nm}
-		if depth > core.MaxPresetDepth || slices.Contains(stack, ref) {
+		if depth > core.MaxPresetDepth || slices.ContainsFunc(stack, func(s core.PresetRef) bool { return s.Key() == ref.Key() }) {
 			return nil
 		}
 		pd, err := LoadVerifiedPreset(homeDir, ap, nm, lockData, nil)
@@ -413,9 +437,14 @@ func autoActivateDefaultGlobalPresets(homeDir string, refs []core.PresetRef) ([]
 		if present[key] {
 			continue
 		}
-		presetsSlice = append(presetsSlice, map[string]any{"app": ref.App, "name": ref.Name})
+		entry := map[string]any{"app": ref.App, "name": ref.Name}
+		if ref.Enabled != nil && !*ref.Enabled {
+			entry["enabled"] = false
+		} else {
+			activated = append(activated, key)
+		}
+		presetsSlice = append(presetsSlice, entry)
 		present[key] = true
-		activated = append(activated, key)
 		changed = true
 	}
 	if !changed {
@@ -473,6 +502,10 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 		for _, pn := range dgNames {
 			addName(pn)
 		}
+		dgdNames := defaultGlobalDisabledPresetsFromIndex(idx)
+		for _, pn := range dgdNames {
+			addName(pn)
+		}
 		for _, pn := range names {
 			pm, ok := pMap[pn].(map[string]any)
 			if !ok {
@@ -487,6 +520,12 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 		for _, pn := range dgNames {
 			if _, ok := pMap[pn].(map[string]any); ok {
 				defaultGlobalRefs = append(defaultGlobalRefs, core.PresetRef{App: prov, Name: pn})
+			}
+		}
+		falseVal := false
+		for _, pn := range dgdNames {
+			if _, ok := pMap[pn].(map[string]any); ok {
+				defaultGlobalRefs = append(defaultGlobalRefs, core.PresetRef{App: prov, Name: pn, Enabled: &falseVal})
 			}
 		}
 		return nil
