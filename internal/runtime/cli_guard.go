@@ -473,7 +473,26 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		cmdSegs = append(cmdSegs, append([]string(nil), req.NormalizedCmd...))
 	}
 	evalArgs := map[string]any{"argv": argvCopy}
-	payload := GuardEvalPayload{ToolName: "shell_exec", CommandSegments: cmdSegs, Tokens: argvCopy, Args: evalArgs, Context: map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}, IsExec: true}
+	isWin := goruntime.GOOS == "windows"
+	analysis := core.ExtractExecAnalysis(evalArgs, core.GuardContext{Cwd: req.Cwd, IsWindows: isWin})
+	if len(analysis.RawCommands) == 0 && len(argvCopy) > 0 {
+		analysis.RawCommands = []string{strings.Join(argvCopy, " ")}
+	}
+	shellCtxMap := map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}
+	applyExecAnalysisContext(shellCtxMap, analysis, true)
+	payload := GuardEvalPayload{
+		ToolName:        "shell_exec",
+		CommandSegments: cmdSegs,
+		Tokens:          argvCopy,
+		Args:            evalArgs,
+		Context:         shellCtxMap,
+		IsExec:          true,
+		RawCommands:     analysis.RawCommands,
+		ParseAmbiguous:  analysis.ParseAmbiguous,
+		HasSubexpr:      analysis.HasSubexpr,
+		HasOpaque:       analysis.HasOpaque,
+		WrapperPrefixes: collectWrapperPrefixes(analysis.Segments),
+	}
 	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir, GlobalEnvApps: globalApps, GuardOnly: true, GuardBudget: budget, Apps: guardApps})
 	defer reg.Close()
 	barriers, err := reg.CollectDeclarativeBarriers()
@@ -514,7 +533,7 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		adapterRules = append(adapterRules, rule)
 	}
 	enforceB := false
-	gCtx := core.GuardContext{Cwd: req.Cwd, HomeDir: env.HomeDir, StateDir: env.StateDir, ExecTools: []string{"shell_exec"}}
+	gCtx := core.GuardContext{Cwd: req.Cwd, HomeDir: env.HomeDir, StateDir: env.StateDir, IsWindows: isWin, ExecTools: []string{"shell_exec"}}
 	for _, ar := range askRules {
 		if ad := core.EvaluatePreTool("shell_exec", evalArgs, gCtx, core.PreToolOptions{AskRules: []core.AskRule{ar}, EnforceLayerB: &enforceB}); ad.Action == core.GuardActionAsk || ad.Action == core.GuardActionDeny {
 			appName := ar.Name
@@ -532,6 +551,70 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		appMeta = nil
 	}
 	return ShellGuardResult{Action: finalDec.Action, Reason: finalDec.Reason, MatchedApps: matchedApps, RawAppMeta: rawAppMeta, AppMeta: appMeta}
+}
+
+func collectWrapperPrefixes(segs []core.GuardCommandSegment) [][]string {
+	var out [][]string
+	for _, seg := range segs {
+		if len(seg.WrapperPrefix) > 0 {
+			out = append(out, append([]string(nil), seg.WrapperPrefix...))
+		}
+	}
+	return out
+}
+
+func guardSegmentsToMaps(segs []core.GuardCommandSegment) []map[string]any {
+	out := make([]map[string]any, 0, len(segs))
+	for _, seg := range segs {
+		m := map[string]any{
+			"tokens":          seg.Tokens,
+			"raw_tokens":      seg.RawTokens,
+			"has_redirect":    seg.HasRedirect,
+			"has_subexpr":     seg.HasSubexpr,
+			"has_backtick":    seg.HasBacktick,
+			"parse_ambiguous": seg.ParseAmbiguous,
+		}
+		if seg.JoinerAfter != "" {
+			m["joiner_after"] = seg.JoinerAfter
+		}
+		if len(seg.Redirections) > 0 {
+			m["redirections"] = seg.Redirections
+		}
+		if len(seg.WrapperPrefix) > 0 {
+			m["wrapper_prefix"] = seg.WrapperPrefix
+		}
+		if len(seg.EnvAssignments) > 0 {
+			m["env_assignments"] = seg.EnvAssignments
+		}
+		if seg.Cwd != "" {
+			m["cwd"] = seg.Cwd
+		}
+		if seg.Dialect != "" {
+			m["dialect"] = string(seg.Dialect)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func applyExecAnalysisContext(ctxMap map[string]any, an core.ExecParseAnalysis, isExec bool) {
+	ctxMap["is_exec"] = isExec
+	ctxMap["shell_dialect"] = string(an.Dialect)
+	ctxMap["parse_status"] = an.ParseStatus
+	ctxMap["parse_ambiguous"] = an.ParseAmbiguous
+	ctxMap["exec_pipeline"] = an.Pipelines
+	if len(an.ParseReasons) > 0 {
+		ctxMap["parse_reasons"] = an.ParseReasons
+	}
+	if len(an.Diagnostics) > 0 {
+		ctxMap["parse_diagnostics"] = an.Diagnostics
+	}
+	if len(an.RawCommands) > 0 {
+		ctxMap["raw_commands"] = an.RawCommands
+	}
+	if len(an.Segments) > 0 {
+		ctxMap["command_segments"] = guardSegmentsToMaps(an.Segments)
+	}
 }
 
 func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
@@ -632,24 +715,28 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 	isMutCall := isMutCmd || slices.Contains(gm.mutatingTools, unwrapped.ToolName)
 	baseWSID, effSID := extractWSID(pay, ta, evalArgs, gm.workspaceIDKeys), firstNonEmptyRT(rsid, sid)
 	isExecTool := slices.Contains(gm.execTools, unwrapped.ToolName)
-	var execPipelines []string
-	parseAmbiguous := false
-	if isExecTool {
-		execPipelines, parseAmbiguous = core.ExtractExecPipeline(evalArgs, core.GuardContext{Cwd: cwd, IsWindows: isWin})
+	hasExecContext := isExecTool || len(cmdSegs) > 0
+	var execAnalysis core.ExecParseAnalysis
+	var wrapperPrefixes [][]string
+	if hasExecContext {
+		execAnalysis = core.ExtractExecAnalysis(evalArgs, core.GuardContext{Cwd: cwd, IsWindows: isWin})
+		wrapperPrefixes = collectWrapperPrefixes(execAnalysis.Segments)
 	}
 	globalCtxMap := map[string]any{
 		"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
 		"project_root": "", "cwd": cwd, "repo": "",
 		"workspace_id": baseWSID, "branch": "", "task_id": strVal(pay["task_id"]),
 	}
-	if isExecTool {
-		globalCtxMap["exec_pipeline"] = execPipelines
-		globalCtxMap["parse_ambiguous"] = parseAmbiguous
+	if hasExecContext {
+		applyExecAnalysisContext(globalCtxMap, execAnalysis, isExecTool)
 	}
 
 	globalEval, gErr := loadGlobalGuardEvaluation(ctx, cli, GuardEvalPayload{
 		ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs,
 		Context: globalCtxMap, IsExec: isExecTool,
+		RawCommands: execAnalysis.RawCommands, ParseAmbiguous: execAnalysis.ParseAmbiguous,
+		HasSubexpr: execAnalysis.HasSubexpr, HasOpaque: execAnalysis.HasOpaque,
+		WrapperPrefixes: wrapperPrefixes,
 	})
 	if gErr != nil {
 		return map[string]any{"ok": true, "action": "deny", "decision": mapGuardDecision(core.GuardActionDeny, "check", gm.responseMapping), "reason": "global guard eval failed: " + gErr.Error()}, "deny"
@@ -771,14 +858,16 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 				"project_root": guardProjectRoot, "cwd": cwd, "repo": targetRepo,
 				"workspace_id": wsID, "branch": branch, "task_id": strVal(pay["task_id"]), "tickets": tickets,
 			}
-			if isExecTool {
-				guardCtxMap["exec_pipeline"] = execPipelines
-				guardCtxMap["parse_ambiguous"] = parseAmbiguous
+			if hasExecContext {
+				applyExecAnalysisContext(guardCtxMap, execAnalysis, isExecTool)
 			}
 			pBarriers, bErr := guardReg.CollectDeclarativeBarriers()
 			pAskRules, aErr := guardReg.CollectDeclarativeAskRules()
 			rules, gErr := guardReg.CollectGuardRules(ctx, GuardEvalPayload{
 				ToolName: unwrapped.ToolName, CommandSegments: cmdSegs, Tokens: firstToks, Args: evalArgs, Context: guardCtxMap, IsExec: isExecTool,
+				RawCommands: execAnalysis.RawCommands, ParseAmbiguous: execAnalysis.ParseAmbiguous,
+				HasSubexpr: execAnalysis.HasSubexpr, HasOpaque: execAnalysis.HasOpaque,
+				WrapperPrefixes: wrapperPrefixes,
 			})
 			if guardReg != reg {
 				guardReg.Close()

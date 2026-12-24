@@ -69,6 +69,8 @@ var (
 	guardProtectedControlEnvRe = regexp.MustCompile(`(?i)\b(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))\b`)
 	guardProtectedEnvAssignRe  = regexp.MustCompile(`(?i)^\$?(?:env:)?(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))(?:=|$)`)
 	guardProtectedPwshEnvRe    = regexp.MustCompile(`(?i)\$\{?env:(DELIVERY_GATE_(?:BYPASS|GUARDED|RELEASE_URL|INDEX_URL|HOME))\}?`)
+	guardDGCLIRefRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.-])delivery-gate(?:$|[^a-z0-9_.-])`)
+	guardAmbiguousEnvMutRe     = regexp.MustCompile(`(?i)(?:\b(?:export|declare|typeset|set|setx|unset|set-item|remove-item)\s+[^\r\n]*DELIVERY_GATE_|\$env:DELIVERY_GATE_[A-Z_]+\s*=|DELIVERY_GATE_[A-Z_]+\s*=)`)
 	guardEnvMutateBuiltins     = wordSet("export declare typeset set setx unset set-item remove-item")
 )
 
@@ -855,14 +857,16 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	}
 	ps, segs := extractMapPaths(uArgs), SplitShellSegments(extractRawCommandTokens(uArgs))
 	isExec := toSet(ctx.ExecTools, false)[ts]
+	var rawAmbig []string
 	if isExec || len(segs) > 0 {
-		for _, raw := range extractRawCommandStrings(uArgs) {
-			if IsShellParseAmbiguous(raw, !ctx.IsWindows) {
-				dec = pickDecision(dec, &GuardDecision{
-					Action: GuardActionAsk,
-					Reason: "ambiguous shell quoting or escape requires owner confirmation",
-				})
-				break
+		an := ExtractExecAnalysis(uArgs, ctx)
+		if an.ParseAmbiguous {
+			rawAmbig = an.RawCommands
+			if enginePerimeter {
+				dec = pickDecision(dec, checkAmbiguousEnginePerimeter(an.RawCommands, ctx))
+			}
+			if enforceLayerB && opts.Barriers.HostCheckoutWrite && !isMCP && ctx.ProjectRoot != "" {
+				dec = pickDecision(dec, checkAmbiguousHostCheckout(an.RawCommands, ctx))
 			}
 		}
 	}
@@ -957,7 +961,11 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 		dec = pickDecision(dec, checkSensitivePaths(ps, ctx))
 		dec = pickDecision(dec, checkPerimeter(ps, mt[ts], enforceLayerB, ctx, dgAction))
 	}
-	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, pipelines, ctx, opts.AskRules))
+	pipelineTargets := pipelines
+	if len(rawAmbig) > 0 {
+		pipelineTargets = append(append([]string(nil), pipelines...), rawAmbig...)
+	}
+	dec = pickDecision(dec, evalAskRules(ts, uArgs, ps, views, allRedirs, pipelineTargets, ctx, opts.AskRules))
 	runMCP := shouldRunMCPMatcher(toolName, ts, ctx, len(segs) > 0)
 	for _, rule := range opts.AdapterRules {
 		if rule.Matcher != nil {
@@ -986,6 +994,114 @@ func EvaluatePreTool(toolName string, args any, ctx GuardContext, opts PreToolOp
 	return dec
 }
 
+
+func stripAmbiguousQuotes(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch r {
+		case '\'', '"', '`':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func checkAmbiguousEnginePerimeter(rawCommands []string, ctx GuardContext) *GuardDecision {
+	var pathRefs []string
+	addRef := func(v string) {
+		trimmed := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(v), `\`, "/")), "/")
+		if trimmed != "" {
+			pathRefs = append(pathRefs, trimmed)
+		}
+	}
+	addRef(ctx.HomeDir)
+	addRef(ctx.StateDir)
+	for _, p := range ctx.ProtectedPaths {
+		addRef(p)
+	}
+	for _, ev := range ctx.ProtectedEnvVars {
+		addRef(ev)
+	}
+	var best *GuardDecision
+	for _, raw := range rawCommands {
+		cands := []string{raw}
+		if norm := stripAmbiguousQuotes(raw); norm != raw {
+			cands = append(cands, norm)
+		}
+		for _, cand := range cands {
+			slashLo := strings.ToLower(strings.ReplaceAll(cand, `\`, "/"))
+			if matches := guardDGSubRe.FindAllStringSubmatch(slashLo, -1); len(matches) > 0 {
+				for _, m := range matches {
+					if len(m) > 1 && m[1] != "" && isSecretDGFile(m[1]) {
+						return denyDecision("protected: .delivery-gate/" + m[1])
+					}
+				}
+				best = pickDecisionPtr(best, &GuardDecision{
+					Action: GuardActionAsk,
+					Reason: "ambiguous shell syntax referencing .delivery-gate requires owner confirmation",
+				})
+			}
+			if guardProtectedControlEnvRe.MatchString(cand) {
+				if guardAmbiguousEnvMutRe.MatchString(cand) {
+					return denyDecision("protected env mutation in ambiguous command")
+				}
+				best = pickDecisionPtr(best, &GuardDecision{
+					Action: GuardActionAsk,
+					Reason: "ambiguous shell syntax referencing protected environment variable requires owner confirmation",
+				})
+			}
+			if guardDGCLIRefRe.MatchString(cand) {
+				best = pickDecisionPtr(best, &GuardDecision{
+					Action: GuardActionAsk,
+					Reason: "ambiguous shell syntax referencing delivery-gate CLI requires owner confirmation",
+				})
+			}
+			for _, ref := range pathRefs {
+				if strings.Contains(slashLo, ref) {
+					best = pickDecisionPtr(best, &GuardDecision{
+						Action: GuardActionAsk,
+						Reason: "ambiguous shell syntax referencing protected perimeter path requires owner confirmation",
+					})
+					break
+				}
+			}
+		}
+	}
+	return best
+}
+
+func checkAmbiguousHostCheckout(rawCommands []string, ctx GuardContext) *GuardDecision {
+	reason := "ambiguous shell syntax targeting host checkout requires owner confirmation"
+	if inHostCheckout(nil, ctx) {
+		return &GuardDecision{Action: GuardActionAsk, Reason: reason}
+	}
+	proj := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ctx.ProjectRoot), `\`, "/")), "/")
+	if proj == "" {
+		return nil
+	}
+	for _, raw := range rawCommands {
+		for _, cand := range []string{raw, stripAmbiguousQuotes(raw)} {
+			if strings.Contains(strings.ToLower(strings.ReplaceAll(cand, `\`, "/")), proj) {
+				return &GuardDecision{Action: GuardActionAsk, Reason: reason}
+			}
+		}
+	}
+	return nil
+}
+
+func pickDecisionPtr(best, cand *GuardDecision) *GuardDecision {
+	if cand == nil {
+		return best
+	}
+	if best == nil {
+		c := *cand
+		return &c
+	}
+	m := pickDecision(*best, cand)
+	return &m
+}
 
 func extractRawCommandStrings(u map[string]any) []string {
 	if u == nil {

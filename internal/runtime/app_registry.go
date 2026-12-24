@@ -44,6 +44,11 @@ type GuardEvalPayload struct {
 	Args            map[string]any
 	Context         map[string]any
 	IsExec          bool
+	RawCommands     []string
+	ParseAmbiguous  bool
+	HasSubexpr      bool
+	HasOpaque       bool
+	WrapperPrefixes [][]string
 }
 
 // AppRegistry manages verified installed app manifests, warm subprocesses, and guard evaluation.
@@ -301,6 +306,68 @@ func GuardMatchesTriggersWithState(manifest map[string]any, toolName string, com
 
 // GuardMatchesTriggersWithExec reports whether manifest's declarative guard triggers, trigger_if_state_file, or trigger_on_exec match.
 func GuardMatchesTriggersWithExec(manifest map[string]any, toolName string, commandSegments [][]string, stateDir string, isExec bool) bool {
+	return guardMatchesTriggersPayload(manifest, GuardEvalPayload{
+		ToolName:        toolName,
+		CommandSegments: commandSegments,
+		IsExec:          isExec,
+	}, stateDir)
+}
+
+func matchTriggerSegments(segs [][]string, triggerCmds [][]string) bool {
+	for _, seg := range segs {
+		if len(seg) == 0 {
+			continue
+		}
+		norm0 := normCmdName(seg[0])
+		lows := make([]string, len(seg))
+		lows[0] = norm0
+		for i := 1; i < len(seg); i++ {
+			lows[i] = strings.ToLower(seg[i])
+		}
+		for _, parts := range triggerCmds {
+			if len(parts) == 1 && norm0 == parts[0] {
+				return true
+			}
+			if len(parts) > 1 && len(lows) >= len(parts) && slices.Equal(lows[:len(parts)], parts) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripQuoteAndEscapeChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\'', '"', '`', '\\':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func rawTextMatchesTrigger(rawCommands []string, triggerCmds [][]string) bool {
+	for _, raw := range rawCommands {
+		lo := strings.ToLower(raw)
+		stripped := strings.ToLower(stripQuoteAndEscapeChars(raw))
+		for _, parts := range triggerCmds {
+			phrase := strings.Join(parts, " ")
+			re, err := regexp.Compile(`(?:^|[^a-z0-9_.-])` + regexp.QuoteMeta(phrase) + `(?:$|[^a-z0-9_.-])`)
+			if err != nil {
+				continue
+			}
+			if re.MatchString(lo) || (stripped != lo && re.MatchString(stripped)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func guardMatchesTriggersPayload(manifest map[string]any, payload GuardEvalPayload, stateDir string) bool {
 	if guardTriggerStateFileExists(manifest, stateDir) {
 		return true
 	}
@@ -309,16 +376,21 @@ func GuardMatchesTriggersWithExec(manifest map[string]any, toolName string, comm
 	_, hasTC := gd["trigger_commands"]
 	triggerOnExec, _ := gd["trigger_on_exec"].(bool)
 	_, hasTOE := gd["trigger_on_exec"]
+	triggerOnAmbig, _ := gd["trigger_on_ambiguous"].(bool)
+	_, hasTOA := gd["trigger_on_ambiguous"]
 	hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
-	if !hasTT && !hasTC && !hasSF && !hasTOE {
+	if !hasTT && !hasTC && !hasSF && !hasTOE && !hasTOA {
 		return true
 	}
-	if triggerOnExec && (isExec || len(commandSegments) > 0) {
+	if triggerOnExec && (payload.IsExec || len(payload.CommandSegments) > 0) {
 		return true
 	}
-	if toolName != "" {
+	if triggerOnAmbig && payload.ParseAmbiguous && (payload.IsExec || len(payload.CommandSegments) > 0) {
+		return true
+	}
+	if payload.ToolName != "" {
 		for _, tt := range toStringSlice(gd["trigger_tools"]) {
-			if tt == toolName {
+			if tt == payload.ToolName {
 				return true
 			}
 		}
@@ -329,24 +401,16 @@ func GuardMatchesTriggersWithExec(manifest map[string]any, toolName string, comm
 			triggerCmds = append(triggerCmds, parts)
 		}
 	}
-	if len(triggerCmds) > 0 && len(commandSegments) > 0 {
-		for _, seg := range commandSegments {
-			if len(seg) == 0 {
-				continue
-			}
-			norm0 := normCmdName(seg[0])
-			lows := make([]string, len(seg))
-			lows[0] = norm0
-			for i := 1; i < len(seg); i++ {
-				lows[i] = strings.ToLower(seg[i])
-			}
-			for _, parts := range triggerCmds {
-				if len(parts) == 1 && norm0 == parts[0] {
-					return true
-				}
-				if len(parts) > 1 && len(lows) >= len(parts) && slices.Equal(lows[:len(parts)], parts) {
-					return true
-				}
+	if len(triggerCmds) > 0 {
+		if len(payload.CommandSegments) > 0 && matchTriggerSegments(payload.CommandSegments, triggerCmds) {
+			return true
+		}
+		if len(payload.WrapperPrefixes) > 0 && matchTriggerSegments(payload.WrapperPrefixes, triggerCmds) {
+			return true
+		}
+		if (payload.ParseAmbiguous || payload.HasSubexpr || payload.HasOpaque) && len(payload.RawCommands) > 0 {
+			if rawTextMatchesTrigger(payload.RawCommands, triggerCmds) {
+				return true
 			}
 		}
 	}
@@ -393,6 +457,14 @@ func parseGuardDecision(res any) *core.GuardDecision {
 	action := strings.TrimSpace(strVal(dm["action"]))
 	if action == "" {
 		return nil
+	}
+	switch core.GuardAction(action) {
+	case core.GuardActionAllow, core.GuardActionAsk, core.GuardActionDeny, core.GuardActionRewrite:
+	default:
+		return &core.GuardDecision{
+			Action: core.GuardActionDeny,
+			Reason: firstNonEmptyRT(strVal(dm["reason"]), "unknown guard decision action: "+action),
+		}
 	}
 	out := &core.GuardDecision{
 		Action: core.GuardAction(action),
@@ -595,16 +667,18 @@ func (r *AppRegistry) collectGuardOutcomes(ctx context.Context, payload GuardEva
 		_, hasTC := gd["trigger_commands"]
 		triggerOnExec, _ := gd["trigger_on_exec"].(bool)
 		_, hasTOE := gd["trigger_on_exec"]
+		triggerOnAmbig, _ := gd["trigger_on_ambiguous"].(bool)
+		_, hasTOA := gd["trigger_on_ambiguous"]
 		hasSF := strings.TrimSpace(strVal(gd["trigger_if_state_file"])) != ""
-		hasTrig := hasTT || hasTC || hasSF || hasTOE
+		hasTrig := hasTT || hasTC || hasSF || hasTOE || hasTOA
 		stateActive := guardTriggerStateFileExists(mf, r.stateDir)
-		if !stateActive && ((filterActive && !GuardMatchesTriggersWithExec(mf, payload.ToolName, payload.CommandSegments, r.stateDir, payload.IsExec)) || (hasSF && !hasTT && !hasTC && !hasTOE)) {
+		if !stateActive && ((filterActive && !guardMatchesTriggersPayload(mf, payload, r.stateDir)) || (hasSF && !hasTT && !hasTC && !hasTOE && !hasTOA)) {
 			continue
 		}
 		targets = append(targets, guardTarget{
 			canonApp: canon,
 			binding:  b,
-			needCmd:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_commands"])) > 0 || triggerOnExec,
+			needCmd:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_commands"])) > 0 || triggerOnExec || triggerOnAmbig,
 			needMCP:  !hasTrig || stateActive || len(toStringSlice(gd["trigger_tools"])) > 0,
 		})
 	}

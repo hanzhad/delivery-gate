@@ -104,3 +104,119 @@ func (h HookOutcome) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(out)
 }
+
+// GuardCommandSegment describes one parsed and unwrapped command segment passed in params.context.
+type GuardCommandSegment struct {
+	Tokens         []string `json:"tokens,omitempty"`
+	RawTokens      []string `json:"raw_tokens,omitempty"`
+	JoinerAfter    string   `json:"joiner_after,omitempty"`
+	HasRedirect    bool     `json:"has_redirect,omitempty"`
+	Redirections   []string `json:"redirections,omitempty"`
+	WrapperPrefix  []string `json:"wrapper_prefix,omitempty"`
+	EnvAssignments []string `json:"env_assignments,omitempty"`
+	Cwd            string   `json:"cwd,omitempty"`
+	Dialect        string   `json:"dialect,omitempty"`
+	ParseAmbiguous bool     `json:"parse_ambiguous,omitempty"`
+	HasSubexpr     bool     `json:"has_subexpr,omitempty"`
+	HasBacktick    bool     `json:"has_backtick,omitempty"`
+}
+
+// GuardEvalContext holds the normalized execution analysis decoded from guard.eval params.
+type GuardEvalContext struct {
+	IsExec          bool                  `json:"is_exec,omitempty"`
+	ShellDialect    string                `json:"shell_dialect,omitempty"`
+	ParseStatus     string                `json:"parse_status,omitempty"`
+	ParseAmbiguous  bool                  `json:"parse_ambiguous,omitempty"`
+	ParseReasons    []string              `json:"parse_reasons,omitempty"`
+	RawCommands     []string              `json:"raw_commands,omitempty"`
+	ExecPipeline    []string              `json:"exec_pipeline,omitempty"`
+	CommandSegments []GuardCommandSegment `json:"command_segments,omitempty"`
+}
+
+func decodeGuardStrSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		if len(s) == 0 {
+			return nil
+		}
+		out := make([]string, len(s))
+		copy(out, s)
+		return out
+	case []any:
+		if len(s) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// ParseGuardEvalContext decodes params.context from guard.eval with legacy top-level fallback.
+func ParseGuardEvalContext(params map[string]any) GuardEvalContext {
+	var out GuardEvalContext
+	if params == nil {
+		return out
+	}
+	if v, ok := params["parse_ambiguous"].(bool); ok {
+		out.ParseAmbiguous = v
+	}
+	if pipe := decodeGuardStrSlice(params["exec_pipeline"]); len(pipe) > 0 {
+		out.ExecPipeline = pipe
+	}
+	ctxMap, ok := params["context"].(map[string]any)
+	if !ok || ctxMap == nil {
+		return out
+	}
+	if v, ok := ctxMap["is_exec"].(bool); ok {
+		out.IsExec = v
+	}
+	if v, ok := ctxMap["shell_dialect"].(string); ok {
+		out.ShellDialect = v
+	}
+	if v, ok := ctxMap["parse_status"].(string); ok {
+		out.ParseStatus = v
+	}
+	if v, ok := ctxMap["parse_ambiguous"].(bool); ok {
+		out.ParseAmbiguous = v
+	}
+	if v := decodeGuardStrSlice(ctxMap["parse_reasons"]); len(v) > 0 {
+		out.ParseReasons = v
+	}
+	if v := decodeGuardStrSlice(ctxMap["raw_commands"]); len(v) > 0 {
+		out.RawCommands = v
+	}
+	if v, exists := ctxMap["exec_pipeline"]; exists {
+		out.ExecPipeline = decodeGuardStrSlice(v)
+	}
+	if rawSegs, ok := ctxMap["command_segments"].([]any); ok && len(rawSegs) > 0 {
+		out.CommandSegments = make([]GuardCommandSegment, 0, len(rawSegs))
+		for _, item := range rawSegs {
+			sm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			var seg GuardCommandSegment
+			seg.Tokens = decodeGuardStrSlice(sm["tokens"])
+			seg.RawTokens = decodeGuardStrSlice(sm["raw_tokens"])
+			seg.Redirections = decodeGuardStrSlice(sm["redirections"])
+			seg.WrapperPrefix = decodeGuardStrSlice(sm["wrapper_prefix"])
+			seg.EnvAssignments = decodeGuardStrSlice(sm["env_assignments"])
+			seg.JoinerAfter, _ = sm["joiner_after"].(string)
+			seg.Cwd, _ = sm["cwd"].(string)
+			seg.Dialect, _ = sm["dialect"].(string)
+			seg.HasRedirect, _ = sm["has_redirect"].(bool)
+			seg.ParseAmbiguous, _ = sm["parse_ambiguous"].(bool)
+			seg.HasSubexpr, _ = sm["has_subexpr"].(bool)
+			seg.HasBacktick, _ = sm["has_backtick"].(bool)
+			out.CommandSegments = append(out.CommandSegments, seg)
+		}
+	}
+	return out
+}
