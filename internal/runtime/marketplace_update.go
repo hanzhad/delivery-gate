@@ -305,6 +305,24 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 			res.UpdatedPresets = append(res.UpdatedPresets, info)
 			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn})
 		}
+		falseVal := false
+		for _, pn := range defaultGlobalDisabledPresetsFromIndex(cat.idx) {
+			refKey := cat.name + "/" + pn
+			if preInstalledPresets[refKey] {
+				continue
+			}
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			info, iErr := installPresetFromMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net)
+			if iErr != nil {
+				rollbackUpdate()
+				return UpdateResult{}, iErr
+			}
+			res.UpdatedPresets = append(res.UpdatedPresets, info)
+			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn, Enabled: &falseVal})
+		}
 	}
 
 	lock, err := ReadAppsLock(homeDir)
