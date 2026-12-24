@@ -264,3 +264,33 @@ func TestEvaluateShellGuardPopulatesFullContextSeam(t *testing.T) {
 	ctxMap, _ := params["context"].(map[string]any)
 	assertFullExecContextSeam(t, ctxMap, "ambiguous", true)
 }
+
+func TestRunGuardCheckForwardsRawCommandsForArgvOnly(t *testing.T) {
+	homeDir := t.TempDir()
+	captureFile := filepath.Join(t.TempDir(), "guard-argv-params.json")
+	t.Setenv("DG_S2_MODE", "guard-echo")
+	t.Setenv("DG_S2_ACTION", "allow")
+	t.Setenv("DG_S2_CAPTURE_FILE", captureFile)
+
+	s2InstallSubprocessGuard(t, homeDir, "s2-argv-seam-guard", nil, true)
+	s2WriteHomeConfig(t, homeDir, map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"s2-argv-seam-guard": map[string]any{"app": "s2-argv-seam-guard", "enabled": true},
+		},
+	})
+
+	cli := CLIContext{Env: s2Env(homeDir)}
+	gm := guardMeta{execTools: []string{"run_command"}, payloadMapping: map[string]any{"tool_args": "tool_input"}}
+	pay := map[string]any{
+		"tool_name": "run_command",
+		"tool_input": map[string]any{
+			"argv": []string{"bash", "-c", "echo 'unclosed"},
+		},
+		"cwd": t.TempDir(),
+	}
+	runGuardCheck(context.Background(), cli, pay, gm)
+	params := readCapturedGuardParams(t, captureFile)
+	ctxMap, _ := params["context"].(map[string]any)
+	assertFullExecContextSeam(t, ctxMap, "ambiguous", true)
+}

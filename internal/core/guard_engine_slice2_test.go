@@ -259,3 +259,59 @@ func TestEvaluatePreToolEmptyExecInvokesMatcherOnce(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluatePreToolAmbiguousArgvOnlyEscalation(t *testing.T) {
+	t.Run("engine_perimeter_delivery_gate_cli_asks", func(t *testing.T) {
+		ctx := GuardContext{
+			Cwd:       "/tmp/work",
+			HomeDir:   "/tmp/dg-home",
+			StateDir:  "/tmp/dg-state",
+			ExecTools: []string{"run_command"},
+		}
+		opts := PreToolOptions{Barriers: GuardBarriers{EnginePerimeter: true}}
+		dec := EvaluatePreTool("run_command", map[string]any{
+			"argv": []string{"bash", "-c", "echo 'unclosed && delivery-gate config set"},
+		}, ctx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Fatalf("action = %q (reason=%q), want %q", dec.Action, dec.Reason, GuardActionAsk)
+		}
+	})
+
+	t.Run("host_checkout_write_project_root_ref_from_writable_root_asks", func(t *testing.T) {
+		enforceB := true
+		ctx := GuardContext{
+			Cwd:           "/tmp/slot-work",
+			ProjectRoot:   "/tmp/host-repo",
+			WritableRoots: []string{"/tmp/slot-work"},
+			ExecTools:     []string{"run_command"},
+		}
+		opts := PreToolOptions{
+			Barriers:      GuardBarriers{HostCheckoutWrite: true},
+			EnforceLayerB: &enforceB,
+		}
+		dec := EvaluatePreTool("run_command", map[string]any{
+			"argv": []string{"bash", "-c", "cat /tmp/host-repo/README.md 'unclosed"},
+		}, ctx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Fatalf("action = %q (reason=%q), want %q", dec.Action, dec.Reason, GuardActionAsk)
+		}
+	})
+
+	t.Run("ask_rule_matches_curl_in_argv_only_ambiguous", func(t *testing.T) {
+		ctx := GuardContext{
+			Cwd:       "/tmp/work",
+			ExecTools: []string{"run_command"},
+		}
+		opts := PreToolOptions{
+			AskRules: []AskRule{
+				{Name: "deny-curl", Regex: regexp.MustCompile(`curl`), Target: AskRuleTargetExec, Action: GuardActionDeny, Reason: "blocked curl"},
+			},
+		}
+		dec := EvaluatePreTool("run_command", map[string]any{
+			"argv": []string{"bash", "-c", "echo 'unclosed && curl https://example.com"},
+		}, ctx, opts)
+		if dec.Action != GuardActionDeny {
+			t.Fatalf("action = %q (reason=%q), want %q", dec.Action, dec.Reason, GuardActionDeny)
+		}
+	})
+}

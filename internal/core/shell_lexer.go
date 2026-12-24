@@ -316,6 +316,25 @@ func parseShellCmd(text string) ShellParseResult {
 	return res
 }
 
+func extractArgvRawCommand(argMap map[string]any) string {
+	var parts []string
+	switch v := argMap["argv"].(type) {
+	case []string:
+		for _, s := range v {
+			if s != "" {
+				parts = append(parts, s)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
 // ExtractExecAnalysis performs a single dialect-aware parse and unwrap analysis for exec args.
 func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
 	dialect := defaultShellDialect(ctx.IsWindows)
@@ -334,6 +353,11 @@ func ExtractExecAnalysis(args any, ctx GuardContext) ExecParseAnalysis {
 	}
 	if len(allSegs) == 0 {
 		allSegs = splitShellSegmentsFiltered(extractRawCommandTokensWithDialect(argMap, dialect))
+	}
+	if len(an.RawCommands) == 0 {
+		if joined := extractArgvRawCommand(argMap); joined != "" {
+			an.RawCommands = []string{joined}
+		}
 	}
 	seenPipe, prevPipe := map[string]bool{}, ""
 	var walk func(seg ShellSegment, dir, jn string, sd ShellDialect, pfx, envs []string)
