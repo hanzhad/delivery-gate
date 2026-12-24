@@ -254,17 +254,22 @@ function catalog(ctx, header, main) {
           onQuery: (next) => { q = next; drawRes(); },
           onSelect: (it) => openEntityModal(ctx, it, {
             installedPresets: Array.isArray(cat?.installed_presets) ? cat.installed_presets : [],
-            renderFooter: (ent, { close }) => (!ent.installed && ent.entityType !== "preset"
-              ? [Button({
-                  label: "Install",
-                  variant: "tonal",
-                  icon: "plus",
-                  onClick: () => {
-                    close();
-                    ctx.ownerPost(`Install ${ent.name}`, `From ${ent.source}.`, "/api/v1/store/install", { name: ent.name, source: ent.source }, "Installed.", () => load(true));
-                  },
-                })]
-              : []),
+            renderFooter: (ent, { close }) => (ent.installed
+              ? [
+                  Button({ label: "Add to project", variant: "tonal", icon: "plus", onClick: () => U.addToProjectModal(ctx, { name: ent.name, kind: ent.entityType, onDone: () => load(true) }) }),
+                  ent.entityType !== "preset" ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, ent.name, () => load(true), "/api/v1/store/remove"), "trash", "ghost") : null,
+                ].filter(Boolean)
+              : (ent.entityType !== "preset"
+                ? [Button({
+                    label: "Install",
+                    variant: "tonal",
+                    icon: "plus",
+                    onClick: () => {
+                      close();
+                      ctx.ownerPost(`Install ${ent.name}`, `From ${ent.source}.`, "/api/v1/store/install", { name: ent.name, source: ent.source }, "Installed.", () => load(true));
+                    },
+                  })]
+                : [])),
           }),
           renderActions: (it, { incompatible }) => {
             if (it.installed || it.entityType === "preset" || incompatible) return null;

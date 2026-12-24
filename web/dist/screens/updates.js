@@ -109,6 +109,7 @@ export function renderUpdates({ ctx, route, header, main }) {
         const sKind = itemKind(it);
         const sSrc = it.source || "official";
         const actions = [
+          Button({ label: "Add to project", variant: "tonal", icon: "plus", onClick: () => U.addToProjectModal(ctx, { name: sName, kind: isPreTab ? "preset" : "app", onDone: refresh }) }),
           tab === "local"
             ? U.btn("Re-register", () => ctx.ownerPost(`Re-register ${sName}`, "Refresh.", "/api/v1/store/register", { name: sName, path: it.source_path || "", force: true }, "Done.", refresh), "refresh", "tonal")
             : isPreTab
@@ -170,8 +171,8 @@ export function renderUpdates({ ctx, route, header, main }) {
             const base = (g && (g.config || g.raw)) || {};
             const cur = Array.isArray(base.presets) ? base.presets.slice() : [];
             const nextPresets = nextEnabled
-              ? (cur.includes(it.name) ? cur : [...cur, it.name])
-              : cur.filter((x) => x !== it.name);
+              ? (cur.some((x) => U.matchesPresetRef(x, it.name)) ? cur : [...cur, it.name])
+              : U.removePresetRef(cur, it.name);
             const cfg = Object.assign({}, base, { presets: nextPresets });
             await ctx.api("/api/v1/global/config", { method: "PUT", body: { config: cfg, confirm_owner: true } });
           } else {
@@ -271,6 +272,7 @@ export function renderUpdates({ ctx, route, header, main }) {
                     ctx.ownerPost(`Update ${ent.name}`, "Refresh.", "/api/v1/updates/apps", { name: ent.name }, "Updated.", refresh);
                   }, "refresh", "ghost");
               return [
+                Button({ label: "Add to project", variant: "tonal", icon: "plus", onClick: () => U.addToProjectModal(ctx, { name: ent.name, kind: ent.entityType, onDone: refresh }) }),
                 actBtn,
                 U.btn("Open in Store", () => {
                   close();

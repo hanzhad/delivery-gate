@@ -191,7 +191,7 @@ function envStrip(ctx, slug, list, onSaved, { envFile, prefillKeys, envPrefixes 
 
 function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
   let cancelled = false;
-  const loadingBody = Skeleton({ lines: 3 });
+  const loadingBody = U.div("dg-modal-pick-loading", Skeleton({ lines: 4 }));
   const isActive = () => !cancelled && loadingBody.isConnected;
   ctx.openModal({
     title: `Add apps to ${title}`,
@@ -263,7 +263,7 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
       submitBtn.disabled = n === 0;
       U.set(submitBtn, Icon("plus", { size: 16 }), lbl);
     };
-    const checklist = U.div("dg-proj-pick", list.map((a) => {
+    const rowEntries = list.map((a) => {
       const added = present.has(String(a.name || "").toLowerCase());
       const sub = a.description || (a.version ? `v${a.version}` : a.source || a.kind || "");
       const cb = U.el("input", {
@@ -277,7 +277,7 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
           syncSubmit();
         },
       });
-      return U.el("label", { className: `dg-proj-pick-row${added ? " dg-proj-pick-row--added" : ""}` },
+      const rowEl = U.el("label", { className: `dg-proj-pick-row${added ? " dg-proj-pick-row--added" : ""}` },
         cb,
         U.div("dg-proj-pick-meta",
           U.el("span", { className: "dg-proj-pick-name" }, a.name),
@@ -285,11 +285,31 @@ function openAddAppsModal(ctx, { title, p, ins, onAdded }) {
         ),
         added ? U.bdg("Added", "primary", "check-circle") : null,
       );
+      const searchText = [a.name, a.description, a.source, a.kind].filter(Boolean).join(" ").toLowerCase();
+      return { rowEl, searchText };
+    });
+    const noMatchEl = EmptyState({ icon: "search", title: "No matching apps" });
+    noMatchEl.hidden = true;
+    const checklist = U.div("dg-proj-pick", rowEntries.map((r) => r.rowEl), noMatchEl);
+    const searchBar = U.div("dg-side-search", Icon("search", { size: 15 }), U.el("input", {
+      type: "search",
+      placeholder: "Search apps...",
+      "aria-label": "Search apps",
+      onInput: (ev) => {
+        const q = String(ev.target.value || "").trim().toLowerCase();
+        let matched = 0;
+        for (const r of rowEntries) {
+          const match = !q || r.searchText.includes(q);
+          r.rowEl.hidden = !match;
+          if (match) matched++;
+        }
+        noMatchEl.hidden = matched > 0;
+      },
     }));
     ctx.openModal({
       title: `Add apps to ${title}`,
       subtitle: "Select one or more installed apps. Sends confirm_owner: true.",
-      body: checklist,
+      body: U.stk(searchBar, checklist),
       footer: [U.btn("Cancel", () => ctx.closeModal(), null, "ghost"), submitBtn],
     });
   }).catch((x) => {
@@ -441,7 +461,7 @@ function detail(ctx, slug, initialItem, header, main) {
         settingsBanner: U.div("dg-hb", Icon("info", { size: 16 }), "Push to GitHub after editing personal presets."),
         presetOrigin: "projects",
       };
-      wb.setRight(EntityInspector({ ctx, entity, actions: [cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
+      wb.setRight(EntityInspector({ ctx, entity, actions: [U.btn("Remove from project", () => removeFromProject(item.name, true), "x-circle", "ghost"), cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
       return;
     }
     const k = item.provides?.[0] || "layers";
@@ -475,7 +495,37 @@ function detail(ctx, slug, initialItem, header, main) {
     };
     const appOn = item.enabled !== false;
     const toggleBtn = U.btn(appOn ? "Disable" : "Enable", () => toggleProjectApp(item.name, !appOn), appOn ? "alert-triangle" : "check-circle", "tonal");
-    wb.setRight(EntityInspector({ ctx, entity, actions: [toggleBtn, cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
+    wb.setRight(EntityInspector({ ctx, entity, actions: [toggleBtn, U.btn("Remove from project", () => removeFromProject(item.name, false), "x-circle", "ghost"), cfgBtn], projectSlug: slug, onNavigate: ctx.navigate }));
+  };
+
+  const removeFromProject = (name, isPreset) => {
+    ctx.confirmOwner({
+      title: `Remove ${name} from ${title}`,
+      subtitle: isPreset ? "Remove preset from project config." : "Remove app from project config.",
+      confirmLabel: "Remove",
+      onConfirm: async () => {
+        try {
+          if (isPreset) {
+            const pCfg = await ctx.api(`${p}/config`);
+            const base = (pCfg && (pCfg.raw || pCfg.config)) || {};
+            const cfg = Object.assign({}, base, { presets: U.removePresetRef(base.presets, name) });
+            await ctx.api(`${p}/config`, { method: "PUT", body: { config: cfg, confirm_owner: true } });
+          } else {
+            await ctx.api(`${p}/apps/${U.enc(name)}/remove`, {
+              method: "POST",
+              body: { confirm_owner: true },
+            });
+          }
+          cache.ins.delete(slug);
+          cache.cfg.delete(slug);
+          curKey = "__config__";
+          ctx.toast(`Removed ${name} from ${title}.`);
+          reload();
+        } catch (x) {
+          ctx.toast(x.message);
+        }
+      },
+    });
   };
 
   const toggleProjectApp = async (name, nextEnabled) => {

@@ -313,6 +313,36 @@ export function renderGlobal({ ctx, route, header, main }) {
     load();
   };
 
+  const removeFromGlobal = (name, isPreset) => {
+    ctx.confirmOwner({
+      title: `Remove ${name} from Global`,
+      subtitle: isPreset ? "Remove preset from global config." : "Remove app from global config.",
+      confirmLabel: "Remove",
+      onConfirm: async () => {
+        try {
+          if (isPreset) {
+            const g = await ctx.api("/api/v1/global");
+            const base = (g && (g.config || g.raw)) || {};
+            const cfg = Object.assign({}, base, { presets: U.removePresetRef(base.presets, name) });
+            await ctx.api("/api/v1/global/config", { method: "PUT", body: { config: cfg, confirm_owner: true } });
+          } else {
+            await ctx.api(`/api/v1/global/apps/${U.enc(name)}/remove`, {
+              method: "POST",
+              body: { confirm_owner: true },
+            });
+          }
+          glCache = null;
+          curKey = "__config__";
+          history.replaceState(null, "", "#/global");
+          ctx.toast(`Removed ${name} from Global.`);
+          load();
+        } catch (e) {
+          ctx.toast(e.message);
+        }
+      },
+    });
+  };
+
   const openConfigureEnv = (keys) => {
     pendingEnvKeys = Array.isArray(keys) ? keys : [];
     curKey = "__config__";
@@ -406,7 +436,7 @@ export function renderGlobal({ ctx, route, header, main }) {
           storeDocSource: item.source || "",
           presetOrigin: "global",
         };
-        wb.setRight(EntityInspector({ ctx, entity, actions: [U.btn("Global config", openConfig, "sliders", "ghost")], onNavigate: ctx.navigate }));
+        wb.setRight(EntityInspector({ ctx, entity, actions: [U.btn("Remove from Global", () => removeFromGlobal(item.name, true), "x-circle", "ghost"), U.btn("Global config", openConfig, "sliders", "ghost")], onNavigate: ctx.navigate }));
         return;
       }
       const isInstalledApp = (data?.installed_apps || []).some((a) => a.name === key);
@@ -414,6 +444,7 @@ export function renderGlobal({ ctx, route, header, main }) {
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
         item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled, openConfigureEnv)), guardOn ? "alert-triangle" : "shield", "tonal") : null,
+        !item.guard?.is_system ? U.btn("Remove from Global", () => removeFromGlobal(key, false), "x-circle", "ghost") : null,
         isInstalledApp ? U.btn("Add / Remove", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "plus", "tonal") : null,
         isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
           glCache = null;
