@@ -337,6 +337,9 @@ func validateManifestGuard(raw any, l string) error {
 	if v, ok := gd["trigger_on_exec"]; ok && !isBoolVal(v) {
 		return trustErr("TRUST_ERROR", l+"bad guard.trigger_on_exec", nil)
 	}
+	if v, ok := gd["trigger_on_ambiguous"]; ok && !isBoolVal(v) {
+		return trustErr("TRUST_ERROR", l+"bad guard.trigger_on_ambiguous", nil)
+	}
 	if v, ok := gd["trigger_if_state_file"]; ok {
 		if _, err := trustRel(v, l+"guard.trigger_if_state_file"); err != nil {
 			return err
