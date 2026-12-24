@@ -171,8 +171,8 @@ export function renderUpdates({ ctx, route, header, main }) {
             const base = (g && (g.config || g.raw)) || {};
             const cur = Array.isArray(base.presets) ? base.presets.slice() : [];
             const nextPresets = nextEnabled
-              ? (cur.includes(it.name) ? cur : [...cur, it.name])
-              : cur.filter((x) => x !== it.name);
+              ? (cur.some((x) => U.matchesPresetRef(x, it.name)) ? cur : [...cur, it.name])
+              : U.removePresetRef(cur, it.name);
             const cfg = Object.assign({}, base, { presets: nextPresets });
             await ctx.api("/api/v1/global/config", { method: "PUT", body: { config: cfg, confirm_owner: true } });
           } else {

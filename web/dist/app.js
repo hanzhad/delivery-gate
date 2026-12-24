@@ -208,6 +208,9 @@ function appFilesView(ctx,appName,{onNavigate}={}){
   return host;
 }
 
+const matchesPresetRef=(entry,ref)=>entry===ref||Boolean(entry&&typeof entry==="object"&&`${entry.app}/${entry.name}`===ref);
+const removePresetRef=(list,ref)=>(Array.isArray(list)?list.filter((x)=>!matchesPresetRef(x,ref)):[]);
+
 function addToProjectModal(ctx,{name,kind="app",onDone}={}){
   const loadingBody=div("dg-modal-pick-loading",Skeleton({lines:4}));
   let active=true;
@@ -257,12 +260,8 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
     });
     const removeFromConfig=(base)=>{
       if(kind==="preset"){
-        const cur=Array.isArray(base.presets)?base.presets.filter((x)=>{
-          if(typeof x==="string")return x!==name;
-          if(x&&typeof x==="object")return `${x.app}/${x.name}`!==name;
-          return true;
-        }):[];
-        return Object.assign({},base,{presets:cur});
+        // removePresetRef matches string and entry.app/entry.name preset objects.
+        return Object.assign({},base,{presets:removePresetRef(base.presets,name)});
       }
       const nextApps=Object.assign({},base.apps||{});
       const cfg=Object.assign({},base,{apps:nextApps});
@@ -288,7 +287,7 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
             cfg=removeFromConfig(base);
           }else if(kind==="preset"){
             const cur=Array.isArray(base.presets)?base.presets.slice():[];
-            if(!cur.includes(name))cur.push(name);
+            if(!cur.some((x)=>matchesPresetRef(x,name)))cur.push(name);
             cfg=Object.assign({},base,{presets:cur});
           }else{
             cfg=Object.assign({},base,{
@@ -623,7 +622,7 @@ function envEditor(ctx,{saveUrl,envStatus,onSaved}={}){
     addRow);
 }
 
-export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench,envEditor};
+export const U={el,set,nodes,projName,div,row,stk,h1,sub,fld,btn,extLink,bdg,crd,Err,ti,enc,resetScroll,tabs,crumb,listState,itemRow,toggleSwitch,matchesPresetRef,removePresetRef,configEditor,configPage,appFilesView,addToProjectModal,uninstallAppModal,splitWorkbench,envEditor};
 
 const st={token:"",capabilities:null,theme:localStorage.getItem("dg-theme")||"light",modal:null,snack:null};
 const applyTheme=()=>{document.documentElement.setAttribute("data-theme",st.theme);localStorage.setItem("dg-theme",st.theme);};

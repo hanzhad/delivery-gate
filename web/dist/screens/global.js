@@ -323,14 +323,7 @@ export function renderGlobal({ ctx, route, header, main }) {
           if (isPreset) {
             const g = await ctx.api("/api/v1/global");
             const base = (g && (g.config || g.raw)) || {};
-            const cur = Array.isArray(base.presets)
-              ? base.presets.filter((x) => {
-                if (typeof x === "string") return x !== name;
-                if (x && typeof x === "object") return `${x.app}/${x.name}` !== name;
-                return true;
-              })
-              : [];
-            const cfg = Object.assign({}, base, { presets: cur });
+            const cfg = Object.assign({}, base, { presets: U.removePresetRef(base.presets, name) });
             await ctx.api("/api/v1/global/config", { method: "PUT", body: { config: cfg, confirm_owner: true } });
           } else {
             await ctx.api(`/api/v1/global/apps/${U.enc(name)}/remove`, {

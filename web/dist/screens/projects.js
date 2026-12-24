@@ -508,14 +508,7 @@ function detail(ctx, slug, initialItem, header, main) {
           if (isPreset) {
             const pCfg = await ctx.api(`${p}/config`);
             const base = (pCfg && (pCfg.raw || pCfg.config)) || {};
-            const cur = Array.isArray(base.presets)
-              ? base.presets.filter((x) => {
-                if (typeof x === "string") return x !== name;
-                if (x && typeof x === "object") return `${x.app}/${x.name}` !== name;
-                return true;
-              })
-              : [];
-            const cfg = Object.assign({}, base, { presets: cur });
+            const cfg = Object.assign({}, base, { presets: U.removePresetRef(base.presets, name) });
             await ctx.api(`${p}/config`, { method: "PUT", body: { config: cfg, confirm_owner: true } });
           } else {
             await ctx.api(`${p}/apps/${U.enc(name)}/remove`, {
