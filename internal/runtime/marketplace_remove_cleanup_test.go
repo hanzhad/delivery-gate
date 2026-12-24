@@ -28,11 +28,6 @@ func registerTestLocalApp(t *testing.T, homeDir, name string, provides []string)
 		"command":     []string{"true"},
 		"scopes":      []string{"project", "global"},
 	}
-	if slices.Contains(provides, "harness") {
-		manifest["harness"] = map[string]any{
-			"capabilities": []string{"global_rules_sync"},
-		}
-	}
 	mb, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		t.Fatalf("marshal manifest %s: %v", name, err)
@@ -90,7 +85,7 @@ func TestCleanupRemovedAppFromConfigsGlobalAndProjects(t *testing.T) {
 	}
 
 	registerTestLocalApp(t, homeDir, "target-app", []string{"guard", "harness"})
-	registerTestLocalApp(t, homeDir, "keep-app", []string{"guard"})
+	registerTestLocalApp(t, homeDir, "keep-app", []string{"guard", "forge"})
 	registerTestLocalApp(t, homeDir, "target-harness", []string{"harness"})
 
 	globalCfgPath := filepath.Join(homeDir, "config.json")
