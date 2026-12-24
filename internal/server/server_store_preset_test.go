@@ -24,13 +24,14 @@ func registerDemoHarness(t *testing.T, home string) {
 		t.Fatal(err)
 	}
 	manifest := map[string]any{
-		"schema":      1,
-		"api_version": 1,
-		"name":        "demo-harness",
-		"version":     "1.0.0",
-		"provides":    []string{"harness"},
-		"command":     []string{"true"},
-		"scopes":      []string{"global"},
+		"schema":       1,
+		"api_version":  1,
+		"name":         "demo-harness",
+		"version":      "1.0.0",
+		"provides":     []string{"harness"},
+		"capabilities": []string{"global_rules_sync"},
+		"command":      []string{"true"},
+		"scopes":       []string{"global"},
 	}
 	mb, _ := json.Marshal(manifest)
 	if err := os.WriteFile(filepath.Join(src, "app.json"), mb, 0o600); err != nil {
