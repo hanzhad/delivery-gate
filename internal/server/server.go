@@ -335,6 +335,33 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			}
 			return M{"ok": true, "project_root": res.ProjectRoot, "project_slug": res.ProjectSlug, "config_path": res.ConfigPath, "created": res.Created, "already_initialized": res.AlreadyInitialized}, nil
 		case "POST store/install":
+			kind := strings.ToLower(strF(b, "kind"))
+			if kind == "" {
+				kind = strings.ToLower(strF(b, "entity_type"))
+			}
+			if kind == "preset" {
+				res, err := runtime.InstallPreset(s.Env.HomeDir, strF(b, "name"), runtime.InstallPresetOptions{SourceName: strF(b, "source"), CurrentVersion: s.Version, Net: s.Net})
+				if err != nil {
+					return nil, err
+				}
+				_, _ = syncG()
+				if res.InstalledPresets == nil {
+					res.InstalledPresets = []runtime.InstalledPresetInfo{}
+				}
+				if res.InstalledApps == nil {
+					res.InstalledApps = []string{}
+				}
+				if res.SkippedIncompatible == nil {
+					res.SkippedIncompatible = []runtime.IncompatibleApp{}
+				}
+				return M{
+					"ok":                   true,
+					"preset":               res.Preset,
+					"installed_presets":    res.InstalledPresets,
+					"installed_apps":       res.InstalledApps,
+					"skipped_incompatible": res.SkippedIncompatible,
+				}, nil
+			}
 			res, err := runtime.InstallApp(s.Env.HomeDir, strF(b, "name"), runtime.InstallAppOptions{SourceName: strF(b, "source"), Version: strF(b, "version"), Net: s.Net})
 			return M{"ok": true, "app": res}, err
 		case "POST store/register":
@@ -342,6 +369,21 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			res, err := runtime.RegisterLocalApp(s.Env.HomeDir, strF(b, "path"), runtime.RegisterLocalAppOptions{Name: strF(b, "name"), ConfirmOwner: true, Force: force})
 			return M{"ok": true, "app": res}, err
 		case "POST store/remove":
+			kind := strings.ToLower(strF(b, "kind"))
+			if kind == "" {
+				kind = strings.ToLower(strF(b, "entity_type"))
+			}
+			if kind == "preset" {
+				removed, err := runtime.RemovePreset(s.Env.HomeDir, strF(b, "name"))
+				if err != nil {
+					return nil, err
+				}
+				_, _ = syncG()
+				return M{
+					"ok":      true,
+					"removed": removed,
+				}, nil
+			}
 			removed, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
 			if err != nil {
 				return nil, err
@@ -361,38 +403,42 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			removed, err := runtime.RemoveSource(s.Env.HomeDir, strF(b, "name"))
 			return M{"ok": true, "removed": removed}, err
 		case "POST updates/all":
-			preRes, err := runtime.UpdatePresets(s.Env.HomeDir, runtime.UpdatePresetsOptions{Net: s.Net})
-			if err != nil {
-				return nil, err
-			}
-			appRes, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{CurrentVersion: s.Version, Net: s.Net})
+			res, err := runtime.Update(s.Env.HomeDir, runtime.UpdateOptions{CurrentVersion: s.Version, StateDir: s.Env.StateDir, Net: s.Net})
 			if err != nil {
 				return nil, err
 			}
 			_, _ = syncG()
-			if preRes == nil {
-				preRes = []runtime.InstalledPresetInfo{}
+			if res.UpdatedPresets == nil {
+				res.UpdatedPresets = []runtime.InstalledPresetInfo{}
 			}
-			if appRes.Updated == nil {
-				appRes.Updated = []map[string]any{}
+			if res.ActivatedGlobalPresets == nil {
+				res.ActivatedGlobalPresets = []string{}
 			}
-			if appRes.Unchanged == nil {
-				appRes.Unchanged = []string{}
+			if res.InstalledApps == nil {
+				res.InstalledApps = []string{}
 			}
-			if appRes.SkippedLocal == nil {
-				appRes.SkippedLocal = []string{}
+			if res.UpdatedApps == nil {
+				res.UpdatedApps = []map[string]any{}
 			}
-			if appRes.SkippedIncompatible == nil {
-				appRes.SkippedIncompatible = []runtime.IncompatibleApp{}
+			if res.UnchangedApps == nil {
+				res.UnchangedApps = []string{}
+			}
+			if res.SkippedLocal == nil {
+				res.SkippedLocal = []string{}
+			}
+			if res.SkippedIncompatible == nil {
+				res.SkippedIncompatible = []runtime.IncompatibleApp{}
 			}
 			return M{
-				"ok":                   true,
-				"updated_presets":      preRes,
-				"installed_apps":       []string{},
-				"updated_apps":         appRes.Updated,
-				"unchanged_apps":       appRes.Unchanged,
-				"skipped_local":        appRes.SkippedLocal,
-				"skipped_incompatible": appRes.SkippedIncompatible,
+				"ok":                       true,
+				"updated_presets":          res.UpdatedPresets,
+				"activated_global_presets": res.ActivatedGlobalPresets,
+				"installed_apps":           res.InstalledApps,
+				"updated_apps":             res.UpdatedApps,
+				"unchanged_apps":           res.UnchangedApps,
+				"skipped_local":            res.SkippedLocal,
+				"skipped_incompatible":     res.SkippedIncompatible,
+				"advice":                   res.Advice,
 			}, nil
 		case "POST updates/apps":
 			res, err := runtime.UpdateApps(s.Env.HomeDir, runtime.UpdateAppsOptions{Name: strF(b, "name"), Net: s.Net})

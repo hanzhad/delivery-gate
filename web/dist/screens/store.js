@@ -257,27 +257,35 @@ function catalog(ctx, header, main) {
             renderFooter: (ent, { close }) => (ent.installed
               ? [
                   Button({ label: "Add to project", variant: "tonal", icon: "plus", onClick: () => U.addToProjectModal(ctx, { name: ent.name, kind: ent.entityType, onDone: () => load(true) }) }),
-                  ent.entityType !== "preset" ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, ent.name, () => load(true), "/api/v1/store/remove"), "trash", "ghost") : null,
+                  ent.entityType === "preset"
+                    ? Button({
+                        label: "Uninstall",
+                        variant: "ghost",
+                        icon: "trash",
+                        onClick: () => {
+                          close();
+                          ctx.ownerPost(`Uninstall ${ent.name}`, "Remove installed preset.", "/api/v1/store/remove", { name: ent.name, kind: "preset" }, "Removed.", () => load(true));
+                        },
+                      })
+                    : U.btn("Uninstall", () => U.uninstallAppModal(ctx, ent.name, () => load(true), "/api/v1/store/remove"), "trash", "ghost"),
                 ].filter(Boolean)
-              : (ent.entityType !== "preset"
-                ? [Button({
-                    label: "Install",
-                    variant: "tonal",
-                    icon: "plus",
-                    onClick: () => {
-                      close();
-                      ctx.ownerPost(`Install ${ent.name}`, `From ${ent.source}.`, "/api/v1/store/install", { name: ent.name, source: ent.source }, "Installed.", () => load(true));
-                    },
-                  })]
-                : [])),
+              : [Button({
+                  label: "Install",
+                  variant: "tonal",
+                  icon: "plus",
+                  onClick: () => {
+                    close();
+                    ctx.ownerPost(`Install ${ent.name}`, `From ${ent.source}.`, "/api/v1/store/install", { name: ent.name, source: ent.source, kind: ent.entityType }, "Installed.", () => load(true));
+                  },
+                })]),
           }),
           renderActions: (it, { incompatible }) => {
-            if (it.installed || it.entityType === "preset" || incompatible) return null;
+            if (it.installed || incompatible) return null;
             return Button({
               label: "Install",
               variant: "tonal",
               icon: "plus",
-              onClick: () => ctx.ownerPost(`Install ${it.name}`, `From ${it.source}.`, "/api/v1/store/install", { name: it.name, source: it.source }, "Installed.", () => load(true)),
+              onClick: () => ctx.ownerPost(`Install ${it.name}`, `From ${it.source}.`, "/api/v1/store/install", { name: it.name, source: it.source, kind: it.entityType }, "Installed.", () => load(true)),
             });
           },
           emptyTitle: "No matches",
@@ -334,11 +342,13 @@ function detail(ctx, src, kind, name, header, main) {
     const inst = isInstalled(cat, curKind, curName);
     const actions = inst
       ? [
-          curKind !== "preset" ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, curName, refreshCat, "/api/v1/store/remove"), "trash", "ghost") : null,
+          curKind === "preset"
+            ? U.btn("Uninstall", () => ctx.ownerPost(`Uninstall ${curName}`, "Remove installed preset.", "/api/v1/store/remove", { name: curName, kind: curKind }, "Removed.", refreshCat), "trash", "ghost")
+            : U.btn("Uninstall", () => U.uninstallAppModal(ctx, curName, refreshCat, "/api/v1/store/remove"), "trash", "ghost"),
           Button({ label: "Add to project", variant: "primary", icon: "plus", onClick: () => U.addToProjectModal(ctx, { name: curName, kind: curKind }) }),
         ]
       : [
-          curKind !== "preset" ? Button({ label: "Install", variant: "primary", icon: "plus", onClick: () => ctx.ownerPost(`Install ${curName}`, `From ${curSrc}.`, "/api/v1/store/install", { name: curName, source: curSrc }, "Installed.", refreshCat) }) : null,
+          Button({ label: "Install", variant: "primary", icon: "plus", onClick: () => ctx.ownerPost(`Install ${curName}`, `From ${curSrc}.`, "/api/v1/store/install", { name: curName, source: curSrc, kind: curKind }, "Installed.", refreshCat) }),
         ];
     U.set(header, U.crumb([["Store", "#/store"], [curSrc], [curName]], "#/store"), U.row(...actions));
   };

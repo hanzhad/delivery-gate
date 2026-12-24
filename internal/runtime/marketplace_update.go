@@ -176,6 +176,37 @@ func collectActivePresetRefs(homeDir, stateDir string) []core.PresetRef {
 	return out
 }
 
+type connectedCatalog struct {
+	name string
+	obj  map[string]any
+	idx  map[string]any
+}
+
+func loadConnectedCatalogs(homeDir string, netCfg MarketplaceNet) ([]connectedCatalog, error) {
+	sources, err := LoadSources(homeDir)
+	if err != nil {
+		return nil, mktFromTrust(err)
+	}
+	var catalogs []connectedCatalog
+	if offIdx, lerr := loadSourceIndex(nil, netCfg); lerr == nil {
+		catalogs = append(catalogs, connectedCatalog{name: "official", obj: nil, idx: offIdx})
+	}
+	sortedSrcs := slices.Clone(sources)
+	sort.Slice(sortedSrcs, func(i, j int) bool {
+		return strVal(sortedSrcs[i]["name"]) < strVal(sortedSrcs[j]["name"])
+	})
+	for _, s := range sortedSrcs {
+		sn := strVal(s["name"])
+		if sn == "" {
+			continue
+		}
+		if sIdx, lerr := loadSourceIndex(s, netCfg); lerr == nil {
+			catalogs = append(catalogs, connectedCatalog{name: sn, obj: s, idx: sIdx})
+		}
+	}
+	return catalogs, nil
+}
+
 // Update updates installed presets, installs missing apps required by active presets,
 // updates compatible non-local apps, and records skipped local and incompatible apps.
 func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
@@ -257,32 +288,10 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 	}
 	res.UpdatedPresets = updatedPresets
 
-	sources, err := LoadSources(homeDir)
+	catalogs, err := loadConnectedCatalogs(homeDir, opts.Net)
 	if err != nil {
 		rollbackUpdate()
-		return UpdateResult{}, mktFromTrust(err)
-	}
-	type srcEntry struct {
-		name string
-		obj  map[string]any
-		idx  map[string]any
-	}
-	var catalogs []srcEntry
-	if offIdx, lerr := loadSourceIndex(nil, opts.Net); lerr == nil {
-		catalogs = append(catalogs, srcEntry{name: "official", obj: nil, idx: offIdx})
-	}
-	sortedSrcs := slices.Clone(sources)
-	sort.Slice(sortedSrcs, func(i, j int) bool {
-		return strVal(sortedSrcs[i]["name"]) < strVal(sortedSrcs[j]["name"])
-	})
-	for _, s := range sortedSrcs {
-		sn := strVal(s["name"])
-		if sn == "" {
-			continue
-		}
-		if sIdx, lerr := loadSourceIndex(s, opts.Net); lerr == nil {
-			catalogs = append(catalogs, srcEntry{name: sn, obj: s, idx: sIdx})
-		}
+		return UpdateResult{}, err
 	}
 
 	var newDefaultGlobalRefs []core.PresetRef

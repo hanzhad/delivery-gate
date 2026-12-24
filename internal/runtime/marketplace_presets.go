@@ -28,6 +28,21 @@ type UpdatePresetsOptions struct {
 	Net             MarketplaceNet
 }
 
+// InstallPresetOptions configures InstallPreset behavior.
+type InstallPresetOptions struct {
+	SourceName     string
+	CurrentVersion string
+	Net            MarketplaceNet
+}
+
+// InstallPresetResult summarizes a preset installation, nested presets, installed apps, and skipped incompatible apps.
+type InstallPresetResult struct {
+	Preset              InstalledPresetInfo   `json:"preset"`
+	InstalledPresets    []InstalledPresetInfo `json:"installed_presets"`
+	InstalledApps       []string              `json:"installed_apps"`
+	SkippedIncompatible []IncompatibleApp     `json:"skipped_incompatible"`
+}
+
 func validatePresetData(data map[string]any) error {
 	if data == nil {
 		return mktErr("CONFIG_ERROR", "invalid preset keys", nil)
@@ -458,6 +473,234 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 		updated = append(updated, ent)
 	}
 	return updated, nil
+}
+
+// InstallPreset resolves and installs a preset, any missing non-local nested presets,
+// and missing compatible apps required by those presets.
+func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPresetResult, error) {
+	currentVer := firstNonEmptyRT(strings.TrimSpace(opts.CurrentVersion), Version)
+	res := InstallPresetResult{
+		InstalledPresets:    []InstalledPresetInfo{},
+		InstalledApps:       []string{},
+		SkippedIncompatible: []IncompatibleApp{},
+	}
+
+	presetsDir := filepath.Join(homeDir, "presets")
+	backupDir, err := os.MkdirTemp("", "dg-install-preset-backup-*")
+	if err != nil {
+		return InstallPresetResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(backupDir) }()
+	presetsBackupDir := filepath.Join(backupDir, "presets")
+	presetsExisted, err := backupDirContents(presetsDir, presetsBackupDir)
+	if err != nil {
+		return InstallPresetResult{}, err
+	}
+	lockPath := filepath.Join(homeDir, "apps.lock.json")
+	lockBytes, lockReadErr := os.ReadFile(lockPath)
+	lockExisted := lockReadErr == nil
+	if lockReadErr != nil && !os.IsNotExist(lockReadErr) {
+		return InstallPresetResult{}, lockReadErr
+	}
+
+	rollbackInstall := func() {
+		for _, nm := range res.InstalledApps {
+			appDir := filepath.Join(homeDir, "apps", nm)
+			_ = ClearReadonlyTree(appDir)
+			_ = os.RemoveAll(appDir)
+		}
+		_ = ClearReadonlyTree(presetsDir)
+		_ = os.RemoveAll(presetsDir)
+		if presetsExisted {
+			_, _ = backupDirContents(presetsBackupDir, presetsDir)
+		}
+		_ = withLockfileMutex(homeDir, func() error {
+			if lockExisted {
+				return atomicWriteFile(lockPath, lockBytes, 0o444)
+			}
+			_ = os.Chmod(lockPath, 0o600)
+			_ = os.Remove(lockPath)
+			return nil
+		})
+	}
+
+	updated, err := UpdatePresets(homeDir, UpdatePresetsOptions{
+		Ref:        ref,
+		SourceName: opts.SourceName,
+		Net:        opts.Net,
+	})
+	if err != nil {
+		rollbackInstall()
+		return InstallPresetResult{}, err
+	}
+	if len(updated) == 0 {
+		rollbackInstall()
+		return InstallPresetResult{}, mktErr("NOT_FOUND", "unknown preset:"+ref, nil)
+	}
+	res.Preset = updated[0]
+	res.InstalledPresets = append(res.InstalledPresets, updated[0])
+
+	sources, err := LoadSources(homeDir)
+	if err != nil {
+		rollbackInstall()
+		return InstallPresetResult{}, mktFromTrust(err)
+	}
+	connected := map[string]bool{"official": true}
+	for _, s := range sources {
+		if nm := strVal(s["name"]); nm != "" {
+			connected[nm] = true
+		}
+	}
+
+	visited := map[string]bool{res.Preset.Ref: true}
+	var walkNested func(pRef string, depth int) error
+	walkNested = func(pRef string, depth int) error {
+		if depth >= core.MaxPresetDepth {
+			return nil
+		}
+		prov, pn := splitPresetRef(pRef)
+		lock, lErr := ReadAppsLock(homeDir)
+		if lErr != nil {
+			return mktFromTrust(lErr)
+		}
+		pd, pErr := LoadVerifiedPreset(homeDir, prov, pn, lock, nil)
+		if pErr != nil {
+			return mktFromTrust(pErr)
+		}
+		subPresets, ok := pd["presets"].([]any)
+		if !ok {
+			return nil
+		}
+		for _, item := range subPresets {
+			pm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			subName := strings.TrimSpace(strVal(pm["name"]))
+			if subName == "" {
+				continue
+			}
+			subProv := strings.TrimSpace(strVal(pm["app"]))
+			if subProv == "" {
+				subProv = "local"
+			}
+			if subProv == "local" {
+				continue
+			}
+			subKey := subProv + "/" + subName
+			if visited[subKey] {
+				continue
+			}
+			visited[subKey] = true
+			lockPresets, _ := lock["presets"].(map[string]any)
+			if _, exists := lockPresets[subKey]; !exists {
+				if !connected[subProv] {
+					return mktErr("NOT_FOUND", "unknown source:"+subProv, nil)
+				}
+				subUpdated, sErr := UpdatePresets(homeDir, UpdatePresetsOptions{
+					Ref:        subKey,
+					SourceName: subProv,
+					Net:        opts.Net,
+				})
+				if sErr != nil {
+					return sErr
+				}
+				res.InstalledPresets = append(res.InstalledPresets, subUpdated...)
+			}
+			if wErr := walkNested(subKey, depth+1); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+	if err := walkNested(res.Preset.Ref, 0); err != nil {
+		rollbackInstall()
+		return InstallPresetResult{}, err
+	}
+
+	lock, err := ReadAppsLock(homeDir)
+	if err != nil {
+		rollbackInstall()
+		return InstallPresetResult{}, mktFromTrust(err)
+	}
+	installedAppsMap, _ := lock["apps"].(map[string]any)
+
+	seenApps := map[string]bool{}
+	var missingApps []string
+	addApp := func(nm string) {
+		nm = strings.TrimSpace(nm)
+		if nm == "" {
+			return
+		}
+		if _, exists := installedAppsMap[nm]; exists || seenApps[nm] {
+			return
+		}
+		seenApps[nm] = true
+		missingApps = append(missingApps, nm)
+	}
+	for _, info := range res.InstalledPresets {
+		prov, pn := splitPresetRef(info.Ref)
+		refs, rErr := collectPresetAppRefs(homeDir, prov, pn, lock)
+		if rErr == nil {
+			for _, nm := range refs {
+				addApp(nm)
+			}
+			continue
+		}
+		if pd, pErr := LoadVerifiedPreset(homeDir, prov, pn, lock, nil); pErr == nil {
+			if reqs, ok := pd["requires_apps"].([]any); ok {
+				for _, item := range reqs {
+					addApp(strVal(item))
+				}
+			}
+			if appsMap, ok := pd["apps"].(map[string]any); ok {
+				for _, id := range slices.Sorted(maps.Keys(appsMap)) {
+					appName := id
+					if cfgMap, ok := appsMap[id].(map[string]any); ok {
+						if explicit := strings.TrimSpace(strVal(cfgMap["app"])); explicit != "" {
+							appName = explicit
+						}
+					}
+					addApp(appName)
+				}
+			}
+		}
+	}
+	sort.Strings(missingApps)
+
+	if len(missingApps) > 0 {
+		catalogs, err := loadConnectedCatalogs(homeDir, opts.Net)
+		if err != nil {
+			rollbackInstall()
+			return InstallPresetResult{}, err
+		}
+		for _, nm := range missingApps {
+			for _, cat := range catalogs {
+				canon, im, found := lookupIndexApp(cat.idx, nm)
+				if !found {
+					continue
+				}
+				if compat, info := checkCatalogAppCompat(canon, cat.name, im, currentVer); !compat {
+					res.SkippedIncompatible = append(res.SkippedIncompatible, info)
+					break
+				}
+				srcOpt := ""
+				if cat.name != "official" {
+					srcOpt = cat.name
+				}
+				if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
+					rollbackInstall()
+					return InstallPresetResult{}, iErr
+				}
+				res.InstalledApps = append(res.InstalledApps, canon)
+				break
+			}
+		}
+	}
+	sort.Slice(res.SkippedIncompatible, func(i, j int) bool {
+		return res.SkippedIncompatible[i].Name < res.SkippedIncompatible[j].Name
+	})
+	return res, nil
 }
 
 // ListPresets returns all installed presets from apps.lock.json sorted by ref.
