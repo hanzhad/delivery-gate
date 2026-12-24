@@ -424,3 +424,283 @@ func TestDG2RunSetupCLIEmitsActivatedGlobalPresetsJSON(t *testing.T) {
 		t.Fatalf("payload.activated_global_presets = %v, want %v", got, want)
 	}
 }
+
+func makeDG2DisabledPresetFixture(t *testing.T, includeStrict bool) dg2Fixture {
+	t.Helper()
+	basicMF := makeDG2GuardManifest(t, "basic-guard")
+	strictMF := makeDG2GuardManifest(t, "strict-guard")
+
+	basicBody, err := json.Marshal(map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"basic-guard": map[string]any{"enabled": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal basic preset: %v", err)
+	}
+	strictBody, err := json.Marshal(map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"strict-guard": map[string]any{"enabled": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal strict preset: %v", err)
+	}
+
+	apps := map[string]any{
+		"basic-guard": map[string]any{
+			"version":         "1.0.0",
+			"manifest_url":    "apps/basic-guard/app.json",
+			"manifest_sha256": shaHex(basicMF),
+		},
+	}
+	presets := map[string]any{
+		"basic": map[string]any{
+			"version":        "1.0.0",
+			"default_global": true,
+			"url":            "presets/basic.json",
+			"sha256":         shaHex(basicBody),
+		},
+	}
+	urls := map[string][]byte{
+		"https://cdn.example.test/apps/basic-guard/app.json": basicMF,
+		"https://cdn.example.test/presets/basic.json":        basicBody,
+	}
+	if includeStrict {
+		apps["strict-guard"] = map[string]any{
+			"version":         "1.0.0",
+			"manifest_url":    "apps/strict-guard/app.json",
+			"manifest_sha256": shaHex(strictMF),
+		}
+		presets["strict"] = map[string]any{
+			"version":                 "1.0.0",
+			"default_global_disabled": true,
+			"url":                     "presets/strict.json",
+			"sha256":                  shaHex(strictBody),
+		}
+		urls["https://cdn.example.test/apps/strict-guard/app.json"] = strictMF
+		urls["https://cdn.example.test/presets/strict.json"] = strictBody
+	}
+
+	idxBytes, err := json.Marshal(map[string]any{
+		"schema":       1,
+		"default_apps": []any{},
+		"apps":         apps,
+		"presets":      presets,
+	})
+	if err != nil {
+		t.Fatalf("marshal index: %v", err)
+	}
+	urls["https://cdn.example.test/index.json"] = idxBytes
+
+	netCfg := MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+	return dg2Fixture{netCfg: netCfg, urls: urls}
+}
+
+func findHomePresetEntries(t *testing.T, home, app, name string) []map[string]any {
+	t.Helper()
+	raw, err := loadHomeConfigRaw(home)
+	if err != nil {
+		t.Fatalf("loadHomeConfigRaw: %v", err)
+	}
+	items, _ := raw["presets"].([]any)
+	var out []map[string]any
+	for _, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			t.Fatalf("preset entry is not object: %#v", it)
+		}
+		if strVal(m["app"]) == app && strVal(m["name"]) == name {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func assertResolvedAppInactive(t *testing.T, cfg core.ProjectConfig, id string) {
+	t.Helper()
+	for _, b := range cfg.Apps {
+		if (b.ID == id || b.App == id) && b.Enabled {
+			t.Fatalf("app %q enabled = true, want inactive (absent or disabled)", id)
+		}
+	}
+}
+
+func assertPresetInstalled(t *testing.T, home, ref string) {
+	t.Helper()
+	presets, err := ListPresets(home)
+	if err != nil {
+		t.Fatalf("ListPresets: %v", err)
+	}
+	for _, p := range presets {
+		if p.Ref == ref {
+			return
+		}
+	}
+	t.Fatalf("preset %q not installed (got %+v)", ref, presets)
+}
+
+func TestDG2SetupPreloadsDefaultGlobalDisabledPreset(t *testing.T) {
+	fx := makeDG2DisabledPresetFixture(t, true)
+	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	res, err := Setup(home, SetupOptions{Net: fx.netCfg})
+	if err != nil || !res.OK {
+		t.Fatalf("Setup = (%#v, %v)", res, err)
+	}
+
+	assertPresetInstalled(t, home, "official/basic")
+	assertPresetInstalled(t, home, "official/strict")
+
+	lock, err := ReadAppsLock(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLock: %v", err)
+	}
+	lockedApps, _ := lock["apps"].(map[string]any)
+	for _, wantApp := range []string{"basic-guard", "strict-guard"} {
+		if _, ok := lockedApps[wantApp]; !ok {
+			t.Errorf("apps.lock.json missing app %q (installed: %v)", wantApp, lockedApps)
+		}
+	}
+
+	basicEntries := findHomePresetEntries(t, home, "official", "basic")
+	if len(basicEntries) != 1 {
+		t.Fatalf("home config official/basic entries = %d, want 1 (%#v)", len(basicEntries), basicEntries)
+	}
+	if en, exists := basicEntries[0]["enabled"]; exists && en != true {
+		t.Fatalf("official/basic enabled = %#v, want absent or true", en)
+	}
+
+	strictEntries := findHomePresetEntries(t, home, "official", "strict")
+	if len(strictEntries) != 1 {
+		t.Fatalf("home config official/strict entries = %d, want 1 (%#v)", len(strictEntries), strictEntries)
+	}
+	if en, exists := strictEntries[0]["enabled"]; !exists || en != false {
+		t.Fatalf("official/strict enabled = %#v (exists=%v), want false", en, exists)
+	}
+
+	_, resolvedCfg, err := ResolveGlobalConfig(home, lock)
+	if err != nil {
+		t.Fatalf("ResolveGlobalConfig: %v", err)
+	}
+	if !findResolvedApp(t, resolvedCfg, "basic-guard").Enabled {
+		t.Errorf("basic-guard enabled = false, want true")
+	}
+	assertResolvedAppInactive(t, resolvedCfg, "strict-guard")
+}
+
+func TestDG2SetupPreservesUserEnabledDefaultGlobalDisabledPreset(t *testing.T) {
+	cases := []struct {
+		name     string
+		preEntry string
+		wantKey  bool
+	}{
+		{
+			name:     "explicit_enabled_true",
+			preEntry: `{"app":"official","name":"strict","enabled":true}`,
+			wantKey:  true,
+		},
+		{
+			name:     "omitted_enabled",
+			preEntry: `{"app":"official","name":"strict"}`,
+			wantKey:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := makeDG2DisabledPresetFixture(t, true)
+			home := filepath.Join(t.TempDir(), "dg-home")
+			t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				t.Fatalf("mkdir home: %v", err)
+			}
+			preCfg := []byte(`{"presets":[` + tc.preEntry + `]}`)
+			if err := os.WriteFile(filepath.Join(home, "config.json"), preCfg, 0o600); err != nil {
+				t.Fatalf("write config.json: %v", err)
+			}
+
+			res, err := Setup(home, SetupOptions{Net: fx.netCfg})
+			if err != nil || !res.OK {
+				t.Fatalf("Setup = (%#v, %v)", res, err)
+			}
+
+			strictEntries := findHomePresetEntries(t, home, "official", "strict")
+			if len(strictEntries) != 1 {
+				t.Fatalf("official/strict entries = %d, want 1 (%#v)", len(strictEntries), strictEntries)
+			}
+			en, exists := strictEntries[0]["enabled"]
+			if tc.wantKey && (!exists || en != true) {
+				t.Fatalf("official/strict enabled = %#v (exists=%v), want true", en, exists)
+			}
+			if !tc.wantKey && exists {
+				t.Fatalf("official/strict enabled = %#v, want omitted", en)
+			}
+
+			lock, err := ReadAppsLock(home)
+			if err != nil {
+				t.Fatalf("ReadAppsLock: %v", err)
+			}
+			_, resolvedCfg, err := ResolveGlobalConfig(home, lock)
+			if err != nil {
+				t.Fatalf("ResolveGlobalConfig: %v", err)
+			}
+			if !findResolvedApp(t, resolvedCfg, "strict-guard").Enabled {
+				t.Fatalf("strict-guard enabled = false, want true")
+			}
+		})
+	}
+}
+
+func TestDG2UpdatePreloadsNewDefaultGlobalDisabledPreset(t *testing.T) {
+	initial := makeDG2DisabledPresetFixture(t, false)
+	home := filepath.Join(t.TempDir(), "dg-home")
+	stateDir := filepath.Join(t.TempDir(), "dg-state")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	if res, err := Setup(home, SetupOptions{Net: initial.netCfg}); err != nil || !res.OK {
+		t.Fatalf("initial Setup = (%#v, %v)", res, err)
+	}
+
+	updated := makeDG2DisabledPresetFixture(t, true)
+	if _, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: updated.netCfg}); err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+
+	assertPresetInstalled(t, home, "official/strict")
+
+	lock, err := ReadAppsLock(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLock: %v", err)
+	}
+	lockedApps, _ := lock["apps"].(map[string]any)
+	if _, ok := lockedApps["strict-guard"]; !ok {
+		t.Fatalf("apps.lock.json missing strict-guard (installed: %v)", lockedApps)
+	}
+
+	strictEntries := findHomePresetEntries(t, home, "official", "strict")
+	if len(strictEntries) != 1 {
+		t.Fatalf("home config official/strict entries = %d, want 1 (%#v)", len(strictEntries), strictEntries)
+	}
+	if en, exists := strictEntries[0]["enabled"]; !exists || en != false {
+		t.Fatalf("official/strict enabled = %#v (exists=%v), want false", en, exists)
+	}
+
+	_, resolvedCfg, err := ResolveGlobalConfig(home, lock)
+	if err != nil {
+		t.Fatalf("ResolveGlobalConfig: %v", err)
+	}
+	assertResolvedAppInactive(t, resolvedCfg, "strict-guard")
+}
