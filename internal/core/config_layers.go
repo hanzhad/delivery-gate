@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"slices"
+	"sort"
 )
 
 // PresetLoader loads a raw preset document by app identifier and preset name.
@@ -267,76 +268,215 @@ func parseHooks(raw any, defaultApp string) ([]HookSpec, error) {
 
 func appendPresetRefDedup(dst []PresetRef, items ...PresetRef) []PresetRef {
 	for _, item := range items {
-		dst = slices.DeleteFunc(dst, func(existing PresetRef) bool { return existing == item })
+		dst = slices.DeleteFunc(dst, func(existing PresetRef) bool { return existing.Key() == item.Key() })
 		dst = append(dst, item)
 	}
 	return dst
 }
 
+func addDependent(dependents map[string][]string, depKey, dependentKey string) {
+	if depKey == "" || dependentKey == "" || depKey == dependentKey {
+		return
+	}
+	if !slices.Contains(dependents[depKey], dependentKey) {
+		dependents[depKey] = append(dependents[depKey], dependentKey)
+		sort.Strings(dependents[depKey])
+	}
+}
+
+func mergeDependents(dst, src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string][]string, len(src))
+	}
+	for depKey, items := range src {
+		for _, dependentKey := range items {
+			addDependent(dst, depKey, dependentKey)
+		}
+	}
+	return dst
+}
+
+func stackContainsPreset(stack []PresetRef, key string) bool {
+	return slices.ContainsFunc(stack, func(s PresetRef) bool { return s.Key() == key })
+}
+
+func parsePresetRefItem(it any, presetRefKeys map[string]bool) (PresetRef, error) {
+	pm, err := requireMap(it, "p", "")
+	if err != nil || hasUnknownKeys(pm, presetRefKeys) {
+		return PresetRef{}, NewConfigError("", "p")
+	}
+	nm, err := ValidateIdent(pm["name"], "p", "")
+	if err != nil {
+		return PresetRef{}, err
+	}
+	ap := "local"
+	if pm["app"] != nil {
+		if ap, err = ValidateIdent(pm["app"], "p", ""); err != nil {
+			return PresetRef{}, err
+		}
+	}
+	var enPtr *bool
+	if rawEn, exists := pm["enabled"]; exists {
+		b, ok := rawEn.(bool)
+		if !ok {
+			return PresetRef{}, NewConfigError("CONFIG_ERROR", fmt.Sprintf("preset %s/%s field 'enabled' must be a boolean", ap, nm))
+		}
+		enPtr = &b
+	}
+	return PresetRef{App: ap, Name: nm, Enabled: enPtr}, nil
+}
+
+func collectTransitivePresetDeps(pd map[string]any, ldr PresetLoader, depth int, stack []PresetRef, presetRefKeys map[string]bool) ([]string, error) {
+	rawSub, exists := pd["presets"]
+	if !exists {
+		return nil, nil
+	}
+	items, ok := asAnySlice(rawSub)
+	if !ok {
+		return nil, NewConfigError("", "presets")
+	}
+	var deps []string
+	seen := map[string]bool{}
+	for _, it := range items {
+		ref, err := parsePresetRefItem(it, presetRefKeys)
+		if err != nil {
+			return nil, err
+		}
+		key := ref.Key()
+		if depth+1 > MaxPresetDepth || stackContainsPreset(stack, key) {
+			return nil, NewConfigError("", fmt.Sprintf("p %s", key))
+		}
+		if !seen[key] {
+			seen[key] = true
+			deps = append(deps, key)
+		}
+		subPD, err := ldr(ref.App, ref.Name)
+		if err != nil || subPD == nil {
+			return nil, NewConfigError("", fmt.Sprintf("p %s", key))
+		}
+		nested, err := collectTransitivePresetDeps(subPD, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref), presetRefKeys)
+		if err != nil {
+			return nil, err
+		}
+		for _, nk := range nested {
+			if !seen[nk] {
+				seen[nk] = true
+				deps = append(deps, nk)
+			}
+		}
+	}
+	return deps, nil
+}
+
 func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]configLayer, []PresetRef, []PresetRef, error) {
+	layers, refs, guidance, _, _, err := expandPresetsResolved(rawP, ldr, depth, stack, nil)
+	return layers, refs, guidance, err
+}
+
+func expandPresetsResolved(rawP any, ldr PresetLoader, depth int, stack []PresetRef, inheritedDisabled map[string]bool) ([]configLayer, []PresetRef, []PresetRef, map[string][]string, []string, error) {
 	items, ok := asAnySlice(rawP)
 	if !ok {
-		return nil, nil, nil, NewConfigError("", "presets")
+		return nil, nil, nil, nil, nil, NewConfigError("", "presets")
 	}
 	if len(items) > 0 && ldr == nil {
-		return nil, nil, nil, NewConfigError("", "no preset_loader")
+		return nil, nil, nil, nil, nil, NewConfigError("", "no preset_loader")
+	}
+	v3, presetRefKeys := ConfigVersion, keySet("app name enabled")
+	parsed := make([]PresetRef, 0, len(items))
+	disabledSet := make(map[string]bool, len(inheritedDisabled))
+	for k, v := range inheritedDisabled {
+		if v {
+			disabledSet[k] = true
+		}
+	}
+	for _, it := range items {
+		ref, err := parsePresetRefItem(it, presetRefKeys)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		parsed = append(parsed, ref)
+		if ref.Enabled != nil && !*ref.Enabled {
+			disabledSet[ref.Key()] = true
+		}
 	}
 	var layers []configLayer
 	var refs []PresetRef
 	var guidance []PresetRef
-	v3, presetRefKeys := ConfigVersion, keySet("app name")
-	for _, it := range items {
-		pm, err := requireMap(it, "p", "")
-		if err != nil || hasUnknownKeys(pm, presetRefKeys) {
-			return nil, nil, nil, NewConfigError("", "p")
-		}
-		nm, err := ValidateIdent(pm["name"], "p", "")
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		ap := "local"
-		if pm["app"] != nil {
-			if ap, err = ValidateIdent(pm["app"], "p", ""); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		ref := PresetRef{App: ap, Name: nm}
-		if depth > MaxPresetDepth || slices.Contains(stack, ref) {
-			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+	var dependents map[string][]string
+	var warnings []string
+	for _, ref := range parsed {
+		ap, nm, key := ref.App, ref.Name, ref.Key()
+		if depth > MaxPresetDepth || stackContainsPreset(stack, key) {
+			return nil, nil, nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s", key))
 		}
 		pd, err := ldr(ap, nm)
 		if err != nil || pd == nil {
-			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+			return nil, nil, nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s", key))
 		}
 		if err := rejectRemovedV3GateKey(pd, "CONFIG_ERROR"); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 		if hasUnknownKeys(pd, PresetKeys) {
-			return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+			return nil, nil, nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s", key))
 		}
 		for fk := range PresetForbiddenKeys {
 			if _, exists := pd[fk]; exists {
-				return nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s/%s", ap, nm))
+				return nil, nil, nil, nil, nil, NewConfigError("", fmt.Sprintf("p %s", key))
 			}
 		}
 		if err := firstErr(WalkUntrusted(pd, "p", "CONFIG_ERROR", false), ValidatePresetUntrustedFields(pd, "CONFIG_ERROR", &v3)); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 		if ver, exists := pd["version"]; exists && !isSupportedVersion(ver) {
-			return nil, nil, nil, NewConfigError("", "ver")
+			return nil, nil, nil, nil, nil, NewConfigError("", "ver")
 		}
 		if ap == "official" {
 			if pt, ok := pd["preset_type"].(string); ok && pt == "project" {
-				return nil, nil, nil, NewConfigError("CONFIG_ERROR", fmt.Sprintf("official preset %s/%s cannot have preset_type=project", ap, nm))
+				return nil, nil, nil, nil, nil, NewConfigError("CONFIG_ERROR", fmt.Sprintf("official preset %s cannot have preset_type=project", key))
 			}
+		}
+		nextStack := append(append([]PresetRef(nil), stack...), ref)
+		deps, err := collectTransitivePresetDeps(pd, ldr, depth, nextStack, presetRefKeys)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if len(deps) > 0 && dependents == nil {
+			dependents = make(map[string][]string)
+		}
+		for _, depKey := range deps {
+			addDependent(dependents, depKey, key)
+		}
+		if ref.Enabled != nil && !*ref.Enabled {
+			falseVal := false
+			refs = append(refs, PresetRef{App: ap, Name: nm, Enabled: &falseVal})
+			continue
+		}
+		disabledDep := ""
+		for _, depKey := range deps {
+			if disabledSet[depKey] {
+				disabledDep = depKey
+				break
+			}
+		}
+		if disabledDep != "" {
+			falseVal := false
+			disabledSet[key] = true
+			refs = append(refs, PresetRef{App: ap, Name: nm, Enabled: &falseVal})
+			warnings = append(warnings, fmt.Sprintf("preset %s disabled because dependency %s is disabled", key, disabledDep))
+			continue
 		}
 		var branchGuidance []PresetRef
 		if subP, exists := pd["presets"]; exists {
-			sl, sr, sg, err := expandPresets(subP, ldr, depth+1, append(append([]PresetRef(nil), stack...), ref))
+			sl, sr, sg, sd, sw, err := expandPresetsResolved(subP, ldr, depth+1, nextStack, disabledSet)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, nil, err
 			}
 			layers, refs, branchGuidance = append(layers, sl...), append(refs, sr...), sg
+			dependents = mergeDependents(dependents, sd)
+			warnings = append(warnings, sw...)
 		}
 		replacesGuidance, _ := pd["replaces_guidance"].(bool)
 		if !replacesGuidance {
@@ -351,7 +491,7 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 					}
 				}
 				guidance = slices.DeleteFunc(guidance, func(g PresetRef) bool {
-					return supSet[g.App+"/"+g.Name]
+					return supSet[g.Key()]
 				})
 			}
 		}
@@ -359,5 +499,12 @@ func expandPresets(rawP any, ldr PresetLoader, depth int, stack []PresetRef) ([]
 		refs = append(refs, ref)
 		guidance = appendPresetRefDedup(guidance, ref)
 	}
-	return layers, refs, guidance, nil
+	if inheritedDisabled != nil {
+		for k, v := range disabledSet {
+			if v {
+				inheritedDisabled[k] = true
+			}
+		}
+	}
+	return layers, refs, guidance, dependents, warnings, nil
 }
