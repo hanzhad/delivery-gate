@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -279,6 +280,164 @@ func RemoveApp(homeDir, name string, confirmOwner bool) (string, error) {
 		return "", mktFromTrust(err)
 	}
 	return an, nil
+}
+
+// RemoveAppCleanupResult summarizes config cleanup performed after removing an app.
+type RemoveAppCleanupResult struct {
+	CleanedGlobal   bool
+	CleanedProjects []string
+	Warnings        []string
+}
+
+func pruneAppsMap(m map[string]any, appName string) bool {
+	if m == nil {
+		return false
+	}
+	changed := false
+	for id, v := range m {
+		vm, _ := v.(map[string]any)
+		if id == appName || strVal(vm["app"]) == appName {
+			delete(m, id)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func pruneAppFromRawConfig(raw map[string]any, appName string) bool {
+	if raw == nil || appName == "" {
+		return false
+	}
+	changed := false
+	if apps, ok := raw["apps"].(map[string]any); ok {
+		if pruneAppsMap(apps, appName) {
+			changed = true
+		}
+	}
+	if repos, ok := raw["repos"].(map[string]any); ok {
+		for _, rv := range repos {
+			rm, ok := rv.(map[string]any)
+			if !ok {
+				continue
+			}
+			if rApps, ok := rm["apps"].(map[string]any); ok {
+				if pruneAppsMap(rApps, appName) {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func pruneHarnessFromRawConfig(raw map[string]any, appName string) bool {
+	if raw == nil || appName == "" {
+		return false
+	}
+	switch h := raw["harnesses"].(type) {
+	case []any:
+		out := make([]any, 0, len(h))
+		changed := false
+		for _, item := range h {
+			if strVal(item) == appName {
+				changed = true
+				continue
+			}
+			out = append(out, item)
+		}
+		if changed {
+			raw["harnesses"] = out
+		}
+		return changed
+	case []string:
+		out := make([]string, 0, len(h))
+		changed := false
+		for _, item := range h {
+			if item == appName {
+				changed = true
+				continue
+			}
+			out = append(out, item)
+		}
+		if changed {
+			raw["harnesses"] = out
+		}
+		return changed
+	case map[string]any:
+		if _, ok := h[appName]; ok {
+			delete(h, appName)
+			return true
+		}
+	}
+	return false
+}
+
+// CleanupRemovedAppFromConfigs prunes direct and aliased references to appName
+// from the global config and all known project configs (including v4 workspace repos).
+func CleanupRemovedAppFromConfigs(ctx context.Context, env RuntimeEnv, appName string, harnessSync HarnessSyncFunc) RemoveAppCleanupResult {
+	res := RemoveAppCleanupResult{
+		CleanedProjects: []string{},
+		Warnings:        []string{},
+	}
+	if strings.TrimSpace(appName) == "" {
+		return res
+	}
+	if lockErr := withHomeConfigLock(ctx, env.HomeDir, func() error {
+		rawHC, rErr := loadHomeConfigRaw(env.HomeDir)
+		if rErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("global config read warning while removing %s: %v", appName, rErr))
+			return nil
+		}
+		changed := pruneAppFromRawConfig(rawHC, appName)
+		if pruneHarnessFromRawConfig(rawHC, appName) {
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		if _, _, sErr := SaveHomeConfig(env.HomeDir, rawHC); sErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("global config validation warning after removing %s: %v", appName, sErr))
+			if _, wErr := atomicWriteJSON(filepath.Join(env.HomeDir, "config.json"), rawHC, 0o600); wErr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("global config fallback write failed while removing %s: %v", appName, wErr))
+				return nil
+			}
+		}
+		res.CleanedGlobal = true
+		return nil
+	}); lockErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("global config lock warning while removing %s: %v", appName, lockErr))
+	}
+	if res.CleanedGlobal {
+		_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &env, HarnessSync: harnessSync})
+	}
+	known, kErr := LoadKnownProjects(env.StateDir)
+	if kErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("known projects read warning while removing %s: %v", appName, kErr))
+		return res
+	}
+	for _, kp := range known {
+		cfgPath := filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json")
+		if core.IsPathLink(cfgPath) {
+			continue
+		}
+		if _, stErr := os.Stat(cfgPath); stErr != nil {
+			continue
+		}
+		rawCfg, rErr := core.ReadConfigJSON(cfgPath, "CONFIG_ERROR")
+		if rErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("project %s config read warning while removing %s: %v", kp.ProjectSlug, appName, rErr))
+			continue
+		}
+		if !pruneAppFromRawConfig(rawCfg, appName) {
+			continue
+		}
+		if _, wErr := atomicWriteJSON(cfgPath, rawCfg, 0o600); wErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("project %s config write warning while removing %s: %v", kp.ProjectSlug, appName, wErr))
+			continue
+		}
+		res.CleanedProjects = append(res.CleanedProjects, kp.ProjectSlug)
+	}
+	return res
 }
 
 // ListApps returns all installed apps from apps.lock.json sorted by name.

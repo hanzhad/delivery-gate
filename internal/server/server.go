@@ -342,8 +342,18 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			res, err := runtime.RegisterLocalApp(s.Env.HomeDir, strF(b, "path"), runtime.RegisterLocalAppOptions{Name: strF(b, "name"), ConfirmOwner: true, Force: force})
 			return M{"ok": true, "app": res}, err
 		case "POST store/remove":
-			_, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
-			return M{"ok": true, "removed": strF(b, "name")}, err
+			removed, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
+			if err != nil {
+				return nil, err
+			}
+			cleanup := runtime.CleanupRemovedAppFromConfigs(r.Context(), s.Env, removed, s.HarnessSync)
+			return M{
+				"ok":               true,
+				"removed":          removed,
+				"cleaned_global":   cleanup.CleanedGlobal,
+				"cleaned_projects": cleanup.CleanedProjects,
+				"warnings":         cleanup.Warnings,
+			}, nil
 		case "POST store/sources/add":
 			spec, err := runtime.AddSource(s.Env.HomeDir, strF(b, "url"), strF(b, "name"), strF(b, "ref"))
 			return M{"ok": true, "source": spec}, err
@@ -409,6 +419,12 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		name := strings.TrimSuffix(strings.TrimPrefix(p, "global/apps/"), "/toggle")
 		if !strings.Contains(name, "/") {
 			return s.handleGlobalAppToggle(r, name)
+		}
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(p, "global/apps/") && strings.HasSuffix(p, "/remove") {
+		name := strings.TrimSuffix(strings.TrimPrefix(p, "global/apps/"), "/remove")
+		if !strings.Contains(name, "/") {
+			return s.handleGlobalAppRemove(r, name)
 		}
 	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet {
@@ -650,6 +666,12 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			return s.handleProjAppToggle(r, kp, lock, name)
 		}
 	}
+	if strings.HasPrefix(route, "POST apps/") && strings.HasSuffix(route, "/remove") {
+		name := strings.TrimSuffix(strings.TrimPrefix(route, "POST apps/"), "/remove")
+		if !strings.Contains(name, "/") {
+			return s.handleProjAppRemove(r, kp, lock, name)
+		}
+	}
 	return nil, core.NewConfigError("NOT_FOUND", "unknown project endpoint")
 }
 
@@ -719,6 +741,106 @@ func (s *Server) handleGlobalAppToggle(r *http.Request, name string) (any, error
 		missingKeys, warnings = s.toggleEnvWarnings(name, "", lock, true)
 	}
 	return M{"ok": true, "app": name, "enabled": enabled, "config": saved, "missing_env_keys": missingKeys, "warnings": warnings}, nil
+}
+
+func (s *Server) handleGlobalAppRemove(r *http.Request, name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	if _, err := decodeBody(r, true); err != nil {
+		return nil, err
+	}
+	cfgPath := filepath.Join(s.Env.HomeDir, "config.json")
+	var rawCfg M
+	var err error
+	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+		rawCfg = M{"version": core.ConfigVersion}
+	} else {
+		rawCfg, err = core.ReadConfigJSON(cfgPath, "CONFIG_ERROR")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if rawCfg["version"] == nil {
+		rawCfg["version"] = core.ConfigVersion
+	}
+	if apps := mapOrNil(rawCfg["apps"]); apps != nil {
+		for id, v := range apps {
+			if id == name || strF(mapOrNil(v), "app") == name {
+				delete(apps, id)
+			}
+		}
+	}
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	disabledFromPreset := false
+	if curCfg, parseErr := core.ParseGlobalConfig(rawCfg, s.parseOpts(lock)); parseErr == nil {
+		for _, b := range curCfg.Apps {
+			if !b.Enabled || (b.App != name && b.ID != name) {
+				continue
+			}
+			apps := mapOrNil(rawCfg["apps"])
+			if apps == nil {
+				apps = M{}
+				rawCfg["apps"] = apps
+			}
+			id := b.ID
+			if id == "" {
+				id = b.App
+			}
+			apps[id] = M{"enabled": false}
+			disabledFromPreset = true
+		}
+	}
+	saved, _, err := runtime.SaveHomeConfig(s.Env.HomeDir, rawCfg)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = runtime.SyncGlobalRules(r.Context(), runtime.SyncRulesOptions{Env: &s.Env, HarnessSync: s.HarnessSync})
+	return M{"ok": true, "app": name, "disabled_from_preset": disabledFromPreset, "config": saved}, nil
+}
+
+func (s *Server) handleProjAppRemove(r *http.Request, kp runtime.KnownProject, lock M, name string) (any, error) {
+	if _, err := runtime.SafeIdentifier(name); err != nil {
+		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
+	}
+	if _, err := decodeBody(r, true); err != nil {
+		return nil, err
+	}
+	rawCfg, err := core.ReadConfigJSON(filepath.Join(kp.ProjectRoot, ".delivery-gate", "config.json"), "CONFIG_ERROR")
+	if err != nil {
+		return nil, err
+	}
+	if apps := mapOrNil(rawCfg["apps"]); apps != nil {
+		for id, v := range apps {
+			if id == name || strF(mapOrNil(v), "app") == name {
+				delete(apps, id)
+			}
+		}
+	}
+	disabledFromPreset := false
+	if curCfg, parseErr := core.ParseConfig(rawCfg, kp.ProjectRoot, s.parseOpts(lock)); parseErr == nil {
+		for _, b := range curCfg.Apps {
+			if !b.Enabled || (b.App != name && b.ID != name) {
+				continue
+			}
+			apps := mapOrNil(rawCfg["apps"])
+			if apps == nil {
+				apps = M{}
+				rawCfg["apps"] = apps
+			}
+			id := b.ID
+			if id == "" {
+				id = b.App
+			}
+			apps[id] = M{"enabled": false}
+			disabledFromPreset = true
+		}
+	}
+	cfg, err := core.WriteConfig(kp.ProjectRoot, rawCfg, s.parseOpts(lock))
+	if err != nil {
+		return nil, err
+	}
+	return M{"ok": true, "app": name, "disabled_from_preset": disabledFromPreset, "resolved": core.ConfigToDict(cfg)}, nil
 }
 
 // handleProjAppToggle toggles a project app by resolving aliased preset instance IDs and cleaning stale phantom entries.
@@ -1046,6 +1168,9 @@ func (s *Server) appUsageIndex(lock M, homeCfgIn *runtime.HomeConfig, gCfgIn *co
 	}
 	globalUsed := map[string]bool{}
 	for _, b := range gCfg.Apps {
+		if !b.Enabled {
+			continue
+		}
 		globalUsed[b.App] = true
 	}
 	for _, h := range homeCfg.Harnesses {
@@ -1063,6 +1188,9 @@ func (s *Server) appUsageIndex(lock M, homeCfgIn *runtime.HomeConfig, gCfgIn *co
 		}
 		seen := map[string]bool{}
 		for _, b := range cfg.Apps {
+			if !b.Enabled {
+				continue
+			}
 			if seen[b.App] {
 				continue
 			}

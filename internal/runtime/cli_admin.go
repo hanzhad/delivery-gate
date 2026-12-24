@@ -651,37 +651,14 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 		if err != nil {
 			return nil, "", err
 		}
-		removedChanged := false
-		_ = withHomeConfigLock(ctx, cli.Env.HomeDir, func() error {
-			rawHC, rErr := loadHomeConfigRaw(cli.Env.HomeDir)
-			if rErr != nil {
-				return rErr
-			}
-			appsMap, ok := rawHC["apps"].(map[string]any)
-			if !ok {
-				return nil
-			}
-			changed := false
-			for id, v := range appsMap {
-				vm, _ := v.(map[string]any)
-				if id == removed || strVal(vm["app"]) == removed {
-					delete(appsMap, id)
-					changed = true
-				}
-			}
-			if !changed {
-				return nil
-			}
-			if _, _, sErr := SaveHomeConfig(cli.Env.HomeDir, rawHC); sErr != nil {
-				return sErr
-			}
-			removedChanged = true
-			return nil
-		})
-		if removedChanged {
-			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
-		}
-		return map[string]any{"ok": true, "removed": removed}, "removed " + removed, nil
+		cleanup := CleanupRemovedAppFromConfigs(ctx, cli.Env, removed, cli.harnessSync())
+		return map[string]any{
+			"ok":               true,
+			"removed":          removed,
+			"cleaned_global":   cleanup.CleanedGlobal,
+			"cleaned_projects": cleanup.CleanedProjects,
+			"warnings":         cleanup.Warnings,
+		}, "removed " + removed, nil
 	case "update":
 		pf, err := parseSubFlags("app update", args[1:], "", "offline")
 		if err != nil {
