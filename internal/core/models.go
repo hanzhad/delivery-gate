@@ -93,9 +93,16 @@ const (
 
 // PresetRef identifies an installed preset by app identifier and preset name.
 type PresetRef struct {
-	App  string `json:"app"`
-	Name string `json:"name"`
+	App     string `json:"app"`
+	Name    string `json:"name"`
+	Enabled *bool  `json:"enabled,omitempty"`
 }
+
+// Key returns the canonical "app/name" identifier for this preset reference.
+func (r PresetRef) Key() string { return r.App + "/" + r.Name }
+
+// IsEnabled reports whether this preset reference is enabled (defaults to true).
+func (r PresetRef) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
 
 // HookSpec declares a stage hook bound to an installed app action.
 type HookSpec struct {
@@ -166,6 +173,8 @@ type ProjectConfig struct {
 	Roles              map[string]RoleOverride `json:"roles,omitempty"`
 	GuidancePresets    []PresetRef             `json:"guidance_presets,omitempty"`
 	LocalOverlayActive bool                    `json:"local_overlay_active,omitempty"`
+	PresetDependents   map[string][]string     `json:"preset_dependents,omitempty"`
+	PresetWarnings     []string                `json:"preset_warnings,omitempty"`
 }
 
 // Hooks returns hooks from enabled app bindings with merged app and hook options.

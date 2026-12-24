@@ -442,13 +442,21 @@ func ParseGlobalConfig(raw map[string]any, opts ParseOptions) (ProjectConfig, er
 	var pls []configLayer
 	var refs []PresetRef
 	var guidance []PresetRef
+	var dependents map[string][]string
+	var warnings []string
 	if rawP, exists := m["presets"]; exists {
-		if pls, refs, guidance, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+		if pls, refs, guidance, dependents, warnings, err = expandPresetsResolved(rawP, opts.PresetLoader, 1, nil); err != nil {
 			return ProjectConfig{}, err
 		}
 	}
 	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "version")})
-	return parseV3Layers(layers, "", ProjectKindGlobal, refs, guidance, opts, pls, nil)
+	cfg, err := parseV3Layers(layers, "", ProjectKindGlobal, refs, guidance, opts, pls, nil)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.PresetDependents = dependents
+	cfg.PresetWarnings = warnings
+	return cfg, nil
 }
 
 // ParseConfig validates and parses a raw v3 project configuration map.
@@ -456,21 +464,25 @@ func ParseConfig(raw map[string]any, projectRoot string, opts ParseOptions) (Pro
 	return parseConfigWithLocal(raw, nil, false, projectRoot, opts)
 }
 
-func appendLocalOverlayLayers(layers []configLayer, refs, guidance []PresetRef, localRaw map[string]any, hasLocal bool, opts ParseOptions) ([]configLayer, []PresetRef, []PresetRef, error) {
+func appendLocalOverlayLayers(layers []configLayer, refs, guidance []PresetRef, localRaw map[string]any, hasLocal bool, opts ParseOptions) ([]configLayer, []PresetRef, []PresetRef, map[string][]string, []string, error) {
 	if !hasLocal {
-		return layers, refs, guidance, nil
+		return layers, refs, guidance, nil, nil, nil
 	}
+	var dependents map[string][]string
+	var warnings []string
 	if rawP, exists := localRaw["presets"]; exists {
-		sl, sr, sg, err := expandPresets(rawP, opts.PresetLoader, 1, nil)
+		sl, sr, sg, sd, sw, err := expandPresetsResolved(rawP, opts.PresetLoader, 1, nil)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, nil, err
 		}
 		layers = append(layers, sl...)
 		refs = append(refs, sr...)
 		guidance = appendPresetRefDedup(guidance, sg...)
+		dependents = mergeDependents(dependents, sd)
+		warnings = append(warnings, sw...)
 	}
 	layers = append(layers, configLayer{data: excludeKeys(localRaw, "presets", "version")})
-	return layers, refs, guidance, nil
+	return layers, refs, guidance, dependents, warnings, nil
 }
 
 func parseConfigWithLocal(raw, localRaw map[string]any, hasLocal bool, projectRoot string, opts ParseOptions) (ProjectConfig, error) {
@@ -512,16 +524,22 @@ func parseConfigWithLocal(raw, localRaw map[string]any, hasLocal bool, projectRo
 	var pls []configLayer
 	var refs []PresetRef
 	var guidance []PresetRef
+	var dependents map[string][]string
+	var warnings []string
 	if rawP, exists := m["presets"]; exists {
-		if pls, refs, guidance, err = expandPresets(rawP, opts.PresetLoader, 1, nil); err != nil {
+		if pls, refs, guidance, dependents, warnings, err = expandPresetsResolved(rawP, opts.PresetLoader, 1, nil); err != nil {
 			return ProjectConfig{}, err
 		}
 	}
 	layers := append(append([]configLayer(nil), pls...), configLayer{data: excludeKeys(m, "presets", "repos", "inherit", "kind")})
-	layers, refs, guidance, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts)
+	var localDeps map[string][]string
+	var localWarns []string
+	layers, refs, guidance, localDeps, localWarns, err = appendLocalOverlayLayers(layers, refs, guidance, localRaw, hasLocal, opts)
 	if err != nil {
 		return ProjectConfig{}, err
 	}
+	dependents = mergeDependents(dependents, localDeps)
+	warnings = append(warnings, localWarns...)
 	var pRaw map[string]any
 	if kindStr == "workspace" {
 		pRaw = m
@@ -531,6 +549,8 @@ func parseConfigWithLocal(raw, localRaw map[string]any, hasLocal bool, projectRo
 		return ProjectConfig{}, err
 	}
 	cfg.LocalOverlayActive = hasLocal
+	cfg.PresetDependents = dependents
+	cfg.PresetWarnings = warnings
 	return cfg, nil
 }
 

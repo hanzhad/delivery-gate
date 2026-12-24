@@ -128,7 +128,7 @@ func checkCatalogAppCompat(name, source string, meta map[string]any, currentVer 
 }
 
 func collectActivePresetRefs(homeDir, stateDir string) []core.PresetRef {
-	seen := map[core.PresetRef]bool{}
+	seen := map[string]bool{}
 	var out []core.PresetRef
 	addList := func(raw any) {
 		items, ok := raw.([]any)
@@ -149,8 +149,8 @@ func collectActivePresetRefs(homeDir, stateDir string) []core.PresetRef {
 				ap = "local"
 			}
 			ref := core.PresetRef{App: ap, Name: pn}
-			if !seen[ref] {
-				seen[ref] = true
+			if !seen[ref.Key()] {
+				seen[ref.Key()] = true
 				out = append(out, ref)
 			}
 		}

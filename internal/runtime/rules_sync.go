@@ -294,8 +294,13 @@ func validateHomePresetRef(item any, idx int) error {
 		return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: got %T (%v), expected object {\"app\": \"<provider>\", \"name\": \"<preset>\"}", idx, item, item), nil)
 	}
 	for k := range pm {
-		if k != "app" && k != "name" {
-			return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: unexpected key %q (allowed keys: \"app\", \"name\")", idx, k), nil)
+		if k != "app" && k != "name" && k != "enabled" {
+			return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: unexpected key %q (allowed keys: \"app\", \"name\", \"enabled\")", idx, k), nil)
+		}
+	}
+	if en, hasEn := pm["enabled"]; hasEn {
+		if _, ok := en.(bool); !ok {
+			return trustErr("CONFIG_ERROR", fmt.Sprintf("invalid preset ref at presets[%d]: \"enabled\" must be a boolean, got %T", idx, en), nil)
 		}
 	}
 	nm, hasName := pm["name"]

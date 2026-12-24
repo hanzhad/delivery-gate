@@ -544,7 +544,11 @@ func EffectiveRolesDict(cfg ProjectConfig) map[string]any {
 func ConfigToDict(cfg ProjectConfig) map[string]any {
 	presets := make([]map[string]any, len(cfg.Presets))
 	for i, p := range cfg.Presets {
-		presets[i] = map[string]any{"app": p.App, "name": p.Name}
+		entry := map[string]any{"app": p.App, "name": p.Name}
+		if p.Enabled != nil {
+			entry["enabled"] = *p.Enabled
+		}
+		presets[i] = entry
 	}
 	roles := make(map[string]any, len(cfg.Roles))
 	for k, v := range cfg.Roles {
@@ -589,7 +593,7 @@ func ConfigToDict(cfg ProjectConfig) map[string]any {
 	}
 	allowedBases := make([]string, len(cfg.AllowedBaseBranches))
 	copy(allowedBases, cfg.AllowedBaseBranches)
-	return map[string]any{
+	out := map[string]any{
 		"version":               cfg.Version,
 		"kind":                  cfg.Kind,
 		"repo":                  cfg.Repo,
@@ -601,4 +605,15 @@ func ConfigToDict(cfg ProjectConfig) map[string]any {
 		"path_rules":            rules,
 		"overrides":             ovrs,
 	}
+	if len(cfg.PresetDependents) > 0 {
+		pd := make(map[string]any, len(cfg.PresetDependents))
+		for k, v := range cfg.PresetDependents {
+			pd[k] = append([]string(nil), v...)
+		}
+		out["preset_dependents"] = pd
+	}
+	if len(cfg.PresetWarnings) > 0 {
+		out["preset_warnings"] = append([]string(nil), cfg.PresetWarnings...)
+	}
+	return out
 }

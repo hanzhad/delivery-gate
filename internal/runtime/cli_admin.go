@@ -373,7 +373,13 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 				}
 			}
 			compat, capWarns := emitLayer1CapWarnings(ctx, cli, cfgAppsList(cfg))
-			return map[string]any{"ok": true, "scope": "global", "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir, "config": core.ConfigToDict(cfg), "warnings": capWarns, "capability_compatibility": compat}, "wrote " + filepath.Join(cli.Env.HomeDir, "config.json"), nil
+			warnings := append([]string(nil), cfg.PresetWarnings...)
+			warnings = append(warnings, capWarns...)
+			pay := map[string]any{"ok": true, "scope": "global", "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir, "config": core.ConfigToDict(cfg), "warnings": warnings, "capability_compatibility": compat}
+			if len(cfg.PresetDependents) > 0 {
+				pay["preset_dependents"] = cfg.PresetDependents
+			}
+			return pay, "wrote " + filepath.Join(cli.Env.HomeDir, "config.json"), nil
 		}
 		if strings.TrimSpace(pf.s("project-root")) == "" || !pf.b("stdin-json") {
 			return nil, "", errors.New("config set requires --project-root and --stdin-json")
@@ -393,7 +399,13 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 			}
 		}
 		compat, capWarns := emitLayer1CapWarnings(ctx, cli, cfgAppsList(cfg))
-		return map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "warnings": capWarns, "capability_compatibility": compat}, "wrote " + filepath.Join(cfg.ProjectRoot, ".delivery-gate", "config.json"), nil
+		warnings := append([]string(nil), cfg.PresetWarnings...)
+		warnings = append(warnings, capWarns...)
+		pay := map[string]any{"ok": true, "project_root": cfg.ProjectRoot, "config": core.ConfigToDict(cfg), "warnings": warnings, "capability_compatibility": compat}
+		if len(cfg.PresetDependents) > 0 {
+			pay["preset_dependents"] = cfg.PresetDependents
+		}
+		return pay, "wrote " + filepath.Join(cfg.ProjectRoot, ".delivery-gate", "config.json"), nil
 	}
 	if args[0] != "get" {
 		return nil, "", fmt.Errorf("unknown config action %q", args[0])
@@ -415,10 +427,12 @@ func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 			effApps[i] = core.AppBindingToDict(b)
 		}
 		cfgDict := core.ConfigToDict(cfg)
-		return map[string]any{
+		pay := map[string]any{
 			"ok": true, "scope": "global", "resolved": true, "harnesses": hc.Harnesses, "rules_dir": hc.RulesDir,
 			"presets": cfgDict["presets"], "config": cfgDict, "effective_apps": effApps, "effective_roles": core.EffectiveRolesDict(cfg),
-		}, "scope=global", nil
+			"preset_dependents": cfg.PresetDependents, "warnings": cfg.PresetWarnings,
+		}
+		return pay, "scope=global", nil
 	}
 	cfg, err := core.LoadConfig(resolveRootArg(pf.s("project-root"), cli.Cwd), cli.parseOpts())
 	if err != nil {
