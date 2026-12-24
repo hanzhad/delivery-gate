@@ -209,7 +209,7 @@ function appFilesView(ctx,appName,{onNavigate}={}){
 }
 
 function addToProjectModal(ctx,{name,kind="app",onDone}={}){
-  const loadingBody=Skeleton({lines:3});
+  const loadingBody=div("dg-modal-pick-loading",Skeleton({lines:4}));
   let active=true;
   const close=()=>{active=false;ctx.closeModal();};
   const isActive=()=>active&&loadingBody.isConnected;
@@ -257,7 +257,11 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
     });
     const removeFromConfig=(base)=>{
       if(kind==="preset"){
-        const cur=Array.isArray(base.presets)?base.presets.filter((x)=>x!==name):[];
+        const cur=Array.isArray(base.presets)?base.presets.filter((x)=>{
+          if(typeof x==="string")return x!==name;
+          if(x&&typeof x==="object")return `${x.app}/${x.name}`!==name;
+          return true;
+        }):[];
         return Object.assign({},base,{presets:cur});
       }
       const nextApps=Object.assign({},base.apps||{});
@@ -273,6 +277,10 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
       ];
       const results=await Promise.allSettled(ops.map(async({t,op})=>{
         if(t.isGlobal){
+          if(op==="remove"&&kind!=="preset"){
+            await ctx.api(`/api/v1/global/apps/${enc(name)}/remove`,{method:"POST",body:{confirm_owner:true}});
+            return t.label;
+          }
           const g=await ctx.api("/api/v1/global");
           const base=(g&&(g.config||g.raw))||{};
           let cfg;
@@ -293,6 +301,10 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
           return t.label;
         }
         if(op==="remove"){
+          if(kind!=="preset"){
+            await ctx.api(`/api/v1/projects/${enc(t.slug)}/apps/${enc(name)}/remove`,{method:"POST",body:{confirm_owner:true}});
+            return t.label;
+          }
           const pCfg=await ctx.api(`/api/v1/projects/${enc(t.slug)}/config`);
           const base=(pCfg&&(pCfg.raw||pCfg.config))||{};
           const cfg=removeFromConfig(base);
@@ -356,7 +368,7 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
       submitBtn.disabled=(a+r)===0;
       set(submitBtn,Icon(ic,{size:16}),lbl);
     };
-    const checklist=div("dg-proj-pick",targets.map((t)=>{
+    const rowEntries=targets.map((t)=>{
       const cb=el("input",{
         type:"checkbox",
         className:"dg-proj-pick-cb",
@@ -367,7 +379,7 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
           syncSubmit();
         },
       });
-      return el("label",{className:`dg-proj-pick-row${t.added?" dg-proj-pick-row--added":""}`},
+      const rowEl=el("label",{className:`dg-proj-pick-row${t.added?" dg-proj-pick-row--added":""}`},
         cb,
         div("dg-proj-pick-meta",
           el("span",{className:"dg-proj-pick-name"},t.label),
@@ -375,11 +387,26 @@ function addToProjectModal(ctx,{name,kind="app",onDone}={}){
         ),
         t.added?bdg("Added","primary","check-circle"):null,
       );
+      const searchText=[t.label,t.subtitle].filter(Boolean).join(" ").toLowerCase();
+      return{rowEl,searchText};
+    });
+    const checklist=div("dg-proj-pick",rowEntries.map((r)=>r.rowEl));
+    const searchBar=div("dg-side-search",Icon("search",{size:15}),el("input",{
+      type:"search",
+      placeholder:"Search targets...",
+      "aria-label":"Search targets",
+      onInput:(ev)=>{
+        const q=String(ev.target.value||"").trim().toLowerCase();
+        for(const r of rowEntries){
+          const match=!q||r.searchText.includes(q);
+          r.rowEl.hidden=!match;
+        }
+      },
     }));
     ctx.openModal({
       title:`Add / Remove ${name}`,
       subtitle:"Check to add, uncheck to remove. Sends confirm_owner: true.",
-      body:checklist,
+      body:stk(searchBar,checklist),
       footer:[btn("Cancel",close,null,"ghost"),submitBtn],
     });
   }).catch((e)=>{
@@ -402,10 +429,10 @@ function uninstallAppModal(ctx,name,onDone,removeUrl="/api/v1/store/remove"){
     const deps=[];
     if(u.global)deps.push("Global");
     for(const p of (u.projects||[]))deps.push(projName(p.project_slug,p.project_root));
-    const warn=deps.length?div("dg-eb",Icon("alert-triangle",{size:18}),el("span",{},`In use by: ${deps.join(", ")}.`)):sub("Not used by Global or any project.");
+    const warn=deps.length?div("dg-eb",Icon("alert-triangle",{size:18}),el("span",{},`In use by: ${deps.join(", ")}. Uninstalling also removes it from Global and affected project configs.`)):sub("Not used by Global or any project.");
     ctx.openModal({
       title:`Uninstall ${name}`,
-      subtitle:deps.length?"Active dependencies found.":"Remove local snapshot.",
+      subtitle:deps.length?"Active dependencies found. Also removes from Global and project configs.":"Remove local snapshot and any Global or project config entries.",
       body:stk(warn,sub("Sends confirm_owner: true.")),
       footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),Button({label:"Uninstall",variant:"primary",icon:"trash",onClick:finish})],
     });
@@ -413,7 +440,7 @@ function uninstallAppModal(ctx,name,onDone,removeUrl="/api/v1/store/remove"){
     ctx.openModal({
       title:`Uninstall ${name}`,
       subtitle:"Usage check failed.",
-      body:stk(Err(e.message),sub("Sends confirm_owner: true.")),
+      body:stk(Err(e.message),sub("Uninstalling also removes it from Global and affected project configs. Sends confirm_owner: true.")),
       footer:[btn("Cancel",()=>ctx.closeModal(),null,"ghost"),Button({label:"Uninstall",variant:"primary",icon:"trash",onClick:finish})],
     });
   });

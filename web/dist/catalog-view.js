@@ -156,20 +156,22 @@ export function CatalogView({
       onSelect(it);
     };
 
+    const actionNode = incompatible
+      ? el("a", { className: "dg-btn dg-btn--tonal dg-ext", href: "#/upgrade" }, "Upgrade")
+      : (renderActions ? renderActions(it, { incompatible, minEngineVersion: minVer }) : null);
+
     return el("article", { className: "dg-catalog-card dg-catalog-card--clickable", onClick: onCardClick },
       el("div", { className: "dg-catalog-card-head" },
         el("div", { className: "dg-ii" }, Icon(it?.icon || "layers", { size: 16 })),
-        el("div", { className: "dg-in", title: it?.name || "" }, it?.name || "")),
+        el("div", { className: "dg-in", title: it?.name || "" }, it?.name || ""),
+        el("span", { className: "dg-catalog-card-open", "aria-hidden": "true" }, Icon("external-link", { size: 14 }))),
       el("div", { className: "dg-catalog-card-meta" },
         el("div", { className: "dg-im", title: metaText }, metaText),
         badgeNode),
       it?.description ? el("div", { className: "dg-catalog-card-desc" }, it.description) : null,
       visibleTags.length > 0 ? el("div", { className: "dg-tag-list" }, visibleTags.map((t) => tagChip(t, activeTag, null, onTag))) : null,
       incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,
-      el("div", { className: "dg-catalog-card-foot" },
-        el("button", { type: "button", className: "dg-btn dg-btn--ghost", onClick: () => onSelect(it) }, "Details"),
-        incompatible ? el("a", { className: "dg-btn dg-btn--tonal dg-ext", href: "#/upgrade" }, "Upgrade")
-          : (renderActions ? renderActions(it, { incompatible, minEngineVersion: minVer }) : null)));
+      actionNode ? el("div", { className: "dg-catalog-card-foot" }, actionNode) : null);
   });
 
   const gridBody = cards.length > 0 ? el("div", { className: "dg-catalog-grid" }, cards) : EmptyState({ icon: "search", title: emptyTitle });
