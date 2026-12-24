@@ -440,10 +440,11 @@ func autoActivateDefaultGlobalPresets(homeDir string, refs []core.PresetRef) ([]
 		entry := map[string]any{"app": ref.App, "name": ref.Name}
 		if ref.Enabled != nil && !*ref.Enabled {
 			entry["enabled"] = false
+		} else {
+			activated = append(activated, key)
 		}
 		presetsSlice = append(presetsSlice, entry)
 		present[key] = true
-		activated = append(activated, key)
 		changed = true
 	}
 	if !changed {

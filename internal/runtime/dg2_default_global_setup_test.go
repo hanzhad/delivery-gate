@@ -559,6 +559,12 @@ func TestDG2SetupPreloadsDefaultGlobalDisabledPreset(t *testing.T) {
 	if err != nil || !res.OK {
 		t.Fatalf("Setup = (%#v, %v)", res, err)
 	}
+	if !slices.Contains(res.ActivatedGlobalPresets, "official/basic") {
+		t.Fatalf("SetupResult.ActivatedGlobalPresets = %v, want to contain %q", res.ActivatedGlobalPresets, "official/basic")
+	}
+	if slices.Contains(res.ActivatedGlobalPresets, "official/strict") {
+		t.Fatalf("SetupResult.ActivatedGlobalPresets = %v, must not contain disabled preset %q", res.ActivatedGlobalPresets, "official/strict")
+	}
 
 	assertPresetInstalled(t, home, "official/basic")
 	assertPresetInstalled(t, home, "official/strict")
@@ -675,8 +681,12 @@ func TestDG2UpdatePreloadsNewDefaultGlobalDisabledPreset(t *testing.T) {
 	}
 
 	updated := makeDG2DisabledPresetFixture(t, true)
-	if _, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: updated.netCfg}); err != nil {
+	upRes, err := Update(home, UpdateOptions{CurrentVersion: "3.0.0", StateDir: stateDir, Net: updated.netCfg})
+	if err != nil {
 		t.Fatalf("Update failed: %v", err)
+	}
+	if slices.Contains(upRes.ActivatedGlobalPresets, "official/strict") {
+		t.Fatalf("UpdateResult.ActivatedGlobalPresets = %v, must not contain disabled preset %q", upRes.ActivatedGlobalPresets, "official/strict")
 	}
 
 	assertPresetInstalled(t, home, "official/strict")
