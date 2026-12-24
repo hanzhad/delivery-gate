@@ -485,15 +485,56 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 		SkippedIncompatible: []IncompatibleApp{},
 	}
 
+	presetsDir := filepath.Join(homeDir, "presets")
+	backupDir, err := os.MkdirTemp("", "dg-install-preset-backup-*")
+	if err != nil {
+		return InstallPresetResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(backupDir) }()
+	presetsBackupDir := filepath.Join(backupDir, "presets")
+	presetsExisted, err := backupDirContents(presetsDir, presetsBackupDir)
+	if err != nil {
+		return InstallPresetResult{}, err
+	}
+	lockPath := filepath.Join(homeDir, "apps.lock.json")
+	lockBytes, lockReadErr := os.ReadFile(lockPath)
+	lockExisted := lockReadErr == nil
+	if lockReadErr != nil && !os.IsNotExist(lockReadErr) {
+		return InstallPresetResult{}, lockReadErr
+	}
+
+	rollbackInstall := func() {
+		for _, nm := range res.InstalledApps {
+			appDir := filepath.Join(homeDir, "apps", nm)
+			_ = ClearReadonlyTree(appDir)
+			_ = os.RemoveAll(appDir)
+		}
+		_ = ClearReadonlyTree(presetsDir)
+		_ = os.RemoveAll(presetsDir)
+		if presetsExisted {
+			_, _ = backupDirContents(presetsBackupDir, presetsDir)
+		}
+		_ = withLockfileMutex(homeDir, func() error {
+			if lockExisted {
+				return atomicWriteFile(lockPath, lockBytes, 0o444)
+			}
+			_ = os.Chmod(lockPath, 0o600)
+			_ = os.Remove(lockPath)
+			return nil
+		})
+	}
+
 	updated, err := UpdatePresets(homeDir, UpdatePresetsOptions{
 		Ref:        ref,
 		SourceName: opts.SourceName,
 		Net:        opts.Net,
 	})
 	if err != nil {
+		rollbackInstall()
 		return InstallPresetResult{}, err
 	}
 	if len(updated) == 0 {
+		rollbackInstall()
 		return InstallPresetResult{}, mktErr("NOT_FOUND", "unknown preset:"+ref, nil)
 	}
 	res.Preset = updated[0]
@@ -501,6 +542,7 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 
 	sources, err := LoadSources(homeDir)
 	if err != nil {
+		rollbackInstall()
 		return InstallPresetResult{}, mktFromTrust(err)
 	}
 	connected := map[string]bool{"official": true}
@@ -572,11 +614,13 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 		return nil
 	}
 	if err := walkNested(res.Preset.Ref, 0); err != nil {
+		rollbackInstall()
 		return InstallPresetResult{}, err
 	}
 
 	lock, err := ReadAppsLock(homeDir)
 	if err != nil {
+		rollbackInstall()
 		return InstallPresetResult{}, mktFromTrust(err)
 	}
 	installedAppsMap, _ := lock["apps"].(map[string]any)
@@ -627,6 +671,7 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 	if len(missingApps) > 0 {
 		catalogs, err := loadConnectedCatalogs(homeDir, opts.Net)
 		if err != nil {
+			rollbackInstall()
 			return InstallPresetResult{}, err
 		}
 		for _, nm := range missingApps {
@@ -644,6 +689,7 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 					srcOpt = cat.name
 				}
 				if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
+					rollbackInstall()
 					return InstallPresetResult{}, iErr
 				}
 				res.InstalledApps = append(res.InstalledApps, canon)
