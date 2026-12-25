@@ -29,6 +29,15 @@ code,pre,.dg-mono{font-family:var(--font-mono)}
 .dg-btn--icon{width:36px;height:36px;padding:0;background:transparent;color:var(--on-surface-variant);border-radius:var(--radius-full)}
 .dg-btn--icon:hover:not(:disabled){background:var(--surface-container-high);color:var(--on-surface)}
 
+.dg-menu-wrap{position:relative;display:inline-flex}
+.dg-menu{position:absolute;top:calc(100% + var(--space-1));right:0;z-index:30;min-width:196px;padding:var(--space-1);border-radius:var(--radius-md);background:var(--surface-container-lowest);box-shadow:var(--shadow-drawer);display:flex;flex-direction:column;gap:2px}
+.dg-menu[hidden]{display:none}
+.dg-menu-item{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;border:0;border-radius:var(--radius-sm);background:transparent;color:var(--on-surface);font:inherit;font-size:13px;text-align:left;text-decoration:none;cursor:pointer}
+.dg-menu-item:hover,.dg-menu-item:focus-visible{background:var(--surface-container-high);outline:none}
+.dg-menu-item--danger{color:var(--error)}
+.dg-menu-item--danger:hover,.dg-menu-item--danger:focus-visible{background:var(--error-container);color:var(--on-error-container)}
+.dg-menu-sep{height:1px;background:var(--surface-container-high);margin:var(--space-1) 0}
+
 .dg-card{background:var(--surface-container-lowest);border-radius:var(--radius-md);padding:var(--space-5);box-shadow:var(--shadow-card);display:flex;flex-direction:column;gap:var(--space-4)}
 .dg-card--low{background:var(--surface-container-low);box-shadow:none}
 .dg-card--mid{background:var(--surface-container);box-shadow:none}

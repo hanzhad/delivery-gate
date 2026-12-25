@@ -107,6 +107,10 @@ function confirmDisableGuard(ctx, data, name, onDone) {
   });
 }
 
+function isSystemProtectionDisabled(data) {
+  return (data?.guards || []).some((g) => Boolean(g.is_system) && g.enabled === false);
+}
+
 function systemProtectionBanner(ctx, data, onToggled, onConfigureEnv) {
   const sysGuards = (data?.guards || []).filter((g) => Boolean(g.is_system));
   if (!sysGuards.length) return null;
@@ -408,7 +412,10 @@ export function renderGlobal({ ctx, route, header, main }) {
               load();
             },
           })));
-        wb.setRight(data?.config_error ? U.Err(data.config_error) : null, editor, envPanel);
+        const sysBannerInConfig = !isSystemProtectionDisabled(data)
+          ? systemProtectionBanner(ctx, data, onToggled, openConfigureEnv)
+          : null;
+        wb.setRight(data?.config_error ? U.Err(data.config_error) : null, sysBannerInConfig, editor, envPanel);
         return;
       }
 
@@ -435,8 +442,21 @@ export function renderGlobal({ ctx, route, header, main }) {
           settings: null,
           storeDocSource: item.source || "",
           presetOrigin: "global",
+          settingsActions: [U.btn("Global config", openConfig, "sliders", "tonal")],
         };
-        wb.setRight(EntityInspector({ ctx, entity, actions: [U.btn("Remove from Global", () => removeFromGlobal(item.name, true), "x-circle", "ghost"), U.btn("Global config", openConfig, "sliders", "ghost")], onNavigate: ctx.navigate }));
+        wb.setRight(EntityInspector({
+          ctx,
+          entity,
+          actions: [],
+          menuActions: [
+            {
+              label: "Remove from Global",
+              icon: "x-circle",
+              onClick: () => removeFromGlobal(item.name, true),
+            },
+          ],
+          onNavigate: ctx.navigate,
+        }));
         return;
       }
       const isInstalledApp = (data?.installed_apps || []).some((a) => a.name === key);
@@ -444,21 +464,32 @@ export function renderGlobal({ ctx, route, header, main }) {
       const guardOn = item.guard ? item.guard.enabled !== false : false;
       const actions = [
         item.guard ? U.btn(guardOn ? "Disable" : "Enable", () => (guardOn ? confirmDisableGuard(ctx, data, key, onToggled) : toggleGlobalApp(ctx, key, true, onToggled, openConfigureEnv)), guardOn ? "alert-triangle" : "shield", "tonal") : null,
-        !item.guard?.is_system ? U.btn("Remove from Global", () => removeFromGlobal(key, false), "x-circle", "ghost") : null,
-        isInstalledApp ? U.btn("Add / Remove", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "plus", "tonal") : null,
-        isInstalledApp ? U.btn("Uninstall", () => U.uninstallAppModal(ctx, key, () => {
-          glCache = null;
-          curKey = "__config__";
-          history.replaceState(null, "", "#/global");
-          load();
-        }), "trash", "ghost") : null,
-        U.btn("Global config", openConfig, "sliders", "ghost"),
+        isInstalledApp ? U.btn("Projects & Global", () => U.addToProjectModal(ctx, { name: key, kind: "app", onDone: () => { glCache = null; load(); } }), "layers", "secondary") : null,
+      ];
+      const menuActions = [
+        !item.guard?.is_system ? {
+          label: "Remove from Global",
+          icon: "x-circle",
+          onClick: () => removeFromGlobal(key, false),
+        } : null,
+        isInstalledApp ? {
+          label: "Uninstall",
+          icon: "trash",
+          tone: "danger",
+          onClick: () => U.uninstallAppModal(ctx, key, () => {
+            glCache = null;
+            curKey = "__config__";
+            history.replaceState(null, "", "#/global");
+            load();
+          }),
+        } : null,
       ];
 
       wb.setRight(EntityInspector({
         ctx,
         entity: buildEntity(data, key, { ...item, isInstalled: isInstalledApp }, openConfig),
         actions,
+        menuActions,
         onNavigate: ctx.navigate,
       }));
     };
@@ -485,8 +516,10 @@ export function renderGlobal({ ctx, route, header, main }) {
 
     activeWb = wb;
     renderRight(curKey);
-    const sysBanner = systemProtectionBanner(ctx, data, onToggled, openConfigureEnv);
-    U.set(main, sysBanner, wb.root);
+    const sysBannerDisabled = isSystemProtectionDisabled(data)
+      ? systemProtectionBanner(ctx, data, onToggled, openConfigureEnv)
+      : null;
+    U.set(main, sysBannerDisabled, wb.root);
   };
 
   const load = () => {
