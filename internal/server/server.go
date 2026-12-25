@@ -451,7 +451,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 			if err == nil {
 				_, _ = syncG()
 			}
-			return M{"ok": true, "updated": res}, err
+			return M{"ok": true, "updated": res.UpdatedPresets, "removed": res.RemovedPresets, "skipped_incompatible": res.SkippedIncompatible}, err
 		case "POST updates/upgrade/start":
 			return s.handleUpgradeStart(), nil
 		case "POST app/relaunch":

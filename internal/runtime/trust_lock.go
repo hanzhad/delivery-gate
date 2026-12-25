@@ -299,6 +299,9 @@ func validateLock(raw any) (map[string]any, error) {
 		if srcURL := strVal(pm["source_url"]); srcURL != "" {
 			ent["source_url"] = srcURL
 		}
+		if dg, ok := pm["default_global"].(bool); ok && dg {
+			ent["default_global"] = true
+		}
 		if rawFiles, hasFiles := pm["files"]; hasFiles && rawFiles != nil {
 			fMap, okF := rawFiles.(map[string]any)
 			if !okF || !strings.HasSuffix(rp, "/preset.json") {
