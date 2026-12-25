@@ -703,8 +703,9 @@ func Doctor(homeDir string) DoctorResult {
 		}
 	}
 	var hcErr error
+	var gCfg core.ProjectConfig
 	if lock != nil {
-		_, _, hcErr = ResolveGlobalConfig(homeDir, lock)
+		_, gCfg, hcErr = ResolveGlobalConfig(homeDir, lock)
 	} else {
 		_, hcErr = LoadHomeConfig(homeDir)
 	}
@@ -728,6 +729,9 @@ func Doctor(homeDir string) DoctorResult {
 		}
 		for _, w := range capWarns {
 			add("capabilities", false, w, "warn", "")
+		}
+		if hcErr == nil {
+			checkGlobalHarnessStatuses(homeDir, gCfg.Apps, add)
 		}
 	}
 	ok := !slices.ContainsFunc(actions, func(a DoctorAction) bool { return a.Severity != "warn" })
@@ -1031,4 +1035,60 @@ func runUpgradeHook(fn func(string) error, homeDir string) []string {
 		return []string{err.Error()}
 	}
 	return nil
+}
+
+func checkGlobalHarnessStatuses(homeDir string, apps []core.AppBinding, add func(id string, ok bool, msg, sev, cmd string)) {
+	var enabled []core.AppBinding
+	seen := map[string]bool{}
+	for _, b := range apps {
+		if !b.Enabled || !slices.Contains(b.Provides, "harness") {
+			continue
+		}
+		name := strings.TrimSpace(firstNonEmptyRT(b.App, b.ID))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		enabled = append(enabled, b)
+	}
+	if len(enabled) == 0 {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(context.Background(), harnessRPCTimeout)
+	defer cancel()
+	host := NewAppHost(AppHostConfig{HomeDir: homeDir, Timeout: harnessRPCTimeout, Resolver: resolveVerifiedApp})
+	defer host.Close()
+	for _, b := range enabled {
+		name := strings.TrimSpace(firstNonEmptyRT(b.App, b.ID))
+		defaultCmd := "delivery-gate harness install --harness " + name
+		res, err := host.Call(tCtx, name, b.Options, "harness.status", map[string]any{}, CallOptions{Timeout: harnessRPCTimeout})
+		if err != nil {
+			add("harness_status:"+name, false, fmt.Sprintf("harness %s status check failed: %v", name, err), "warn", defaultCmd)
+			continue
+		}
+		rm, ok := res.(map[string]any)
+		if !ok {
+			add("harness_status:"+name, true, fmt.Sprintf("harness %s status ok", name), "warn", "")
+			continue
+		}
+		remediation := firstNonEmptyRT(strings.TrimSpace(strVal(rm["remediation"])), defaultCmd)
+		if installed, has := rm["installed"].(bool); has && !installed {
+			add("harness_status:"+name, false, fmt.Sprintf("harness %s is not installed", name), "warn", remediation)
+			continue
+		}
+		var issues []string
+		for _, it := range toStringSlice(rm["issues"]) {
+			if it = strings.TrimSpace(it); it != "" && !slices.Contains(issues, it) {
+				issues = append(issues, it)
+			}
+		}
+		if st := strings.TrimSpace(strVal(rm["status"])); st != "" && st != "OK" && !strings.EqualFold(st, "ok") && !slices.Contains(issues, st) {
+			issues = append(issues, st)
+		}
+		if len(issues) > 0 {
+			add("harness_status:"+name, false, fmt.Sprintf("harness %s status: %s", name, strings.Join(issues, ", ")), "warn", remediation)
+			continue
+		}
+		add("harness_status:"+name, true, fmt.Sprintf("harness %s installed", name), "warn", "")
+	}
 }

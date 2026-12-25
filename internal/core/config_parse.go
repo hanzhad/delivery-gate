@@ -177,7 +177,7 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 	if prRaw, exists := raw["provides"]; exists {
 		if err := eachSliceItem(prRaw, "prov", "", func(r any) error {
 			rn, err := ValidateIdent(r, "p", "")
-			if err != nil || !ValidRoles[rn] || rn == "harness" {
+			if err != nil || !ValidRoles[rn] {
 				return NewConfigError("", "prov")
 			}
 			mf.provides = append(mf.provides, rn)
@@ -660,6 +660,9 @@ func parseV3Layers(layers []configLayer, projectRoot string, kind ProjectKind, r
 		return ProjectConfig{}, NewConfigError("", "bad activation scope:"+actScope)
 	}
 	for _, r := range recs {
+		if actScope != "global" && slices.Contains(r.provides, "harness") {
+			return ProjectConfig{}, NewConfigError("", fmt.Sprintf("app '%s' provides harness and is only allowed in global scope", r.app))
+		}
 		if !r.enabled {
 			continue
 		}
