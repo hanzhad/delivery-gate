@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -994,6 +995,127 @@ func TestGlobalGetEnrichesGuardsWithSystemMetadata(t *testing.T) {
 			if got != field.want {
 				t.Errorf("guards[%s].%s = %v, want %v", tc.app, field.key, got, field.want)
 			}
+		}
+	}
+}
+
+func TestGetUpdatesIncludesDoctorShadowedBySystemPath(t *testing.T) {
+	env, _, _, _ := setupTestEnv(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	srcDir := filepath.Join(t.TempDir(), "shadow-harness-src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	entry := "run.sh"
+	script := "#!/bin/sh\nexec \"" + exe + "\" -test.run=^TestShadowedHarnessHelperProcess$ \"$@\"\n"
+	if goruntime.GOOS == "windows" {
+		entry = "run.cmd"
+		script = "@echo off\r\n\"" + exe + "\" -test.run=^TestShadowedHarnessHelperProcess$ %*\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, entry), []byte(script), 0o755); err != nil {
+		t.Fatalf("write entrypoint: %v", err)
+	}
+	mf, err := json.MarshalIndent(map[string]any{
+		"schema":        1,
+		"api_version":   1,
+		"name":          "shadow-harness",
+		"version":       "1.0.0",
+		"kind":          "artifact",
+		"entrypoint":    entry,
+		"provides":      []string{"harness"},
+		"scopes":        []string{"global"},
+		"capabilities":  []string{"global_rules_sync"},
+		"env_allowlist": []string{"DG_SHADOW_HARNESS_HELPER"},
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "app.json"), mf, 0o600); err != nil {
+		t.Fatalf("write app.json: %v", err)
+	}
+	t.Setenv("DG_SHADOW_HARNESS_HELPER", "1")
+	if _, err := runtime.RegisterLocalApp(env.HomeDir, srcDir, runtime.RegisterLocalAppOptions{
+		Name:         "shadow-harness",
+		ConfirmOwner: true,
+	}); err != nil {
+		t.Fatalf("RegisterLocalApp: %v", err)
+	}
+	if _, _, err := runtime.SaveHomeConfig(env.HomeDir, map[string]any{
+		"version": 4,
+		"apps": map[string]any{
+			"demo-guard":     map[string]any{"enabled": true},
+			"shadow-harness": map[string]any{"enabled": true},
+		},
+	}); err != nil {
+		t.Fatalf("SaveHomeConfig: %v", err)
+	}
+
+	srv := newTestServer(t, env, runtime.MarketplaceNet{Offline: true})
+	rec := doJSONReq(t, srv.Handler(), http.MethodGet, "/api/v1/updates", srv.Token(), nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/updates status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	resp := decodeJSONMap(t, rec.Body.Bytes())
+	doctor, _ := resp["doctor"].(map[string]any)
+	if doctor == nil {
+		t.Fatalf("expected doctor object in GET /api/v1/updates response, got %+v", resp)
+	}
+	checks, _ := doctor["Checks"].([]any)
+	if len(checks) == 0 {
+		checks, _ = doctor["checks"].([]any)
+	}
+	found := false
+	for _, raw := range checks {
+		cm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strF(cm, "ID")
+		if id == "" {
+			id = strF(cm, "id")
+		}
+		msg := strF(cm, "Message")
+		if msg == "" {
+			msg = strF(cm, "message")
+		}
+		okVal, hasOK := cm["OK"].(bool)
+		if !hasOK {
+			okVal, _ = cm["ok"].(bool)
+		}
+		if id == "harness_status:shadow-harness" && !okVal && strings.Contains(msg, "SHADOWED_BY_SYSTEM_PATH") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected harness_status:shadow-harness SHADOWED_BY_SYSTEM_PATH check in doctor.Checks, got %+v", checks)
+	}
+}
+
+func TestShadowedHarnessHelperProcess(t *testing.T) {
+	if os.Getenv("DG_SHADOW_HARNESS_HELPER") != "1" {
+		return
+	}
+	dec := json.NewDecoder(os.Stdin)
+	enc := json.NewEncoder(os.Stdout)
+	for {
+		var req map[string]any
+		if err := dec.Decode(&req); err != nil {
+			os.Exit(0)
+		}
+		id := req["id"]
+		switch req["method"] {
+		case "initialize":
+			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"harness"}, "capabilities": []string{"global_rules_sync"}}})
+		case "shutdown":
+			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{}})
+		case "harness.status":
+			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"installed": true, "status": "SHADOWED_BY_SYSTEM_PATH"}})
+		default:
+			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": false, "error": map[string]any{"code": "INVALID", "message": "unknown method"}})
 		}
 	}
 }

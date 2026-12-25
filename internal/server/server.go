@@ -1685,7 +1685,7 @@ func (s *Server) handleUpdatesGet() (any, error) {
 		slices.Sort(pendingDefaultGlobal)
 	}
 
-	resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut, "pending_default_global_presets": pendingDefaultGlobal}
+	resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut, "pending_default_global_presets": pendingDefaultGlobal, "doctor": runtime.Doctor(s.Env.HomeDir)}
 	if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
 		resp["upgrade_error"] = err.Error()
 	} else {

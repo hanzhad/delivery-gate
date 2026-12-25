@@ -317,14 +317,15 @@ export function renderUpdates({ ctx, route, header, main }) {
     const preUpdates = allPre.filter((x) => Boolean(x.update_available));
     const retiredApps = allApps.filter((x) => Boolean(x.removed_from_source));
     const retiredPre = allPre.filter((x) => Boolean(x.removed_from_source));
-    const shadowedChecks = (d?.doctor?.checks || []).filter((c) => String(c?.code || c?.warning || c?.detail || c?.message || "").includes("SHADOWED_BY_SYSTEM_PATH"));
+    const shadowedChecks = (d?.doctor?.checks || d?.doctor?.Checks || []).filter((c) => String(c?.code || c?.warning || c?.detail || c?.message || c?.Message || "").includes("SHADOWED_BY_SYSTEM_PATH"));
     const summaryParts = [];
     if (pendingDefaults.length) summaryParts.push(`${pendingDefaults.length} pending default_global preset${pendingDefaults.length === 1 ? "" : "s"}`);
     if (preUpdates.length) summaryParts.push(`${preUpdates.length} preset update${preUpdates.length === 1 ? "" : "s"}`);
     if (appUpdates.length) summaryParts.push(`${appUpdates.length} app update${appUpdates.length === 1 ? "" : "s"}`);
     if (retiredPre.length + retiredApps.length) summaryParts.push(`${retiredPre.length + retiredApps.length} retired from source`);
     const elevationButtons = shadowedChecks.map((c) => {
-      const hName = String(c?.app || c?.harness || (String(c?.name || "").startsWith("harness:") ? String(c.name).slice(8) : ""));
+      const rawName = String(c?.name || c?.check || c?.id || c?.ID || "");
+      const hName = String(c?.app || c?.harness || (rawName.startsWith("harness_status:") ? rawName.slice(15) : (rawName.startsWith("harness:") ? rawName.slice(8) : "")));
       if (!hName) return null;
       return Button({
         label: "Enable system-wide (Admin)",
