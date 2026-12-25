@@ -310,7 +310,60 @@ export function renderUpdates({ ctx, route, header, main }) {
       },
     }, Icon("shield", { size: 14 }), "Global");
 
+    const allApps = d?.apps || [];
+    const allPre = d?.presets || [];
+    const pendingDefaults = Array.isArray(d?.pending_default_global_presets) ? d.pending_default_global_presets : [];
+    const appUpdates = allApps.filter((x) => Boolean(x.update_available));
+    const preUpdates = allPre.filter((x) => Boolean(x.update_available));
+    const retiredApps = allApps.filter((x) => Boolean(x.removed_from_source));
+    const retiredPre = allPre.filter((x) => Boolean(x.removed_from_source));
+    const shadowedChecks = (d?.doctor?.checks || []).filter((c) => String(c?.code || c?.warning || c?.detail || c?.message || "").includes("SHADOWED_BY_SYSTEM_PATH"));
+    const summaryParts = [];
+    if (pendingDefaults.length) summaryParts.push(`${pendingDefaults.length} pending default_global preset${pendingDefaults.length === 1 ? "" : "s"}`);
+    if (preUpdates.length) summaryParts.push(`${preUpdates.length} preset update${preUpdates.length === 1 ? "" : "s"}`);
+    if (appUpdates.length) summaryParts.push(`${appUpdates.length} app update${appUpdates.length === 1 ? "" : "s"}`);
+    if (retiredPre.length + retiredApps.length) summaryParts.push(`${retiredPre.length + retiredApps.length} retired from source`);
+    const elevationButtons = shadowedChecks.map((c) => {
+      const hName = String(c?.app || c?.harness || (String(c?.name || "").startsWith("harness:") ? String(c.name).slice(8) : ""));
+      if (!hName) return null;
+      return Button({
+        label: "Enable system-wide (Admin)",
+        variant: "tonal",
+        icon: "shield",
+        onClick: () => ctx.ownerPost(
+          `Enable ${hName} system-wide`,
+          "Request elevated system PATH registration for this global harness.",
+          `/api/v1/global/harnesses/${U.enc(hName)}/install`,
+          { elevate_system_path: true },
+          `Enabled ${hName} system-wide.`,
+          refresh,
+        ),
+      });
+    }).filter(Boolean);
+    const hasSummary = summaryParts.length > 0 || elevationButtons.length > 0;
+    const summaryBanner = hasSummary
+      ? U.div("dg-banner dg-banner--warn",
+          U.row(
+            Icon("refresh", { size: 16 }),
+            U.div("dg-banner__body",
+              U.el("strong", {}, "Available Updates"),
+              summaryParts.length ? U.sub(summaryParts.join(" · ")) : null,
+            ),
+            summaryParts.length
+              ? Button({
+                  label: "Update All",
+                  variant: "tonal",
+                  icon: "refresh",
+                  onClick: () => ctx.ownerPost("Update All", "Reconcile default_global presets and update installed presets and apps.", "/api/v1/updates/all", {}, "Updated.", refresh),
+                })
+              : null,
+            ...elevationButtons,
+          ),
+        )
+      : null;
+
     U.set(main,
+      summaryBanner,
       U.div("dg-tb",
         SourceSwitcher({
           value: sourceFilter,
