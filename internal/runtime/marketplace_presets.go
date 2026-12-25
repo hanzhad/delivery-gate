@@ -25,7 +25,15 @@ type InstalledPresetInfo struct {
 // UpdatePresetsOptions configures UpdatePresets behavior.
 type UpdatePresetsOptions struct {
 	Ref, SourceName string
+	CurrentVersion  string
 	Net             MarketplaceNet
+}
+
+// UpdatePresetsResult summarizes updated, removed, and skipped incompatible presets.
+type UpdatePresetsResult struct {
+	UpdatedPresets      []InstalledPresetInfo `json:"updated_presets"`
+	RemovedPresets      []string              `json:"removed_presets,omitempty"`
+	SkippedIncompatible []IncompatibleApp     `json:"skipped_incompatible,omitempty"`
 }
 
 // InstallPresetOptions configures InstallPreset behavior.
@@ -112,7 +120,7 @@ func removePresetTarget(p string, isDir bool) error {
 	return nil
 }
 
-func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout bool) (InstalledPresetInfo, error) {
+func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout, defaultGlobal bool) (InstalledPresetInfo, error) {
 	provDir := filepath.Join(homeDir, "presets", prov)
 	if err := trustNoSym(provDir); err != nil {
 		return InstalledPresetInfo{}, mktFromTrust(err)
@@ -174,6 +182,9 @@ func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, a
 	presetType := strVal(presetMeta["preset_type"])
 	folder := strVal(presetMeta["folder"])
 	ent := map[string]any{"version": version, "source": source, "path": rel, "sha256": sh, "installed_at": now}
+	if defaultGlobal {
+		ent["default_global"] = true
+	}
 	if presetType != "" {
 		ent["preset_type"] = presetType
 	}
@@ -271,7 +282,8 @@ func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, n
 		}
 	}
 	dirLayout := len(agentsRaw) > 0 || strings.HasSuffix(pURL, "/preset.json")
-	return commitPresetInstall(homeDir, prov, pn, strVal(meta["version"]), prov, raw, agentsRaw, dirLayout)
+	defaultGlobal, _ := meta["default_global"].(bool)
+	return commitPresetInstall(homeDir, prov, pn, strVal(meta["version"]), prov, raw, agentsRaw, dirLayout, defaultGlobal)
 }
 
 // ImportLocalPreset validates and imports a local preset file or directory into homeDir under local/<name>.
@@ -350,18 +362,41 @@ func ImportLocalPreset(homeDir, srcPath, name string) (InstalledPresetInfo, erro
 		return InstalledPresetInfo{}, err
 	}
 	canonical = append(canonical, '\n')
-	return commitPresetInstall(homeDir, "local", pn, "local", "local", canonical, agentsRaw, dirLayout)
+	return commitPresetInstall(homeDir, "local", pn, "local", "local", canonical, agentsRaw, dirLayout, false)
+}
+
+func checkPresetAppsCompat(source string, meta, idx map[string]any, currentVer string) []IncompatibleApp {
+	reqs, ok := meta["requires_apps"].([]any)
+	if !ok || len(reqs) == 0 {
+		return nil
+	}
+	var incompat []IncompatibleApp
+	for _, item := range reqs {
+		appName := strings.TrimSpace(strVal(item))
+		if appName == "" {
+			continue
+		}
+		canon, im, found := lookupIndexApp(idx, appName)
+		if !found {
+			continue
+		}
+		if compat, info := checkCatalogAppCompat(canon, source, im, currentVer); !compat {
+			incompat = append(incompat, info)
+		}
+	}
+	return incompat
 }
 
 // UpdatePresets fetches, verifies, and updates remote presets from official or configured sources.
-func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPresetInfo, error) {
+func UpdatePresets(homeDir string, opts UpdatePresetsOptions) (UpdatePresetsResult, error) {
+	currentVer := firstNonEmptyRT(strings.TrimSpace(opts.CurrentVersion), Version)
 	lock, err := ReadAppsLock(homeDir)
 	if err != nil {
-		return nil, mktFromTrust(err)
+		return UpdatePresetsResult{}, mktFromTrust(err)
 	}
 	sources, err := LoadSources(homeDir)
 	if err != nil {
-		return nil, mktFromTrust(err)
+		return UpdatePresetsResult{}, mktFromTrust(err)
 	}
 	sm := map[string]map[string]any{}
 	connected := map[string]bool{"official": true}
@@ -374,10 +409,10 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 	sn := strings.TrimSpace(opts.SourceName)
 	if sn != "" {
 		if sn == "local" {
-			return nil, mktErr("CONFIG_ERROR", "local presets must be updated via 'delivery-gate preset import'", nil)
+			return UpdatePresetsResult{}, mktErr("CONFIG_ERROR", "local presets must be updated via 'delivery-gate preset import'", nil)
 		}
 		if sn != "official" && sm[sn] == nil {
-			return nil, mktErr("NOT_FOUND", "unknown source:"+opts.SourceName, nil)
+			return UpdatePresetsResult{}, mktErr("NOT_FOUND", "unknown source:"+opts.SourceName, nil)
 		}
 	}
 	presetsMap, _ := lock["presets"].(map[string]any)
@@ -397,17 +432,17 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 		if strings.Contains(ref, "/") {
 			parts := strings.SplitN(ref, "/", 2)
 			if prov, err = trustID(parts[0], "provider", "CONFIG_ERROR"); err != nil {
-				return nil, mktFromTrust(err)
+				return UpdatePresetsResult{}, mktFromTrust(err)
 			}
 			if pn, err = trustID(parts[1], "preset", "CONFIG_ERROR"); err != nil {
-				return nil, mktFromTrust(err)
+				return UpdatePresetsResult{}, mktFromTrust(err)
 			}
 			if sn != "" && prov != sn {
-				return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("source mismatch:%s != %s", prov, sn), nil)
+				return UpdatePresetsResult{}, mktErr("CONFIG_ERROR", fmt.Sprintf("source mismatch:%s != %s", prov, sn), nil)
 			}
 		} else {
 			if pn, err = trustID(ref, "preset", "CONFIG_ERROR"); err != nil {
-				return nil, mktFromTrust(err)
+				return UpdatePresetsResult{}, mktFromTrust(err)
 			}
 			if sn != "" {
 				prov = sn
@@ -421,7 +456,7 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 				}
 				sort.Strings(matches)
 				if len(matches) > 1 {
-					return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("ambiguous preset '%s' across sources: %s; pass --source", pn, strings.Join(matches, ", ")), nil)
+					return UpdatePresetsResult{}, mktErr("CONFIG_ERROR", fmt.Sprintf("ambiguous preset '%s' across sources: %s; pass --source", pn, strings.Join(matches, ", ")), nil)
 				}
 				if len(matches) == 1 {
 					prov = matches[0]
@@ -431,10 +466,10 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 			}
 		}
 		if prov == "local" {
-			return nil, mktErr("CONFIG_ERROR", fmt.Sprintf("local preset '%s/%s' must be updated via 'delivery-gate preset import'", prov, pn), nil)
+			return UpdatePresetsResult{}, mktErr("CONFIG_ERROR", fmt.Sprintf("local preset '%s/%s' must be updated via 'delivery-gate preset import'", prov, pn), nil)
 		}
 		if !connected[prov] {
-			return nil, mktErr("NOT_FOUND", "unknown source:"+prov, nil)
+			return UpdatePresetsResult{}, mktErr("NOT_FOUND", "unknown source:"+prov, nil)
 		}
 		targets = append(targets, target{prov: prov, pn: pn})
 	}
@@ -445,6 +480,8 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 		pm, src  map[string]any
 	}
 	var plans []plan
+	var removed []string
+	var skippedIncompat []IncompatibleApp
 	for _, t := range targets {
 		var srcObj map[string]any
 		if t.prov != "official" {
@@ -453,14 +490,22 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 		idx, ok := idxCache[t.prov]
 		if !ok {
 			if idx, err = loadSourceIndex(srcObj, opts.Net); err != nil {
-				return nil, err
+				return UpdatePresetsResult{}, err
 			}
 			idxCache[t.prov] = idx
 		}
 		pMap, _ := idx["presets"].(map[string]any)
 		pm, ok := pMap[t.pn].(map[string]any)
 		if !ok {
-			return nil, mktErr("NOT_FOUND", fmt.Sprintf("unknown preset:%s/%s", t.prov, t.pn), nil)
+			if ref == "" {
+				removed = append(removed, t.prov+"/"+t.pn)
+				continue
+			}
+			return UpdatePresetsResult{}, mktErr("NOT_FOUND", fmt.Sprintf("unknown preset:%s/%s", t.prov, t.pn), nil)
+		}
+		if incompat := checkPresetAppsCompat(t.prov, pm, idx, currentVer); len(incompat) > 0 {
+			skippedIncompat = append(skippedIncompat, incompat...)
+			continue
 		}
 		plans = append(plans, plan{prov: t.prov, pn: t.pn, pm: maps.Clone(pm), src: srcObj})
 	}
@@ -468,11 +513,15 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) ([]InstalledPreset
 	for _, pl := range plans {
 		ent, err := installPresetFromMeta(homeDir, pl.prov, pl.pn, pl.pm, pl.src, opts.Net)
 		if err != nil {
-			return nil, err
+			return UpdatePresetsResult{}, err
 		}
 		updated = append(updated, ent)
 	}
-	return updated, nil
+	return UpdatePresetsResult{
+		UpdatedPresets:      updated,
+		RemovedPresets:      removed,
+		SkippedIncompatible: skippedIncompat,
+	}, nil
 }
 
 // InstallPreset resolves and installs a preset, any missing non-local nested presets,
@@ -524,21 +573,23 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 		})
 	}
 
-	updated, err := UpdatePresets(homeDir, UpdatePresetsOptions{
-		Ref:        ref,
-		SourceName: opts.SourceName,
-		Net:        opts.Net,
+	upRes, err := UpdatePresets(homeDir, UpdatePresetsOptions{
+		Ref:            ref,
+		SourceName:     opts.SourceName,
+		CurrentVersion: currentVer,
+		Net:            opts.Net,
 	})
 	if err != nil {
 		rollbackInstall()
 		return InstallPresetResult{}, err
 	}
-	if len(updated) == 0 {
+	res.SkippedIncompatible = append(res.SkippedIncompatible, upRes.SkippedIncompatible...)
+	if len(upRes.UpdatedPresets) == 0 {
 		rollbackInstall()
 		return InstallPresetResult{}, mktErr("NOT_FOUND", "unknown preset:"+ref, nil)
 	}
-	res.Preset = updated[0]
-	res.InstalledPresets = append(res.InstalledPresets, updated[0])
+	res.Preset = upRes.UpdatedPresets[0]
+	res.InstalledPresets = append(res.InstalledPresets, upRes.UpdatedPresets[0])
 
 	sources, err := LoadSources(homeDir)
 	if err != nil {
@@ -597,15 +648,17 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 				if !connected[subProv] {
 					return mktErr("NOT_FOUND", "unknown source:"+subProv, nil)
 				}
-				subUpdated, sErr := UpdatePresets(homeDir, UpdatePresetsOptions{
-					Ref:        subKey,
-					SourceName: subProv,
-					Net:        opts.Net,
+				subRes, sErr := UpdatePresets(homeDir, UpdatePresetsOptions{
+					Ref:            subKey,
+					SourceName:     subProv,
+					CurrentVersion: currentVer,
+					Net:            opts.Net,
 				})
 				if sErr != nil {
 					return sErr
 				}
-				res.InstalledPresets = append(res.InstalledPresets, subUpdated...)
+				res.SkippedIncompatible = append(res.SkippedIncompatible, subRes.SkippedIncompatible...)
+				res.InstalledPresets = append(res.InstalledPresets, subRes.UpdatedPresets...)
 			}
 			if wErr := walkNested(subKey, depth+1); wErr != nil {
 				return wErr

@@ -113,7 +113,7 @@ func TestUpdatePresetsOfficialAndRejections(t *testing.T) {
 
 	// Update explicit official/base preset.
 	res1, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/base", Net: netCfg})
-	if err != nil || len(res1) != 1 || res1[0].Ref != "official/base" || res1[0].Version != "1.0.0" {
+	if err != nil || len(res1.UpdatedPresets) != 1 || res1.UpdatedPresets[0].Ref != "official/base" || res1.UpdatedPresets[0].Version != "1.0.0" {
 		t.Fatalf("UpdatePresets official/base = (%#v, %v)", res1, err)
 	}
 	if _, err := VerifyInstalledPreset(home, "official", "base", nil, nil); err != nil {
@@ -132,7 +132,7 @@ func TestUpdatePresetsOfficialAndRejections(t *testing.T) {
 	urls["https://cdn.example.test/presets/base.json"] = presetV2
 
 	res2, err := UpdatePresets(home, UpdatePresetsOptions{Net: netCfg})
-	if err != nil || len(res2) != 1 || res2[0].Ref != "official/base" || res2[0].Version != "2.0.0" {
+	if err != nil || len(res2.UpdatedPresets) != 1 || res2.UpdatedPresets[0].Ref != "official/base" || res2.UpdatedPresets[0].Version != "2.0.0" {
 		t.Fatalf("UpdatePresets all = (%#v, %v)", res2, err)
 	}
 
@@ -295,7 +295,7 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res1, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res1) != 1 || res1[0].Path != "presets/official/strict.json" {
+	if err != nil || len(res1.UpdatedPresets) != 1 || res1.UpdatedPresets[0].Path != "presets/official/strict.json" {
 		t.Fatalf("Tick 1 UpdatePresets = (%#v, %v)", res1, err)
 	}
 
@@ -313,7 +313,7 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res2, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res2) != 1 || res2[0].Path != "presets/official/strict/preset.json" {
+	if err != nil || len(res2.UpdatedPresets) != 1 || res2.UpdatedPresets[0].Path != "presets/official/strict/preset.json" {
 		t.Fatalf("Tick 2 UpdatePresets = (%#v, %v)", res2, err)
 	}
 	if pathExists(filepath.Join(home, "presets", "official", "strict.json")) {
@@ -351,7 +351,7 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res3, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res3) != 1 || res3[0].Path != "presets/official/strict.json" {
+	if err != nil || len(res3.UpdatedPresets) != 1 || res3.UpdatedPresets[0].Path != "presets/official/strict.json" {
 		t.Fatalf("Tick 3 UpdatePresets = (%#v, %v)", res3, err)
 	}
 	if pathExists(filepath.Join(home, "presets", "official", "strict")) {

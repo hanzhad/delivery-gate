@@ -976,11 +976,12 @@ func runPresetSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 		}
 		netCfg := cli.Net
 		netCfg.Offline = netCfg.Offline || pf.b("offline")
-		updated, err := UpdatePresets(cli.Env.HomeDir, UpdatePresetsOptions{Ref: pf.arg(0), SourceName: pf.s("source"), Net: netCfg})
+		upRes, err := UpdatePresets(cli.Env.HomeDir, UpdatePresetsOptions{Ref: pf.arg(0), SourceName: pf.s("source"), Net: netCfg})
 		if err != nil {
 			return nil, "", err
 		}
-		if len(updated) > 0 {
+		updated := upRes.UpdatedPresets
+		if len(updated) > 0 || len(upRes.RemovedPresets) > 0 {
 			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
 			_, _ = SyncKnownProjects(ctx, SyncRulesOptions{Env: &cli.Env, HarnessSync: cli.harnessSync()})
 		}
@@ -988,7 +989,7 @@ func runPresetSub(ctx context.Context, cli CLIContext, args []string) (map[strin
 		for i, u := range updated {
 			lines[i] = fmt.Sprintf("%s\t%s", u.Ref, u.Version)
 		}
-		return map[string]any{"ok": true, "updated": updated}, firstNonEmptyRT(strings.Join(lines, "\n"), "no presets updated"), nil
+		return map[string]any{"ok": true, "updated": updated, "removed": upRes.RemovedPresets, "skipped_incompatible": upRes.SkippedIncompatible}, firstNonEmptyRT(strings.Join(lines, "\n"), "no presets updated"), nil
 	case "export":
 		pf, err := parseSubFlags("preset export", args[1:], "output o", "dir")
 		dst := firstNonEmptyRT(pf.s("output"), pf.s("o"))

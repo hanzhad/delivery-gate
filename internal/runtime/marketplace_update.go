@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -226,10 +228,20 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		return UpdateResult{}, mktFromTrust(err)
 	}
 	preInstalledPresets := map[string]bool{}
+	preDefaultGlobal := map[string]bool{}
 	if pMap, ok := preLock["presets"].(map[string]any); ok {
-		for k := range pMap {
+		for k, raw := range pMap {
 			preInstalledPresets[k] = true
+			if ent, ok := raw.(map[string]any); ok {
+				if dg, ok := ent["default_global"].(bool); ok && dg {
+					preDefaultGlobal[k] = true
+				}
+			}
 		}
+	}
+	var prevApps []core.AppBinding
+	if _, prevResolved, prevErr := ResolveGlobalConfig(homeDir, preLock); prevErr == nil {
+		prevApps = prevResolved.Apps
 	}
 
 	presetsDir := filepath.Join(homeDir, "presets")
@@ -282,16 +294,86 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		}
 	}
 
-	updatedPresets, err := UpdatePresets(homeDir, UpdatePresetsOptions{Net: opts.Net})
+	upPresetsRes, err := UpdatePresets(homeDir, UpdatePresetsOptions{CurrentVersion: currentVer, Net: opts.Net})
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	res.UpdatedPresets = updatedPresets
+	res.UpdatedPresets = upPresetsRes.UpdatedPresets
+	res.SkippedIncompatible = append(res.SkippedIncompatible, upPresetsRes.SkippedIncompatible...)
 
 	catalogs, err := loadConnectedCatalogs(homeDir, opts.Net)
 	if err != nil {
 		rollbackUpdate()
 		return UpdateResult{}, err
+	}
+
+	toDeactivate := map[string]bool{}
+	for _, removedRef := range upPresetsRes.RemovedPresets {
+		toDeactivate[removedRef] = true
+		if _, rErr := RemovePreset(homeDir, removedRef); rErr != nil {
+			var te *TrustError
+			if !errors.As(rErr, &te) || te.Code != "NOT_FOUND" {
+				rollbackUpdate()
+				return UpdateResult{}, rErr
+			}
+		}
+	}
+	for _, cat := range catalogs {
+		if cat.name != "official" {
+			continue
+		}
+		pMap, _ := cat.idx["presets"].(map[string]any)
+		for refKey := range preDefaultGlobal {
+			if !strings.HasPrefix(refKey, "official/") {
+				continue
+			}
+			pn := strings.TrimPrefix(refKey, "official/")
+			if pm, ok := pMap[pn].(map[string]any); ok {
+				if dg, _ := pm["default_global"].(bool); !dg {
+					toDeactivate[refKey] = true
+				}
+			}
+		}
+	}
+	configChanged := false
+	if len(toDeactivate) > 0 {
+		rawHC, hcErr := loadHomeConfigRaw(homeDir)
+		if hcErr != nil {
+			rollbackUpdate()
+			return UpdateResult{}, mktFromTrust(hcErr)
+		}
+		if rawPresets, ok := rawHC["presets"].([]any); ok && len(rawPresets) > 0 {
+			filtered := make([]any, 0, len(rawPresets))
+			dropped := false
+			for _, item := range rawPresets {
+				pm, ok := item.(map[string]any)
+				if !ok {
+					filtered = append(filtered, item)
+					continue
+				}
+				pn := strings.TrimSpace(strVal(pm["name"]))
+				ap := strings.TrimSpace(strVal(pm["app"]))
+				if ap == "" {
+					ap = "local"
+				}
+				if toDeactivate[ap+"/"+pn] {
+					dropped = true
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			if dropped {
+				if _, hasVer := rawHC["version"]; !hasVer {
+					rawHC["version"] = core.ConfigVersion
+				}
+				rawHC["presets"] = filtered
+				if _, _, sErr := SaveHomeConfig(homeDir, rawHC); sErr != nil {
+					rollbackUpdate()
+					return UpdateResult{}, mktFromTrust(sErr)
+				}
+				configChanged = true
+			}
+		}
 	}
 
 	var newDefaultGlobalRefs []core.PresetRef
@@ -304,6 +386,10 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 			}
 			pm, ok := pMap[pn].(map[string]any)
 			if !ok {
+				continue
+			}
+			if incompat := checkPresetAppsCompat(cat.name, pm, cat.idx, currentVer); len(incompat) > 0 {
+				res.SkippedIncompatible = append(res.SkippedIncompatible, incompat...)
 				continue
 			}
 			info, iErr := installPresetFromMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net)
@@ -412,6 +498,19 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 			return UpdateResult{}, aErr
 		}
 		res.ActivatedGlobalPresets = activated
+		if len(activated) > 0 {
+			configChanged = true
+		}
+	}
+
+	if configChanged {
+		if postLock, lErr := ReadAppsLock(homeDir); lErr == nil {
+			if _, nextResolved, rErr := ResolveGlobalConfig(homeDir, postLock); rErr == nil {
+				if hErr := ReconcileGlobalHarnesses(context.Background(), homeDir, prevApps, nextResolved.Apps); hErr != nil {
+					res.Warnings = append(res.Warnings, "harness reconcile: "+hErr.Error())
+				}
+			}
+		}
 	}
 
 	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{CurrentVersion: currentVer, Net: opts.Net})
@@ -432,6 +531,17 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 	}
 	res.SkippedLocal = append(res.SkippedLocal, upRes.SkippedLocal...)
 	res.SkippedIncompatible = append(res.SkippedIncompatible, upRes.SkippedIncompatible...)
+	seenInc := map[string]bool{}
+	dedupInc := make([]IncompatibleApp, 0, len(res.SkippedIncompatible))
+	for _, inc := range res.SkippedIncompatible {
+		key := fmt.Sprintf("%s|%s|%s|%d", inc.Name, inc.Source, inc.MinEngineVersion, inc.APIVersion)
+		if seenInc[key] {
+			continue
+		}
+		seenInc[key] = true
+		dedupInc = append(dedupInc, inc)
+	}
+	res.SkippedIncompatible = dedupInc
 	sort.Slice(res.SkippedIncompatible, func(i, j int) bool {
 		return res.SkippedIncompatible[i].Name < res.SkippedIncompatible[j].Name
 	})
