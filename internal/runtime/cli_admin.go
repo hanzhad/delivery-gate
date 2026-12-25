@@ -31,7 +31,6 @@ type CLIContext struct {
 	Now            *time.Time
 	HarnessSync    HarnessSyncFunc
 	UIServer         func(ctx context.Context, c *CLIContext, args []string) int
-	ShellHarness     func(ctx context.Context, c *CLIContext, args []string) int
 	OnBinaryUpgraded func(homeDir string) error
 }
 
