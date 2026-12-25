@@ -34,7 +34,7 @@ func TestDG1HarnessHelperProcess(t *testing.T) {
 		id := req["id"]
 		method, _ := req["method"].(string)
 		params, _ := req["params"].(map[string]any)
-		if method != "initialize" && logPath != "" {
+		if method != "initialize" && method != "shutdown" && logPath != "" {
 			recBytes, _ := json.Marshal(dg1HarnessCall{Method: method, Params: params})
 			f, fErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 			if fErr == nil {
@@ -52,6 +52,13 @@ func TestDG1HarnessHelperProcess(t *testing.T) {
 					"provides":     []string{"harness"},
 					"capabilities": []string{"global_rules_sync"},
 				},
+			})
+		case "shutdown":
+			_ = enc.Encode(map[string]any{
+				"api_version": 1,
+				"id":          id,
+				"ok":          true,
+				"result":      map[string]any{},
 			})
 		case "harness.install":
 			_ = enc.Encode(map[string]any{
