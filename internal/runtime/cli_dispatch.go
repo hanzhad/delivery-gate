@@ -21,7 +21,6 @@ Commands:
   preset        Import, export, update, list, or remove presets
   rules         Sync or verify agent rules files
   harness       Inspect harness status or invoke session capabilities
-  shell-harness Manage or execute system shell/PATH shims
   init          Initialize a project directory and register it with delivery-gate
   setup         Initialize home directory, default apps, and presets
   doctor        Verify home trust, lockfile, apps, presets, and binary
@@ -161,15 +160,6 @@ dispatch:
 		return RunGuardCLI(context.Background(), &nc, sysArgs)
 	case "harness":
 		return RunHarnessCLI(context.Background(), &nc, sysArgs)
-	case "shell-harness":
-		if nc.ShellHarness != nil {
-			shArgs := sysArgs
-			if len(rest) > 0 && rest[0] == "exec" {
-				shArgs = rest
-			}
-			return nc.ShellHarness(context.Background(), &nc, shArgs)
-		}
-		return 2
 	case "mcp":
 		return RunMCPCLI(context.Background(), &nc, rest)
 	case "ui", "serve":
