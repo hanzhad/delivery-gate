@@ -88,6 +88,8 @@ var forbiddenSubstrings = []string{
 	"bitbucket",
 	"windsurf",
 	"vscode",
+	"shell-harness",
+	"shell_harness",
 }
 
 var (
