@@ -247,7 +247,7 @@ func resolveRootArg(flagRoot, cwd string) string {
 func adminSubcommandUsage(subcommand string) string {
 	switch subcommand {
 	case "config":
-		return "usage: delivery-gate config <get|set> [flags]"
+		return "usage: delivery-gate config <get|set|trust-append> [flags]"
 	case "override":
 		return "usage: delivery-gate override <add|clear|list> [flags]"
 	case "app":
@@ -340,6 +340,31 @@ func rejectGlobalRootConflict(pf parsedFlags) error {
 func runConfigSub(ctx context.Context, cli CLIContext, args []string) (map[string]any, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("config requires action: get|set")
+	}
+	if args[0] == "trust-append" {
+		pf, err := parseSubFlags("config trust-append", args[1:], "project-root app key value", "global|g")
+		if err != nil {
+			return nil, "", err
+		}
+		if !pf.b("global") {
+			return nil, "", core.NewConfigError("INVALID_ARGS", "config trust-append requires --global")
+		}
+		if err := rejectGlobalRootConflict(pf); err != nil {
+			return nil, "", err
+		}
+		appName, key, val := strings.TrimSpace(pf.s("app")), strings.TrimSpace(pf.s("key")), strings.TrimSpace(pf.s("value"))
+		if appName == "" || key == "" || val == "" {
+			return nil, "", core.NewConfigError("INVALID_ARGS", "config trust-append requires --app, --key, and --value")
+		}
+		if err := UpdateGlobalAppOptionList(ctx, GlobalOptionListUpdate{
+			HomeDir:   cli.Env.HomeDir,
+			App:       appName,
+			OptionKey: key,
+			AddValues: []string{val},
+		}); err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"ok": true, "scope": "global", "app": appName, "key": key, "value": val}, "ok", nil
 	}
 	if args[0] == "set" {
 		pf, err := parseSubFlags("config set", args[1:], "project-root", "stdin-json global|g")
@@ -692,9 +717,15 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 		if actionReq != nil {
 			appName, actionName, callArgs = strings.TrimSpace(actionReq.App), strings.TrimSpace(actionReq.Action), actionReq.Args
 		} else {
-			pf, err = parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json")
+			pf, err = parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json global|g")
 			if err != nil || len(pf.pos) < 2 {
 				return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
+			}
+			globalOnly = pf.b("global")
+			if globalOnly {
+				if err := rejectGlobalRootConflict(pf); err != nil {
+					return nil, "", err
+				}
 			}
 			appName, actionName = strings.TrimSpace(pf.arg(0)), strings.TrimSpace(pf.arg(1))
 			if len(pf.pos) > 2 {
