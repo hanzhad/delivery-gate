@@ -630,12 +630,16 @@ func Setup(homeDir string, opts SetupOptions) (SetupResult, error) {
 	if err != nil {
 		return SetupResult{}, err
 	}
-	if postLock, lErr := ReadAppsLock(homeDir); lErr == nil {
-		if _, resolved, rErr := ResolveGlobalConfig(homeDir, postLock); rErr == nil {
-			if err := ReconcileGlobalHarnesses(context.Background(), homeDir, nil, resolved.Apps); err != nil {
-				return SetupResult{}, err
-			}
-		}
+	postLock, err := ReadAppsLock(homeDir)
+	if err != nil {
+		return SetupResult{}, mktFromTrust(err)
+	}
+	_, resolved, err := ResolveGlobalConfig(homeDir, postLock)
+	if err != nil {
+		return SetupResult{}, err
+	}
+	if err := ReconcileGlobalHarnesses(context.Background(), homeDir, nil, resolved.Apps); err != nil {
+		return SetupResult{}, err
 	}
 	return SetupResult{
 		OK:                     true,
