@@ -1,5 +1,5 @@
 import { Icon } from "./icons.js";
-import { FileViewer, Skeleton, Tabs } from "./kit.js";
+import { FileViewer, OverflowMenu, Skeleton, Tabs } from "./kit.js";
 import { U } from "./app.js";
 
 const DOC_TABS = {
@@ -45,8 +45,9 @@ function findAppFile(files, candidates) {
 
 export function EntityInspector({
   ctx,
-  entity = {},
   actions = [],
+  menuActions = [],
+  entity = {},
   projectSlug = "",
   hideOpenPreset = false,
   onNavigate,
@@ -82,15 +83,29 @@ export function EntityInspector({
   let reqId = 0;
 
   const root = U.div("dg-ei dg-cfg");
-  const ghSlot = U.el("span", { className: "dg-r" });
+  const menuSlot = U.el("span", { className: "dg-r" });
   const tabsHost = U.div("dg-ei-tabs");
   const body = U.div("dg-ei-body dg-cfg-body");
+  let activeMenu = null;
 
-  const drawGhLink = () => {
-    const link = githubUrl ? U.extLink("Open on GitHub", githubUrl) : null;
-    U.set(ghSlot, link);
+  const drawMenu = () => {
+    if (activeMenu && typeof activeMenu._dgMenuClose === "function") activeMenu._dgMenuClose();
+    const rawMenu = Array.isArray(menuActions) ? menuActions.filter(Boolean) : [];
+    const normalMenuActions = rawMenu.filter((it) => it.tone !== "danger");
+    const dangerMenuActions = rawMenu.filter((it) => it.tone === "danger");
+    const regularItems = [
+      githubUrl ? { label: "Open on GitHub", icon: "external-link", href: githubUrl } : null,
+      ...normalMenuActions,
+    ].filter(Boolean);
+    const menuItems = [
+      ...regularItems,
+      ...(regularItems.length > 0 && dangerMenuActions.length > 0 ? [{ separator: true }] : []),
+      ...dangerMenuActions,
+    ];
+    activeMenu = OverflowMenu({ items: menuItems, ariaLabel: "More actions" });
+    U.set(menuSlot, activeMenu);
   };
-  drawGhLink();
+  drawMenu();
 
   const badgeNodes = (Array.isArray(ent.badges) ? ent.badges : []).map(([label, tone, tip]) =>
     U.bdg(label, tone || "neutral", null, tip)
@@ -114,7 +129,7 @@ export function EntityInspector({
     ? U.btn("Open preset", () => { if (nav) nav(buildPresetHref(source || storeDocSource, name)); }, "external-link", "tonal")
     : null;
   const actionNodes = [openPresetBtn, ...(Array.isArray(actions) ? actions : [])].filter(Boolean);
-  const header = U.div("dg-rb", U.row(...metaNodes), U.row(ghSlot, ...actionNodes));
+  const header = U.div("dg-rb", U.row(...metaNodes), U.row(...actionNodes, menuSlot));
 
 
   const tabItems = [];
@@ -142,7 +157,7 @@ export function EntityInspector({
       appIndexPromise = ctx.api(`/api/v1/apps/${U.enc(filesAppName)}/files`).then((res) => {
         if (!githubUrl && res && typeof res.github_url === "string" && res.github_url) {
           githubUrl = res.github_url;
-          drawGhLink();
+          drawMenu();
         }
         return Array.isArray(res && res.files) ? res.files : [];
       }).catch((err) => {
@@ -165,7 +180,7 @@ export function EntityInspector({
         presetInspectData = res;
         if (!githubUrl && res && typeof res.github_url === "string" && res.github_url) {
           githubUrl = res.github_url;
-          drawGhLink();
+          drawMenu();
         }
         return res;
       }).catch((err) => {

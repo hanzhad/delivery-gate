@@ -26,6 +26,106 @@ export function Button({ label = "", variant = "secondary", icon, onClick, disab
     icon ? Icon(icon, { size: 16 }) : null, variant === "icon" ? null : label);
 }
 
+export function OverflowMenu({ items = [], ariaLabel = "More actions" } = {}) {
+  const normalized = [];
+  let hasAction = false;
+  for (const it of Array.isArray(items) ? items : []) {
+    if (!it) continue;
+    if (it.separator) {
+      if (normalized.length > 0 && !normalized[normalized.length - 1].separator) {
+        normalized.push({ separator: true });
+      }
+      continue;
+    }
+    normalized.push(it);
+    hasAction = true;
+  }
+  while (normalized.length > 0 && normalized[normalized.length - 1].separator) {
+    normalized.pop();
+  }
+  if (!hasAction || normalized.length === 0) return null;
+
+  let open = false;
+  const trigger = Button({ icon: "more-vertical", variant: "ghost", ariaLabel });
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", "false");
+
+  const menu = el("div", { className: "dg-menu", role: "menu", hidden: true });
+  const wrap = el("div", { className: "dg-menu-wrap" }, trigger, menu);
+
+  const onDocClick = (ev) => {
+    if (!wrap.isConnected) {
+      close(false);
+      return;
+    }
+    if (!wrap.contains(ev.target)) close(false);
+  };
+  const onKey = (ev) => {
+    if (!wrap.isConnected) {
+      close(false);
+      return;
+    }
+    if (ev.key === "Escape") {
+      close(true);
+    }
+  };
+  function close(restoreFocus = false) {
+    document.removeEventListener("click", onDocClick);
+    document.removeEventListener("keydown", onKey);
+    if (!open) return;
+    open = false;
+    menu.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus && trigger.isConnected) trigger.focus();
+  }
+  const openMenu = () => {
+    if (open) return;
+    open = true;
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    document.addEventListener("click", onDocClick);
+    document.addEventListener("keydown", onKey);
+  };
+
+  trigger.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (open) close(false);
+    else openMenu();
+  });
+
+  for (const it of normalized) {
+    if (it.separator) {
+      menu.appendChild(el("div", { className: "dg-menu-sep", role: "separator" }));
+      continue;
+    }
+    const cls = it.tone === "danger" ? "dg-menu-item dg-menu-item--danger" : "dg-menu-item";
+    const iconNode = it.icon ? Icon(it.icon, { size: 15 }) : null;
+    if (it.href) {
+      menu.appendChild(el("a", {
+        className: cls,
+        role: "menuitem",
+        href: it.href,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        onClick: () => close(false),
+      }, iconNode, it.label || ""));
+    } else {
+      menu.appendChild(el("button", {
+        type: "button",
+        className: cls,
+        role: "menuitem",
+        onClick: () => {
+          close(false);
+          if (it.onClick) it.onClick();
+        },
+      }, iconNode, it.label || ""));
+    }
+  }
+
+  wrap._dgMenuClose = () => close(false);
+  return wrap;
+}
+
 export function Badge({ label = "", tone = "neutral", icon } = {}) {
   return el("span", { className: `dg-badge dg-badge--${tone}` }, icon ? Icon(icon, { size: 13 }) : null, label);
 }

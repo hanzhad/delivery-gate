@@ -33,6 +33,11 @@ export const ICONS = {
   "folder": ["M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"],
   "folder-open": ["M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v1H3V7z", "M3 10h18l-1.5 8a2 2 0 01-2 1.5H6.5a2 2 0 01-2-1.5L3 10z"],
   "file": ["M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z", "M14 2v6h6"],
+  "more-vertical": [
+    "M12 5a1 1 0 100 2 1 1 0 000-2z",
+    "M12 11a1 1 0 100 2 1 1 0 000-2z",
+    "M12 17a1 1 0 100 2 1 1 0 000-2z",
+  ],
 };
 
 export function Icon(name, { size = 18, label = "", className = "" } = {}) {
