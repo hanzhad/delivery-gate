@@ -6,19 +6,57 @@ import { U } from "../app.js";
 
 let glCache = null;
 
+function isShadowedSystemPathCheck(c) {
+  return String(c?.code || c?.warning || c?.detail || c?.message || c?.Message || "").includes("SHADOWED_BY_SYSTEM_PATH");
+}
+
+function harnessNameFromCheck(c) {
+  if (c?.app) return String(c.app);
+  if (c?.harness) return String(c.harness);
+  const raw = String(c?.name || c?.check || c?.id || c?.ID || "");
+  if (raw.startsWith("harness_status:")) return raw.slice(15);
+  if (raw.startsWith("harness:")) return raw.slice(8);
+  return raw;
+}
+
 function healthBtn(ctx, data) {
-  const checks = data?.doctor?.checks || [];
-  const bad = checks.filter((c) => !c.ok).length;
+  const checks = data?.doctor?.checks || data?.doctor?.Checks || [];
+  const bad = checks.filter((c) => !(c.ok ?? c.OK)).length;
   const open = () => ctx.openModal({
     title: "System Health",
     subtitle: checks.length ? `${checks.length - bad}/${checks.length} checks passed` : "Doctor status",
     body: checks.length
-      ? U.stk(checks.map((c) => DisclosureCard({
-          icon: c.ok ? "check-circle" : "alert-triangle",
-          label: c.name || c.check || "Check",
-          value: c.ok ? "OK" : "Attention",
-          details: c.detail ? U.sub(c.detail) : null,
-        })))
+      ? U.stk(checks.map((c) => {
+          const ok = Boolean(c.ok ?? c.OK);
+          const msg = c.detail || c.message || c.Message || "";
+          const label = c.name || c.check || c.id || c.ID || "Check";
+          const shadowed = isShadowedSystemPathCheck(c);
+          const hName = harnessNameFromCheck(c);
+          const actions = shadowed && hName
+            ? Button({
+                label: "Enable system-wide (Admin)",
+                variant: "tonal",
+                icon: "shield",
+                onClick: () => ctx.ownerPost(
+                  `Enable ${hName} system-wide`,
+                  "Request elevated system PATH registration for this global harness.",
+                  `/api/v1/global/harnesses/${U.enc(hName)}/install`,
+                  { elevate_system_path: true },
+                  `Enabled ${hName} system-wide.`,
+                  () => ctx.closeModal(),
+                ),
+              })
+            : null;
+          const details = msg || actions
+            ? U.stk(msg ? U.sub(msg) : null, actions)
+            : null;
+          return DisclosureCard({
+            icon: ok ? "check-circle" : "alert-triangle",
+            label,
+            value: shadowed ? "SHADOWED_BY_SYSTEM_PATH" : (ok ? "OK" : "Attention"),
+            details,
+          });
+        }))
       : U.sub("All checks passed."),
     footer: [U.btn("Close", () => ctx.closeModal(), null, "ghost")],
   });

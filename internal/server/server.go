@@ -274,37 +274,7 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 	case "GET updates/upgrade/status":
 		return s.upgradeJob.snapshotMap(), nil
 	case "GET updates":
-		lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-		homeCfg, gCfg, _ := s.resolveGlobalConfig(lock)
-		globalUsed, _ := s.appUsageIndex(lock, &homeCfg, &gCfg)
-		presetGlobalUsed, _ := s.presetUsageIndex(lock)
-		lockPresets := mapOrNil(lock["presets"])
-		apps, _ := runtime.ListApps(s.Env.HomeDir)
-		presets, _ := runtime.ListPresets(s.Env.HomeDir)
-		appsOut, locOut, preOut := make([]M, 0, len(apps)), []M{}, make([]M, 0, len(presets))
-		for _, a := range apps {
-			ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "github_url": githubURLFromSource(a.SourceURL, "apps", a.Name), "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt, "used_in_global": globalUsed[a.Name]}
-			appsOut = append(appsOut, ent)
-			if a.Source == "local" {
-				locOut = append(locOut, ent)
-			}
-		}
-		for _, p := range presets {
-			lEnt := mapOrNil(lockPresets[p.Ref])
-			srcURL := strF(lEnt, "source_url")
-			shortName := p.Ref
-			if _, after, ok := strings.Cut(p.Ref, "/"); ok {
-				shortName = after
-			}
-			preOut = append(preOut, M{"ref": p.Ref, "version": p.Version, "source": p.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": p.Path, "installed_at": p.InstalledAt, "used_in_global": presetGlobalUsed[p.Ref], "preset_type": p.PresetType, "folder": p.Folder})
-		}
-		resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut}
-		if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
-			resp["upgrade_error"] = err.Error()
-		} else {
-			resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
-		}
-		return resp, nil
+		return s.handleUpdatesGet()
 	case "PUT global/config", "POST projects/pick", "POST projects/init", "POST store/install", "POST store/register", "POST store/remove", "POST store/sources/add", "POST store/sources/remove", "POST updates/all", "POST updates/apps", "POST updates/presets", "POST updates/upgrade", "POST updates/upgrade/start", "POST app/relaunch":
 		b, err := decodeBody(r, true)
 		if err != nil {
@@ -471,6 +441,12 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 		name := strings.TrimSuffix(strings.TrimPrefix(p, "global/apps/"), "/remove")
 		if !strings.Contains(name, "/") {
 			return s.handleGlobalAppRemove(r, name)
+		}
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(p, "global/harnesses/") && strings.HasSuffix(p, "/install") {
+		name := strings.TrimSuffix(strings.TrimPrefix(p, "global/harnesses/"), "/install")
+		if name != "" && !strings.Contains(name, "/") {
+			return s.handleGlobalHarnessInstall(r, name)
 		}
 	}
 	if parts := strings.SplitN(strings.TrimPrefix(p, "apps/"), "/", 2); strings.HasPrefix(p, "apps/") && len(parts) == 2 && r.Method == http.MethodGet {
@@ -1595,4 +1571,151 @@ func (s *Server) handlePresetInspect(r *http.Request) (any, error) {
 		"readme": readme, "agents_md": agentsMD, "presets": nestedPresets,
 		"apps": appsOut, "used_in_global": globalUsed[ref], "used_in_projects": usedProjects,
 	}, nil
+}
+
+func (s *Server) handleUpdatesGet() (any, error) {
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	homeCfg, gCfg, _ := s.resolveGlobalConfig(lock)
+	globalUsed, _ := s.appUsageIndex(lock, &homeCfg, &gCfg)
+	presetGlobalUsed, _ := s.presetUsageIndex(lock)
+	lockPresets := mapOrNil(lock["presets"])
+	apps, _ := runtime.ListApps(s.Env.HomeDir)
+	presets, _ := runtime.ListPresets(s.Env.HomeDir)
+
+	loadedSources := map[string]bool{}
+	catalogApps := map[string]M{}
+	catalogPresets := map[string]M{}
+	if !s.Net.Offline {
+		sourcesToLoad := map[string]bool{"official": true}
+		for _, a := range apps {
+			if a.Source != "" && a.Source != "local" {
+				sourcesToLoad[a.Source] = true
+			}
+		}
+		for _, pr := range presets {
+			if pr.Source != "" && pr.Source != "local" {
+				sourcesToLoad[pr.Source] = true
+			}
+		}
+		for srcName := range sourcesToLoad {
+			idx, err := runtime.LoadCatalogIndex(s.Env.HomeDir, srcName, s.Net)
+			if err != nil || idx == nil {
+				continue
+			}
+			loadedSources[srcName] = true
+			catalogApps[srcName] = mapOrNil(idx["apps"])
+			catalogPresets[srcName] = mapOrNil(idx["presets"])
+		}
+	}
+
+	appsOut, locOut, preOut := make([]M, 0, len(apps)), []M{}, make([]M, 0, len(presets))
+	for _, a := range apps {
+		ent := M{"name": a.Name, "version": a.Version, "source": a.Source, "source_url": a.SourceURL, "github_url": githubURLFromSource(a.SourceURL, "apps", a.Name), "kind": a.Kind, "platform": a.Platform, "installed_at": a.InstalledAt, "used_in_global": globalUsed[a.Name]}
+		if a.Source != "local" && loadedSources[a.Source] {
+			if meta := mapOrNil(catalogApps[a.Source][a.Name]); meta != nil {
+				latest := strF(meta, "version")
+				ent["latest_version"] = latest
+				ent["update_available"] = runtime.IsNewerVersion(latest, a.Version)
+				ent["removed_from_source"] = false
+			} else {
+				ent["update_available"] = false
+				ent["removed_from_source"] = true
+			}
+		}
+		appsOut = append(appsOut, ent)
+		if a.Source == "local" {
+			locOut = append(locOut, ent)
+		}
+	}
+	for _, pr := range presets {
+		lEnt := mapOrNil(lockPresets[pr.Ref])
+		srcURL := strF(lEnt, "source_url")
+		shortName := pr.Ref
+		if _, after, ok := strings.Cut(pr.Ref, "/"); ok {
+			shortName = after
+		}
+		ent := M{"ref": pr.Ref, "version": pr.Version, "source": pr.Source, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", shortName), "path": pr.Path, "installed_at": pr.InstalledAt, "used_in_global": presetGlobalUsed[pr.Ref], "preset_type": pr.PresetType, "folder": pr.Folder}
+		if pr.Source != "local" && loadedSources[pr.Source] {
+			if meta := mapOrNil(catalogPresets[pr.Source][shortName]); meta != nil {
+				latest := strF(meta, "version")
+				ent["latest_version"] = latest
+				ent["update_available"] = runtime.IsNewerVersion(latest, pr.Version)
+				ent["removed_from_source"] = false
+			} else {
+				ent["update_available"] = false
+				ent["removed_from_source"] = true
+			}
+		}
+		preOut = append(preOut, ent)
+	}
+
+	pendingDefaultGlobal := []string{}
+	if loadedSources["official"] {
+		activeGlobal := map[string]bool{}
+		for _, item := range homeCfg.Presets {
+			switch v := item.(type) {
+			case string:
+				if s := strings.TrimSpace(v); s != "" {
+					activeGlobal[s] = true
+				}
+			case map[string]any:
+				if ref := strF(v, "ref"); ref != "" {
+					activeGlobal[ref] = true
+				} else if nm := strF(v, "name"); nm != "" {
+					if app := strF(v, "app"); app != "" {
+						activeGlobal[app+"/"+nm] = true
+					} else if srcName := strF(v, "source"); srcName != "" {
+						activeGlobal[srcName+"/"+nm] = true
+					}
+				}
+			}
+		}
+		for k, raw := range catalogPresets["official"] {
+			meta := mapOrNil(raw)
+			if meta == nil {
+				continue
+			}
+			if dg, _ := meta["default_global"].(bool); dg {
+				ref := "official/" + k
+				if !activeGlobal[ref] {
+					pendingDefaultGlobal = append(pendingDefaultGlobal, ref)
+				}
+			}
+		}
+		slices.Sort(pendingDefaultGlobal)
+	}
+
+	resp := M{"ok": true, "apps": appsOut, "presets": preOut, "local_apps": locOut, "pending_default_global_presets": pendingDefaultGlobal, "doctor": runtime.Doctor(s.Env.HomeDir)}
+	if up, err := runtime.Upgrade(s.Env.HomeDir, runtime.UpgradeOptions{CurrentVersion: s.Version, CoreReleaseURL: s.CoreReleaseURL, CheckOnly: true, Net: s.Net}); err != nil {
+		resp["upgrade_error"] = err.Error()
+	} else {
+		resp["upgrade"] = M{"current_version": up.CurrentVersion, "latest_version": up.LatestVersion, "update_available": up.UpdateAvailable, "platform": up.Platform}
+	}
+	return resp, nil
+}
+
+func (s *Server) handleGlobalHarnessInstall(r *http.Request, name string) (any, error) {
+	safeName, err := runtime.SafeIdentifier(name)
+	if err != nil {
+		return nil, err
+	}
+	b, err := decodeBody(r, true)
+	if err != nil {
+		return nil, err
+	}
+	elevate, _ := b["elevate_system_path"].(bool)
+	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	_, gCfg, _ := s.resolveGlobalConfig(lock)
+	var hOpts map[string]any
+	for _, ab := range gCfg.Apps {
+		if ab.App == safeName {
+			hOpts = ab.Options
+			break
+		}
+	}
+	res, err := runtime.InstallGlobalHarness(r.Context(), s.Env.HomeDir, safeName, hOpts, elevate)
+	if err != nil {
+		return nil, err
+	}
+	return M{"ok": true, "harness": safeName, "result": res}, nil
 }
