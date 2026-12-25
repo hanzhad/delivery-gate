@@ -450,7 +450,7 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 		sub = "app " + pos[1]
 	} else if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
 		sub = "app source " + pos[2]
-	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") || (pos[0] == "shell-harness" && (pos[1] == "install" || pos[1] == "uninstall")) {
+	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") || (pos[0] == "harness" && (pos[1] == "install" || pos[1] == "uninstall")) {
 		sub = pos[0] + " " + pos[1]
 	}
 	if sub != "" {

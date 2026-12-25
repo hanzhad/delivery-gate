@@ -200,12 +200,12 @@ func selectHarnessForCapabilities(ctx context.Context, homeDir, explicit string,
 	return "", newAppHostError(fmt.Sprintf("multiple harnesses support required capabilities %v: %s (specify --harness)", requiredCaps, strings.Join(matches, ", ")), "INVALID", "", "", nil)
 }
 
-// RunHarnessCLI handles `delivery-gate harness {status,transcript,spawn-session}`.
+// RunHarnessCLI handles `delivery-gate harness {status,install,uninstall,transcript,spawn-session}`.
 func RunHarnessCLI(ctx context.Context, c *CLIContext, args []string) int {
 	cli := c.normalized()
 	format, rem, err := extractCLIFormat(args, "text")
 	if err != nil || len(rem) == 0 {
-		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": firstErr(err, errors.New("harness requires action: status|transcript|spawn-session")).Error()}, 1, "")
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": firstErr(err, errors.New("harness requires action: status|install|uninstall|transcript|spawn-session")).Error()}, 1, "")
 	}
 	sub, rest := rem[0], rem[1:]
 	pay, txt, err := runHarnessSub(ctx, cli, sub, rest)
@@ -236,6 +236,64 @@ func runHarnessSub(ctx context.Context, cli CLIContext, sub string, args []strin
 		host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: cli.Cwd, StateDir: cli.Env.StateDir, Timeout: harnessRPCTimeout, Resolver: resolveVerifiedApp})
 		defer host.Close()
 		res, err := host.Call(tCtx, hName, resolveHarnessOptions(cli, hName), "harness.status", map[string]any{}, CallOptions{Timeout: harnessRPCTimeout})
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"ok": true, "harness": hName, "result": res}, "ok", nil
+
+	case "install":
+		if err := fs.Parse(args); err != nil {
+			return nil, "", err
+		}
+		hName, err := selectHarnessForCapabilities(ctx, cli.Env.HomeDir, *harnessFlag, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		interceptTools, err := DiscoverGlobalHarnessIntercepts(cli.Env.HomeDir)
+		if err != nil {
+			return nil, "", err
+		}
+		hOpts := resolveHarnessOptions(cli, hName)
+		params := harnessInstallParams(cli.Env.HomeDir, hOpts, interceptTools)
+		if *stdinJSON {
+			extra, err := readStdinJSON(cli.Stdin)
+			if err != nil {
+				return nil, "", err
+			}
+			maps.Copy(params, extra)
+		}
+		tCtx, cancel := context.WithTimeout(ctx, harnessRPCTimeout)
+		defer cancel()
+		host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: cli.Cwd, StateDir: cli.Env.StateDir, Timeout: harnessRPCTimeout, Resolver: resolveVerifiedApp})
+		defer host.Close()
+		res, err := host.Call(tCtx, hName, hOpts, "harness.install", params, CallOptions{Timeout: harnessRPCTimeout})
+		if err != nil {
+			return nil, "", err
+		}
+		return map[string]any{"ok": true, "harness": hName, "result": res}, "ok", nil
+
+	case "uninstall":
+		if err := fs.Parse(args); err != nil {
+			return nil, "", err
+		}
+		hName, err := selectHarnessForCapabilities(ctx, cli.Env.HomeDir, *harnessFlag, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		hOpts := resolveHarnessOptions(cli, hName)
+		params := harnessUninstallParams(hOpts)
+		if *stdinJSON {
+			extra, err := readStdinJSON(cli.Stdin)
+			if err != nil {
+				return nil, "", err
+			}
+			maps.Copy(params, extra)
+		}
+		tCtx, cancel := context.WithTimeout(ctx, harnessRPCTimeout)
+		defer cancel()
+		host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: cli.Cwd, StateDir: cli.Env.StateDir, Timeout: harnessRPCTimeout, Resolver: resolveVerifiedApp})
+		defer host.Close()
+		res, err := host.Call(tCtx, hName, hOpts, "harness.uninstall", params, CallOptions{Timeout: harnessRPCTimeout})
 		if err != nil {
 			return nil, "", err
 		}

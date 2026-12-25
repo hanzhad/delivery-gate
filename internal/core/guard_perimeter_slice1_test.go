@@ -105,12 +105,12 @@ func TestCheckDeliveryGateCLIShellHarness(t *testing.T) {
 	}
 
 	askCmds := []string{
-		"delivery-gate shell-harness install",
-		"delivery-gate shell-harness install --confirm-owner",
-		"delivery-gate shell-harness install --system-path --confirm-owner --json",
-		"delivery-gate --format json shell-harness install --confirm-owner",
-		"delivery-gate shell-harness uninstall",
-		"delivery-gate shell-harness uninstall --json",
+		"delivery-gate harness install",
+		"delivery-gate harness install --confirm-owner",
+		"delivery-gate harness install --system-path --confirm-owner --json",
+		"delivery-gate --format json harness install --confirm-owner",
+		"delivery-gate harness uninstall",
+		"delivery-gate harness uninstall --json",
 	}
 	for _, cmd := range askCmds {
 		for _, layerB := range []bool{false, true} {
@@ -126,10 +126,10 @@ func TestCheckDeliveryGateCLIShellHarness(t *testing.T) {
 	}
 
 	allowCmds := []string{
-		"delivery-gate shell-harness status",
-		"delivery-gate shell-harness status --json",
-		"delivery-gate shell-harness install --help",
-		"delivery-gate shell-harness uninstall -h",
+		"delivery-gate harness status",
+		"delivery-gate harness status --json",
+		"delivery-gate harness install --help",
+		"delivery-gate harness uninstall -h",
 	}
 	for _, cmd := range allowCmds {
 		for _, layerB := range []bool{false, true} {
