@@ -819,6 +819,18 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 					return nil, mktErr("CONFIG_ERROR", "bad app.json:"+cn+": missing entrypoint", nil)
 				}
 			}
+			if ep != "" {
+				epRel, err := trustRel(ep, cn)
+				if err != nil {
+					return nil, mktFromTrust(err)
+				}
+				epPath := filepath.Join(stg, filepath.FromSlash(epRel))
+				if st, serr := os.Stat(epPath); serr == nil && !st.IsDir() {
+					if err := os.Chmod(epPath, 0o700); err != nil {
+						return nil, err
+					}
+				}
+			}
 		}
 	} else if hasArt {
 		return nil, mktErr("TAMPER_DETECTED", "sha256 mismatch:"+cn+":"+plat, nil)
