@@ -361,3 +361,88 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		t.Fatalf("VerifyInstalledPreset after dir->flat UpdatePresets: %v", err)
 	}
 }
+
+func TestInstallPresetRejectsIncompatibleDirectAndNestedPresets(t *testing.T) {
+	home := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
+
+	futureMD := []byte("# Future App\nNeeds engine 9.0.0.\n")
+	futureMf, err := json.Marshal(map[string]any{
+		"schema":             1,
+		"api_version":        1,
+		"name":               "future-app",
+		"version":            "1.0.0",
+		"min_engine_version": "9.0.0",
+		"provides":           []any{"skill"},
+		"scopes":             []any{"global", "project"},
+		"files":              map[string]any{"SKILL.md": shaHex(futureMD)},
+	})
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	directBody := []byte(`{"version":4,"roles":{},"requires_apps":["future-app"]}`)
+	parentBody := []byte(`{"version":4,"roles":{},"presets":[{"app":"official","name":"child-incompat"}]}`)
+	idxBytes, err := json.Marshal(map[string]any{
+		"schema": 1,
+		"apps": map[string]any{
+			"future-app": map[string]any{
+				"version":            "1.0.0",
+				"api_version":        1,
+				"min_engine_version": "9.0.0",
+				"manifest_url":       "https://cdn.example.test/apps/future-app/app.json",
+				"manifest_sha256":    shaHex(futureMf),
+			},
+		},
+		"presets": map[string]any{
+			"child-incompat": map[string]any{
+				"version":       "1.0.0",
+				"url":           "presets/child-incompat.json",
+				"sha256":        shaHex(directBody),
+				"requires_apps": []any{"future-app"},
+			},
+			"parent-nested": map[string]any{
+				"version": "1.0.0",
+				"url":     "presets/parent-nested.json",
+				"sha256":  shaHex(parentBody),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal index: %v", err)
+	}
+	urls := map[string][]byte{
+		"https://cdn.example.test/index.json":                    idxBytes,
+		"https://cdn.example.test/apps/future-app/app.json":     futureMf,
+		"https://cdn.example.test/apps/future-app/SKILL.md":     futureMD,
+		"https://cdn.example.test/presets/child-incompat.json":  directBody,
+		"https://cdn.example.test/presets/parent-nested.json":   parentBody,
+	}
+	netCfg := MarketplaceNet{
+		OfficialIndexURL: "https://cdn.example.test/index.json",
+		HTTPGet: func(rawURL string, _ time.Duration) ([]byte, error) {
+			if b, ok := urls[rawURL]; ok {
+				return b, nil
+			}
+			return nil, errors.New("404: " + rawURL)
+		},
+	}
+
+	_, directErr := InstallPreset(home, "official/child-incompat", InstallPresetOptions{CurrentVersion: "3.0.0", Net: netCfg})
+	assertMktErr(t, directErr, "INCOMPATIBLE")
+	if !strings.Contains(directErr.Error(), "future-app") || !strings.Contains(directErr.Error(), "9.0.0") {
+		t.Fatalf("direct InstallPreset error = %q, want future-app and 9.0.0", directErr.Error())
+	}
+
+	_, nestedErr := InstallPreset(home, "official/parent-nested", InstallPresetOptions{CurrentVersion: "3.0.0", Net: netCfg})
+	assertMktErr(t, nestedErr, "INCOMPATIBLE")
+	if !strings.Contains(nestedErr.Error(), "official/child-incompat") || !strings.Contains(nestedErr.Error(), "future-app") {
+		t.Fatalf("nested InstallPreset error = %q, want official/child-incompat and future-app", nestedErr.Error())
+	}
+	lock, lErr := ReadAppsLock(home)
+	if lErr != nil {
+		t.Fatalf("ReadAppsLock: %v", lErr)
+	}
+	if presets, _ := lock["presets"].(map[string]any); len(presets) != 0 {
+		t.Fatalf("expected rollback to remove installed presets, got %v", presets)
+	}
+}

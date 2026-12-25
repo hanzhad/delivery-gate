@@ -524,6 +524,20 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) (UpdatePresetsResu
 	}, nil
 }
 
+func incompatiblePresetError(ref string, incompat []IncompatibleApp) error {
+	parts := make([]string, 0, len(incompat))
+	for _, inc := range incompat {
+		if inc.Reason != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", inc.Name, inc.Reason))
+		} else if inc.MinEngineVersion != "" {
+			parts = append(parts, fmt.Sprintf("%s (requires core >= %s)", inc.Name, inc.MinEngineVersion))
+		} else {
+			parts = append(parts, inc.Name)
+		}
+	}
+	return mktErr("INCOMPATIBLE", fmt.Sprintf("preset %s requires incompatible apps: %s", ref, strings.Join(parts, ", ")), nil)
+}
+
 // InstallPreset resolves and installs a preset, any missing non-local nested presets,
 // and missing compatible apps required by those presets.
 func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPresetResult, error) {
@@ -586,6 +600,9 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 	res.SkippedIncompatible = append(res.SkippedIncompatible, upRes.SkippedIncompatible...)
 	if len(upRes.UpdatedPresets) == 0 {
 		rollbackInstall()
+		if len(upRes.SkippedIncompatible) > 0 {
+			return InstallPresetResult{}, incompatiblePresetError(ref, upRes.SkippedIncompatible)
+		}
 		return InstallPresetResult{}, mktErr("NOT_FOUND", "unknown preset:"+ref, nil)
 	}
 	res.Preset = upRes.UpdatedPresets[0]
@@ -658,6 +675,12 @@ func InstallPreset(homeDir, ref string, opts InstallPresetOptions) (InstallPrese
 					return sErr
 				}
 				res.SkippedIncompatible = append(res.SkippedIncompatible, subRes.SkippedIncompatible...)
+				if len(subRes.UpdatedPresets) == 0 {
+					if len(subRes.SkippedIncompatible) > 0 {
+						return incompatiblePresetError(subKey, subRes.SkippedIncompatible)
+					}
+					return mktErr("NOT_FOUND", "unknown preset:"+subKey, nil)
+				}
 				res.InstalledPresets = append(res.InstalledPresets, subRes.UpdatedPresets...)
 			}
 			if wErr := walkNested(subKey, depth+1); wErr != nil {
