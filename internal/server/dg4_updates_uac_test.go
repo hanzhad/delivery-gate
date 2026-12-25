@@ -243,6 +243,9 @@ func dg4WriteCatalogLockEntries(t *testing.T, homeDir string, apps, presets map[
 	if err != nil {
 		t.Fatalf("marshal apps.lock.json: %v", err)
 	}
+	if err := os.Chmod(lockPath, 0o600); err != nil {
+		t.Fatalf("chmod apps.lock.json: %v", err)
+	}
 	if err := os.WriteFile(lockPath, out, 0o600); err != nil {
 		t.Fatalf("write apps.lock.json: %v", err)
 	}
