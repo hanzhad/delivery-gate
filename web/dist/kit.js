@@ -54,22 +54,30 @@ export function OverflowMenu({ items = [], ariaLabel = "More actions" } = {}) {
   const wrap = el("div", { className: "dg-menu-wrap" }, trigger, menu);
 
   const onDocClick = (ev) => {
-    if (!wrap.contains(ev.target)) close();
+    if (!wrap.isConnected) {
+      close(false);
+      return;
+    }
+    if (!wrap.contains(ev.target)) close(false);
   };
   const onKey = (ev) => {
+    if (!wrap.isConnected) {
+      close(false);
+      return;
+    }
     if (ev.key === "Escape") {
-      close();
-      trigger.focus();
+      close(true);
     }
   };
-  const close = () => {
+  function close(restoreFocus = false) {
+    document.removeEventListener("click", onDocClick);
+    document.removeEventListener("keydown", onKey);
     if (!open) return;
     open = false;
     menu.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
-    document.removeEventListener("click", onDocClick);
-    document.removeEventListener("keydown", onKey);
-  };
+    if (restoreFocus && trigger.isConnected) trigger.focus();
+  }
   const openMenu = () => {
     if (open) return;
     open = true;
@@ -81,7 +89,7 @@ export function OverflowMenu({ items = [], ariaLabel = "More actions" } = {}) {
 
   trigger.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    if (open) close();
+    if (open) close(false);
     else openMenu();
   });
 
@@ -99,7 +107,7 @@ export function OverflowMenu({ items = [], ariaLabel = "More actions" } = {}) {
         href: it.href,
         target: "_blank",
         rel: "noopener noreferrer",
-        onClick: () => close(),
+        onClick: () => close(false),
       }, iconNode, it.label || ""));
     } else {
       menu.appendChild(el("button", {
@@ -107,13 +115,14 @@ export function OverflowMenu({ items = [], ariaLabel = "More actions" } = {}) {
         className: cls,
         role: "menuitem",
         onClick: () => {
-          close();
+          close(false);
           if (it.onClick) it.onClick();
         },
       }, iconNode, it.label || ""));
     }
   }
 
+  wrap._dgMenuClose = () => close(false);
   return wrap;
 }
 

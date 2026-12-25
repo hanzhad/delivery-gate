@@ -86,8 +86,10 @@ export function EntityInspector({
   const menuSlot = U.el("span", { className: "dg-r" });
   const tabsHost = U.div("dg-ei-tabs");
   const body = U.div("dg-ei-body dg-cfg-body");
+  let activeMenu = null;
 
   const drawMenu = () => {
+    if (activeMenu && typeof activeMenu._dgMenuClose === "function") activeMenu._dgMenuClose();
     const rawMenu = Array.isArray(menuActions) ? menuActions.filter(Boolean) : [];
     const normalMenuActions = rawMenu.filter((it) => it.tone !== "danger");
     const dangerMenuActions = rawMenu.filter((it) => it.tone === "danger");
@@ -100,7 +102,8 @@ export function EntityInspector({
       ...(regularItems.length > 0 && dangerMenuActions.length > 0 ? [{ separator: true }] : []),
       ...dangerMenuActions,
     ];
-    U.set(menuSlot, OverflowMenu({ items: menuItems, ariaLabel: "More actions" }));
+    activeMenu = OverflowMenu({ items: menuItems, ariaLabel: "More actions" });
+    U.set(menuSlot, activeMenu);
   };
   drawMenu();
 
