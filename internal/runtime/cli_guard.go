@@ -301,11 +301,16 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 	}
 	action := rem[0]
 	if action == "--help" || action == "-h" {
-		_, _ = fmt.Fprintln(cli.Stdout, "usage: delivery-gate guard <check|stop|resolve-root> [--stdin-json]")
+		_, _ = fmt.Fprintln(cli.Stdout, "usage: delivery-gate guard <check|stop|resolve-root> [--scope global] [--stdin-json]")
 		return 0
 	}
-	if _, err := parseSubFlags("guard "+action, rem[1:], "", "stdin-json"); err != nil {
+	pf, err := parseSubFlags("guard "+action, rem[1:], "scope", "stdin-json")
+	if err != nil {
 		return emitCLI(cli, format, map[string]any{"ok": false, "code": "ERROR", "error": err.Error()}, 1, "")
+	}
+	scope := strings.TrimSpace(pf.s("scope"))
+	if scope != "" && (action != "check" || scope != "global") {
+		return emitCLI(cli, format, map[string]any{"ok": false, "code": "INVALID_ARGS", "error": fmt.Sprintf("unsupported --scope %q for guard %s", scope, action)}, 1, "")
 	}
 	pay, err := readJSONPayload(cli.Stdin)
 	if err != nil {
@@ -326,6 +331,10 @@ func RunGuardCLI(ctx context.Context, c *CLIContext, args []string) int {
 	}
 	switch action {
 	case "check":
+		if scope == "global" {
+			res, txt := runGuardCheckGlobal(ctx, cli, pay, gm)
+			return emitCLI(cli, format, res, 0, txt)
+		}
 		res, txt := runGuardCheck(ctx, cli, pay, gm)
 		return emitCLI(cli, format, res, 0, txt)
 	case "resolve-root":
@@ -656,6 +665,33 @@ func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload Guar
 		return out, err
 	}
 	return out, nil
+}
+
+func runGuardCheckGlobal(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {
+	argv := asStrSliceRT(pay["argv"])
+	normCmd := asStrSliceRT(pay["normalized_cmd"])
+	if len(normCmd) == 0 {
+		normCmd = argv
+	}
+	cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
+	res := EvaluateShellGuard(ctx, ShellGuardRequest{
+		Argv:          argv,
+		NormalizedCmd: normCmd,
+		Cwd:           cwd,
+		Env:           cli.Env,
+	})
+	act := res.Action
+	if act == "" {
+		act = core.GuardActionAllow
+	}
+	return map[string]any{
+		"ok":           true,
+		"action":       string(act),
+		"decision":     mapGuardDecision(act, "check", gm.responseMapping),
+		"reason":       res.Reason,
+		"matched_apps": res.MatchedApps,
+		"app_meta":     res.AppMeta,
+	}, string(act)
 }
 
 func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm guardMeta) (map[string]any, string) {

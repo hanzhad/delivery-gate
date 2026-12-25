@@ -61,7 +61,7 @@ var (
 	guardActionRank       = map[GuardAction]int{GuardActionAllow: 0, GuardActionRewrite: 1, GuardActionAsk: 2, GuardActionDeny: 3}
 	guardEnvTemplates     = wordSet(".env.example .env.sample .env.template")
 	guardAppAskVerbs      = wordSet("register remove install update")
-	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --range --config --head --base --title --body")
+	guardDGCLIValFlags    = wordSet("--session --source --format --name --ref --version --project-root --preset-file --repo -o --output --harness --apps --mode --workspace-id --port --kind --tag --pr --task --id --branch --head-sha --holder-session-sha256 --holder --timeout --cwd --reason --default-branch --from --preset --range --config --head --base --title --body --app --key --value")
 	guardDGSubRe          = regexp.MustCompile(`(?:^|[/\\'"(\s=:])\.delivery-gate(?:[/\\]+([^'"\s),;]+)|[/\\'"\s),;]|$)`)
 	guardPwshWriteCmds    = wordSet("set-content out-file add-content new-item remove-item move-item copy-item")
 	guardPwshPathFlags    = wordSet("-path -literalpath -filepath -destination")
@@ -450,7 +450,7 @@ func checkDeliveryGateCLI(cmdToks []string) *GuardDecision {
 		sub = "app " + pos[1]
 	} else if pos[0] == "app" && pos[1] == "source" && len(pos) >= 3 && (pos[2] == "add" || pos[2] == "remove") {
 		sub = "app source " + pos[2]
-	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && pos[1] == "set") || (pos[0] == "harness" && (pos[1] == "install" || pos[1] == "uninstall")) {
+	} else if (pos[0] == "preset" && (pos[1] == "import" || pos[1] == "update" || pos[1] == "remove")) || (pos[0] == "override" && (pos[1] == "add" || pos[1] == "clear")) || (pos[0] == "config" && (pos[1] == "set" || pos[1] == "trust-append")) || (pos[0] == "harness" && (pos[1] == "install" || pos[1] == "uninstall")) {
 		sub = pos[0] + " " + pos[1]
 	}
 	if sub != "" {

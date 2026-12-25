@@ -724,3 +724,25 @@ func TestEvaluatePreToolProtectsOverridesJSON(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+func TestCheckDeliveryGateCLIConfigTrustAppendValueFlags(t *testing.T) {
+	ctx := GuardContext{
+		SessionID: "sess-dg2-flags",
+		ExecTools: []string{"run_command"},
+	}
+	opts := PreToolOptions{
+		Barriers: GuardBarriers{EnginePerimeter: true},
+	}
+	cmds := []string{
+		"delivery-gate config trust-append --global --app demo --key trusted_items --value --help",
+		"delivery-gate config trust-append --global --app demo --key trusted_items --value -h",
+		"delivery-gate config trust-append --global --app --help --key trusted_items --value foo",
+		"delivery-gate config trust-append --global --app demo --key --help --value foo",
+	}
+	for _, cmd := range cmds {
+		dec := EvaluatePreTool("run_command", map[string]any{"command": cmd}, ctx, opts)
+		if dec.Action != GuardActionAsk {
+			t.Errorf("%q -> action=%q (reason=%q), want %q", cmd, dec.Action, dec.Reason, GuardActionAsk)
+		}
+	}
+}
