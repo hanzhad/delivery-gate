@@ -171,6 +171,13 @@ func finalizeStaged(stage, abs, retire string, isDir bool) (bool, error) {
 	return false, nil
 }
 func StageAppRevision(homeDir, appName, stageDir string) (*StagedAppRevision, error) {
+	handed := false
+	defer func() {
+		if !handed {
+			_ = ClearReadonlyTree(stageDir)
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
 	an, err := trustID(appName, "app", "TRUST_ERROR")
 	if err != nil || trustNoSym(stageDir) != nil {
 		return nil, firstErr(err, trustNoSym(stageDir))
@@ -195,6 +202,7 @@ func StageAppRevision(homeDir, appName, stageDir string) (*StagedAppRevision, er
 	parent := filepath.Join(homeDir, "revs", "apps", an)
 	absDir := filepath.Join(parent, rev)
 	reused, ferr := finalizeStaged(stageDir, absDir, filepath.Join(parent, ".retire-"+rev), true)
+	handed = ferr == nil
 	return &StagedAppRevision{Revision: rev, RelDir: "revs/apps/" + an + "/" + rev, AbsDir: absDir, Files: files, Reused: reused}, ferr
 }
 func StagePresetRevision(homeDir, provider, name string, presetRaw, agentsRaw []byte, isDir bool) (*StagedPresetRevision, error) {

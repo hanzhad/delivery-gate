@@ -87,14 +87,15 @@ func GCRevisions(homeDir string, opts GCOptions) GCResult {
 			liveLegacy[parts[1]] = true
 		}
 	}
-	isInt := func(nm string) bool {
-		return strings.HasPrefix(nm, ".retire-") || strings.HasPrefix(nm, ".stage-") || strings.HasPrefix(nm, ".tmp-")
-	}
+	isTmp := func(nm string) bool { return strings.HasPrefix(nm, ".stage-") || strings.HasPrefix(nm, ".tmp-") }
 	scan := func(parent string) {
-		ents, _ := os.ReadDir(parent)
-		for _, e := range ents {
-			if nm, rev := e.Name(), strings.TrimSuffix(e.Name(), ".json"); !isInt(nm) && trustRev16Re.MatchString(rev) {
-				p := filepath.Join(parent, nm)
+		for _, e := range dirEntries(parent) {
+			nm, p := e.Name(), filepath.Join(parent, e.Name())
+			if isTmp(nm) {
+				if st, serr := os.Lstat(p); serr == nil && now.Sub(st.ModTime()) >= StageGraceTTL {
+					removeBestEffort(p, &res)
+				}
+			} else if rev := strings.TrimSuffix(nm, ".json"); !strings.HasPrefix(nm, ".retire-") && trustRev16Re.MatchString(rev) {
 				gcItem(parent, p, rev, livePaths[resolveAbs(p)], true, minAge, now, &res)
 			}
 		}
@@ -113,7 +114,7 @@ func GCRevisions(homeDir string, opts GCOptions) GCResult {
 	}
 	legacyRoot := filepath.Join(homeDir, "apps")
 	for _, e := range dirEntries(legacyRoot) {
-		if e.IsDir() && !isInt(e.Name()) {
+		if e.IsDir() && !isTmp(e.Name()) && !strings.HasPrefix(e.Name(), ".retire-") {
 			gcItem(legacyRoot, filepath.Join(legacyRoot, e.Name()), e.Name(), liveLegacy[e.Name()], false, minAge, now, &res)
 		}
 	}
