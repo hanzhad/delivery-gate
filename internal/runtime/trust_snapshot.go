@@ -50,9 +50,8 @@ func deepCloneAny(v any) any {
 			out[i] = deepCloneAny(val)
 		}
 		return out
-	default:
-		return v
 	}
+	return v
 }
 func deepCloneMap(m map[string]any) map[string]any {
 	if m == nil {
@@ -69,19 +68,19 @@ func sortedKeys(m map[string]any) []string {
 	return out
 }
 func resolveAppDirFromEntry(homeDir, appName string, ent map[string]any) string {
-	if dir := strVal(ent["dir"]); dir != "" {
-		return filepath.Join(homeDir, filepath.FromSlash(dir))
+	if d := strVal(ent["dir"]); d != "" {
+		return filepath.Join(homeDir, filepath.FromSlash(d))
 	}
 	return filepath.Join(homeDir, "apps", appName)
 }
 func validateAppRevision(an, kd string, em, out map[string]any) error {
-	revRaw, hasRev := em["revision"]
-	dirRaw, hasDir := em["dir"]
-	if (!hasRev || revRaw == nil) && (!hasDir || dirRaw == nil) {
+	rr, hr := em["revision"]
+	dr, hd := em["dir"]
+	if (!hr || rr == nil) && (!hd || dr == nil) {
 		return nil
 	}
-	rev, okR := revRaw.(string)
-	dir, okD := dirRaw.(string)
+	rev, okR := rr.(string)
+	dir, okD := dr.(string)
 	if kd == "presets" || !okR || !okD || !trustRev16Re.MatchString(rev) || dir != "revs/apps/"+an+"/"+rev {
 		return trustErr("TAMPER_DETECTED", "bad app revision:"+an, nil)
 	}
@@ -89,21 +88,18 @@ func validateAppRevision(an, kd string, em, out map[string]any) error {
 	return nil
 }
 func validatePresetRevision(cp, pn, key, rp string, pm, out map[string]any) error {
-	revRaw, hasRev := pm["revision"]
-	rawFiles, hasFiles := pm["files"]
-	if !hasRev || revRaw == nil {
+	rr, hr := pm["revision"]
+	rf, hf := pm["files"]
+	if !hr || rr == nil {
 		if strings.HasPrefix(rp, "revs/") {
 			return trustErr("TAMPER_DETECTED", "unversioned preset under revs:"+key, nil)
 		}
 		return nil
 	}
-	rev, okR := revRaw.(string)
+	rev, okR := rr.(string)
 	base := "revs/presets/" + cp + "/" + pn + "/" + rev
-	if !okR || !trustRev16Re.MatchString(rev) {
+	if !okR || !trustRev16Re.MatchString(rev) || !((rp == base+".json" && (!hf || rf == nil)) || (rp == base+"/preset.json" && hf && rf != nil)) {
 		return trustErr("TAMPER_DETECTED", "bad preset revision:"+key, nil)
-	}
-	if !((rp == base+".json" && (!hasFiles || rawFiles == nil)) || (rp == base+"/preset.json" && hasFiles && rawFiles != nil)) {
-		return trustErr("TAMPER_DETECTED", "preset revision path mismatch:"+key, nil)
 	}
 	out["revision"] = rev
 	return nil
@@ -113,12 +109,9 @@ func computeRev16(kindTag string, files map[string]any, label string) (string, e
 	_, _ = h.Write([]byte("dg-rev-v1\n" + kindTag))
 	for _, k := range sortedKeys(files) {
 		rk, err := trustRel(k, label)
-		if err != nil {
-			return "", err
-		}
-		hv, err := trustHex64(strings.ToLower(strVal(files[k])), label+"/"+rk)
-		if err != nil {
-			return "", err
+		hv, herr := trustHex64(strings.ToLower(strVal(files[k])), label+"/"+rk)
+		if err != nil || herr != nil {
+			return "", firstErr(err, herr)
 		}
 		_, _ = h.Write([]byte(rk + "\x00" + hv + "\n"))
 	}
@@ -135,14 +128,11 @@ func ComputePresetRevisionID(presetSHA string, files map[string]any, isDir bool)
 }
 func NewAppStageDir(homeDir, appName string) (string, error) {
 	an, err := trustID(appName, "app", "TRUST_ERROR")
-	if err != nil {
-		return "", err
-	}
 	parent := filepath.Join(homeDir, "revs", "apps", an)
-	if err := trustNoSym(parent); err != nil {
-		return "", err
+	if err != nil || trustNoSym(parent) != nil {
+		return "", firstErr(err, trustNoSym(parent))
 	}
-	if err := os.MkdirAll(parent, 0o700); err != nil {
+	if err = os.MkdirAll(parent, 0o700); err != nil {
 		return "", trustErr("BLOCKED_INFRA", "mkdir stage parent:"+parent, err)
 	}
 	return os.MkdirTemp(parent, ".stage-*")
@@ -182,60 +172,40 @@ func finalizeStaged(stage, abs, retire string, isDir bool) (bool, error) {
 }
 func StageAppRevision(homeDir, appName, stageDir string) (*StagedAppRevision, error) {
 	an, err := trustID(appName, "app", "TRUST_ERROR")
-	if err != nil {
-		return nil, err
-	}
-	if err := trustNoSym(stageDir); err != nil {
-		return nil, err
+	if err != nil || trustNoSym(stageDir) != nil {
+		return nil, firstErr(err, trustNoSym(stageDir))
 	}
 	files := map[string]any{}
-	if err := filepath.WalkDir(stageDir, func(p string, d os.DirEntry, werr error) error {
+	err = filepath.WalkDir(stageDir, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil || d.IsDir() || trustIgnoredMeta[d.Name()] {
 			return werr
 		}
-		if !d.Type().IsRegular() {
-			return trustErr("TAMPER_DETECTED", "non-regular file:"+p, nil)
-		}
 		rel, rerr := filepath.Rel(stageDir, p)
 		sh, serr := SHA256File(p)
-		if rerr != nil || serr != nil {
-			return trustErr("TAMPER_DETECTED", "hash:"+p, serr)
+		if !d.Type().IsRegular() || rerr != nil || serr != nil {
+			return trustErr("TAMPER_DETECTED", "bad staged file:"+p, serr)
 		}
 		files[filepath.ToSlash(rel)] = sh
 		return nil
-	}); err != nil {
-		return nil, err
-	}
-	rev, err := ComputeAppRevisionID(files)
-	if err != nil {
-		return nil, err
+	})
+	rev, rerr := ComputeAppRevisionID(files)
+	if err != nil || rerr != nil {
+		return nil, firstErr(err, rerr)
 	}
 	parent := filepath.Join(homeDir, "revs", "apps", an)
 	absDir := filepath.Join(parent, rev)
-	reused, err := finalizeStaged(stageDir, absDir, filepath.Join(parent, ".retire-"+rev), true)
-	if err != nil {
-		return nil, err
-	}
-	return &StagedAppRevision{Revision: rev, RelDir: "revs/apps/" + an + "/" + rev, AbsDir: absDir, Files: files, Reused: reused}, nil
+	reused, ferr := finalizeStaged(stageDir, absDir, filepath.Join(parent, ".retire-"+rev), true)
+	return &StagedAppRevision{Revision: rev, RelDir: "revs/apps/" + an + "/" + rev, AbsDir: absDir, Files: files, Reused: reused}, ferr
 }
 func StagePresetRevision(homeDir, provider, name string, presetRaw, agentsRaw []byte, isDir bool) (*StagedPresetRevision, error) {
-	cp, err := trustID(provider, "provider", "TRUST_ERROR")
-	if err != nil {
-		return nil, err
-	}
-	pn, err := trustID(name, "preset", "TRUST_ERROR")
-	if err != nil {
-		return nil, err
-	}
+	cp, err1 := trustID(provider, "provider", "TRUST_ERROR")
+	pn, err2 := trustID(name, "preset", "TRUST_ERROR")
 	parent := filepath.Join(homeDir, "revs", "presets", cp, pn)
-	if err := trustNoSym(parent); err != nil {
-		return nil, err
+	if err1 != nil || err2 != nil || trustNoSym(parent) != nil || os.MkdirAll(parent, 0o700) != nil {
+		return nil, firstErr(firstErr(err1, err2), trustErr("BLOCKED_INFRA", "bad preset parent:"+parent, nil))
 	}
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return nil, trustErr("BLOCKED_INFRA", "mkdir preset parent:"+parent, err)
-	}
-	sum := sha256.Sum256(presetRaw)
-	sha := hex.EncodeToString(sum[:])
+	shaBytes := sha256.Sum256(presetRaw)
+	sha := hex.EncodeToString(shaBytes[:])
 	var files map[string]any
 	if isDir {
 		files = map[string]any{"preset.json": sha}
@@ -248,24 +218,23 @@ func StagePresetRevision(homeDir, provider, name string, presetRaw, agentsRaw []
 	if err != nil {
 		return nil, err
 	}
-	retire, baseRel := filepath.Join(parent, ".retire-"+rev), "revs/presets/"+cp+"/"+pn+"/"+rev
-	absTarget, relPath, absPath := filepath.Join(parent, rev+".json"), baseRel+".json", filepath.Join(parent, rev+".json")
+	retire, base := filepath.Join(parent, ".retire-"+rev), "revs/presets/"+cp+"/"+pn+"/"+rev
+	target, rel, abs := filepath.Join(parent, rev+".json"), base+".json", filepath.Join(parent, rev+".json")
 	if isDir {
-		absTarget, relPath, absPath = filepath.Join(parent, rev), baseRel+"/preset.json", filepath.Join(parent, rev, "preset.json")
+		target, rel, abs = filepath.Join(parent, rev), base+"/preset.json", filepath.Join(parent, rev, "preset.json")
 	}
-	if pathExists(absTarget) {
-		refreshReuse(absTarget, retire)
-		return &StagedPresetRevision{Revision: rev, RelPath: relPath, AbsPath: absPath, SHA256: sha, Files: files, Reused: true}, nil
+	if pathExists(target) {
+		refreshReuse(target, retire)
+		return &StagedPresetRevision{Revision: rev, RelPath: rel, AbsPath: abs, SHA256: sha, Files: files, Reused: true}, nil
 	}
 	var stage string
 	if !isDir {
-		tmp, err := os.CreateTemp(parent, ".stage-*.tmp")
-		if err != nil {
-			return nil, trustErr("BLOCKED_INFRA", "create temp preset:"+parent, err)
+		tmp, terr := os.CreateTemp(parent, ".stage-*.tmp")
+		if terr != nil {
+			return nil, trustErr("BLOCKED_INFRA", "create temp preset:"+parent, terr)
 		}
 		stage = tmp.Name()
-		_, wErr := tmp.Write(presetRaw)
-		if wErr != nil || tmp.Sync() != nil || tmp.Close() != nil {
+		if _, wErr := tmp.Write(presetRaw); wErr != nil || tmp.Sync() != nil || tmp.Close() != nil {
 			_ = os.Remove(stage)
 			return nil, trustErr("BLOCKED_INFRA", "write temp preset:"+stage, wErr)
 		}
@@ -273,60 +242,44 @@ func StagePresetRevision(homeDir, provider, name string, presetRaw, agentsRaw []
 		if stage, err = os.MkdirTemp(parent, ".stage-*"); err != nil {
 			return nil, err
 		}
-		if err = os.WriteFile(filepath.Join(stage, "preset.json"), presetRaw, 0o600); err != nil {
-			_ = os.RemoveAll(stage)
-			return nil, err
-		}
+		w1, w2 := os.WriteFile(filepath.Join(stage, "preset.json"), presetRaw, 0o600), error(nil)
 		if len(agentsRaw) > 0 {
-			if err = os.WriteFile(filepath.Join(stage, "AGENTS.md"), agentsRaw, 0o600); err != nil {
-				_ = os.RemoveAll(stage)
-				return nil, err
-			}
+			w2 = os.WriteFile(filepath.Join(stage, "AGENTS.md"), agentsRaw, 0o600)
+		}
+		if w1 != nil || w2 != nil {
+			_ = os.RemoveAll(stage)
+			return nil, firstErr(w1, w2)
 		}
 	}
-	reused, err := finalizeStaged(stage, absTarget, retire, isDir)
-	if err != nil {
-		return nil, err
-	}
-	return &StagedPresetRevision{Revision: rev, RelPath: relPath, AbsPath: absPath, SHA256: sha, Files: files, Reused: reused}, nil
+	reused, ferr := finalizeStaged(stage, target, retire, isDir)
+	return &StagedPresetRevision{Revision: rev, RelPath: rel, AbsPath: abs, SHA256: sha, Files: files, Reused: reused}, ferr
 }
 func verifyNewRevisionTargets(homeDir string, prev, next map[string]any) error {
-	pApps, _ := prev["apps"].(map[string]any)
-	for name, raw := range next["apps"].(map[string]any) {
-		dir := strVal(raw.(map[string]any)["dir"])
-		if pe, ok := pApps[name].(map[string]any); dir == "" || (ok && strVal(pe["dir"]) == dir) {
-			continue
-		}
-		if st, err := os.Stat(filepath.Join(homeDir, filepath.FromSlash(dir))); err != nil || !st.IsDir() {
-			return trustErr("BLOCKED_INFRA", "missing staged app revision:"+dir, err)
-		}
-	}
-	pPre, _ := prev["presets"].(map[string]any)
-	for key, raw := range next["presets"].(map[string]any) {
-		ent := raw.(map[string]any)
-		rel := strVal(ent["path"])
-		if pe, ok := pPre[key].(map[string]any); strVal(ent["revision"]) == "" || (ok && strVal(pe["path"]) == rel) {
-			continue
-		}
-		if st, err := os.Stat(filepath.Join(homeDir, filepath.FromSlash(rel))); err != nil || !st.Mode().IsRegular() {
-			return trustErr("BLOCKED_INFRA", "missing staged preset revision:"+rel, err)
+	for _, spec := range []struct {
+		sec, key string
+		wantDir  bool
+	}{{"apps", "dir", true}, {"presets", "path", false}} {
+		pMap, _ := prev[spec.sec].(map[string]any)
+		for k, raw := range next[spec.sec].(map[string]any) {
+			ent := raw.(map[string]any)
+			rel := strVal(ent[spec.key])
+			if pe, ok := pMap[k].(map[string]any); rel == "" || (spec.sec == "presets" && strVal(ent["revision"]) == "") || (ok && strVal(pe[spec.key]) == rel) {
+				continue
+			}
+			if st, err := os.Stat(filepath.Join(homeDir, filepath.FromSlash(rel))); err != nil || st.IsDir() != spec.wantDir || (!spec.wantDir && !st.Mode().IsRegular()) {
+				return trustErr("BLOCKED_INFRA", "missing staged "+spec.sec+" revision:"+rel, err)
+			}
 		}
 	}
 	return nil
 }
 func ReadAppsLockSnapshot(homeDir string) (*AppsLockSnapshot, error) {
 	raw, err := ReadAppsLock(homeDir)
-	if err != nil {
-		return nil, err
-	}
-	return &AppsLockSnapshot{homeDir: homeDir, raw: deepCloneMap(raw)}, nil
+	return &AppsLockSnapshot{homeDir: homeDir, raw: deepCloneMap(raw)}, err
 }
 func NewSnapshotFromMap(homeDir string, lockData map[string]any) (*AppsLockSnapshot, error) {
 	val, err := validateLock(lockData)
-	if err != nil {
-		return nil, err
-	}
-	return &AppsLockSnapshot{homeDir: homeDir, raw: deepCloneMap(val)}, nil
+	return &AppsLockSnapshot{homeDir: homeDir, raw: deepCloneMap(val)}, err
 }
 func (s *AppsLockSnapshot) AppNames() []string { return sortedKeys(s.raw["apps"].(map[string]any)) }
 func (s *AppsLockSnapshot) PresetKeys() []string {
@@ -334,21 +287,18 @@ func (s *AppsLockSnapshot) PresetKeys() []string {
 }
 func (s *AppsLockSnapshot) RawClone() map[string]any { return deepCloneMap(s.raw) }
 func (s *AppsLockSnapshot) AppEntry(name string) (map[string]any, bool) {
-	ent, ok := s.raw["apps"].(map[string]any)[name].(map[string]any)
-	return deepCloneMap(ent), ok
+	e, ok := s.raw["apps"].(map[string]any)[name].(map[string]any)
+	return deepCloneMap(e), ok
 }
 func (s *AppsLockSnapshot) PresetEntry(key string) (map[string]any, bool) {
-	ent, ok := s.raw["presets"].(map[string]any)[key].(map[string]any)
-	return deepCloneMap(ent), ok
+	e, ok := s.raw["presets"].(map[string]any)[key].(map[string]any)
+	return deepCloneMap(e), ok
 }
 func (s *AppsLockSnapshot) AppDir(appName string) (string, error) {
 	an, err := trustID(appName, "app", "TRUST_ERROR")
-	if err != nil {
-		return "", err
-	}
 	ent, ok := s.raw["apps"].(map[string]any)[an].(map[string]any)
-	if !ok {
-		return "", trustErr("BLOCKED_INFRA", fmt.Sprintf("unlocked app:%q", an), nil)
+	if err != nil || !ok {
+		return "", firstErr(err, trustErr("BLOCKED_INFRA", fmt.Sprintf("unlocked app:%q", an), nil))
 	}
 	if strVal(ent["kind"]) == "presets" && len(ent["files"].(map[string]any)) == 0 && strVal(ent["dir"]) == "" {
 		return "", nil
@@ -357,19 +307,16 @@ func (s *AppsLockSnapshot) AppDir(appName string) (string, error) {
 }
 func (s *AppsLockSnapshot) VerifyApp(appName string) (*VerifiedApp, error) {
 	ent, err := VerifyInstalledApp(s.homeDir, appName, s.raw)
-	if err != nil {
-		return nil, err
-	}
-	ad, err := s.AppDir(appName)
-	if err != nil {
-		return nil, err
+	ad, aerr := s.AppDir(appName)
+	if err != nil || aerr != nil {
+		return nil, firstErr(err, aerr)
 	}
 	mf := map[string]any{}
 	if mp := filepath.Join(ad, "app.json"); ad != "" && pathExists(mp) {
 		var raw any
-		b, err := os.ReadFile(mp)
-		if err != nil || json.Unmarshal(b, &raw) != nil {
-			return nil, trustErr("TAMPER_DETECTED", "bad app.json:"+appName, err)
+		b, rerr := os.ReadFile(mp)
+		if rerr != nil || json.Unmarshal(b, &raw) != nil {
+			return nil, trustErr("TAMPER_DETECTED", "bad app.json:"+appName, rerr)
 		}
 		if mf, err = ValidateAppManifest(raw, appName); err != nil {
 			return nil, err
@@ -379,18 +326,16 @@ func (s *AppsLockSnapshot) VerifyApp(appName string) (*VerifiedApp, error) {
 }
 func (s *AppsLockSnapshot) VerifyPreset(provider, name string, sources []map[string]any) (*VerifiedPreset, error) {
 	p, err := verifyPresetLocked(s.homeDir, provider, name, s.raw, sources, true)
-	if err != nil {
-		return nil, err
-	}
-	key := provider + "/" + name
-	ent, _ := s.PresetEntry(key)
-	return &VerifiedPreset{Key: key, Path: p, Entry: ent}, nil
+	ent, _ := s.PresetEntry(provider + "/" + name)
+	return &VerifiedPreset{Key: provider + "/" + name, Path: p, Entry: ent}, err
+}
+func (s *AppsLockSnapshot) isSup(sec, k string) (bool, error) {
+	cur, err := ReadAppsLock(s.homeDir)
+	return err == nil && !reflect.DeepEqual(s.raw[sec].(map[string]any)[k], cur[sec].(map[string]any)[k]), err
 }
 func (s *AppsLockSnapshot) IsAppSuperseded(appName string) (bool, error) {
-	cur, err := ReadAppsLock(s.homeDir)
-	return err == nil && !reflect.DeepEqual(s.raw["apps"].(map[string]any)[appName], cur["apps"].(map[string]any)[appName]), err
+	return s.isSup("apps", appName)
 }
 func (s *AppsLockSnapshot) IsPresetSuperseded(key string) (bool, error) {
-	cur, err := ReadAppsLock(s.homeDir)
-	return err == nil && !reflect.DeepEqual(s.raw["presets"].(map[string]any)[key], cur["presets"].(map[string]any)[key]), err
+	return s.isSup("presets", key)
 }

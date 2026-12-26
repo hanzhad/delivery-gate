@@ -17,7 +17,6 @@ type GCOptions struct {
 	UncommittedPaths []string
 	Now              time.Time
 }
-
 type GCResult struct{ Removed, Marked, Deferred []string }
 
 func removeBestEffort(p string, res *GCResult) bool {
@@ -31,15 +30,13 @@ func removeBestEffort(p string, res *GCResult) bool {
 	res.Removed = append(res.Removed, p)
 	return true
 }
-
 func gcItem(parent, p, revID string, live, isRev16 bool, minAge time.Duration, now time.Time, res *GCResult) {
 	retire := filepath.Join(parent, ".retire-"+revID)
 	if live {
 		_ = os.Remove(retire)
 		return
 	}
-	st, err := os.Lstat(p)
-	if err != nil || (isRev16 && now.Sub(st.ModTime()) < StageGraceTTL) {
+	if st, err := os.Lstat(p); err != nil || (isRev16 && now.Sub(st.ModTime()) < StageGraceTTL) {
 		return
 	}
 	if mst, merr := os.Lstat(retire); merr != nil {
@@ -51,12 +48,6 @@ func gcItem(parent, p, revID string, live, isRev16 bool, minAge time.Duration, n
 		_ = os.Remove(retire)
 	}
 }
-
-func isGCInternal(nm string) bool {
-	return strings.HasPrefix(nm, ".retire-") || strings.HasPrefix(nm, ".stage-") || strings.HasPrefix(nm, ".tmp-")
-}
-
-// GCRevisions performs best-effort two-phase GC of unreferenced revisions and legacy dirs.
 func GCRevisions(homeDir string, opts GCOptions) GCResult {
 	var res GCResult
 	now, minAge := opts.Now, opts.MinAge
@@ -96,41 +87,36 @@ func GCRevisions(homeDir string, opts GCOptions) GCResult {
 			liveLegacy[parts[1]] = true
 		}
 	}
-	scanRevDir := func(parent string) {
-		entries, _ := os.ReadDir(parent)
-		for _, e := range entries {
-			nm, revID := e.Name(), strings.TrimSuffix(e.Name(), ".json")
-			if !isGCInternal(nm) && trustRev16Re.MatchString(revID) {
+	isInt := func(nm string) bool {
+		return strings.HasPrefix(nm, ".retire-") || strings.HasPrefix(nm, ".stage-") || strings.HasPrefix(nm, ".tmp-")
+	}
+	scan := func(parent string) {
+		ents, _ := os.ReadDir(parent)
+		for _, e := range ents {
+			if nm, rev := e.Name(), strings.TrimSuffix(e.Name(), ".json"); !isInt(nm) && trustRev16Re.MatchString(rev) {
 				p := filepath.Join(parent, nm)
-				gcItem(parent, p, revID, livePaths[resolveAbs(p)], true, minAge, now, &res)
+				gcItem(parent, p, rev, livePaths[resolveAbs(p)], true, minAge, now, &res)
 			}
 		}
 	}
-	appDirs, _ := os.ReadDir(filepath.Join(revsRoot, "apps"))
-	for _, ad := range appDirs {
+	for _, ad := range dirEntries(filepath.Join(revsRoot, "apps")) {
 		if ad.IsDir() {
-			scanRevDir(filepath.Join(revsRoot, "apps", ad.Name()))
+			scan(filepath.Join(revsRoot, "apps", ad.Name()))
 		}
 	}
-	provDirs, _ := os.ReadDir(filepath.Join(revsRoot, "presets"))
-	for _, pd := range provDirs {
-		if !pd.IsDir() {
-			continue
-		}
-		pDirs, _ := os.ReadDir(filepath.Join(revsRoot, "presets", pd.Name()))
-		for _, pr := range pDirs {
-			if pr.IsDir() {
-				scanRevDir(filepath.Join(revsRoot, "presets", pd.Name(), pr.Name()))
+	for _, pd := range dirEntries(filepath.Join(revsRoot, "presets")) {
+		for _, pr := range dirEntries(filepath.Join(revsRoot, "presets", pd.Name())) {
+			if pd.IsDir() && pr.IsDir() {
+				scan(filepath.Join(revsRoot, "presets", pd.Name(), pr.Name()))
 			}
 		}
 	}
 	legacyRoot := filepath.Join(homeDir, "apps")
-	entries, _ := os.ReadDir(legacyRoot)
-	for _, e := range entries {
-		if e.IsDir() && !isGCInternal(e.Name()) {
-			p := filepath.Join(legacyRoot, e.Name())
-			gcItem(legacyRoot, p, e.Name(), liveLegacy[e.Name()], false, minAge, now, &res)
+	for _, e := range dirEntries(legacyRoot) {
+		if e.IsDir() && !isInt(e.Name()) {
+			gcItem(legacyRoot, filepath.Join(legacyRoot, e.Name()), e.Name(), liveLegacy[e.Name()], false, minAge, now, &res)
 		}
 	}
 	return res
 }
+func dirEntries(p string) []os.DirEntry { e, _ := os.ReadDir(p); return e }
