@@ -178,16 +178,22 @@ func TestRestoreUpgradeBackupLockfileMode0444(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
 
-	lockBytes := []byte(`{"version":1,"apps":{}}`)
+	lockBytes := []byte(`{"schema":1,"apps":{},"presets":{}}`)
 	restoreUpgradeBackup(homeDir, binDir, backupDir, false, lockBytes, true, "", "", nil)
 
 	lockPath := filepath.Join(homeDir, "apps.lock.json")
-	got, err := os.ReadFile(lockPath)
+	got, err := ReadAppsLock(homeDir)
 	if err != nil {
 		t.Fatalf("read restored lockfile: %v", err)
 	}
-	if string(got) != string(lockBytes) {
-		t.Fatalf("restored lockfile = %q, want %q", got, lockBytes)
+	if apps, _ := got["apps"].(map[string]any); apps == nil || len(apps) != 0 {
+		t.Fatalf("restored apps = %v, want empty map", got["apps"])
+	}
+	if presets, _ := got["presets"].(map[string]any); presets == nil || len(presets) != 0 {
+		t.Fatalf("restored presets = %v, want empty map", got["presets"])
+	}
+	if sc, ok := asIntStrict(got["schema"]); !ok || sc != 1 {
+		t.Fatalf("restored schema = %v, want 1", got["schema"])
 	}
 	st, err := os.Stat(lockPath)
 	if err != nil {

@@ -120,10 +120,16 @@ func removePresetTarget(p string, isDir bool) error {
 	return nil
 }
 
-func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout, defaultGlobal bool) (InstalledPresetInfo, error) {
+type stagedPresetPlan struct {
+	ref, uncommitPath string
+	info              InstalledPresetInfo
+	entry             map[string]any
+}
+
+func stagePresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout, defaultGlobal bool) (stagedPresetPlan, error) {
 	staged, err := StagePresetRevision(homeDir, prov, pn, presetRaw, agentsRaw, dirLayout)
 	if err != nil {
-		return InstalledPresetInfo{}, mktFromTrust(err)
+		return stagedPresetPlan{}, mktFromTrust(err)
 	}
 	ref, now := prov+"/"+pn, time.Now().UTC().Format(time.RFC3339)
 	var presetMeta map[string]any
@@ -146,20 +152,39 @@ func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, a
 	if staged.Files != nil {
 		ent["files"] = staged.Files
 	}
+	up := ""
+	if !staged.Reused && dirLayout {
+		up = filepath.Dir(staged.AbsPath)
+	} else if !staged.Reused {
+		up = staged.AbsPath
+	}
+	return stagedPresetPlan{ref: ref, uncommitPath: up, entry: ent, info: InstalledPresetInfo{
+		Ref: ref, Version: version, Source: source, Path: staged.RelPath, SHA256: staged.SHA256, InstalledAt: now,
+		PresetType: presetType, Folder: folder,
+	}}, nil
+}
+
+func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout, defaultGlobal bool) (InstalledPresetInfo, error) {
+	pl, err := stagePresetInstall(homeDir, prov, pn, version, source, presetRaw, agentsRaw, dirLayout, defaultGlobal)
+	if err != nil {
+		return InstalledPresetInfo{}, err
+	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		d["presets"].(map[string]any)[ref] = ent
+		d["presets"].(map[string]any)[pl.ref] = pl.entry
 		return nil
 	}); err != nil {
+		_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: []string{pl.uncommitPath}})
 		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
 	_ = GCRevisions(homeDir, GCOptions{})
-	return InstalledPresetInfo{
-		Ref: ref, Version: version, Source: source, Path: staged.RelPath, SHA256: staged.SHA256, InstalledAt: now,
-		PresetType: presetType, Folder: folder,
-	}, nil
+	return pl.info, nil
 }
 
 func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, netCfg MarketplaceNet) (InstalledPresetInfo, error) {
+	return fetchPresetMeta(homeDir, prov, pn, meta, src, netCfg, nil)
+}
+
+func fetchPresetMeta(homeDir, prov, pn string, meta, src map[string]any, netCfg MarketplaceNet, out *stagedPresetPlan) (InstalledPresetInfo, error) {
 	if rawType, has := meta["preset_type"]; has && rawType != nil {
 		pt, err := core.ValidatePresetType(rawType, "CONFIG_ERROR")
 		if err != nil {
@@ -212,6 +237,11 @@ func installPresetFromMeta(homeDir, prov, pn string, meta, src map[string]any, n
 	}
 	dirLayout := len(agentsRaw) > 0 || strings.HasSuffix(pURL, "/preset.json")
 	defaultGlobal, _ := meta["default_global"].(bool)
+	if out != nil {
+		pl, err := stagePresetInstall(homeDir, prov, pn, strVal(meta["version"]), prov, raw, agentsRaw, dirLayout, defaultGlobal)
+		*out = pl
+		return pl.info, err
+	}
 	return commitPresetInstall(homeDir, prov, pn, strVal(meta["version"]), prov, raw, agentsRaw, dirLayout, defaultGlobal)
 }
 
@@ -438,13 +468,34 @@ func UpdatePresets(homeDir string, opts UpdatePresetsOptions) (UpdatePresetsResu
 		}
 		plans = append(plans, plan{prov: t.prov, pn: t.pn, pm: maps.Clone(pm), src: srcObj})
 	}
+	staged, uncommit := make([]stagedPresetPlan, 0, len(plans)), []string(nil)
 	updated := make([]InstalledPresetInfo, 0, len(plans))
 	for _, pl := range plans {
-		ent, err := installPresetFromMeta(homeDir, pl.prov, pl.pn, pl.pm, pl.src, opts.Net)
+		var sp stagedPresetPlan
+		ent, err := fetchPresetMeta(homeDir, pl.prov, pl.pn, pl.pm, pl.src, opts.Net, &sp)
 		if err != nil {
+			_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: uncommit})
 			return UpdatePresetsResult{}, err
 		}
-		updated = append(updated, ent)
+		if sp.uncommitPath != "" {
+			uncommit = append(uncommit, sp.uncommitPath)
+		}
+		staged, updated = append(staged, sp), append(updated, ent)
+	}
+	if len(staged) > 0 {
+		if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+			pm := d["presets"].(map[string]any)
+			for _, sp := range staged {
+				if cur, ok := pm[sp.ref].(map[string]any); !ok || strVal(cur["source"]) != "local" {
+					pm[sp.ref] = sp.entry
+				}
+			}
+			return nil
+		}); err != nil {
+			_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: uncommit})
+			return UpdatePresetsResult{}, mktFromTrust(err)
+		}
+		_ = GCRevisions(homeDir, GCOptions{})
 	}
 	return UpdatePresetsResult{
 		UpdatedPresets:      updated,
