@@ -69,6 +69,30 @@ func callHostSlice[T any](ctx context.Context, method string, params map[string]
 func CallForgeCompare(ctx context.Context, repo, baseOID, headOID string) ([]ChangedFile, error) {
 	return callHostSlice[ChangedFile](ctx, "host.forge_compare", map[string]any{"repo": repo, "base_oid": baseOID, "head_oid": headOID}, "files")
 }
+func CallForgeCommitTree(ctx context.Context, repo, sha string) (string, error) {
+	raw, err := CallHost(ctx, "host.forge_commit_tree", map[string]any{"repo": repo, "sha": sha})
+	if err != nil {
+		return "", err
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if s, ok := m["tree_sha"].(string); ok {
+			return s, nil
+		}
+	}
+	return "", ErrBlockedInfra("host.forge_commit_tree returned invalid tree_sha")
+}
+func CallForgeMergeBase(ctx context.Context, repo, baseOID, headOID string) (string, error) {
+	raw, err := CallHost(ctx, "host.forge_merge_base", map[string]any{"repo": repo, "base_oid": baseOID, "head_oid": headOID})
+	if err != nil {
+		return "", err
+	}
+	if m, ok := raw.(map[string]any); ok {
+		if s, ok := m["merge_base_sha"].(string); ok {
+			return s, nil
+		}
+	}
+	return "", ErrBlockedInfra("host.forge_merge_base returned invalid merge_base_sha")
+}
 func CallForgeAssign(ctx context.Context, repo string, pr int, assignees []string) error {
 	_, err := CallHost(ctx, "host.forge_assign", map[string]any{"repo": repo, "pr_number": pr, "assignees": assignees})
 	return err
@@ -158,6 +182,10 @@ func inspectApp(app any, meta AppMeta, extra map[string]HandlerFunc) ([]string, 
 		provides = append(provides, "forge")
 		h["forge.fetch_pr_snapshot"], h["forge.compare_commits"], h["forge.create_pr"] = fg.FetchPRSnapshot, wrapKey("files", fg.CompareCommits), fg.CreatePR
 		h["forge.assign_pr"], h["forge.post_comment"], h["forge.squash_merge"] = wrapOK(fg.AssignPR), wrapOK(fg.PostComment), wrapRes(fg.SquashMerge)
+	}
+	if cg, ok := app.(CommitGraphForge); ok {
+		h["forge.get_commit_tree"] = wrapKey("tree_sha", cg.GetCommitTree)
+		h["forge.get_merge_base"] = wrapKey("merge_base_sha", cg.GetMergeBase)
 	}
 	if ws, ok := app.(Workspace); ok {
 		provides = append(provides, "workspace")

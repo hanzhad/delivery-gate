@@ -740,14 +740,19 @@ func (r *AppRegistry) collectGuardOutcomes(ctx context.Context, payload GuardEva
 			}
 			tokens := make([]string, len(payload.Tokens))
 			copy(tokens, payload.Tokens)
+			segs := make([][]string, len(payload.CommandSegments))
+			for j, seg := range payload.CommandSegments {
+				segs[j] = append([]string(nil), seg...)
+			}
 			optsCopy := map[string]any{}
 			maps.Copy(optsCopy, t.binding.Options)
 			reqParams := map[string]any{
-				"tool_name": payload.ToolName,
-				"tokens":    tokens,
-				"args":      maps.Clone(payload.Args),
-				"context":   maps.Clone(payload.Context),
-				"options":   optsCopy,
+				"tool_name":        payload.ToolName,
+				"tokens":           tokens,
+				"command_segments": segs,
+				"args":             maps.Clone(payload.Args),
+				"context":          maps.Clone(payload.Context),
+				"options":          optsCopy,
 			}
 			rem := time.Until(evalDeadline)
 			if rem <= 0 {

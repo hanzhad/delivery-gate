@@ -42,7 +42,7 @@ var (
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
-	WeakeningModes      = keySet("increase decrease true false subset_of_base superset_of_base any_change never")
+	WeakeningModes      = keySet("increase decrease true false subset_of_base superset_of_base any_change never rule_map")
 	ScopeKeys           = keySet("repo pr task session session_sha256")
 	HookRequiredKeys    = keySet("stage when mode action")
 	HookKeys            = keySet("stage when mode action id app timeout_sec enabled options")
@@ -430,6 +430,24 @@ func validateAppsMap(raw any, path, code string) error {
 				if strings.HasSuffix(k, "_globs") && v != nil {
 					if err := validateRelSlashList(v, k, code); err != nil {
 						return err
+					}
+				}
+				if !AppReservedKeys[k] {
+					if rm, ok := v.(map[string]any); ok {
+						if globs, exists := rm["globs"]; exists && globs != nil {
+							if err := validateRelSlashList(globs, k+".globs", code); err != nil {
+								return err
+							}
+						}
+						for rk, rv := range rm {
+							if rObj, ok := rv.(map[string]any); ok {
+								if globs, exists := rObj["globs"]; exists && globs != nil {
+									if err := validateRelSlashList(globs, k+"."+rk+".globs", code); err != nil {
+										return err
+									}
+								}
+							}
+						}
 					}
 				}
 			}
