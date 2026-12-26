@@ -121,67 +121,19 @@ func removePresetTarget(p string, isDir bool) error {
 }
 
 func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, agentsRaw []byte, dirLayout, defaultGlobal bool) (InstalledPresetInfo, error) {
-	provDir := filepath.Join(homeDir, "presets", prov)
-	if err := trustNoSym(provDir); err != nil {
+	staged, err := StagePresetRevision(homeDir, prov, pn, presetRaw, agentsRaw, dirLayout)
+	if err != nil {
 		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
-	if err := os.MkdirAll(provDir, 0o700); err != nil {
-		return InstalledPresetInfo{}, err
-	}
 	ref, now := prov+"/"+pn, time.Now().UTC().Format(time.RFC3339)
-	flatDst, dirDst := filepath.Join(provDir, pn+".json"), filepath.Join(provDir, pn)
-
-	var rel, sh, stagePath string
-	var filesMap map[string]any
-	cleanupStage := true
-	defer func() {
-		if cleanupStage && stagePath != "" {
-			_ = ClearReadonlyTree(stagePath)
-			_ = os.RemoveAll(stagePath)
-		}
-	}()
-
-	if dirLayout {
-		var err error
-		if stagePath, err = os.MkdirTemp(provDir, ".tmp-"+pn+"-*"); err != nil {
-			return InstalledPresetInfo{}, err
-		}
-		if sh, err = writeReadonlyAndHash(filepath.Join(stagePath, "preset.json"), presetRaw); err != nil {
-			return InstalledPresetInfo{}, err
-		}
-		filesMap = map[string]any{"preset.json": sh}
-		if len(agentsRaw) > 0 {
-			aSH, err := writeReadonlyAndHash(filepath.Join(stagePath, "AGENTS.md"), agentsRaw)
-			if err != nil {
-				return InstalledPresetInfo{}, err
-			}
-			filesMap["AGENTS.md"] = aSH
-		}
-		rel = fmt.Sprintf("presets/%s/%s/preset.json", prov, pn)
-	} else {
-		tmp, err := os.CreateTemp(provDir, ".tmp-"+pn+"-*")
-		if err != nil {
-			return InstalledPresetInfo{}, err
-		}
-		stagePath = tmp.Name()
-		_, wErr := tmp.Write(presetRaw)
-		sErr := tmp.Sync()
-		cErr := tmp.Close()
-		if err := firstErr(wErr, firstErr(sErr, cErr)); err != nil {
-			return InstalledPresetInfo{}, err
-		}
-		_ = SetReadonly(stagePath, false)
-		if sh, err = SHA256File(stagePath); err != nil {
-			return InstalledPresetInfo{}, mktFromTrust(err)
-		}
-		rel = fmt.Sprintf("presets/%s/%s.json", prov, pn)
-	}
-
 	var presetMeta map[string]any
 	_ = json.Unmarshal(presetRaw, &presetMeta)
 	presetType := strVal(presetMeta["preset_type"])
 	folder := strVal(presetMeta["folder"])
-	ent := map[string]any{"version": version, "source": source, "path": rel, "sha256": sh, "installed_at": now}
+	ent := map[string]any{
+		"version": version, "source": source, "revision": staged.Revision,
+		"path": staged.RelPath, "sha256": staged.SHA256, "installed_at": now,
+	}
 	if defaultGlobal {
 		ent["default_global"] = true
 	}
@@ -191,41 +143,18 @@ func commitPresetInstall(homeDir, prov, pn, version, source string, presetRaw, a
 	if folder != "" {
 		ent["folder"] = folder
 	}
-	if filesMap != nil {
-		ent["files"] = filesMap
+	if staged.Files != nil {
+		ent["files"] = staged.Files
 	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		dst, opp, oppIsDir := flatDst, dirDst, true
-		if dirLayout {
-			dst, opp, oppIsDir = dirDst, flatDst, false
-		}
-		if err := trustNoSym(dst); err != nil {
-			return err
-		}
-		if dirLayout {
-			if err := removePresetTarget(dst, true); err != nil {
-				return err
-			}
-		} else {
-			_ = ClearReadonly(dst)
-		}
-		if err := os.Rename(stagePath, dst); err != nil {
-			return err
-		}
-		cleanupStage = false
-		if !dirLayout {
-			_ = SetReadonly(dst, false)
-		}
-		if err := removePresetTarget(opp, oppIsDir); err != nil {
-			return err
-		}
 		d["presets"].(map[string]any)[ref] = ent
 		return nil
 	}); err != nil {
 		return InstalledPresetInfo{}, mktFromTrust(err)
 	}
+	_ = GCRevisions(homeDir, GCOptions{})
 	return InstalledPresetInfo{
-		Ref: ref, Version: version, Source: source, Path: rel, SHA256: sh, InstalledAt: now,
+		Ref: ref, Version: version, Source: source, Path: staged.RelPath, SHA256: staged.SHA256, InstalledAt: now,
 		PresetType: presetType, Folder: folder,
 	}, nil
 }
@@ -856,20 +785,12 @@ func ExportPreset(homeDir, ref, outputPath string) (string, error) {
 	return outputPath, nil
 }
 
-// RemovePreset deletes an installed preset (flat file or directory) and removes its entry from apps.lock.json.
+// RemovePreset removes a preset entry from apps.lock.json and retires its revision via two-phase GC.
 func RemovePreset(homeDir, ref string) (string, error) {
 	rawProv, rawPN := splitPresetRef(strings.TrimSpace(ref))
-	key, p, err := ResolvePresetPath(homeDir, rawProv, rawPN, nil)
+	key, _, err := ResolvePresetPath(homeDir, rawProv, rawPN, nil)
 	if err != nil {
 		return "", mktFromTrust(err)
-	}
-	isDir := filepath.Base(p) == "preset.json"
-	target := p
-	if isDir {
-		target = filepath.Dir(p)
-	}
-	if err := removePresetTarget(target, isDir); err != nil {
-		return "", err
 	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
 		delete(d["presets"].(map[string]any), key)
@@ -877,5 +798,6 @@ func RemovePreset(homeDir, ref string) (string, error) {
 	}); err != nil {
 		return "", mktFromTrust(err)
 	}
+	_ = GCRevisions(homeDir, GCOptions{})
 	return key, nil
 }

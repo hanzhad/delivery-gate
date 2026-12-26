@@ -383,7 +383,15 @@ func TestUpdateCommandPreservesNarrowSubcommands(t *testing.T) {
 func TestUpdateRollsBackPresetAndLockOnAppInstallFailure(t *testing.T) {
 	home, stateDir, _, netCfg, urls, _, _, _, _ := setupUpdateTestEnv(t)
 
-	presetPath := filepath.Join(home, "presets", "official", "base.json")
+	preSnap, err := ReadAppsLockSnapshot(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLockSnapshot: %v", err)
+	}
+	preBaseEnt, ok := preSnap.PresetEntry("official/base")
+	if !ok {
+		t.Fatalf("missing pre-update official/base lock entry")
+	}
+	presetPath := filepath.Join(home, filepath.FromSlash(strVal(preBaseEnt["path"])))
 	lockPath := filepath.Join(home, "apps.lock.json")
 	prePreset, err := os.ReadFile(presetPath)
 	if err != nil {
@@ -605,7 +613,15 @@ func TestUpdateRollsBackOnNewDefaultGlobalPresetAppInstallFailure(t *testing.T) 
 	// Corrupt the new default_global preset's required app so InstallApp fails with sha256 mismatch.
 	urls["https://cdn.example.test/apps/dg-new-skill/SKILL.md"] = []byte("corrupted payload\n")
 
-	basePresetPath := filepath.Join(home, "presets", "official", "base.json")
+	preSnap, err := ReadAppsLockSnapshot(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLockSnapshot: %v", err)
+	}
+	preBaseEnt, ok := preSnap.PresetEntry("official/base")
+	if !ok {
+		t.Fatalf("missing pre-update official/base lock entry")
+	}
+	basePresetPath := filepath.Join(home, filepath.FromSlash(strVal(preBaseEnt["path"])))
 	newPresetPath := filepath.Join(home, "presets", "official", "global-new.json")
 	lockPath := filepath.Join(home, "apps.lock.json")
 	cfgPath := filepath.Join(home, "config.json")

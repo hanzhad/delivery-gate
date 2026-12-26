@@ -171,7 +171,7 @@ func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
 	}
 
 	ent, err := ImportLocalPreset(home, srcDir, "")
-	if err != nil || ent.Ref != "local/team-strict" || ent.Path != "presets/local/team-strict/preset.json" {
+	if err != nil || ent.Ref != "local/team-strict" || !strings.HasPrefix(ent.Path, "revs/presets/local/team-strict/") || !strings.HasSuffix(ent.Path, "/preset.json") {
 		t.Fatalf("ImportLocalPreset dir = (%#v, %v)", ent, err)
 	}
 	verifiedPath, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil)
@@ -230,35 +230,29 @@ func TestDirectoryPresetImportExportRemoveAndLayoutSwap(t *testing.T) {
 		t.Fatalf("write flatSrc: %v", err)
 	}
 	flatEnt, err := ImportLocalPreset(home, flatSrc, "team-strict")
-	if err != nil || flatEnt.Path != "presets/local/team-strict.json" {
+	if err != nil || !strings.HasPrefix(flatEnt.Path, "revs/presets/local/team-strict/") || !strings.HasSuffix(flatEnt.Path, ".json") || strings.HasSuffix(flatEnt.Path, "/preset.json") {
 		t.Fatalf("ImportLocalPreset dir->flat = (%#v, %v)", flatEnt, err)
-	}
-	if pathExists(filepath.Join(home, "presets", "local", "team-strict")) {
-		t.Fatalf("old directory preset was not removed during dir->flat swap")
 	}
 	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err != nil {
 		t.Fatalf("VerifyInstalledPreset after dir->flat swap: %v", err)
 	}
 
-	// Atomic flat -> dir swap removes flat file so VerifyInstalledPreset succeeds cleanly.
+	// Atomic flat -> dir swap records a new directory revision so VerifyInstalledPreset succeeds cleanly.
 	dirEnt2, err := ImportLocalPreset(home, srcDir, "team-strict")
-	if err != nil || dirEnt2.Path != "presets/local/team-strict/preset.json" {
+	if err != nil || !strings.HasPrefix(dirEnt2.Path, "revs/presets/local/team-strict/") || !strings.HasSuffix(dirEnt2.Path, "/preset.json") {
 		t.Fatalf("ImportLocalPreset flat->dir = (%#v, %v)", dirEnt2, err)
-	}
-	if pathExists(filepath.Join(home, "presets", "local", "team-strict.json")) {
-		t.Fatalf("old flat preset was not removed during flat->dir swap")
 	}
 	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err != nil {
 		t.Fatalf("VerifyInstalledPreset after flat->dir swap: %v", err)
 	}
 
-	// RemovePreset removes directory preset and lockfile entry.
+	// RemovePreset removes lockfile entry (two-phase GC retires the revision later).
 	remRef, err := RemovePreset(home, "local/team-strict")
 	if err != nil || remRef != "local/team-strict" {
 		t.Fatalf("RemovePreset dir = (%q, %v)", remRef, err)
 	}
-	if pathExists(filepath.Join(home, "presets", "local", "team-strict")) {
-		t.Fatalf("directory preset still exists after RemovePreset")
+	if _, err := VerifyInstalledPreset(home, "local", "team-strict", nil, nil); err == nil {
+		t.Fatalf("VerifyInstalledPreset succeeded after RemovePreset")
 	}
 }
 
@@ -295,7 +289,7 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res1, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res1.UpdatedPresets) != 1 || res1.UpdatedPresets[0].Path != "presets/official/strict.json" {
+	if err != nil || len(res1.UpdatedPresets) != 1 || !strings.HasPrefix(res1.UpdatedPresets[0].Path, "revs/presets/official/strict/") || !strings.HasSuffix(res1.UpdatedPresets[0].Path, ".json") {
 		t.Fatalf("Tick 1 UpdatePresets = (%#v, %v)", res1, err)
 	}
 
@@ -313,11 +307,8 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res2, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res2.UpdatedPresets) != 1 || res2.UpdatedPresets[0].Path != "presets/official/strict/preset.json" {
+	if err != nil || len(res2.UpdatedPresets) != 1 || !strings.HasPrefix(res2.UpdatedPresets[0].Path, "revs/presets/official/strict/") || !strings.HasSuffix(res2.UpdatedPresets[0].Path, "/preset.json") {
 		t.Fatalf("Tick 2 UpdatePresets = (%#v, %v)", res2, err)
-	}
-	if pathExists(filepath.Join(home, "presets", "official", "strict.json")) {
-		t.Fatalf("flat preset still exists after flat->dir UpdatePresets")
 	}
 	if _, err := VerifyInstalledPreset(home, "official", "strict", nil, nil); err != nil {
 		t.Fatalf("VerifyInstalledPreset after flat->dir UpdatePresets: %v", err)
@@ -351,11 +342,8 @@ func TestUpdatePresetsDirectoryFormatAndAtomicSwap(t *testing.T) {
 		},
 	})
 	res3, err := UpdatePresets(home, UpdatePresetsOptions{Ref: "official/strict", Net: netCfg})
-	if err != nil || len(res3.UpdatedPresets) != 1 || res3.UpdatedPresets[0].Path != "presets/official/strict.json" {
+	if err != nil || len(res3.UpdatedPresets) != 1 || !strings.HasPrefix(res3.UpdatedPresets[0].Path, "revs/presets/official/strict/") || !strings.HasSuffix(res3.UpdatedPresets[0].Path, ".json") {
 		t.Fatalf("Tick 3 UpdatePresets = (%#v, %v)", res3, err)
-	}
-	if pathExists(filepath.Join(home, "presets", "official", "strict")) {
-		t.Fatalf("directory preset still exists after dir->flat UpdatePresets")
 	}
 	if _, err := VerifyInstalledPreset(home, "official", "strict", nil, nil); err != nil {
 		t.Fatalf("VerifyInstalledPreset after dir->flat UpdatePresets: %v", err)

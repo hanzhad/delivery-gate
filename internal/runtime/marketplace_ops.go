@@ -155,22 +155,24 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 			}
 		}
 	}
-	lock, err := ReadAppsLock(homeDir)
+	snap, err := ReadAppsLockSnapshot(homeDir)
 	if err != nil {
 		return nil, mktFromTrust(err)
 	}
-	if cur, ok := lock["apps"].(map[string]any)[cn].(map[string]any); ok && strVal(cur["source"]) != "local" && !opts.Force {
+	if cur, ok := snap.AppEntry(cn); ok && strVal(cur["source"]) != "local" && !opts.Force {
 		return nil, mktErr("EXISTS", fmt.Sprintf("app '%s' already installed from '%s'; pass --force to replace", cn, strVal(cur["source"])), nil)
 	}
-	tmp, err := os.MkdirTemp("", "dg-reg-*")
+	stg, err := NewAppStageDir(homeDir, cn)
 	if err != nil {
-		return nil, err
+		return nil, mktFromTrust(err)
 	}
-	defer func() { _ = ClearReadonlyTree(tmp); _ = os.RemoveAll(tmp) }()
-	stg := filepath.Join(tmp, "stg")
-	if err := os.MkdirAll(stg, 0o700); err != nil {
-		return nil, err
-	}
+	stagedHanded := false
+	defer func() {
+		if !stagedHanded {
+			_ = ClearReadonlyTree(stg)
+			_ = os.RemoveAll(stg)
+		}
+	}()
 	if err := snapshotLocalAppTree(srcDir, stg); err != nil {
 		return nil, err
 	}
@@ -182,16 +184,10 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 			return nil, err
 		}
 	}
-	fmap, err := buildFileHashMap(stg)
+	staged, err := StageAppRevision(homeDir, cn, stg)
+	stagedHanded = true
 	if err != nil {
-		return nil, err
-	}
-	dstDir := filepath.Join(homeDir, "apps", cn)
-	if core.IsPathLink(homeDir) || core.IsPathLink(filepath.Join(homeDir, "apps")) || core.IsPathLink(dstDir) {
-		return nil, mktErr("TAMPER_DETECTED", "symlink:"+dstDir, nil)
-	}
-	if err := swapInstalledDir(stg, dstDir); err != nil {
-		return nil, err
+		return nil, mktFromTrust(err)
 	}
 	kind := "script"
 	if isPureSkill {
@@ -201,11 +197,19 @@ func RegisterLocalApp(homeDir, srcPath string, opts RegisterLocalAppOptions) (ma
 	le := map[string]any{
 		"version": version, "api_version": 1, "source": "local", "source_url": "local",
 		"kind": kind, "platform": CurrentPlatform("", ""), "entrypoint": ep,
-		"files": fmap, "installed_at": time.Now().UTC().Format(time.RFC3339),
+		"revision": staged.Revision, "dir": staged.RelDir,
+		"files": staged.Files, "installed_at": time.Now().UTC().Format(time.RFC3339),
 	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error { d["apps"].(map[string]any)[cn] = le; return nil }); err != nil {
+	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+		if cur, ok := d["apps"].(map[string]any)[cn].(map[string]any); ok && strVal(cur["source"]) != "local" && !opts.Force {
+			return mktErr("EXISTS", fmt.Sprintf("app '%s' already installed from '%s'; pass --force to replace", cn, strVal(cur["source"])), nil)
+		}
+		d["apps"].(map[string]any)[cn] = le
+		return nil
+	}); err != nil {
 		return nil, mktFromTrust(err)
 	}
+	_ = GCRevisions(homeDir, GCOptions{})
 	out := maps.Clone(le)
 	out["name"] = cn
 	return out, nil
@@ -251,34 +255,38 @@ func snapshotLocalAppTree(srcDir, stg string) error {
 	})
 }
 
-// RemoveApp deletes an installed app directory and removes its entry from apps.lock.json.
+// PrecheckRemoveApp validates app name and local owner confirmation against a read-only snapshot.
+func PrecheckRemoveApp(homeDir, name string, confirmOwner bool) (string, error) {
+	an, err := trustID(name, "app", "TRUST_ERROR")
+	if err != nil {
+		return "", mktFromTrust(err)
+	}
+	snap, err := ReadAppsLockSnapshot(homeDir)
+	if err != nil {
+		return "", mktFromTrust(err)
+	}
+	if cur, ok := snap.AppEntry(an); ok && strVal(cur["source"]) == "local" && !confirmOwner {
+		return "", mktErr("NEEDS_OWNER", fmt.Sprintf("owner confirmation required to remove local app '%s'; pass --confirm-owner", an), nil)
+	}
+	return an, nil
+}
+
+// RemoveApp removes an app entry from apps.lock.json and retires its revision via two-phase GC.
 func RemoveApp(homeDir, name string, confirmOwner bool) (string, error) {
 	an, err := trustID(name, "app", "TRUST_ERROR")
 	if err != nil {
 		return "", mktFromTrust(err)
 	}
-	lock, err := ReadAppsLock(homeDir)
-	if err != nil {
-		return "", mktFromTrust(err)
-	}
-	if cur, ok := lock["apps"].(map[string]any)[an].(map[string]any); ok && strVal(cur["source"]) == "local" && !confirmOwner {
-		return "", mktErr("NEEDS_OWNER", fmt.Sprintf("owner confirmation required to remove local app '%s'; pass --confirm-owner", an), nil)
-	}
-	ad := filepath.Join(homeDir, "apps", an)
-	if core.IsPathLink(ad) {
-		_ = os.Remove(ad)
-	} else if pathExists(ad) {
-		_ = ClearReadonlyTree(ad)
-		if err := os.RemoveAll(ad); err != nil {
-			return "", err
-		}
-	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+		if cur, ok := d["apps"].(map[string]any)[an].(map[string]any); ok && strVal(cur["source"]) == "local" && !confirmOwner {
+			return mktErr("NEEDS_OWNER", fmt.Sprintf("owner confirmation required to remove local app '%s'; pass --confirm-owner", an), nil)
+		}
 		delete(d["apps"].(map[string]any), an)
 		return nil
 	}); err != nil {
 		return "", mktFromTrust(err)
 	}
+	_ = GCRevisions(homeDir, GCOptions{})
 	return an, nil
 }
 

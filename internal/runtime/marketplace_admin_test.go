@@ -110,7 +110,15 @@ func TestResolveCoreReleaseURLAndSetupAndDoctor(t *testing.T) {
 	}
 	_ = os.RemoveAll(envFile)
 
-	runPath := filepath.Join(home, "apps", "core-app", "run.sh")
+	snap, err := ReadAppsLockSnapshot(home)
+	if err != nil {
+		t.Fatalf("ReadAppsLockSnapshot: %v", err)
+	}
+	coreAppDir, err := snap.AppDir("core-app")
+	if err != nil {
+		t.Fatalf("snap.AppDir(core-app): %v", err)
+	}
+	runPath := filepath.Join(coreAppDir, "run.sh")
 	_ = ClearReadonly(runPath)
 	if err := os.WriteFile(runPath, []byte("tampered"), 0o600); err != nil {
 		t.Fatalf("tamper run.sh: %v", err)
