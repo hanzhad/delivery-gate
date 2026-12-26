@@ -26,7 +26,7 @@ func setupVersionedServerFixture(t *testing.T, version, description string) (*Se
 	t.Cleanup(func() { _ = runtime.ClearReadonlyTree(home) })
 
 	appRev := stageVersionedAppForServer(t, home, "rev-app", version, description)
-	presetJSON := []byte(`{"version":3,"apps":{"rev-app":{"enabled":true}}}`)
+	presetJSON := []byte(`{"version":4,"apps":{"rev-app":{"enabled":true}}}`)
 	presetAgents := []byte("# Rev Preset Rules\n")
 	presetRev, err := runtime.StagePresetRevision(home, "official", "rev-preset", presetJSON, presetAgents, true)
 	if err != nil {
@@ -61,25 +61,35 @@ func setupVersionedServerFixture(t *testing.T, version, description string) (*Se
 		t.Fatalf("expected legacy path %s to be absent, err=%v", legacyDir, err)
 	}
 
-	cfg := map[string]any{
-		"version": 3,
-		"presets": []any{"official/rev-preset"},
+	globalCfg := map[string]any{
+		"version": 4,
+		"presets": []any{map[string]any{"app": "official", "name": "rev-preset"}},
 		"apps": map[string]any{
 			"rev-app": map[string]any{"enabled": true},
 		},
 	}
-	cb, _ := json.MarshalIndent(cfg, "", "  ")
-	if err := os.WriteFile(filepath.Join(home, "config.json"), cb, 0o600); err != nil {
+	gcb, _ := json.MarshalIndent(globalCfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(home, "config.json"), gcb, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), cb, 0o600); err != nil {
+	projCfg := map[string]any{
+		"version": 4,
+		"repo":    "acme/rev-proj",
+		"roles":   map[string]any{"forge": map[string]any{"app": "rev-app"}},
+		"presets": []any{map[string]any{"app": "official", "name": "rev-preset"}},
+		"apps": map[string]any{
+			"rev-app": map[string]any{"enabled": true},
+		},
+	}
+	pcb, _ := json.MarshalIndent(projCfg, "", "  ")
+	if err := os.WriteFile(filepath.Join(proj, ".delivery-gate", "config.json"), pcb, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	kp, err := runtime.RecordKnownProject(state, proj, "acme/rev-proj")
-	if err != nil {
+	if _, err := runtime.RecordKnownProject(state, proj, "acme/rev-proj"); err != nil {
 		t.Fatalf("RecordKnownProject: %v", err)
 	}
+	kp := runtime.ProjectSlug(proj, "acme/rev-proj")
 
 	env := runtime.RuntimeEnv{HomeDir: home, StateDir: state}
 	srv, err := New(Options{Env: env, Token: "test-token"})
@@ -101,7 +111,8 @@ func stageVersionedAppForServer(t *testing.T, home, name, version, description s
 		"name":        name,
 		"version":     version,
 		"description": description,
-		"provides":    []string{"skill"},
+		"provides":    []string{"skill", "forge"},
+		"command":     []string{"true"},
 		"scopes":      []string{"project", "global"},
 	}
 	mb, _ := json.MarshalIndent(manifest, "", "  ")
@@ -257,7 +268,7 @@ func TestServerGlobalProjectUsageAndPresetInspectFromVersionedRevisions(t *testi
 	proj := decodeRecJSON(t, recProj.Body.Bytes())
 	projApp := findMapByName(proj["apps"], "name", "rev-app")
 	if projApp == nil {
-		t.Fatalf("project inspector missing app rev-app: %#v", proj["apps"])
+		t.Fatalf("project inspector missing app rev-app: %#v", proj)
 	}
 	if projApp["version"] != "1.0.0" || projApp["readme"] != "# Rev App 1.0.0\n" || projApp["agents_md"] != "# Rev App Rules 1.0.0\n" || projApp["skill_md"] != "# Rev App Skill 1.0.0\n" {
 		t.Fatalf("project inspector rev-app metadata incomplete: %#v", projApp)
