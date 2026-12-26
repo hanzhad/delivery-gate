@@ -219,6 +219,7 @@ func TestLoadCatalogIndexValidatesMetadataAndCollectsTags(t *testing.T) {
 
 func TestImportListPresetsAndCLIAllFilter(t *testing.T) {
 	home := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 	srcDir := t.TempDir()
 
 	genPath := filepath.Join(srcDir, "gen.json")
