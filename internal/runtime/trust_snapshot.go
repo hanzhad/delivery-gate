@@ -41,18 +41,12 @@ func deepCloneMap(m map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		if sm, ok := v.(map[string]any); ok {
-			out[k] = deepCloneMap(sm)
-		} else if sl, ok := v.([]any); ok {
-			cp := make([]any, len(sl))
-			for i, x := range sl {
-				if xm, ok := x.(map[string]any); ok {
-					x = deepCloneMap(xm)
-				}
-				cp[i] = x
-			}
-			out[k] = cp
-		} else {
+		switch t := v.(type) {
+		case map[string]any:
+			out[k] = deepCloneMap(t)
+		case []any:
+			out[k] = append([]any(nil), t...)
+		default:
 			out[k] = v
 		}
 	}
@@ -78,9 +72,8 @@ func validateAppRevision(an, kd string, em, out map[string]any) error {
 	if (!hr || rr == nil) && (!hd || dr == nil) {
 		return nil
 	}
-	rev, okR := rr.(string)
-	dir, okD := dr.(string)
-	if kd == "presets" || !okR || !okD || !trustRev16Re.MatchString(rev) || dir != "revs/apps/"+an+"/"+rev {
+	rev, dir := strVal(rr), strVal(dr)
+	if kd == "presets" || !trustRev16Re.MatchString(rev) || dir != "revs/apps/"+an+"/"+rev {
 		return trustErr("TAMPER_DETECTED", "bad app revision:"+an, nil)
 	}
 	out["revision"], out["dir"] = rev, dir
