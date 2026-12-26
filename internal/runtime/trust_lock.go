@@ -7,10 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +25,7 @@ var (
 	trustLockStaleTTL   = 120 * time.Second
 	trustLockTimeout    = 5 * time.Second
 	isTrustLockPIDAlive = defaultIsTrustLockPIDAlive
+	trustRev16Re        = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
 type trustLockMeta struct {
@@ -41,20 +41,7 @@ func defaultIsTrustLockPIDAlive(pid int) bool {
 	if pid == os.Getpid() {
 		return true
 	}
-	if goruntime.GOOS == "windows" {
-		p, err := os.FindProcess(pid)
-		if err != nil {
-			return false
-		}
-		_ = p.Release()
-		return true
-	}
-	if _, err := os.Stat("/proc/self"); err == nil {
-		if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-	}
-	return true
+	return isProcessAliveOS(pid)
 }
 
 func isStaleTrustLock(lockPath string, now time.Time, staleTTL time.Duration) bool {
@@ -264,11 +251,15 @@ func validateLock(raw any) (map[string]any, error) {
 				return nil, err
 			}
 		}
-		apps[an] = map[string]any{
+		appEnt := map[string]any{
 			"version": strVal(em["version"]), "source": strVal(em["source"]), "source_url": strVal(em["source_url"]),
 			"platform": strVal(em["platform"]), "installed_at": strVal(em["installed_at"]),
 			"api_version": 1, "kind": kd, "entrypoint": ep, "files": files,
 		}
+		if err := validateAppRevision(an, kd, em, appEnt); err != nil {
+			return nil, err
+		}
+		apps[an] = appEnt
 	}
 	for key, pmRaw := range rawPresets {
 		pm, ok := pmRaw.(map[string]any)
@@ -301,6 +292,15 @@ func validateLock(raw any) (map[string]any, error) {
 		}
 		if dg, ok := pm["default_global"].(bool); ok && dg {
 			ent["default_global"] = true
+		}
+		if pt := strVal(pm["preset_type"]); pt != "" {
+			ent["preset_type"] = pt
+		}
+		if fl := strVal(pm["folder"]); fl != "" {
+			ent["folder"] = fl
+		}
+		if err := validatePresetRevision(cp, pn, key, rp, pm, ent); err != nil {
+			return nil, err
 		}
 		if rawFiles, hasFiles := pm["files"]; hasFiles && rawFiles != nil {
 			fMap, okF := rawFiles.(map[string]any)
@@ -348,7 +348,15 @@ func ReadAppsLock(homeDir string) (map[string]any, error) {
 	if err := AssertTrustedPath(p, homeDir, true, nil); err != nil {
 		return nil, addHint(err)
 	}
-	b, err := os.ReadFile(p)
+	var b []byte
+	var err error
+	for i := 0; i < 5; i++ {
+		b, err = os.ReadFile(p)
+		if err == nil || !isFileLockError(err) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err != nil {
 		return nil, addHint(trustErr("TAMPER_DETECTED", fmt.Sprintf("bad apps.lock.json:%v", err), err))
 	}
@@ -386,11 +394,15 @@ func UpdateAppsLock(homeDir string, mutator func(map[string]any) error) (map[str
 		if err != nil {
 			return err
 		}
+		prev := deepCloneMap(data)
 		if err := mutator(data); err != nil {
 			return err
 		}
 		val, err = validateLock(data)
 		if err != nil {
+			return err
+		}
+		if err := verifyNewRevisionTargets(homeDir, prev, val); err != nil {
 			return err
 		}
 		_, err = atomicWriteJSON(AppsLockPath(homeDir), val, 0o444)
@@ -490,13 +502,13 @@ func VerifyInstalledApp(homeDir, appName string, lockData map[string]any) (map[s
 		return nil, wrap(trustErr("BLOCKED_INFRA", fmt.Sprintf("unlocked app:%q", an), nil))
 	}
 	src = strVal(ent["source"])
-	ad := filepath.Join(homeDir, "apps", an)
+	ad := resolveAppDirFromEntry(homeDir, an, ent)
 	if err := trustNoSym(ad); err != nil {
 		return nil, wrap(err)
 	}
 	exp := ent["files"].(map[string]any)
 	if strVal(ent["kind"]) == "presets" && len(exp) == 0 && !pathExists(ad) {
-		return maps.Clone(ent), nil
+		return deepCloneMap(ent), nil
 	}
 	st, err := os.Stat(ad)
 	if err != nil || !st.IsDir() {
@@ -583,7 +595,7 @@ func VerifyInstalledApp(homeDir, appName string, lockData map[string]any) (map[s
 			}
 		}
 	}
-	return maps.Clone(ent), nil
+	return deepCloneMap(ent), nil
 }
 
 // LoadVerifiedAppManifest verifies an installed app and returns its validated app.json manifest.
@@ -596,7 +608,7 @@ func LoadVerifiedAppManifest(homeDir, appName string, lockData map[string]any) (
 	if err != nil {
 		return nil, err
 	}
-	mp := filepath.Join(homeDir, "apps", an, "app.json")
+	mp := filepath.Join(resolveAppDirFromEntry(homeDir, an, ent), "app.json")
 	if !pathExists(mp) {
 		return map[string]any{}, nil
 	}
@@ -613,6 +625,10 @@ func LoadVerifiedAppManifest(homeDir, appName string, lockData map[string]any) (
 
 // VerifyInstalledPreset verifies an installed preset file (flat or directory) against apps.lock.json.
 func VerifyInstalledPreset(homeDir, provider, name string, lockData map[string]any, sources []map[string]any) (string, error) {
+	return verifyPresetLocked(homeDir, provider, name, lockData, sources, false)
+}
+
+func verifyPresetLocked(homeDir, provider, name string, lockData map[string]any, sources []map[string]any, snapshotFirst bool) (string, error) {
 	wrap := func(err error) error {
 		var te *TrustError
 		if errors.As(err, &te) && (te.Code == "TAMPER_DETECTED" || te.Code == "BLOCKED_INFRA") {
@@ -620,11 +636,8 @@ func VerifyInstalledPreset(homeDir, provider, name string, lockData map[string]a
 		}
 		return err
 	}
-	key, p, err := ResolvePresetPath(homeDir, provider, name, sources)
-	if err != nil {
-		return "", wrap(err)
-	}
 	var data map[string]any
+	var err error
 	if lockData != nil {
 		data, err = validateLock(lockData)
 	} else {
@@ -633,9 +646,27 @@ func VerifyInstalledPreset(homeDir, provider, name string, lockData map[string]a
 	if err != nil {
 		return "", wrap(err)
 	}
+	cp, err := trustID(provider, "provider", "TRUST_ERROR")
+	if err != nil {
+		return "", wrap(err)
+	}
+	pn, err := trustID(name, "preset", "TRUST_ERROR")
+	if err != nil {
+		return "", wrap(err)
+	}
+	key := cp + "/" + pn
 	ent, ok := data["presets"].(map[string]any)[key].(map[string]any)
 	if !ok {
 		return "", wrap(trustErr("BLOCKED_INFRA", fmt.Sprintf("unlocked preset:%q", key), nil))
+	}
+	var p string
+	if snapshotFirst || strVal(ent["revision"]) != "" {
+		p = filepath.Join(homeDir, filepath.FromSlash(strVal(ent["path"])))
+	} else {
+		_, p, err = ResolvePresetPath(homeDir, cp, pn, sources)
+		if err != nil {
+			return "", wrap(err)
+		}
 	}
 	if err := trustNoSym(p); err != nil {
 		return "", wrap(err)
