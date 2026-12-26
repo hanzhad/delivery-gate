@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -36,28 +35,28 @@ type AppsLockSnapshot struct {
 	raw     map[string]any
 }
 
-func deepCloneAny(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(t))
-		for k, val := range t {
-			out[k] = deepCloneAny(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(t))
-		for i, val := range t {
-			out[i] = deepCloneAny(val)
-		}
-		return out
-	}
-	return v
-}
 func deepCloneMap(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
 	}
-	return deepCloneAny(m).(map[string]any)
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if sm, ok := v.(map[string]any); ok {
+			out[k] = deepCloneMap(sm)
+		} else if sl, ok := v.([]any); ok {
+			cp := make([]any, len(sl))
+			for i, x := range sl {
+				if xm, ok := x.(map[string]any); ok {
+					x = deepCloneMap(xm)
+				}
+				cp[i] = x
+			}
+			out[k] = cp
+		} else {
+			out[k] = v
+		}
+	}
+	return out
 }
 func sortedKeys(m map[string]any) []string {
 	out := make([]string, 0, len(m))
@@ -294,19 +293,19 @@ func (s *AppsLockSnapshot) PresetKeys() []string {
 	return sortedKeys(s.raw["presets"].(map[string]any))
 }
 func (s *AppsLockSnapshot) RawClone() map[string]any { return deepCloneMap(s.raw) }
-func (s *AppsLockSnapshot) AppEntry(name string) (map[string]any, bool) {
-	e, ok := s.raw["apps"].(map[string]any)[name].(map[string]any)
+func (s *AppsLockSnapshot) ent(sec, k string) (map[string]any, bool) {
+	e, ok := s.raw[sec].(map[string]any)[k].(map[string]any)
 	return deepCloneMap(e), ok
 }
+func (s *AppsLockSnapshot) AppEntry(name string) (map[string]any, bool) { return s.ent("apps", name) }
 func (s *AppsLockSnapshot) PresetEntry(key string) (map[string]any, bool) {
-	e, ok := s.raw["presets"].(map[string]any)[key].(map[string]any)
-	return deepCloneMap(e), ok
+	return s.ent("presets", key)
 }
 func (s *AppsLockSnapshot) AppDir(appName string) (string, error) {
 	an, err := trustID(appName, "app", "TRUST_ERROR")
 	ent, ok := s.raw["apps"].(map[string]any)[an].(map[string]any)
 	if err != nil || !ok {
-		return "", firstErr(err, trustErr("BLOCKED_INFRA", fmt.Sprintf("unlocked app:%q", an), nil))
+		return "", firstErr(err, trustErr("BLOCKED_INFRA", "unlocked app:"+an, nil))
 	}
 	if strVal(ent["kind"]) == "presets" && len(ent["files"].(map[string]any)) == 0 && strVal(ent["dir"]) == "" {
 		return "", nil
