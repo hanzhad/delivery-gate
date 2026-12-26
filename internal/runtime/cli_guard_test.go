@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
 func installTestGuardApp(t *testing.T, homeDir, name string, sensKeys []string) {
@@ -963,5 +966,62 @@ func TestRunGuardCheckFailsClosedOnInvalidOrV3ProjectConfig(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(strVal(res["reason"])), "unsupported config version 3") {
 		t.Fatalf("v3 project config reason = %q, want unsupported config version 3", strVal(res["reason"]))
+	}
+}
+
+func TestEvaluateShellGuardPopulatesGitHeadBranch(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Test User")
+	runGit("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README.md: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	captureFile := filepath.Join(t.TempDir(), "shell-branch-params.json")
+	t.Setenv("DG_S2_MODE", "guard-echo")
+	t.Setenv("DG_S2_ACTION", "allow")
+	t.Setenv("DG_S2_CAPTURE_FILE", captureFile)
+
+	s2InstallSubprocessGuard(t, homeDir, "s2-branch-guard", nil, true)
+	s2WriteHomeConfig(t, homeDir, map[string]any{
+		"version": core.ConfigVersion,
+		"apps": map[string]any{
+			"s2-branch-guard": map[string]any{"app": "s2-branch-guard", "enabled": true},
+		},
+	})
+
+	_ = EvaluateShellGuard(context.Background(), ShellGuardRequest{
+		Argv: []string{"git", "push", "origin", "main"},
+		Cwd:  repoDir,
+		Env:  s2Env(homeDir),
+	})
+	paramsMain := readCapturedGuardParams(t, captureFile)
+	ctxMain, _ := paramsMain["context"].(map[string]any)
+	if got := strVal(ctxMain["branch"]); got != "main" {
+		t.Errorf("EvaluateShellGuard on main: context.branch = %q, want %q", got, "main")
+	}
+
+	runGit("checkout", "-b", "feat/x")
+	_ = EvaluateShellGuard(context.Background(), ShellGuardRequest{
+		Argv: []string{"git", "push", "origin", "feat/x"},
+		Cwd:  repoDir,
+		Env:  s2Env(homeDir),
+	})
+	paramsFeat := readCapturedGuardParams(t, captureFile)
+	ctxFeat, _ := paramsFeat["context"].(map[string]any)
+	if got := strVal(ctxFeat["branch"]); got != "feat/x" {
+		t.Errorf("EvaluateShellGuard on feat/x: context.branch = %q, want %q", got, "feat/x")
 	}
 }

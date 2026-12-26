@@ -42,6 +42,11 @@ func TestGuardHelperProcess(t *testing.T) {
 			_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": map[string]any{"provides": []string{"guard"}}})
 		case "guard.eval":
 			opts, _ := params["options"].(map[string]any)
+			if captureFile := strVal(opts["capture_file"]); captureFile != "" {
+				if b, mErr := json.Marshal(params); mErr == nil {
+					_ = os.WriteFile(captureFile, b, 0o600)
+				}
+			}
 			if hang, _ := opts["hang"].(bool); hang {
 				_, _ = reader.ReadByte()
 				os.Exit(0)
@@ -704,5 +709,90 @@ func TestTriggerIfStateFileOnlyDoesNotMatchWhenAbsent(t *testing.T) {
 	}
 	if len(rulesPresent) != 1 {
 		t.Fatalf("expected 1 rule when state file present, got %d", len(rulesPresent))
+	}
+}
+
+func TestAppRegistryGuardEvalReceivesCommandSegments(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	captureFile := filepath.Join(t.TempDir(), "guard-eval-params.json")
+	lockApps := map[string]any{}
+	installLockedTestApp(t, home, "seg-guard", map[string]any{
+		"name": "seg-guard", "api_version": 1, "kind": "script", "provides": []any{"guard"},
+		"entrypoint": "run.sh",
+		"guard":      map[string]any{"trigger_on_exec": true},
+	}, lockApps)
+	writeTestLockfile(t, home, lockApps)
+
+	reg := NewAppRegistry(AppRegistryOptions{
+		HomeDir:     home,
+		ProjectRoot: t.TempDir(),
+		GuardOnly:   true,
+		GuardBudget: 3500 * time.Millisecond,
+		Environ:     map[string]string{"PATH": os.Getenv("PATH"), "DG_GUARD_HELPER": "1"},
+		Resolver: func(hd, appName string) (ResolvedApp, error) {
+			return ResolvedApp{
+				AppName:      appName,
+				AppDir:       filepath.Join(hd, "apps", appName),
+				Command:      []string{os.Args[0], "-test.run=^TestGuardHelperProcess$"},
+				EnvAllowlist: []string{"DG_GUARD_HELPER"},
+			}, nil
+		},
+		Apps: []core.AppBinding{
+			{
+				ID: "seg-guard", App: "seg-guard", Enabled: true, Provides: []string{"guard"},
+				Options: map[string]any{
+					"action":       "allow",
+					"reason":       "ok",
+					"capture_file": captureFile,
+				},
+			},
+		},
+	})
+	defer reg.Close()
+
+	wantSegs := [][]string{
+		{"cd", "repo"},
+		{"git", "push", "origin", "main"},
+	}
+	wantTokens := []string{"cd", "repo", "&&", "git", "push", "origin", "main"}
+	rules, err := reg.CollectGuardRules(context.Background(), GuardEvalPayload{
+		ToolName:        "run_command",
+		CommandSegments: wantSegs,
+		Tokens:          wantTokens,
+		IsExec:          true,
+	})
+	if err != nil {
+		t.Fatalf("CollectGuardRules failed: %v", err)
+	}
+	if len(rules) != 1 {
+		t.Fatalf("len(rules) = %d, want 1", len(rules))
+	}
+
+	raw, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("read captureFile: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal captured guard.eval params: %v", err)
+	}
+
+	gotTokens := toStringSlice(got["tokens"])
+	if !slices.Equal(gotTokens, wantTokens) {
+		t.Errorf("guard.eval tokens = %v, want %v", gotTokens, wantTokens)
+	}
+
+	rawSegs, ok := got["command_segments"].([]any)
+	if !ok || len(rawSegs) != len(wantSegs) {
+		t.Fatalf("guard.eval command_segments = %#v, want %v", got["command_segments"], wantSegs)
+	}
+	for i, wantSeg := range wantSegs {
+		gotSeg := toStringSlice(rawSegs[i])
+		if !slices.Equal(gotSeg, wantSeg) {
+			t.Errorf("guard.eval command_segments[%d] = %v, want %v", i, gotSeg, wantSeg)
+		}
 	}
 }

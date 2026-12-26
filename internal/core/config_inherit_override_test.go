@@ -255,3 +255,166 @@ func TestParseConfigOverrideValidationAndExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestIsWeakeningOverrideRuleMap(t *testing.T) {
+	root := t.TempDir()
+	now := testOverrideNow
+	loader := func(name string) (map[string]any, error) {
+		if name == "rulemap-app" {
+			return map[string]any{
+				"provides": []any{"reviewer"},
+				"priority": 20,
+				"option_weakening": map[string]any{
+					"protected_paths":    "rule_map",
+					"protected_branches": "rule_map",
+				},
+			}, nil
+		}
+		return testManifestsWithHooks(name)
+	}
+	opts := ParseOptions{Now: &now, AppManifestLoader: loader}
+	raw := baseRepoRaw()
+	raw["apps"].(map[string]any)["ci"] = map[string]any{
+		"app": "rulemap-app",
+		"protected_paths": map[string]any{
+			"workflows": map[string]any{"enabled": true, "globs": []any{".github/workflows/**", "Makefile"}},
+			"opt_rule":  map[string]any{"enabled": false, "globs": []any{"docs/**"}},
+		},
+	}
+	cfg, err := ParseConfig(raw, root, opts)
+	if err != nil {
+		t.Fatalf("ParseConfig rule_map base failed: %v", err)
+	}
+
+	nonWeak := []GateOverride{
+		{ID: "enable_false_to_true", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"opt_rule": map[string]any{"enabled": true},
+		}}}},
+		{ID: "widen_globs", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": map[string]any{"globs": []any{".github/workflows/**", "Makefile", "deploy/**"}},
+		}}}},
+		{ID: "add_new_rule_id", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"secrets": map[string]any{"enabled": true, "globs": []any{"secrets/**"}},
+		}}}},
+		{ID: "no_base_valid", Apps: map[string]map[string]any{"ci": {"protected_branches": map[string]any{
+			"main": map[string]any{"enabled": true, "globs": []any{"main"}},
+		}}}},
+	}
+	for _, nw := range nonWeak {
+		if IsWeakeningOverride(nw, cfg) {
+			t.Errorf("rule_map override %s unexpectedly flagged as weakening", nw.ID)
+		}
+	}
+
+	weak := []GateOverride{
+		{ID: "disable_true_to_false", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": map[string]any{"enabled": false},
+		}}}},
+		{ID: "enabled_null", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": map[string]any{"enabled": nil},
+		}}}},
+		{ID: "globs_null", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": map[string]any{"globs": nil},
+		}}}},
+		{ID: "rule_id_null", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": nil,
+		}}}},
+		{ID: "narrow_globs", Apps: map[string]map[string]any{"ci": {"protected_paths": map[string]any{
+			"workflows": map[string]any{"globs": []any{".github/workflows/**"}},
+		}}}},
+		{ID: "no_base_malformed_type", Apps: map[string]map[string]any{"ci": {"protected_branches": "not-a-map"}}},
+		{ID: "no_base_malformed_rule_null", Apps: map[string]map[string]any{"ci": {"protected_branches": map[string]any{
+			"main": nil,
+		}}}},
+		{ID: "no_base_malformed_disabled", Apps: map[string]map[string]any{"ci": {"protected_branches": map[string]any{
+			"main": map[string]any{"enabled": false, "globs": []any{"main"}},
+		}}}},
+		{ID: "no_base_malformed_globs_null", Apps: map[string]map[string]any{"ci": {"protected_branches": map[string]any{
+			"main": map[string]any{"enabled": true, "globs": nil},
+		}}}},
+	}
+	for _, w := range weak {
+		if !IsWeakeningOverride(w, cfg) {
+			t.Errorf("rule_map override %s should be detected as weakening", w.ID)
+		}
+	}
+}
+
+func TestIsWeakeningOverrideObjectRecursive(t *testing.T) {
+	root := t.TempDir()
+	now := testOverrideNow
+	loader := func(name string) (map[string]any, error) {
+		if name == "obj-app" {
+			return map[string]any{
+				"provides": []any{"reviewer"},
+				"priority": 20,
+				"option_weakening": map[string]any{
+					"policy": map[string]any{
+						"mode": "object",
+						"fields": map[string]any{
+							"action": map[string]any{"mode": "rank", "order": []any{"deny", "ask", "allow"}},
+							"globs":  "superset_of_base",
+						},
+					},
+					"no_base_policy": map[string]any{
+						"mode": "object",
+						"fields": map[string]any{
+							"action": map[string]any{"mode": "rank", "order": []any{"deny", "ask", "allow"}},
+						},
+					},
+				},
+			}, nil
+		}
+		return testManifestsWithHooks(name)
+	}
+	opts := ParseOptions{Now: &now, AppManifestLoader: loader}
+	raw := baseRepoRaw()
+	raw["apps"].(map[string]any)["ci"] = map[string]any{
+		"app": "obj-app",
+		"policy": map[string]any{
+			"action": "ask",
+			"globs":  []any{"a/**", "b/**"},
+		},
+	}
+	cfg, err := ParseConfig(raw, root, opts)
+	if err != nil {
+		t.Fatalf("ParseConfig object base failed: %v", err)
+	}
+
+	nonWeak := []GateOverride{
+		{ID: "ask_to_deny", Apps: map[string]map[string]any{"ci": {"policy": map[string]any{
+			"action": "deny",
+		}}}},
+		{ID: "widen_nested_globs", Apps: map[string]map[string]any{"ci": {"policy": map[string]any{
+			"action": "deny",
+			"globs":  []any{"a/**", "b/**", "c/**"},
+		}}}},
+	}
+	for _, nw := range nonWeak {
+		if IsWeakeningOverride(nw, cfg) {
+			t.Errorf("object override %s unexpectedly flagged as weakening", nw.ID)
+		}
+	}
+
+	weak := []GateOverride{
+		{ID: "ask_to_allow", Apps: map[string]map[string]any{"ci": {"policy": map[string]any{
+			"action": "allow",
+		}}}},
+		{ID: "narrow_nested_globs", Apps: map[string]map[string]any{"ci": {"policy": map[string]any{
+			"globs": []any{"a/**"},
+		}}}},
+		{ID: "unknown_subkey", Apps: map[string]map[string]any{"ci": {"policy": map[string]any{
+			"action":      "deny",
+			"unknown_key": true,
+		}}}},
+		{ID: "no_base_nested_rank", Apps: map[string]map[string]any{"ci": {"no_base_policy": map[string]any{
+			"action": "deny",
+		}}}},
+	}
+	for _, w := range weak {
+		if !IsWeakeningOverride(w, cfg) {
+			t.Errorf("object override %s should be detected as weakening", w.ID)
+		}
+	}
+}
+
