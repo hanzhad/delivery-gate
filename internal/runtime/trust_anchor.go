@@ -12,6 +12,7 @@ import (
 	"regexp"
 	goruntime "runtime"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
@@ -260,8 +261,16 @@ func atomicWriteJSON(dst string, data any, mode os.FileMode) (string, error) {
 		return "", err
 	}
 	_ = os.Chmod(tmpPath, mode)
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return "", err
+	var rErr error
+	for i := 0; i < 10; i++ {
+		rErr = os.Rename(tmpPath, dst)
+		if rErr == nil || !isFileLockError(rErr) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if rErr != nil {
+		return "", rErr
 	}
 	cleanup = false
 	_ = os.Chmod(dst, mode)
