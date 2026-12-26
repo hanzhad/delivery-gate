@@ -216,16 +216,20 @@ func TestSyncRulesAcceptsSnapshotLockForVersionedApps(t *testing.T) {
 	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 
 	_, ruleAppEnt := stageVersionedAppForTest(t, home, "rule-app", map[string]string{
-		"app.json":  `{"name":"rule-app","api_version":1,"provides":["skill"]}`,
-		"run.sh":    "#!/bin/sh\nexit 0\n",
+		"app.json":  `{"name":"rule-app","api_version":1,"provides":["skill"],"scopes":["global","project"]}`,
 		"AGENTS.md": "rule-app agents doc",
 		"SKILL.md":  "rule-app skill doc",
 	})
 	ruleAppEnt["kind"] = "skill"
 	delete(ruleAppEnt, "entrypoint")
 
+	_, fgAppEnt := stageVersionedAppForTest(t, home, "fg-app", map[string]string{
+		"app.json": `{"name":"fg-app","api_version":1,"provides":["forge"],"entry":["run.sh"]}`,
+		"run.sh":   "#!/bin/sh\nexit 0\n",
+	})
 	if _, err := UpdateAppsLock(home, func(d map[string]any) error {
 		d["apps"].(map[string]any)["rule-app"] = ruleAppEnt
+		d["apps"].(map[string]any)["fg-app"] = fgAppEnt
 		return nil
 	}); err != nil {
 		t.Fatalf("UpdateAppsLock: %v", err)
@@ -247,7 +251,7 @@ func TestSyncRulesAcceptsSnapshotLockForVersionedApps(t *testing.T) {
 	if err := os.MkdirAll(dgDir, 0o700); err != nil {
 		t.Fatalf("mkdir .delivery-gate: %v", err)
 	}
-	projCfg := `{"version":4,"repo":"owner/repo","default_branch":"main","apps":{"rule-app":{"app":"rule-app","enabled":true}}}`
+	projCfg := `{"version":4,"repo":"owner/repo","default_branch":"main","apps":{"fg":{"app":"fg-app","enabled":true},"rule-app":{"app":"rule-app","enabled":true}}}`
 	if err := os.WriteFile(filepath.Join(dgDir, "config.json"), []byte(projCfg), 0o600); err != nil {
 		t.Fatalf("write project config.json: %v", err)
 	}
