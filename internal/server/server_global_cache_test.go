@@ -271,7 +271,15 @@ func TestManifestAndUsageCacheInvalidationAndTamperDetection(t *testing.T) {
 	}
 
 	// Tamper with apps/demo-guard/app.json and advance mtime; verify TAMPER_DETECTED surfaces.
-	manifestPath := filepath.Join(env.HomeDir, "apps", "demo-guard", "app.json")
+	guardSnap, err := runtime.ReadAppsLockSnapshot(env.HomeDir)
+	if err != nil {
+		t.Fatalf("ReadAppsLockSnapshot: %v", err)
+	}
+	guardDir, err := guardSnap.AppDir("demo-guard")
+	if err != nil {
+		t.Fatalf("guardSnap.AppDir(demo-guard): %v", err)
+	}
+	manifestPath := filepath.Join(guardDir, "app.json")
 	origManifest, err := os.ReadFile(manifestPath)
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)

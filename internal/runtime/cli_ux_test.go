@@ -14,6 +14,7 @@ import (
 
 func TestPresetListTextMode(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 	proj := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(proj, 0o700); err != nil {
 		t.Fatalf("mkdir proj: %v", err)
@@ -174,6 +175,7 @@ func TestValidateHomePresetRefEnabled(t *testing.T) {
 
 func TestConfigGlobalPresetDependentsAndWarnings(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "dg-home")
+	t.Cleanup(func() { _ = ClearReadonlyTree(home) })
 	proj := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(proj, 0o700); err != nil {
 		t.Fatalf("mkdir proj: %v", err)

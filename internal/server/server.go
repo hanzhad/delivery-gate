@@ -362,11 +362,15 @@ func (s *Server) dispatchAPI(r *http.Request) (any, error) {
 					"removed": removed,
 				}, nil
 			}
-			removed, err := runtime.RemoveApp(s.Env.HomeDir, strF(b, "name"), true)
+			an, err := runtime.PrecheckRemoveApp(s.Env.HomeDir, strF(b, "name"), true)
 			if err != nil {
 				return nil, err
 			}
-			cleanup := runtime.CleanupRemovedAppFromConfigs(r.Context(), s.Env, removed, s.HarnessSync)
+			cleanup := runtime.CleanupRemovedAppFromConfigs(r.Context(), s.Env, an, s.HarnessSync)
+			removed, err := runtime.RemoveApp(s.Env.HomeDir, an, true)
+			if err != nil {
+				return nil, err
+			}
 			return M{
 				"ok":               true,
 				"removed":          removed,

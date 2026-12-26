@@ -671,11 +671,16 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 		if err != nil || len(pf.pos) != 1 {
 			return nil, "", firstErr(err, errors.New("app remove requires name"))
 		}
-		removed, err := RemoveApp(cli.Env.HomeDir, pf.arg(0), pf.b("confirm-owner"))
+		confirmOwner := pf.b("confirm-owner")
+		an, err := PrecheckRemoveApp(cli.Env.HomeDir, pf.arg(0), confirmOwner)
 		if err != nil {
 			return nil, "", err
 		}
-		cleanup := CleanupRemovedAppFromConfigs(ctx, cli.Env, removed, cli.harnessSync())
+		cleanup := CleanupRemovedAppFromConfigs(ctx, cli.Env, an, cli.harnessSync())
+		removed, err := RemoveApp(cli.Env.HomeDir, an, confirmOwner)
+		if err != nil {
+			return nil, "", err
+		}
 		return map[string]any{
 			"ok":               true,
 			"removed":          removed,

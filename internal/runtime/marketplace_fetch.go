@@ -68,6 +68,10 @@ func mktFromTrust(err error) error {
 	if err == nil {
 		return nil
 	}
+	var me *MarketplaceError
+	if errors.As(err, &me) {
+		return me
+	}
 	var te *TrustError
 	if errors.As(err, &te) {
 		return mktErr(te.Code, te.Message, err)
@@ -697,8 +701,19 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		return nil, err
 	}
 	defer func() { _ = ClearReadonlyTree(tmp); _ = os.RemoveAll(tmp) }()
-	stg, dl, kind, ep := filepath.Join(tmp, "s"), filepath.Join(tmp, "d"), "presets", ""
-	if err := errors.Join(os.MkdirAll(stg, 0o700), os.MkdirAll(dl, 0o700)); err != nil {
+	stg, err := NewAppStageDir(homeDir, cn)
+	if err != nil {
+		return nil, mktFromTrust(err)
+	}
+	stagedHanded := false
+	defer func() {
+		if !stagedHanded {
+			_ = ClearReadonlyTree(stg)
+			_ = os.RemoveAll(stg)
+		}
+	}()
+	dl, kind, ep := filepath.Join(tmp, "d"), "presets", ""
+	if err := os.MkdirAll(dl, 0o700); err != nil {
 		return nil, err
 	}
 	if artReady {
@@ -842,9 +857,20 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 			return nil, err
 		}
 	}
-	fmap, err := buildFileHashMap(stg)
-	if err != nil {
-		return nil, err
+	var fmap map[string]any
+	var rev, relDir string
+	if kind != "presets" {
+		staged, err := StageAppRevision(homeDir, cn, stg)
+		stagedHanded = true
+		if err != nil {
+			return nil, mktFromTrust(err)
+		}
+		fmap, rev, relDir = staged.Files, staged.Revision, staged.RelDir
+	} else {
+		var err error
+		if fmap, err = buildFileHashMap(stg); err != nil {
+			return nil, err
+		}
 	}
 	srcName, srcURL := "official", ""
 	if so != nil {
@@ -857,15 +883,22 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		"source": srcName, "source_url": srcURL, "kind": kind, "platform": plat,
 		"entrypoint": ep, "files": fmap, "installed_at": time.Now().UTC().Format(time.RFC3339),
 	}
+	if rev != "" {
+		le["revision"], le["dir"] = rev, relDir
+	}
 	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		if err := swapInstalledDir(stg, filepath.Join(homeDir, "apps", cn)); err != nil {
-			return err
+		if kind == "presets" {
+			if err := swapInstalledDir(stg, filepath.Join(homeDir, "apps", cn)); err != nil {
+				return err
+			}
+			stagedHanded = true
 		}
 		d["apps"].(map[string]any)[cn] = le
 		return nil
 	}); err != nil {
 		return nil, mktFromTrust(err)
 	}
+	_ = GCRevisions(homeDir, GCOptions{})
 	out := maps.Clone(le)
 	out["name"] = cn
 	return out, nil

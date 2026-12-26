@@ -304,9 +304,8 @@ func TestUpdateRemovesDeletedCatalogPresetAndReconciles(t *testing.T) {
 	if homeConfigHasPreset(t, home, "official", "gone-harness") {
 		t.Errorf("expected deleted preset official/gone-harness to be removed from config.json")
 	}
-	presetFile := filepath.Join(home, "presets", "official", "gone-harness.json")
-	if _, err := os.Stat(presetFile); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("expected deleted preset file %s to be removed, got err=%v", presetFile, err)
+	if _, err := VerifyInstalledPreset(home, "official", "gone-harness", nil, nil); err == nil {
+		t.Errorf("expected VerifyInstalledPreset(official/gone-harness) to fail after removal")
 	}
 	if _, ok := dg3LockPresetEntry(t, home, "official/gone-harness"); ok {
 		t.Errorf("expected deleted preset official/gone-harness to be removed from apps.lock.json")
@@ -434,7 +433,11 @@ func TestUpdateSkipsIncompatiblePresetUpdate(t *testing.T) {
 	urls["https://cdn.example.test/apps/future-req/SKILL.md"] = futureMD
 	urls["https://cdn.example.test/presets/base.json"] = baseV2
 
-	basePath := filepath.Join(home, "presets", "official", "base.json")
+	preBaseEnt, ok := dg3LockPresetEntry(t, home, "official/base")
+	if !ok {
+		t.Fatalf("missing pre-update official/base lock entry")
+	}
+	basePath := filepath.Join(home, filepath.FromSlash(strVal(preBaseEnt["path"])))
 	preBase, err := os.ReadFile(basePath)
 	if err != nil {
 		t.Fatalf("read pre-update base preset: %v", err)

@@ -133,6 +133,7 @@ func TestCLIConfigAndOverrideSubcommands(t *testing.T) {
 
 func TestCLIAppPresetAndRulesSubcommands(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
 	projRoot := t.TempDir()
 
 	// Create local app folder to register.
