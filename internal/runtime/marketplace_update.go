@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -244,79 +243,73 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		prevApps = prevResolved.Apps
 	}
 
-	presetsDir := filepath.Join(homeDir, "presets")
-	backupDir, err := os.MkdirTemp("", "dg-update-backup-*")
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	defer func() { _ = os.RemoveAll(backupDir) }()
-	presetsBackupDir := filepath.Join(backupDir, "presets")
-	presetsExisted, err := backupDirContents(presetsDir, presetsBackupDir)
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	lockPath := filepath.Join(homeDir, "apps.lock.json")
-	lockBytes, lockReadErr := os.ReadFile(lockPath)
-	lockExisted := lockReadErr == nil
-	if lockReadErr != nil && !os.IsNotExist(lockReadErr) {
-		return UpdateResult{}, lockReadErr
-	}
 	cfgPath := filepath.Join(homeDir, "config.json")
 	cfgBytes, cfgReadErr := os.ReadFile(cfgPath)
 	cfgExisted := cfgReadErr == nil
 	if cfgReadErr != nil && !os.IsNotExist(cfgReadErr) {
 		return UpdateResult{}, cfgReadErr
 	}
-
-	rollbackUpdate := func() {
-		for _, nm := range res.InstalledApps {
-			appDir := filepath.Join(homeDir, "apps", nm)
-			_ = ClearReadonlyTree(appDir)
-			_ = os.RemoveAll(appDir)
-		}
-		_ = ClearReadonlyTree(presetsDir)
-		_ = os.RemoveAll(presetsDir)
-		if presetsExisted {
-			_, _ = backupDirContents(presetsBackupDir, presetsDir)
-		}
-		_ = withLockfileMutex(homeDir, func() error {
-			if lockExisted {
-				return atomicWriteFile(lockPath, lockBytes, 0o444)
-			}
-			_ = os.Chmod(lockPath, 0o600)
-			_ = os.Remove(lockPath)
-			return nil
-		})
-		if cfgExisted {
-			_ = atomicWriteFile(cfgPath, cfgBytes, 0o600)
-		} else {
-			_ = os.Remove(cfgPath)
-		}
-	}
-
-	upPresetsRes, err := UpdatePresets(homeDir, UpdatePresetsOptions{CurrentVersion: currentVer, Net: opts.Net})
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	res.UpdatedPresets = upPresetsRes.UpdatedPresets
-	res.SkippedIncompatible = append(res.SkippedIncompatible, upPresetsRes.SkippedIncompatible...)
-
 	catalogs, err := loadConnectedCatalogs(homeDir, opts.Net)
 	if err != nil {
-		rollbackUpdate()
 		return UpdateResult{}, err
+	}
+	catByName, srcByName, idxCache := map[string]connectedCatalog{}, map[string]map[string]any{}, map[string]map[string]any{}
+	for _, c := range catalogs {
+		catByName[c.name], idxCache[c.name] = c, c.idx
+		if c.obj != nil {
+			srcByName[c.name] = c.obj
+		}
+	}
+	var stagedPresets []stagedPresetPlan
+	var removedPresets, uncommit []string
+	var stagedApps []*stagedAppPlan
+	var stagedIsMissing []bool
+	abort := func() {
+		for _, sp := range stagedApps {
+			sp.cleanupStage()
+		}
+		_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: uncommit})
+	}
+	stagedLock := deepCloneMap(preLock)
+	stagedPM, prePM := stagedLock["presets"].(map[string]any), preLock["presets"].(map[string]any)
+	stageP := func(cat connectedCatalog, pn string, pm map[string]any) error {
+		var sp stagedPresetPlan
+		if _, err := fetchPresetMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net, &sp); err != nil {
+			abort()
+			return err
+		}
+		if sp.uncommitPath != "" {
+			uncommit = append(uncommit, sp.uncommitPath)
+		}
+		stagedPresets, stagedPM[sp.ref] = append(stagedPresets, sp), sp.entry
+		res.UpdatedPresets = append(res.UpdatedPresets, sp.info)
+		return nil
+	}
+	for _, k := range slices.Sorted(maps.Keys(prePM)) {
+		parts := strings.SplitN(k, "/", 2)
+		cat, ok := catByName[parts[0]]
+		if len(parts) != 2 || parts[0] == "local" || !ok {
+			continue
+		}
+		pMap, _ := cat.idx["presets"].(map[string]any)
+		pm, found := pMap[parts[1]].(map[string]any)
+		if !found {
+			removedPresets = append(removedPresets, k)
+			delete(stagedPM, k)
+			continue
+		}
+		if incompat := checkPresetAppsCompat(cat.name, pm, cat.idx, currentVer); len(incompat) > 0 {
+			res.SkippedIncompatible = append(res.SkippedIncompatible, incompat...)
+			continue
+		}
+		if sErr := stageP(cat, parts[1], maps.Clone(pm)); sErr != nil {
+			return UpdateResult{}, sErr
+		}
 	}
 
 	toDeactivate := map[string]bool{}
-	for _, removedRef := range upPresetsRes.RemovedPresets {
+	for _, removedRef := range removedPresets {
 		toDeactivate[removedRef] = true
-		if _, rErr := RemovePreset(homeDir, removedRef); rErr != nil {
-			var te *TrustError
-			if !errors.As(rErr, &te) || te.Code != "NOT_FOUND" {
-				rollbackUpdate()
-				return UpdateResult{}, rErr
-			}
-		}
 	}
 	for _, cat := range catalogs {
 		if cat.name != "official" {
@@ -333,6 +326,152 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 					toDeactivate[refKey] = true
 				}
 			}
+		}
+	}
+	var newDefaultGlobalRefs []core.PresetRef
+	for _, cat := range catalogs {
+		pMap, _ := cat.idx["presets"].(map[string]any)
+		for _, pn := range defaultGlobalPresetsFromIndex(cat.idx) {
+			refKey := cat.name + "/" + pn
+			if preInstalledPresets[refKey] {
+				continue
+			}
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			if incompat := checkPresetAppsCompat(cat.name, pm, cat.idx, currentVer); len(incompat) > 0 {
+				res.SkippedIncompatible = append(res.SkippedIncompatible, incompat...)
+				continue
+			}
+			if iErr := stageP(cat, pn, pm); iErr != nil {
+				return UpdateResult{}, iErr
+			}
+			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn})
+		}
+		falseVal := false
+		for _, pn := range defaultGlobalDisabledPresetsFromIndex(cat.idx) {
+			refKey := cat.name + "/" + pn
+			if preInstalledPresets[refKey] {
+				continue
+			}
+			pm, ok := pMap[pn].(map[string]any)
+			if !ok {
+				continue
+			}
+			if iErr := stageP(cat, pn, pm); iErr != nil {
+				return UpdateResult{}, iErr
+			}
+			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn, Enabled: &falseVal})
+		}
+	}
+
+	stagedSnap, err := NewSnapshotFromMap(homeDir, stagedLock)
+	if err != nil {
+		abort()
+		return UpdateResult{}, mktFromTrust(err)
+	}
+	lock := stagedSnap.RawClone()
+	installedAppsMap, _ := lock["apps"].(map[string]any)
+
+	activeRefs := append(collectActivePresetRefs(homeDir, opts.StateDir), newDefaultGlobalRefs...)
+	var missingApps []string
+	seenMissing := map[string]bool{}
+	for _, ref := range activeRefs {
+		refs, rErr := collectPresetAppRefs(homeDir, ref.App, ref.Name, lock)
+		if rErr != nil {
+			continue
+		}
+		for _, nm := range refs {
+			if _, exists := installedAppsMap[nm]; exists || seenMissing[nm] {
+				continue
+			}
+			seenMissing[nm] = true
+			missingApps = append(missingApps, nm)
+		}
+	}
+	sort.Strings(missingApps)
+
+	for _, nm := range missingApps {
+		for _, cat := range catalogs {
+			canon, im, found := lookupIndexApp(cat.idx, nm)
+			if !found {
+				continue
+			}
+			if compat, info := checkCatalogAppCompat(canon, cat.name, im, currentVer); !compat {
+				res.SkippedIncompatible = append(res.SkippedIncompatible, info)
+				break
+			}
+			sp, iErr := stageAppFromIndex(homeDir, canon, im, cat.obj, InstallAppOptions{SourceName: cat.name, Net: opts.Net})
+			if iErr != nil {
+				abort()
+				return UpdateResult{}, iErr
+			}
+			if sp.uncommit != "" {
+				uncommit = append(uncommit, sp.uncommit)
+			}
+			stagedApps, stagedIsMissing = append(stagedApps, sp), append(stagedIsMissing, true)
+			res.InstalledApps = append(res.InstalledApps, canon)
+			break
+		}
+	}
+
+	var updNames []string
+	for _, nm := range slices.Sorted(maps.Keys(installedAppsMap)) {
+		cur, _ := installedAppsMap[nm].(map[string]any)
+		if sk := firstNonEmptyRT(strVal(cur["source"]), "official"); sk == "local" {
+			res.SkippedLocal = append(res.SkippedLocal, nm)
+		} else if _, has := catByName[sk]; has {
+			updNames = append(updNames, nm)
+		}
+	}
+	updStaged, updUnc, updUnch, updInc, uErr := stageInstalledAppUpdates(homeDir, updNames, installedAppsMap, preLock, srcByName, idxCache, currentVer, opts.Net, false)
+	stagedApps, uncommit = append(stagedApps, updStaged...), append(uncommit, updUnc...)
+	res.UnchangedApps, res.SkippedIncompatible = append(res.UnchangedApps, updUnch...), append(res.SkippedIncompatible, updInc...)
+	if uErr != nil {
+		abort()
+		return UpdateResult{}, uErr
+	}
+	for _, sp := range updStaged {
+		stagedIsMissing, res.UpdatedApps = append(stagedIsMissing, false), append(res.UpdatedApps, appResultMap(sp))
+	}
+	sort.Strings(res.UnchangedApps)
+	sort.Strings(res.SkippedLocal)
+	var prevSnap map[string]any
+	committed := false
+	if len(removedPresets) > 0 || len(stagedPresets) > 0 || len(stagedApps) > 0 {
+		if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+			prevSnap = deepCloneMap(d)
+			pm, am := d["presets"].(map[string]any), d["apps"].(map[string]any)
+			for _, rk := range removedPresets {
+				if cur, _ := pm[rk].(map[string]any); strVal(cur["source"]) != "local" {
+					delete(pm, rk)
+				}
+			}
+			for _, sp := range stagedPresets {
+				if cur, _ := pm[sp.ref].(map[string]any); strVal(cur["source"]) != "local" {
+					pm[sp.ref] = sp.entry
+				}
+			}
+			return applyStagedApps(homeDir, am, stagedApps, stagedIsMissing, false)
+		}); err != nil {
+			abort()
+			return UpdateResult{}, mktFromTrust(err)
+		}
+		committed = true
+	}
+	rollbackUpdate := func() {
+		if cfgExisted {
+			_ = atomicWriteFile(cfgPath, cfgBytes, 0o600)
+		} else {
+			_ = os.Remove(cfgPath)
+		}
+		if committed && prevSnap != nil {
+			_, _ = UpdateAppsLock(homeDir, func(d map[string]any) error {
+				d["presets"], d["apps"] = prevSnap["presets"], prevSnap["apps"]
+				return nil
+			})
+			_ = GCRevisions(homeDir, GCOptions{MinAge: DefaultGCMinAge})
 		}
 	}
 	configChanged := false
@@ -373,98 +512,6 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 				}
 				configChanged = true
 			}
-		}
-	}
-
-	var newDefaultGlobalRefs []core.PresetRef
-	for _, cat := range catalogs {
-		pMap, _ := cat.idx["presets"].(map[string]any)
-		for _, pn := range defaultGlobalPresetsFromIndex(cat.idx) {
-			refKey := cat.name + "/" + pn
-			if preInstalledPresets[refKey] {
-				continue
-			}
-			pm, ok := pMap[pn].(map[string]any)
-			if !ok {
-				continue
-			}
-			if incompat := checkPresetAppsCompat(cat.name, pm, cat.idx, currentVer); len(incompat) > 0 {
-				res.SkippedIncompatible = append(res.SkippedIncompatible, incompat...)
-				continue
-			}
-			info, iErr := installPresetFromMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net)
-			if iErr != nil {
-				rollbackUpdate()
-				return UpdateResult{}, iErr
-			}
-			res.UpdatedPresets = append(res.UpdatedPresets, info)
-			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn})
-		}
-		falseVal := false
-		for _, pn := range defaultGlobalDisabledPresetsFromIndex(cat.idx) {
-			refKey := cat.name + "/" + pn
-			if preInstalledPresets[refKey] {
-				continue
-			}
-			pm, ok := pMap[pn].(map[string]any)
-			if !ok {
-				continue
-			}
-			info, iErr := installPresetFromMeta(homeDir, cat.name, pn, pm, cat.obj, opts.Net)
-			if iErr != nil {
-				rollbackUpdate()
-				return UpdateResult{}, iErr
-			}
-			res.UpdatedPresets = append(res.UpdatedPresets, info)
-			newDefaultGlobalRefs = append(newDefaultGlobalRefs, core.PresetRef{App: cat.name, Name: pn, Enabled: &falseVal})
-		}
-	}
-
-	lock, err := ReadAppsLock(homeDir)
-	if err != nil {
-		rollbackUpdate()
-		return UpdateResult{}, mktFromTrust(err)
-	}
-	installedAppsMap, _ := lock["apps"].(map[string]any)
-
-	activeRefs := append(collectActivePresetRefs(homeDir, opts.StateDir), newDefaultGlobalRefs...)
-	var missingApps []string
-	seenMissing := map[string]bool{}
-	for _, ref := range activeRefs {
-		refs, rErr := collectPresetAppRefs(homeDir, ref.App, ref.Name, lock)
-		if rErr != nil {
-			continue
-		}
-		for _, nm := range refs {
-			if _, exists := installedAppsMap[nm]; exists || seenMissing[nm] {
-				continue
-			}
-			seenMissing[nm] = true
-			missingApps = append(missingApps, nm)
-		}
-	}
-	sort.Strings(missingApps)
-
-	for _, nm := range missingApps {
-		for _, cat := range catalogs {
-			canon, im, found := lookupIndexApp(cat.idx, nm)
-			if !found {
-				continue
-			}
-			if compat, info := checkCatalogAppCompat(canon, cat.name, im, currentVer); !compat {
-				res.SkippedIncompatible = append(res.SkippedIncompatible, info)
-				break
-			}
-			srcOpt := ""
-			if cat.name != "official" {
-				srcOpt = cat.name
-			}
-			if _, iErr := InstallApp(homeDir, canon, InstallAppOptions{SourceName: srcOpt, Net: opts.Net}); iErr != nil {
-				rollbackUpdate()
-				return UpdateResult{}, iErr
-			}
-			res.InstalledApps = append(res.InstalledApps, canon)
-			break
 		}
 	}
 
@@ -513,24 +560,7 @@ func Update(homeDir string, opts UpdateOptions) (UpdateResult, error) {
 		}
 	}
 
-	upRes, err := UpdateApps(homeDir, UpdateAppsOptions{CurrentVersion: currentVer, Net: opts.Net})
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	for _, u := range upRes.Updated {
-		if slices.Contains(res.InstalledApps, strVal(u["name"])) {
-			continue
-		}
-		res.UpdatedApps = append(res.UpdatedApps, u)
-	}
-	for _, nm := range upRes.Unchanged {
-		if slices.Contains(res.InstalledApps, nm) {
-			continue
-		}
-		res.UnchangedApps = append(res.UnchangedApps, nm)
-	}
-	res.SkippedLocal = append(res.SkippedLocal, upRes.SkippedLocal...)
-	res.SkippedIncompatible = append(res.SkippedIncompatible, upRes.SkippedIncompatible...)
+	_ = GCRevisions(homeDir, GCOptions{})
 	seenInc := map[string]bool{}
 	dedupInc := make([]IncompatibleApp, 0, len(res.SkippedIncompatible))
 	for _, inc := range res.SkippedIncompatible {

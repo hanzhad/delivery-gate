@@ -475,6 +475,81 @@ func ListApps(homeDir string) ([]InstalledAppInfo, error) {
 	return out, nil
 }
 
+func applyStagedApps(homeDir string, am map[string]any, staged []*stagedAppPlan, isMissing []bool, force bool) error {
+	for i, sp := range staged {
+		cur, exists := am[sp.name].(map[string]any)
+		miss := isMissing != nil && isMissing[i]
+		if !force && ((miss && exists) || (!miss && (!exists || strVal(cur["source"]) == "local"))) {
+			sp.cleanupStage()
+			continue
+		}
+		if sp.kind == "presets" {
+			defer sp.cleanupStage()
+			if err := swapInstalledDir(sp.stageDir, filepath.Join(homeDir, "apps", sp.name)); err != nil {
+				return err
+			}
+		}
+		am[sp.name] = sp.entry
+	}
+	return nil
+}
+
+func appResultMap(sp *stagedAppPlan) map[string]any {
+	out := maps.Clone(sp.entry)
+	out["name"] = sp.name
+	return out
+}
+
+func stageInstalledAppUpdates(homeDir string, names []string, apps, lock map[string]any, srcByName map[string]map[string]any, idxCache map[string]map[string]any, currentVer string, netCfg MarketplaceNet, strictIdx bool) (staged []*stagedAppPlan, uncommit, unchanged []string, incompat []IncompatibleApp, err error) {
+	for _, nm := range names {
+		cur, hasCur := apps[nm].(map[string]any)
+		srcKey := firstNonEmptyRT(strVal(cur["source"]), "official")
+		var so map[string]any
+		if srcKey != "official" {
+			so = srcByName[srcKey]
+		}
+		idx, ok := idxCache[srcKey]
+		if !ok {
+			loaded, lerr := loadSourceIndex(so, netCfg)
+			if lerr != nil {
+				if strictIdx {
+					return staged, uncommit, unchanged, incompat, lerr
+				}
+				continue
+			}
+			idx, idxCache[srcKey] = loaded, loaded
+		}
+		cn, im, found := lookupIndexApp(idx, nm)
+		if !found {
+			return staged, uncommit, unchanged, incompat, mktErr("UNTRUSTED_APP", "untrusted app:"+nm, nil)
+		}
+		if currentVer != "" {
+			if compat, info := checkCatalogAppCompat(nm, srcKey, im, currentVer); !compat {
+				incompat = append(incompat, info)
+				continue
+			}
+		}
+		catVer, catSHA := strVal(im["version"]), strings.ToLower(strings.TrimSpace(strVal(im["manifest_sha256"])))
+		curFiles, _ := cur["files"].(map[string]any)
+		if hasCur && catVer != "" && strVal(cur["version"]) == catVer && catSHA != "" && strings.ToLower(strings.TrimSpace(strVal(curFiles["app.json"]))) == catSHA {
+			if _, verr := VerifyInstalledApp(homeDir, nm, lock); verr == nil {
+				cleanupStaleInstalledBackups(filepath.Join(homeDir, "apps", nm))
+				unchanged = append(unchanged, nm)
+				continue
+			}
+		}
+		sp, sErr := stageAppFromIndex(homeDir, cn, im, so, InstallAppOptions{SourceName: srcKey, Net: netCfg})
+		if sErr != nil {
+			return staged, uncommit, unchanged, incompat, sErr
+		}
+		if sp.uncommit != "" {
+			uncommit = append(uncommit, sp.uncommit)
+		}
+		staged = append(staged, sp)
+	}
+	return staged, uncommit, unchanged, incompat, nil
+}
+
 // UpdateApps updates installed non-local apps, skipping apps whose locked version and digest already match the catalog.
 func UpdateApps(homeDir string, opts UpdateAppsOptions) (UpdateAppsResult, error) {
 	lock, err := ReadAppsLock(homeDir)
@@ -513,60 +588,29 @@ func UpdateApps(homeDir string, opts UpdateAppsOptions) (UpdateAppsResult, error
 			srcByName[nm] = s
 		}
 	}
-	idxCache := map[string]map[string]any{}
-	for _, nm := range names {
-		cur, hasCur := apps[nm].(map[string]any)
-		srcKey := "official"
-		if hasCur && strVal(cur["source"]) != "" {
-			srcKey = strVal(cur["source"])
+	staged, uncommit, unchanged, incompat, err := stageInstalledAppUpdates(homeDir, names, apps, lock, srcByName, map[string]map[string]any{}, opts.CurrentVersion, opts.Net, true)
+	res.Unchanged, res.SkippedIncompatible = unchanged, incompat
+	abort := func() {
+		for _, sp := range staged {
+			sp.cleanupStage()
 		}
-		srcOpt := ""
-		var so map[string]any
-		if srcKey != "official" {
-			srcOpt = srcKey
-			so = srcByName[srcKey]
+		_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: uncommit})
+	}
+	if err != nil {
+		abort()
+		return res, err
+	}
+	if len(staged) > 0 {
+		if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+			return applyStagedApps(homeDir, d["apps"].(map[string]any), staged, nil, false)
+		}); err != nil {
+			abort()
+			return res, mktFromTrust(err)
 		}
-		var idx map[string]any
-		idxLoaded := false
-		if srcKey == "official" || so != nil {
-			var ok bool
-			idx, ok = idxCache[srcKey]
-			if !ok {
-				if loaded, lerr := loadSourceIndex(so, opts.Net); lerr == nil {
-					idx, idxCache[srcKey] = loaded, loaded
-					ok = true
-				}
-			}
-			idxLoaded = ok
+		_ = GCRevisions(homeDir, GCOptions{})
+		for _, sp := range staged {
+			res.Updated = append(res.Updated, appResultMap(sp))
 		}
-		if idxLoaded {
-			if _, im, found := lookupIndexApp(idx, nm); found {
-				if opts.CurrentVersion != "" {
-					if compat, info := checkCatalogAppCompat(nm, srcKey, im, opts.CurrentVersion); !compat {
-						res.SkippedIncompatible = append(res.SkippedIncompatible, info)
-						continue
-					}
-				}
-				if hasCur {
-					catVer := strVal(im["version"])
-					catSHA := strings.ToLower(strings.TrimSpace(strVal(im["manifest_sha256"])))
-					curFiles, _ := cur["files"].(map[string]any)
-					curSHA := strings.ToLower(strings.TrimSpace(strVal(curFiles["app.json"])))
-					if catVer != "" && strVal(cur["version"]) == catVer && catSHA != "" && curSHA == catSHA {
-						if _, verr := VerifyInstalledApp(homeDir, nm, lock); verr == nil {
-							cleanupStaleInstalledBackups(filepath.Join(homeDir, "apps", nm))
-							res.Unchanged = append(res.Unchanged, nm)
-							continue
-						}
-					}
-				}
-			}
-		}
-		ent, err := InstallApp(homeDir, nm, InstallAppOptions{SourceName: srcOpt, Net: opts.Net})
-		if err != nil {
-			return res, err
-		}
-		res.Updated = append(res.Updated, ent)
 	}
 	sort.Strings(res.Unchanged)
 	sort.Strings(res.SkippedLocal)

@@ -12,7 +12,7 @@ import (
 )
 
 func loadInstalledAppMeta(homeDir, name string, lockEnt map[string]any) map[string]any {
-	mfPath := filepath.Join(homeDir, "apps", name, "app.json")
+	mfPath := filepath.Join(resolveAppDirFromEntry(homeDir, name, lockEnt), "app.json")
 	if raw, err := os.ReadFile(mfPath); err == nil {
 		if mf, perr := parseJSONObject(raw, "manifest:"+name, "CONFIG_ERROR"); perr == nil {
 			return mf
@@ -193,12 +193,15 @@ func restoreUpgradeBackup(homeDir, binDir, backupDir string, binExisted bool, lo
 	if desktopTarget != "" && desktopBackup != "" {
 		_ = replaceFileWindowsSafe(desktopBackup, desktopTarget, replaceFn)
 	}
-	lockPath := filepath.Join(homeDir, "apps.lock.json")
-	_ = withLockfileMutex(homeDir, func() error {
-		if lockExisted {
-			return atomicWriteFile(lockPath, lockBytes, 0o444)
+	if lockExisted {
+		if lockDoc, perr := parseJSONObject(lockBytes, "apps.lock.json", "TAMPER_DETECTED"); perr == nil {
+			_, _ = WriteAppsLock(homeDir, lockDoc)
 		}
-		_ = os.Remove(lockPath)
-		return nil
-	})
+	} else {
+		lockPath := filepath.Join(homeDir, "apps.lock.json")
+		_ = withLockfileMutex(homeDir, func() error {
+			_ = os.Remove(lockPath)
+			return nil
+		})
+	}
 }

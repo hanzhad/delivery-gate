@@ -616,6 +616,18 @@ func buildFileHashMap(root string) (map[string]any, error) {
 	return fmap, err
 }
 
+type stagedAppPlan struct {
+	name, kind, uncommit, stageDir string
+	entry                          map[string]any
+}
+
+func (p *stagedAppPlan) cleanupStage() {
+	if p != nil && p.stageDir != "" {
+		_ = ClearReadonlyTree(p.stageDir)
+		_ = os.RemoveAll(p.stageDir)
+	}
+}
+
 // InstallApp downloads, verifies, and installs an app from official or configured sources.
 func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]any, error) {
 	tgt := strings.TrimSpace(nameOrURL)
@@ -664,6 +676,22 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	if opts.Version != "" && strVal(im["version"]) != "" && strVal(im["version"]) != opts.Version {
 		return nil, mktErr("NOT_FOUND", "version mismatch:"+cn, nil)
 	}
+	pl, err := stageAppFromIndex(homeDir, cn, im, so, opts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
+		return applyStagedApps(homeDir, d["apps"].(map[string]any), []*stagedAppPlan{pl}, nil, true)
+	}); err != nil {
+		pl.cleanupStage()
+		_ = GCRevisions(homeDir, GCOptions{UncommittedPaths: []string{pl.uncommit}})
+		return nil, mktFromTrust(err)
+	}
+	_ = GCRevisions(homeDir, GCOptions{})
+	return appResultMap(pl), nil
+}
+
+func stageAppFromIndex(homeDir, cn string, im, so map[string]any, opts InstallAppOptions) (*stagedAppPlan, error) {
 	murl := firstNonEmptyRT(strVal(im["manifest_url"]), "apps/"+cn+"/app.json")
 	mb, err := fetchRefBytes(so, murl, opts.Net)
 	if err != nil {
@@ -858,7 +886,7 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 		}
 	}
 	var fmap map[string]any
-	var rev, relDir string
+	var rev, relDir, uncommit, keepStage string
 	if kind != "presets" {
 		staged, err := StageAppRevision(homeDir, cn, stg)
 		stagedHanded = true
@@ -866,11 +894,15 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 			return nil, mktFromTrust(err)
 		}
 		fmap, rev, relDir = staged.Files, staged.Revision, staged.RelDir
+		if !staged.Reused {
+			uncommit = staged.AbsDir
+		}
 	} else {
 		var err error
 		if fmap, err = buildFileHashMap(stg); err != nil {
 			return nil, err
 		}
+		stagedHanded, keepStage = true, stg
 	}
 	srcName, srcURL := "official", ""
 	if so != nil {
@@ -886,20 +918,5 @@ func InstallApp(homeDir, nameOrURL string, opts InstallAppOptions) (map[string]a
 	if rev != "" {
 		le["revision"], le["dir"] = rev, relDir
 	}
-	if _, err := UpdateAppsLock(homeDir, func(d map[string]any) error {
-		if kind == "presets" {
-			if err := swapInstalledDir(stg, filepath.Join(homeDir, "apps", cn)); err != nil {
-				return err
-			}
-			stagedHanded = true
-		}
-		d["apps"].(map[string]any)[cn] = le
-		return nil
-	}); err != nil {
-		return nil, mktFromTrust(err)
-	}
-	_ = GCRevisions(homeDir, GCOptions{})
-	out := maps.Clone(le)
-	out["name"] = cn
-	return out, nil
+	return &stagedAppPlan{name: cn, entry: le, kind: kind, uncommit: uncommit, stageDir: keepStage}, nil
 }
