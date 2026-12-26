@@ -194,8 +194,10 @@ func restoreUpgradeBackup(homeDir, binDir, backupDir string, binExisted bool, lo
 		_ = replaceFileWindowsSafe(desktopBackup, desktopTarget, replaceFn)
 	}
 	if lockExisted {
-		if lockDoc, perr := parseJSONObject(lockBytes, "apps.lock.json", "TAMPER_DETECTED"); perr == nil {
-			_, _ = WriteAppsLock(homeDir, lockDoc)
+		if lockDoc, perr := parseJSONObject(lockBytes, "apps.lock.json", "TAMPER_DETECTED"); perr != nil {
+			fmt.Fprintf(os.Stderr, "delivery-gate: restore apps.lock.json skipped: %v\n", perr)
+		} else if _, werr := WriteAppsLock(homeDir, lockDoc); werr != nil {
+			fmt.Fprintf(os.Stderr, "delivery-gate: restore apps.lock.json skipped: %v\n", werr)
 		}
 	} else {
 		lockPath := filepath.Join(homeDir, "apps.lock.json")

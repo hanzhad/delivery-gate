@@ -182,8 +182,18 @@ func TestRestoreUpgradeBackupLockfileMode0444(t *testing.T) {
 	restoreUpgradeBackup(homeDir, binDir, backupDir, false, lockBytes, true, "", "", nil)
 
 	lockPath := filepath.Join(homeDir, "apps.lock.json")
-	if _, err := ReadAppsLock(homeDir); err != nil {
+	got, err := ReadAppsLock(homeDir)
+	if err != nil {
 		t.Fatalf("read restored lockfile: %v", err)
+	}
+	if apps, _ := got["apps"].(map[string]any); apps == nil || len(apps) != 0 {
+		t.Fatalf("restored apps = %v, want empty map", got["apps"])
+	}
+	if presets, _ := got["presets"].(map[string]any); presets == nil || len(presets) != 0 {
+		t.Fatalf("restored presets = %v, want empty map", got["presets"])
+	}
+	if sc, ok := asIntStrict(got["schema"]); !ok || sc != 1 {
+		t.Fatalf("restored schema = %v, want 1", got["schema"])
 	}
 	st, err := os.Stat(lockPath)
 	if err != nil {
