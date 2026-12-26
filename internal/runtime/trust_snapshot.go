@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -307,9 +308,17 @@ func (s *AppsLockSnapshot) AppDir(appName string) (string, error) {
 }
 func (s *AppsLockSnapshot) VerifyApp(appName string) (*VerifiedApp, error) {
 	ent, err := VerifyInstalledApp(s.homeDir, appName, s.raw)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if sup, serr := s.IsAppSuperseded(appName); serr == nil && sup {
+				return nil, trustErr("BLOCKED_INFRA", "stale app snapshot:"+appName+" (superseded by newer revision)", err)
+			}
+		}
+		return nil, err
+	}
 	ad, aerr := s.AppDir(appName)
-	if err != nil || aerr != nil {
-		return nil, firstErr(err, aerr)
+	if aerr != nil {
+		return nil, aerr
 	}
 	mf := map[string]any{}
 	if mp := filepath.Join(ad, "app.json"); ad != "" && pathExists(mp) {
@@ -325,9 +334,18 @@ func (s *AppsLockSnapshot) VerifyApp(appName string) (*VerifiedApp, error) {
 	return &VerifiedApp{AppDir: ad, Entry: ent, Manifest: mf}, nil
 }
 func (s *AppsLockSnapshot) VerifyPreset(provider, name string, sources []map[string]any) (*VerifiedPreset, error) {
+	key := provider + "/" + name
 	p, err := verifyPresetLocked(s.homeDir, provider, name, s.raw, sources, true)
-	ent, _ := s.PresetEntry(provider + "/" + name)
-	return &VerifiedPreset{Key: provider + "/" + name, Path: p, Entry: ent}, err
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if sup, serr := s.IsPresetSuperseded(key); serr == nil && sup {
+				return nil, trustErr("BLOCKED_INFRA", "stale preset snapshot:"+key+" (superseded by newer revision)", err)
+			}
+		}
+		return nil, err
+	}
+	ent, _ := s.PresetEntry(key)
+	return &VerifiedPreset{Key: key, Path: p, Entry: ent}, nil
 }
 func (s *AppsLockSnapshot) isSup(sec, k string) (bool, error) {
 	cur, err := ReadAppsLock(s.homeDir)

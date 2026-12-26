@@ -452,13 +452,16 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 	failClosed := func(prefix string, err error) ShellGuardResult {
 		return ShellGuardResult{Action: core.GuardActionDeny, Reason: prefix + ": " + err.Error(), InfraError: err}
 	}
+	var lockSnap *AppsLockSnapshot
+	var lockData map[string]any
 	aliasMap := map[string]string{}
-	if lk, lkErr := ReadAppsLock(env.HomeDir); lkErr == nil {
-		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true})
-		aliasMap = metaReg.aliasMap(lk)
+	if snap, lkErr := ReadAppsLockSnapshot(env.HomeDir); lkErr == nil {
+		lockSnap, lockData = snap, snap.RawClone()
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, GuardOnly: true, Lock: lockSnap})
+		aliasMap = metaReg.aliasMap(lockData)
 		metaReg.Close()
 	}
-	_, globalCfg, err := ResolveGlobalConfig(env.HomeDir, nil)
+	_, globalCfg, err := ResolveGlobalConfig(env.HomeDir, lockData)
 	if err != nil {
 		return failClosed("global config failed to load", err)
 	}
@@ -502,7 +505,7 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		HasOpaque:       analysis.HasOpaque,
 		WrapperPrefixes: collectWrapperPrefixes(analysis.Segments),
 	}
-	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir, GlobalEnvApps: globalApps, GuardOnly: true, GuardBudget: budget, Apps: guardApps})
+	reg := NewAppRegistry(AppRegistryOptions{HomeDir: env.HomeDir, StateDir: env.StateDir, GlobalEnvApps: globalApps, GuardOnly: true, GuardBudget: budget, Apps: guardApps, Lock: lockSnap})
 	defer reg.Close()
 	barriers, err := reg.CollectDeclarativeBarriers()
 	if err != nil {
@@ -628,12 +631,15 @@ func applyExecAnalysisContext(ctxMap map[string]any, an core.ExecParseAnalysis, 
 
 func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload GuardEvalPayload) (globalGuardEval, error) {
 	out := globalGuardEval{globalApps: map[string]bool{}, aliasMap: map[string]string{}}
-	if lk, err := ReadAppsLock(cli.Env.HomeDir); err == nil {
-		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
-		out.aliasMap = metaReg.aliasMap(lk)
+	var lockSnap *AppsLockSnapshot
+	var lockData map[string]any
+	if snap, err := ReadAppsLockSnapshot(cli.Env.HomeDir); err == nil {
+		lockSnap, lockData = snap, snap.RawClone()
+		metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true, Lock: lockSnap})
+		out.aliasMap = metaReg.aliasMap(lockData)
 		metaReg.Close()
 	}
-	_, globalCfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil)
+	_, globalCfg, err := ResolveGlobalConfig(cli.Env.HomeDir, lockData)
 	if err != nil {
 		return out, err
 	}
@@ -652,7 +658,7 @@ func loadGlobalGuardEvaluation(ctx context.Context, cli CLIContext, payload Guar
 		return out, nil
 	}
 	reg := NewAppRegistry(AppRegistryOptions{
-		HomeDir: cli.Env.HomeDir, StateDir: cli.Env.StateDir, GlobalEnvApps: out.globalApps, GuardOnly: true, Apps: guardApps,
+		HomeDir: cli.Env.HomeDir, StateDir: cli.Env.StateDir, GlobalEnvApps: out.globalApps, GuardOnly: true, Apps: guardApps, Lock: lockSnap,
 	})
 	defer reg.Close()
 	if out.barriers, err = reg.CollectDeclarativeBarriers(); err != nil {
@@ -1031,7 +1037,11 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 	eff := firstNonEmptyRT(rsid, sid)
 	cwd := firstNonEmptyRT(strings.TrimSpace(strVal(pay["cwd"])), cli.Cwd)
 
-	lockData, lockErr := ReadAppsLock(cli.Env.HomeDir)
+	lockSnap, lockErr := ReadAppsLockSnapshot(cli.Env.HomeDir)
+	var lockData map[string]any
+	if lockErr == nil {
+		lockData = lockSnap.RawClone()
+	}
 	var cfg *core.ProjectConfig
 	var rawProjApps []core.AppBinding
 	var projectRoot, repo, defBranch string
@@ -1083,7 +1093,7 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		return map[string]any{"ok": true, "action": "allow", "decision": ds, "reason": fmt.Sprintf("warning: apps lock unavailable (%v)", lockErr)}, ds
 	}
 
-	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true})
+	metaReg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, GuardOnly: true, Lock: lockSnap})
 	am := metaReg.aliasMap(lockData)
 	metaReg.Close()
 
@@ -1105,7 +1115,7 @@ func runGuardStop(ctx context.Context, cli CLIContext, pay map[string]any, gm gu
 		}
 		reg := NewAppRegistry(AppRegistryOptions{
 			HomeDir: cli.Env.HomeDir, ProjectRoot: projectRoot, Repo: repo,
-			DefaultBranch: defBranch, StateDir: cli.Env.StateDir, GlobalEnvApps: globalEnvApps, GuardOnly: true, Apps: apps,
+			DefaultBranch: defBranch, StateDir: cli.Env.StateDir, GlobalEnvApps: globalEnvApps, GuardOnly: true, Apps: apps, Lock: lockSnap,
 		})
 		defer reg.Close()
 		for _, b := range apps {
@@ -1214,56 +1224,80 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 		code, msg := cliErrCodeAndMsg(err)
 		return emitCLI(cli, "text", map[string]any{"ok": false, "code": code, "error": msg}, 1, "")
 	}
-	pOpts := cli.parseOpts()
 	srv, err := core.NewMCPServer(core.MCPServerOptions{
 		Mode: mode, ProjectRoot: pf.s("project-root"), SessionID: pf.s("session"),
 		ServerVersion: firstNonEmptyRT(pf.s("server-version"), Version),
 		State:         core.NewStateStore(cli.Env.StateDir),
-		ConfigLoader:  func(root string) (core.ProjectConfig, error) { return core.LoadConfig(root, pOpts) },
-		GlobalConfigLoader: func() (core.ProjectConfig, error) {
-			_, cfg, err := ResolveGlobalConfig(cli.Env.HomeDir, nil)
-			return cfg, err
-		},
-		GlobalConfigSaver: func(raw map[string]any) (core.ProjectConfig, error) {
-			var cfg core.ProjectConfig
-			err := withHomeConfigLock(ctx, cli.Env.HomeDir, func() error {
-				var sErr error
-				_, cfg, sErr = SaveHomeConfig(cli.Env.HomeDir, raw)
-				return sErr
-			})
-			if err != nil {
-				return core.ProjectConfig{}, err
+		RequestScopeFactory: func(callCtx context.Context) (core.MCPRequestScope, func(), error) {
+			snap, sErr := ReadAppsLockSnapshot(cli.Env.HomeDir)
+			if sErr != nil {
+				return core.MCPRequestScope{}, nil, sErr
 			}
-			_, _ = SyncGlobalRules(ctx, SyncRulesOptions{Env: &cli.Env})
-			var appNames []string
-			for _, b := range cfg.Apps {
-				if b.Enabled {
-					appNames = append(appNames, b.App)
-				}
+			lockData := snap.RawClone()
+			pOpts := core.ParseOptions{
+				AppManifestLoader: func(appName string) (map[string]any, error) {
+					va, vErr := snap.VerifyApp(appName)
+					if vErr != nil {
+						return nil, vErr
+					}
+					return va.Manifest, nil
+				},
+				PresetLoader: func(provider, name string) (map[string]any, error) {
+					vp, vErr := snap.VerifyPreset(provider, name, nil)
+					if vErr != nil {
+						return nil, vErr
+					}
+					return core.ReadConfigJSON(vp.Path, "CONFIG_ERROR")
+				},
+				Now: cli.Now,
 			}
-			emitLayer1CapWarnings(ctx, cli, appNames)
-			return cfg, nil
-		},
-		PresetLoader:  pOpts.PresetLoader, AppManifestLoader: pOpts.AppManifestLoader,
-		AdapterFactory: func(cfg core.ProjectConfig) (*core.MCPAdapterBundle, error) {
-			reg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, Apps: cfg.Apps})
-			fg, _ := reg.Forge()
-			ws, _ := reg.Workspace()
-			trs, _ := reg.Trackers()
-			rvs, _ := reg.Reviewers()
-			return &core.MCPAdapterBundle{Forge: fg, Workspace: ws, Trackers: trs, Reviewers: rvs, ActionResolver: reg.ActionResolver(), Close: reg.Close}, nil
-		},
-		AdapterCaller: func(callCtx context.Context, app, action string, callArgs map[string]any, sess string) (map[string]any, error) {
-			host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: pf.s("project-root"), StateDir: cli.Env.StateDir, Resolver: resolveVerifiedApp})
-			defer host.Close()
-			raw, err := host.Call(callCtx, app, nil, action, map[string]any{"args": callArgs, "session_id": sess}, CallOptions{})
-			if err != nil {
-				return nil, err
+			scope := core.MCPRequestScope{
+				ConfigLoader:       func(root string) (core.ProjectConfig, error) { return core.LoadConfig(root, pOpts) },
+				GlobalConfigLoader: func() (core.ProjectConfig, error) { _, cfg, gErr := ResolveGlobalConfig(cli.Env.HomeDir, lockData); return cfg, gErr },
+				GlobalConfigSaver: func(raw map[string]any) (core.ProjectConfig, error) {
+					var cfg core.ProjectConfig
+					err := withHomeConfigLock(callCtx, cli.Env.HomeDir, func() error {
+						var saveErr error
+						_, cfg, saveErr = SaveHomeConfig(cli.Env.HomeDir, raw)
+						return saveErr
+					})
+					if err != nil {
+						return core.ProjectConfig{}, err
+					}
+					_, _ = SyncGlobalRules(callCtx, SyncRulesOptions{Env: &cli.Env})
+					var appNames []string
+					for _, b := range cfg.Apps {
+						if b.Enabled {
+							appNames = append(appNames, b.App)
+						}
+					}
+					emitLayer1CapWarnings(callCtx, cli, appNames)
+					return cfg, nil
+				},
+				PresetLoader:      pOpts.PresetLoader,
+				AppManifestLoader: pOpts.AppManifestLoader,
+				AdapterFactory: func(cfg core.ProjectConfig) (*core.MCPAdapterBundle, error) {
+					reg := NewAppRegistry(AppRegistryOptions{HomeDir: cli.Env.HomeDir, ProjectRoot: cfg.ProjectRoot, Repo: cfg.Repo, DefaultBranch: cfg.DefaultBranch, StateDir: cli.Env.StateDir, Apps: cfg.Apps, Lock: snap})
+					fg, _ := reg.Forge()
+					ws, _ := reg.Workspace()
+					trs, _ := reg.Trackers()
+					rvs, _ := reg.Reviewers()
+					return &core.MCPAdapterBundle{Forge: fg, Workspace: ws, Trackers: trs, Reviewers: rvs, ActionResolver: reg.ActionResolver(), Close: reg.Close}, nil
+				},
+				AdapterCaller: func(adCtx context.Context, app, action string, callArgs map[string]any, sess string) (map[string]any, error) {
+					host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: pf.s("project-root"), StateDir: cli.Env.StateDir, Resolver: func(hd, an string) (ResolvedApp, error) { return resolveVerifiedAppWithLock(hd, an, nil, snap) }})
+					defer host.Close()
+					raw, cErr := host.Call(adCtx, app, nil, action, map[string]any{"args": callArgs, "session_id": sess}, CallOptions{})
+					if cErr != nil {
+						return nil, cErr
+					}
+					if m, ok := raw.(map[string]any); ok {
+						return m, nil
+					}
+					return map[string]any{"result": raw}, nil
+				},
 			}
-			if m, ok := raw.(map[string]any); ok {
-				return m, nil
-			}
-			return map[string]any{"result": raw}, nil
+			return scope, nil, nil
 		},
 		SensitiveKeys: sensKeys, AdapterTools: adTools, Now: cli.Now,
 	})

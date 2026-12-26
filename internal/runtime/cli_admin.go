@@ -922,15 +922,18 @@ func listAppsPayload(homeDir string) (map[string]any, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	lk, err := ReadAppsLock(homeDir)
+	snap, err := ReadAppsLockSnapshot(homeDir)
 	if err != nil {
 		return nil, "", err
 	}
+	lk := snap.RawClone()
 	apps, harnesses, lines := make([]map[string]any, 0, len(installed)), []string{}, []string{}
 	for _, info := range installed {
 		mf := map[string]any{}
-		if b, err := os.ReadFile(filepath.Join(homeDir, "apps", info.Name, "app.json")); err == nil {
-			_ = json.Unmarshal(b, &mf)
+		if ad, aErr := snap.AppDir(info.Name); aErr == nil && ad != "" {
+			if b, err := os.ReadFile(filepath.Join(ad, "app.json")); err == nil {
+				_ = json.Unmarshal(b, &mf)
+			}
 		}
 		src, srcType := firstNonEmptyRT(info.Source, "official"), "private"
 		if src == "local" || src == "official" {

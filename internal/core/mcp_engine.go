@@ -33,6 +33,19 @@ type MCPAdapterBundle struct {
 	Close                 func()
 }
 
+// MCPRequestScope supplies per-call callbacks scoped to a single CallTool invocation.
+type MCPRequestScope struct {
+	ConfigLoader       func(projectRoot string) (ProjectConfig, error)
+	GlobalConfigLoader func() (ProjectConfig, error)
+	GlobalConfigSaver  func(raw map[string]any) (ProjectConfig, error)
+	AdapterFactory     func(cfg ProjectConfig) (*MCPAdapterBundle, error)
+	PresetLoader       PresetLoader
+	AppManifestLoader  AppManifestLoader
+	ActionResolver     HookActionResolver
+	AdapterToolRunner  func(ctx context.Context, tool AdapterMCPTool, args map[string]any, sessionID *string) (map[string]any, error)
+	AdapterCaller      func(ctx context.Context, app, action string, args map[string]any, sessionID string) (map[string]any, error)
+}
+
 // MCPServerOptions configures an MCPServer instance.
 type MCPServerOptions struct {
 	Mode                   ToolMode
@@ -53,6 +66,7 @@ type MCPServerOptions struct {
 	AdapterTools           []AdapterMCPTool
 	AdapterToolRunner      func(ctx context.Context, tool AdapterMCPTool, args map[string]any, sessionID *string) (map[string]any, error)
 	AdapterCaller          func(ctx context.Context, app, action string, args map[string]any, sessionID string) (map[string]any, error)
+	RequestScopeFactory    func(ctx context.Context) (MCPRequestScope, func(), error)
 	Now                    *time.Time
 }
 
@@ -76,6 +90,7 @@ type MCPServer struct {
 	adapterTools                   map[string]AdapterMCPTool
 	adapterOrder                   []string
 	adapterRunner                  func(context.Context, AdapterMCPTool, map[string]any, *string) (map[string]any, error)
+	requestScopeFactory            func(context.Context) (MCPRequestScope, func(), error)
 	now                            *time.Time
 }
 
@@ -174,8 +189,42 @@ func NewMCPServer(opts MCPServerOptions) (*MCPServer, error) {
 		root: root, cfg: opts.Config, ws: opts.Workspace, fg: opts.Forge, st: opts.State,
 		cfgLoader: loader, globalCfgLoader: opts.GlobalConfigLoader, globalCfgSaver: opts.GlobalConfigSaver, adapterFactory: opts.AdapterFactory, presetLoader: opts.PresetLoader,
 		manifestLoader: opts.AppManifestLoader, actionResolver: opts.ActionResolver,
-		sensitiveKeys: sk, sensitiveRe: skr, adapterTools: byMode, adapterOrder: order, adapterRunner: runner, now: opts.Now,
+		sensitiveKeys: sk, sensitiveRe: skr, adapterTools: byMode, adapterOrder: order, adapterRunner: runner, requestScopeFactory: opts.RequestScopeFactory, now: opts.Now,
 	}, nil
+}
+
+func (s *MCPServer) applyRequestScope(sc MCPRequestScope) *MCPServer {
+	c := *s
+	if sc.ConfigLoader != nil {
+		c.cfg, c.cfgLoader = nil, sc.ConfigLoader
+	}
+	if sc.GlobalConfigLoader != nil {
+		c.globalCfgLoader = sc.GlobalConfigLoader
+	}
+	if sc.GlobalConfigSaver != nil {
+		c.globalCfgSaver = sc.GlobalConfigSaver
+	}
+	if sc.AdapterFactory != nil {
+		c.adapterFactory = sc.AdapterFactory
+	}
+	if sc.PresetLoader != nil {
+		c.presetLoader = sc.PresetLoader
+	}
+	if sc.AppManifestLoader != nil {
+		c.manifestLoader = sc.AppManifestLoader
+	}
+	if sc.ActionResolver != nil {
+		c.actionResolver = sc.ActionResolver
+	}
+	if sc.AdapterToolRunner != nil {
+		c.adapterRunner = sc.AdapterToolRunner
+	} else if sc.AdapterCaller != nil {
+		caller := sc.AdapterCaller
+		c.adapterRunner = func(ctx context.Context, t AdapterMCPTool, args map[string]any, sess *string) (map[string]any, error) {
+			return caller(ctx, t.App, t.Action, args, derefStr(sess))
+		}
+	}
+	return &c
 }
 
 // ListTools returns JSON-schema descriptors for built-in and adapter tools in this server mode.
@@ -398,6 +447,16 @@ func (s *MCPServer) CallTool(ctx context.Context, name string, arguments map[str
 		sessPtr = &sVal
 	}
 
+	if s.requestScopeFactory != nil {
+		sc, cleanup, err := s.requestScopeFactory(ctx)
+		if err != nil {
+			return mcpErr(errCodeOf(err), s.redactStr(err.Error()))
+		}
+		if cleanup != nil {
+			defer cleanup()
+		}
+		s = s.applyRequestScope(sc)
+	}
 	if isAdapter {
 		return s.callAdapterTool(ctx, s.adapterTools[name], a, sessPtr)
 	}

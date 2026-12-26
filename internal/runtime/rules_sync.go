@@ -105,6 +105,7 @@ type HarnessSyncFunc func(ctx context.Context, harnessName string, req HarnessSy
 // SyncRulesOptions configures SyncProjectRules and SyncKnownProjects.
 type SyncRulesOptions struct {
 	Env                     *RuntimeEnv
+	Lock                    *AppsLockSnapshot
 	RecordKnown             *bool
 	DeliveryGateBin, OSName string
 	ConfigLoader            func(projectRoot string) (core.ProjectConfig, error)
@@ -1084,7 +1085,14 @@ func collectAppStaticFiles(appDir string) (map[string]string, error) {
 	return files, nil
 }
 
-func collectRuleAndPresetDocs(homeDir string, lockData map[string]any, cfg core.ProjectConfig) ([]string, []string, []RuleDoc, []PresetRuleDoc, error) {
+func resolveSyncLock(homeDir string, snap *AppsLockSnapshot) (*AppsLockSnapshot, error) {
+	if snap != nil {
+		return snap, nil
+	}
+	return ReadAppsLockSnapshot(homeDir)
+}
+
+func collectRuleAndPresetDocs(homeDir string, snap *AppsLockSnapshot, cfg core.ProjectConfig) ([]string, []string, []RuleDoc, []PresetRuleDoc, error) {
 	activeApps, rulesApps := []string{}, []string{}
 	for _, b := range cfg.Apps {
 		if !b.Enabled {
@@ -1101,10 +1109,11 @@ func collectRuleAndPresetDocs(homeDir string, lockData map[string]any, cfg core.
 	}
 	var rules []RuleDoc
 	for _, appName := range activeApps {
-		if _, err := VerifyInstalledApp(homeDir, appName, lockData); err != nil {
+		va, err := snap.VerifyApp(appName)
+		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		appDir := filepath.Join(homeDir, "apps", appName)
+		appDir := va.AppDir
 		agentsMD, err := readOptionalDoc(filepath.Join(appDir, "AGENTS.md"))
 		if err != nil {
 			return nil, nil, nil, nil, err
@@ -1127,10 +1136,11 @@ func collectRuleAndPresetDocs(homeDir string, lockData map[string]any, cfg core.
 	}
 	var presetDocs []PresetRuleDoc
 	for _, pref := range cfg.GuidancePresets {
-		pPath, err := VerifyInstalledPreset(homeDir, pref.App, pref.Name, lockData, nil)
+		vp, err := snap.VerifyPreset(pref.App, pref.Name, nil)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
+		pPath := vp.Path
 		if filepath.Base(pPath) != "preset.json" {
 			continue
 		}
@@ -1154,15 +1164,16 @@ func SyncGlobalRules(ctx context.Context, opts SyncRulesOptions) (SyncGlobalResu
 	if opts.Env != nil {
 		env = *opts.Env
 	}
-	lockData, err := ReadAppsLock(env.HomeDir)
+	snap, err := resolveSyncLock(env.HomeDir, opts.Lock)
 	if err != nil {
 		return SyncGlobalResult{}, err
 	}
+	lockData := snap.RawClone()
 	homeCfg, cfg, err := ResolveGlobalConfig(env.HomeDir, lockData)
 	if err != nil {
 		return SyncGlobalResult{}, err
 	}
-	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, lockData, cfg)
+	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, snap, cfg)
 	if err != nil {
 		return SyncGlobalResult{}, err
 	}
@@ -1231,10 +1242,11 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 	if err != nil {
 		return SyncProjectResult{}, err
 	}
-	lockData, err := ReadAppsLock(env.HomeDir)
+	snap, err := resolveSyncLock(env.HomeDir, opts.Lock)
 	if err != nil {
 		return SyncProjectResult{}, err
 	}
+	lockData := snap.RawClone()
 	var cfg core.ProjectConfig
 	if opts.ConfigLoader != nil {
 		cfg, err = opts.ConfigLoader(root)
@@ -1253,12 +1265,12 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 				return mf, lErr
 			},
 			PresetLoader: func(provider, name string) (map[string]any, error) {
-				pPath, vErr := VerifyInstalledPreset(env.HomeDir, provider, name, lockData, nil)
+				vp, vErr := snap.VerifyPreset(provider, name, nil)
 				captureTamper(vErr)
 				if vErr != nil {
 					return nil, vErr
 				}
-				return core.ReadConfigJSON(pPath, "CONFIG_ERROR")
+				return core.ReadConfigJSON(vp.Path, "CONFIG_ERROR")
 			},
 		})
 		if tamperErr != nil {
@@ -1269,7 +1281,7 @@ func SyncProjectRules(ctx context.Context, projectRoot string, opts SyncRulesOpt
 		return SyncProjectResult{}, err
 	}
 
-	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, lockData, cfg)
+	activeApps, rulesApps, rules, presetDocs, err := collectRuleAndPresetDocs(env.HomeDir, snap, cfg)
 	if err != nil {
 		return SyncProjectResult{}, err
 	}

@@ -34,6 +34,7 @@ type AppRegistryOptions struct {
 	Apps                                                []core.AppBinding
 	Host                                                *AppHost
 	Resolver                                            AppResolver
+	Lock                                                *AppsLockSnapshot
 }
 
 // GuardEvalPayload holds normalized inputs for concurrent guard rule evaluation.
@@ -62,6 +63,7 @@ type AppRegistry struct {
 	guardBudget   time.Duration
 	apps          []core.AppBinding
 	host          *AppHost
+	lock          *AppsLockSnapshot
 
 	mu        sync.Mutex
 	manifests map[string]map[string]any
@@ -77,7 +79,13 @@ func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
 	if host == nil {
 		resolver := opts.Resolver
 		if resolver == nil {
-			resolver = resolveVerifiedApp
+			if snap := opts.Lock; snap != nil {
+				resolver = func(homeDir, appName string) (ResolvedApp, error) {
+					return resolveVerifiedAppWithLock(homeDir, appName, nil, snap)
+				}
+			} else {
+				resolver = resolveVerifiedApp
+			}
 		}
 		host = NewAppHost(AppHostConfig{
 			HomeDir:       opts.HomeDir,
@@ -105,6 +113,7 @@ func NewAppRegistry(opts AppRegistryOptions) *AppRegistry {
 		guardBudget:   budget,
 		apps:          append([]core.AppBinding(nil), opts.Apps...),
 		host:          host,
+		lock:          opts.Lock,
 		manifests:     map[string]map[string]any{},
 	}
 }
@@ -137,15 +146,30 @@ func toStringSlice(raw any) []string {
 }
 
 func resolveVerifiedApp(homeDir, appName string) (ResolvedApp, error) {
-	lockEnt, err := VerifyInstalledApp(homeDir, appName, nil)
-	if err != nil {
-		return ResolvedApp{}, err
+	return resolveVerifiedAppWithLock(homeDir, appName, nil, nil)
+}
+
+func resolveVerifiedAppWithLock(homeDir, appName string, lockData map[string]any, snap *AppsLockSnapshot) (ResolvedApp, error) {
+	var (
+		lockEnt, mf map[string]any
+		appDir      string
+		err         error
+	)
+	if snap != nil {
+		va, vErr := snap.VerifyApp(appName)
+		if vErr != nil {
+			return ResolvedApp{}, vErr
+		}
+		lockEnt, mf, appDir = va.Entry, va.Manifest, va.AppDir
+	} else {
+		if lockEnt, err = VerifyInstalledApp(homeDir, appName, lockData); err != nil {
+			return ResolvedApp{}, err
+		}
+		if mf, err = LoadVerifiedAppManifest(homeDir, appName, lockData); err != nil {
+			return ResolvedApp{}, err
+		}
+		appDir = resolveAppDirFromEntry(homeDir, appName, lockEnt)
 	}
-	mf, err := LoadVerifiedAppManifest(homeDir, appName, nil)
-	if err != nil {
-		return ResolvedApp{}, err
-	}
-	appDir := filepath.Join(homeDir, "apps", appName)
 	src := strVal(lockEnt["source"])
 	kind := strVal(lockEnt["kind"])
 	if kind == "skill" || isPureSkillManifest(mf) {
@@ -200,6 +224,9 @@ func (r *AppRegistry) loadManifest(appName string, lockData map[string]any) (map
 	}
 	r.mu.Unlock()
 
+	if lockData == nil && r.lock != nil {
+		lockData = r.lock.RawClone()
+	}
 	mf, err := LoadVerifiedAppManifest(r.homeDir, appName, lockData)
 	if err != nil {
 		return nil, err
@@ -237,8 +264,13 @@ func (r *AppRegistry) aliasMap(lockData map[string]any) map[string]string {
 
 // CollectSensitiveKeys gathers guard.sensitive_keys globally across all installed apps in apps.lock.json.
 func (r *AppRegistry) CollectSensitiveKeys() ([]string, error) {
-	lockData, err := ReadAppsLock(r.homeDir)
-	if err != nil {
+	var (
+		lockData map[string]any
+		err      error
+	)
+	if r.lock != nil {
+		lockData = r.lock.RawClone()
+	} else if lockData, err = ReadAppsLock(r.homeDir); err != nil {
 		return nil, err
 	}
 	appsMap, _ := lockData["apps"].(map[string]any)
