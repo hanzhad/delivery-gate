@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -28,6 +31,7 @@ type fileStamp struct {
 }
 
 type manifestCacheEntry struct {
+	revKey    string
 	lockStamp fileStamp
 	appStamps []fileStamp
 	manifest  M
@@ -146,24 +150,69 @@ func (s *Server) ensureCache() *serverCache {
 	return s.cache
 }
 
-// loadVerifiedManifest returns a cached verified manifest when lock and app file stamps match.
+func (s *Server) snapshotFromLock(lock M) *runtime.AppsLockSnapshot {
+	if lock == nil {
+		snap, err := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+		if err != nil {
+			return nil
+		}
+		return snap
+	}
+	snap, err := runtime.NewSnapshotFromMap(s.Env.HomeDir, lock)
+	if err != nil {
+		return nil
+	}
+	return snap
+}
+
+func appManifestRevKey(appName string, lockEnt M) string {
+	if len(lockEnt) == 0 {
+		return appName + "\x00unlocked"
+	}
+	raw, _ := json.Marshal(lockEnt["files"])
+	sum := sha256.Sum256(raw)
+	return appName + "\x00" + strF(lockEnt, "revision") + "\x00" + strF(lockEnt, "dir") + "\x00" + hex.EncodeToString(sum[:8])
+}
+
+// loadVerifiedManifest returns a cached verified manifest keyed by revision/digest, lock, and app file stamps.
 func (s *Server) loadVerifiedManifest(appName string, lock M) (M, error) {
 	if _, err := runtime.SafeIdentifier(appName); err != nil {
 		return nil, err
 	}
+	snap := s.snapshotFromLock(lock)
+	var lockEnt M
+	var appDir string
+	if snap != nil {
+		lockEnt, _ = snap.AppEntry(appName)
+		appDir, _ = snap.AppDir(appName)
+	}
 	c := s.ensureCache()
+	revKey := appManifestRevKey(appName, lockEnt)
 	lockStamp := statFileStamp(filepath.Join(s.Env.HomeDir, "apps.lock.json"), "apps.lock.json")
-	appStamps := dirFileStamps(filepath.Join(s.Env.HomeDir, "apps", appName))
+	var appStamps []fileStamp
+	if appDir != "" {
+		appStamps = dirFileStamps(appDir)
+	}
 	c.mu.Lock()
-	if ent, ok := c.manifests[appName]; ok && ent.lockStamp == lockStamp && equalStamps(ent.appStamps, appStamps) {
+	if ent, ok := c.manifests[appName]; ok && ent.revKey == revKey && ent.lockStamp == lockStamp && equalStamps(ent.appStamps, appStamps) {
 		mf, err := cloneMap(ent.manifest), ent.err
 		c.mu.Unlock()
 		return mf, err
 	}
 	c.mu.Unlock()
-	mf, err := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, appName, lock)
+	var mf M
+	var err error
+	if snap != nil {
+		if va, vErr := snap.VerifyApp(appName); vErr == nil {
+			mf = va.Manifest
+		} else {
+			err = vErr
+		}
+	} else {
+		mf, err = runtime.LoadVerifiedAppManifest(s.Env.HomeDir, appName, lock)
+	}
 	c.mu.Lock()
-	c.manifests[appName] = manifestCacheEntry{lockStamp: lockStamp, appStamps: appStamps, manifest: cloneMap(mf), err: err}
+	c.manifests[appName] = manifestCacheEntry{revKey: revKey, lockStamp: lockStamp, appStamps: appStamps, manifest: cloneMap(mf), err: err}
 	c.mu.Unlock()
 	return cloneMap(mf), err
 }
@@ -203,6 +252,7 @@ func (s *Server) resolveGlobalConfig(lock M) (runtime.HomeConfig, core.ProjectCo
 			tamperErr = e
 		}
 	}
+	snap := s.snapshotFromLock(lock)
 	cfg, pErr := core.ParseGlobalConfig(homeConfigCoreMap(hc), core.ParseOptions{
 		AppManifestLoader: func(appName string) (M, error) {
 			mf, lErr := s.loadVerifiedManifest(appName, lock)
@@ -210,7 +260,17 @@ func (s *Server) resolveGlobalConfig(lock M) (runtime.HomeConfig, core.ProjectCo
 			return mf, lErr
 		},
 		PresetLoader: func(provider, name string) (M, error) {
-			pPath, vErr := runtime.VerifyInstalledPreset(s.Env.HomeDir, provider, name, lock, nil)
+			var pPath string
+			var vErr error
+			if snap != nil {
+				if vp, err := snap.VerifyPreset(provider, name, nil); err == nil {
+					pPath = vp.Path
+				} else {
+					vErr = err
+				}
+			} else {
+				pPath, vErr = runtime.VerifyInstalledPreset(s.Env.HomeDir, provider, name, lock, nil)
+			}
 			captureTamper(vErr)
 			if vErr != nil {
 				return nil, vErr
@@ -268,11 +328,15 @@ func (s *Server) handleAppDocs(name string) (any, error) {
 	if _, err := runtime.SafeIdentifier(name); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
 	}
-	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-	lockEnt := mapOrNil(mapOrNil(lock["apps"])[name])
-	appDir := filepath.Join(s.Env.HomeDir, "apps", name)
+	snap, _ := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+	var lockEnt M
+	var appDir string
+	if snap != nil {
+		lockEnt, _ = snap.AppEntry(name)
+		appDir, _ = snap.AppDir(name)
+	}
 	lstat, err := os.Lstat(appDir)
-	if err != nil || lstat.Mode()&os.ModeSymlink != 0 || !lstat.IsDir() || len(lockEnt) == 0 {
+	if appDir == "" || err != nil || lstat.Mode()&os.ModeSymlink != 0 || !lstat.IsDir() || len(lockEnt) == 0 {
 		return nil, core.NewConfigError("NOT_FOUND", "unknown app:"+name)
 	}
 	realRoot, err := filepath.EvalSymlinks(appDir)
@@ -354,12 +418,18 @@ func (s *Server) readInstalledStoreDoc(src, rel string) ([]byte, bool) {
 	if _, err := runtime.SafeIdentifier(appName); err != nil || docName == "" || docName == "." || docName == ".." {
 		return nil, false
 	}
-	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-	lockEnt := mapOrNil(mapOrNil(lock["apps"])[appName])
-	if len(lockEnt) == 0 || strF(lockEnt, "source") != src {
+	snap, _ := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+	if snap == nil {
 		return nil, false
 	}
-	appDir := filepath.Join(s.Env.HomeDir, "apps", appName)
+	lockEnt, ok := snap.AppEntry(appName)
+	if !ok || len(lockEnt) == 0 || strF(lockEnt, "source") != src {
+		return nil, false
+	}
+	appDir, err := snap.AppDir(appName)
+	if err != nil || appDir == "" {
+		return nil, false
+	}
 	lstat, err := os.Lstat(appDir)
 	if err != nil || lstat.Mode()&os.ModeSymlink != 0 || !lstat.IsDir() {
 		return nil, false

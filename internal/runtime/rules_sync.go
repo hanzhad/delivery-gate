@@ -886,7 +886,7 @@ func writeManagedRuleFile(target, marker, body string) error {
 			return trustErr("TAMPER_DETECTED", "refusing to overwrite unmanaged rule file:"+target, rErr)
 		}
 	}
-	return os.WriteFile(target, []byte(body), 0o600)
+	return writeFileAtomicWithRetry(target, []byte(body), 0o600)
 }
 
 func pruneSlugDir(rulesDir, slug string, keepApps, keepPresets map[string]bool) ([]string, error) {

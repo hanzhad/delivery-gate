@@ -221,22 +221,10 @@ func SetReadonly(p string, executable bool) error {
 	return os.Chmod(p, mode)
 }
 
-func atomicWriteJSON(dst string, data any, mode os.FileMode) (string, error) {
-	if err := trustNoSym(dst); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return "", err
-	}
-	_ = ClearReadonly(dst)
-	raw, err := json.MarshalIndent(data, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	raw = append(raw, '\n')
+func writeFileAtomicWithRetry(dst string, raw []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
 	if err != nil {
-		return "", err
+		return err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -251,14 +239,14 @@ func atomicWriteJSON(dst string, data any, mode os.FileMode) (string, error) {
 	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", err
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", err
+		return err
 	}
 	_ = os.Chmod(tmpPath, mode)
 	var rErr error
@@ -270,10 +258,29 @@ func atomicWriteJSON(dst string, data any, mode os.FileMode) (string, error) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if rErr != nil {
-		return "", rErr
+		return rErr
 	}
 	cleanup = false
 	_ = os.Chmod(dst, mode)
+	return nil
+}
+
+func atomicWriteJSON(dst string, data any, mode os.FileMode) (string, error) {
+	if err := trustNoSym(dst); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return "", err
+	}
+	_ = ClearReadonly(dst)
+	raw, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	raw = append(raw, '\n')
+	if err := writeFileAtomicWithRetry(dst, raw, mode); err != nil {
+		return "", err
+	}
 	return dst, nil
 }
 
