@@ -602,8 +602,11 @@ func (h *AppHost) Process(appName string, options map[string]any) (*AppProcess, 
 	if err != nil {
 		return nil, wrapHostErr(err, appName, res.Source)
 	}
+	if strings.TrimSpace(res.AppDir) == "" {
+		return nil, newAppHostError("missing app dir:"+appName, "BLOCKED_INFRA", appName, res.Source, nil)
+	}
 	h.procs[key] = NewAppProcess(AppProcessConfig{
-		AppName: appName, AppKind: res.Kind, Command: cmd, ManifestCapabilities: res.Capabilities, Env: env, Dir: firstNonEmptyRT(res.AppDir, filepath.Join(h.cfg.HomeDir, "apps", appName)), Timeout: h.cfg.Timeout,
+		AppName: appName, AppKind: res.Kind, Command: cmd, ManifestCapabilities: res.Capabilities, Env: env, Dir: res.AppDir, Timeout: h.cfg.Timeout,
 		InitParams: map[string]any{"app": appName, "config": map[string]any{"repo": h.cfg.Repo, "default_branch": h.cfg.DefaultBranch, "project_root": h.cfg.ProjectRoot, "options": optsCopy}, "env": map[string]any{"home_dir": h.cfg.HomeDir, "state_dir": h.cfg.StateDir}},
 	})
 	return h.procs[key], nil
