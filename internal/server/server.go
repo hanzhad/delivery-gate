@@ -227,9 +227,17 @@ func strSl(v any) []string {
 	return out
 }
 func (s *Server) parseOpts(lock M) core.ParseOptions {
+	snap := s.snapshotFromLock(lock)
 	return core.ParseOptions{
 		AppManifestLoader: func(a string) (M, error) { return s.loadVerifiedManifest(a, lock) },
 		PresetLoader: func(prov, name string) (M, error) {
+			if snap != nil {
+				if vp, err := snap.VerifyPreset(prov, name, nil); err != nil {
+					return nil, err
+				} else {
+					return core.ReadConfigJSON(vp.Path, "CONFIG_ERROR")
+				}
+			}
 			if p, err := runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil); err != nil {
 				return nil, err
 			} else {
@@ -513,6 +521,7 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 		if err != nil {
 			return M{"ok": true, "project": kp, "config_error": err.Error(), "roles": M{}, "presets": []M{}, "apps": []M{}, "rules": []string{}, "skills": []string{}, "env_status": []runtime.EnvKeyStatus{}, "env_file": envFile}, nil
 		}
+		snap := s.snapshotFromLock(lock)
 		lockApps, lockPresets := mapOrNil(lock["apps"]), mapOrNil(lock["presets"])
 		presetsOut, presetApps := []M{}, map[string]bool{}
 		for _, pr := range cfg.Presets {
@@ -520,7 +529,18 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 			lEnt := mapOrNil(lockPresets[ref])
 			src, srcURL := strF(lEnt, "source"), strF(lEnt, "source_url")
 			pEnt := M{"ref": ref, "app": pr.App, "name": pr.Name, "version": strF(lEnt, "version"), "source": src, "source_url": srcURL, "github_url": githubURLFromSource(srcURL, "presets", pr.Name)}
-			if pPath, pErr := runtime.VerifyInstalledPreset(s.Env.HomeDir, pr.App, pr.Name, lock, nil); pErr == nil {
+			var pPath string
+			var pErr error
+			if snap != nil {
+				if vp, err := snap.VerifyPreset(pr.App, pr.Name, nil); err == nil {
+					pPath = vp.Path
+				} else {
+					pErr = err
+				}
+			} else {
+				pPath, pErr = runtime.VerifyInstalledPreset(s.Env.HomeDir, pr.App, pr.Name, lock, nil)
+			}
+			if pErr == nil && pPath != "" {
 				if pDoc, dErr := core.ReadConfigJSON(pPath, "CONFIG_ERROR"); dErr == nil {
 					pEnt["config"] = pDoc
 					for appID := range mapOrNil(pDoc["apps"]) {
@@ -542,11 +562,26 @@ func (s *Server) handleProjRoute(r *http.Request, kp runtime.KnownProject, route
 				continue
 			}
 			seen[b.App] = true
-			mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
-			appDir, provs, allow, pfxs := filepath.Join(s.Env.HomeDir, "apps", b.App), strSl(mf["provides"]), strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
-			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
-			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
-			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
+			var mf M
+			var mErr error
+			var appDir string
+			if snap != nil {
+				if va, vErr := snap.VerifyApp(b.App); vErr == nil {
+					mf, appDir = va.Manifest, va.AppDir
+				} else {
+					mErr = vErr
+					appDir, _ = snap.AppDir(b.App)
+				}
+			} else {
+				mf, mErr = runtime.LoadVerifiedAppManifest(s.Env.HomeDir, b.App, lock)
+			}
+			provs, allow, pfxs := strSl(mf["provides"]), strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
+			var ag, sk, rm []byte
+			if appDir != "" {
+				ag, _ = os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
+				sk, _ = os.ReadFile(filepath.Join(appDir, "SKILL.md"))
+				rm, _ = os.ReadFile(filepath.Join(appDir, "README.md"))
+			}
 			statuses, missingKeys, _ := runtime.InspectProjectAppEnv(kp.ProjectRoot, b.App, allow, pfxs, nil)
 			if missingKeys == nil {
 				missingKeys = []string{}
@@ -949,15 +984,22 @@ func (s *Server) handleGlobalGet() (any, error) {
 	homeCfg, cfg, cfgErr := s.resolveGlobalConfig(lock)
 	skills, guards, harnesses, appsOut := []string{}, []M{}, []M{}, []M{}
 	guardByApp, appByName := map[string]M{}, map[string]M{}
+	snap := s.snapshotFromLock(lock)
 	lockApps := mapOrNil(lock["apps"])
 	addAppMeta := func(name string, mf M, provs []string) {
 		if _, exists := appByName[name]; exists {
 			return
 		}
-		appDir := filepath.Join(s.Env.HomeDir, "apps", name)
-		hasRM := hasNonEmptyRegularFile(filepath.Join(appDir, "README.md"))
-		hasAG := hasNonEmptyRegularFile(filepath.Join(appDir, "AGENTS.md"))
-		hasSK := hasNonEmptyRegularFile(filepath.Join(appDir, "SKILL.md"))
+		var appDir string
+		if snap != nil {
+			appDir, _ = snap.AppDir(name)
+		}
+		var hasRM, hasAG, hasSK bool
+		if appDir != "" {
+			hasRM = hasNonEmptyRegularFile(filepath.Join(appDir, "README.md"))
+			hasAG = hasNonEmptyRegularFile(filepath.Join(appDir, "AGENTS.md"))
+			hasSK = hasNonEmptyRegularFile(filepath.Join(appDir, "SKILL.md"))
+		}
 		lockEnt := mapOrNil(lockApps[name])
 		src, srcURL := strF(lockEnt, "source"), strF(lockEnt, "source_url")
 		allow, pfxs := strSl(mf["env_allowlist"]), strSl(mf["env_prefixes"])
@@ -1247,10 +1289,13 @@ func (s *Server) handleAppUsage(name string) (any, error) {
 	if _, err := runtime.SafeIdentifier(name); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
 	}
-	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-	_, inLock := mapOrNil(lock["apps"])[name]
-	fi, statErr := os.Stat(filepath.Join(s.Env.HomeDir, "apps", name))
-	installed := inLock || (statErr == nil && fi.IsDir())
+	snap, _ := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+	var lock M
+	installed := false
+	if snap != nil {
+		lock = snap.RawClone()
+		_, installed = snap.AppEntry(name)
+	}
 	globalUsed, projUsed := s.appUsageIndex(lock, nil, nil)
 	projects := projUsed[name]
 	if projects == nil {
@@ -1303,11 +1348,15 @@ func (s *Server) handleAppFiles(r *http.Request, name string) (any, error) {
 	if _, err := runtime.SafeIdentifier(name); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid app name")
 	}
-	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
-	lockEnt := mapOrNil(mapOrNil(lock["apps"])[name])
-	appDir := filepath.Join(s.Env.HomeDir, "apps", name)
+	snap, _ := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+	var lockEnt M
+	var appDir string
+	if snap != nil {
+		lockEnt, _ = snap.AppEntry(name)
+		appDir, _ = snap.AppDir(name)
+	}
 	fi, err := os.Stat(appDir)
-	if err != nil || !fi.IsDir() || len(lockEnt) == 0 {
+	if appDir == "" || err != nil || !fi.IsDir() || len(lockEnt) == 0 {
 		return nil, core.NewConfigError("NOT_FOUND", "unknown app:"+name)
 	}
 	realRoot, err := filepath.EvalSymlinks(appDir)
@@ -1469,11 +1518,26 @@ func (s *Server) handlePresetInspect(r *http.Request) (any, error) {
 	if _, err := runtime.SafeIdentifier(src); err != nil {
 		return nil, core.NewConfigError("INVALID_ARGS", "invalid source")
 	}
-	lock, _ := runtime.ReadAppsLock(s.Env.HomeDir)
+	snap, _ := runtime.ReadAppsLockSnapshot(s.Env.HomeDir)
+	var lock M
+	if snap != nil {
+		lock = snap.RawClone()
+	}
 	lockPresets, lockApps := mapOrNil(lock["presets"]), mapOrNil(lock["apps"])
 	installed, version, srcURL, readme, agentsMD := false, "", "", "", ""
 	var presetDoc M
-	if pPath, pErr := runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil); pErr == nil {
+	var pPath string
+	var pErr error
+	if snap != nil {
+		if vp, err := snap.VerifyPreset(prov, name, nil); err == nil {
+			pPath = vp.Path
+		} else {
+			pErr = err
+		}
+	} else {
+		pPath, pErr = runtime.VerifyInstalledPreset(s.Env.HomeDir, prov, name, lock, nil)
+	}
+	if pErr == nil && pPath != "" {
 		doc, err := core.ReadConfigJSON(pPath, "CONFIG_ERROR")
 		if err != nil {
 			return nil, err
@@ -1541,8 +1605,19 @@ func (s *Server) handlePresetInspect(r *http.Request) (any, error) {
 			}
 		}
 		ent := M{"name": appName, "installed": false, "enabled": enabled, "config": appCfg}
-		if mf, mErr := runtime.LoadVerifiedAppManifest(s.Env.HomeDir, appName, lock); mErr == nil {
-			appDir := filepath.Join(s.Env.HomeDir, "apps", appName)
+		var mf M
+		var appDir string
+		var mErr error
+		if snap != nil {
+			if va, vErr := snap.VerifyApp(appName); vErr == nil {
+				mf, appDir = va.Manifest, va.AppDir
+			} else {
+				mErr = vErr
+			}
+		} else {
+			mf, mErr = runtime.LoadVerifiedAppManifest(s.Env.HomeDir, appName, lock)
+		}
+		if mErr == nil && appDir != "" {
 			ag, _ := os.ReadFile(filepath.Join(appDir, "AGENTS.md"))
 			sk, _ := os.ReadFile(filepath.Join(appDir, "SKILL.md"))
 			rm, _ := os.ReadFile(filepath.Join(appDir, "README.md"))
