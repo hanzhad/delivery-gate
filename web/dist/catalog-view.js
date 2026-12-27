@@ -13,6 +13,60 @@ export const CATALOG_CATEGORIES = [
   { id: "harnesses", label: "Harnesses", icon: "sliders" },
 ];
 
+export const OFFICIAL_CATALOG_CATEGORIES = [
+  { id: "presets", label: "Presets", icon: "layers" },
+  { id: "skills", label: "Skills", icon: "book-open" },
+  { id: "harnesses", label: "Harnesses", icon: "terminal" },
+  { id: "apps", label: "Apps", icon: "box" },
+  { id: "all", label: "All", icon: "grid" },
+];
+
+export const APP_DOMAINS = [
+  { id: "all", label: "All" },
+  { id: "security", label: "Security & Malware" },
+  { id: "git-pr", label: "Git & PR" },
+  { id: "trackers", label: "Trackers" },
+  { id: "workspaces", label: "Workspaces" },
+];
+
+export function shortArtifactName(name) {
+  const s = String(name || "").trim();
+  const idx = s.lastIndexOf("/");
+  return idx >= 0 ? s.slice(idx + 1) : s;
+}
+
+export function appDomainOf(item) {
+  const provides = (Array.isArray(item?.provides) ? item.provides : []).map((p) => String(p || "").toLowerCase());
+  const tags = (Array.isArray(item?.tags) ? item.tags : []).map((t) => String(t || "").toLowerCase());
+  const text = `${item?.name || ""} ${item?.description || ""} ${tags.join(" ")}`.toLowerCase();
+  if (provides.includes("guard") || /\b(guard|security|malware|osv|socket|archive|ai-config|lockfile|untrusted|secret|pin-vault)\b/.test(text)) return "security";
+  if (provides.includes("workspace") || /\b(workspace|container|devcontainer|slot|sandbox|ado)\b/.test(text)) return "workspaces";
+  if (provides.includes("tracker") || /\b(tracker|issue|linear|jira|github-issues|task-spec)\b/.test(text)) return "trackers";
+  if (provides.includes("forge") || provides.includes("reviewer") || provides.includes("hooks") || /\b(git|github|gitlab|pr|review|merge|check-run|diff|staging|breaker)\b/.test(text)) return "git-pr";
+  return "other";
+}
+
+export function presetGroupOf(item) {
+  if (item?.defaultGlobal || item?.meta?.default_global) return "global";
+  const tags = (Array.isArray(item?.tags) ? item.tags : []).map((t) => String(t || "").toLowerCase());
+  const text = `${item?.name || ""} ${item?.description || ""} ${tags.join(" ")}`.toLowerCase();
+  if (tags.includes("global") || /\b(global|guard|security)\b/.test(text)) return "global";
+  return "project";
+}
+
+const ROLE_ORDER = ["guard", "forge", "workspace", "reviewer", "hooks"];
+
+function appRoleOf(item) {
+  const provides = (Array.isArray(item?.provides) ? item.provides : []).map((p) => String(p || "").toLowerCase());
+  for (const r of ROLE_ORDER) {
+    if (provides.includes(r)) return r;
+  }
+  const kind = String(item?.kind || "").toLowerCase();
+  if (ROLE_ORDER.includes(kind)) return kind;
+  if (provides.includes("tracker") || kind === "tracker") return "forge";
+  return "hooks";
+}
+
 export function itemCategory(item) {
   const entityType = String(item?.entityType || "").toLowerCase();
   const presetType = String(item?.preset_type || item?.presetType || item?.meta?.preset_type || "").toLowerCase();
@@ -92,6 +146,8 @@ export function CatalogView({
   engineVersion = "", showCompat = false, onCategory = () => {}, onFolder = () => {},
   onTag = () => {}, onQuery = () => {}, onSelect = () => {}, renderActions = null, renderBadge = null,
   emptyTitle = "No matches", searchPlaceholder = "Search catalog", showSearch = true,
+  categories = CATALOG_CATEGORIES, richCards = false, registryBanner = null,
+  appScope = "all", appDomain = "all", onAppScope = null, onAppDomain = null,
 } = {}) {
   const list = Array.isArray(items) ? items : [];
   const counts = { all: list.length, apps: 0, skills: 0, presets: 0, projects: 0, harnesses: 0 };
@@ -102,10 +158,19 @@ export function CatalogView({
   const activeCat = String(category || "all").toLowerCase();
   const activeFolder = String(folder || "").trim().replace(/^\/+|\/+$/g, "");
   const activeTag = String(tag || "").trim().toLowerCase();
+  const activeScope = String(appScope || "all").toLowerCase();
+  const activeDomain = String(appDomain || "all").toLowerCase();
   const qLower = String(query || "").trim().toLowerCase();
 
   const filtered = list.filter((it) => {
-    if (activeCat !== "all" && itemCategory(it) !== activeCat) return false;
+    const catId = itemCategory(it);
+    if (activeCat !== "all" && catId !== activeCat) return false;
+    if (richCards && activeCat === "apps") {
+      const inPresets = Array.isArray(it?.inPresets) ? it.inPresets : [];
+      if (activeScope === "standalone" && inPresets.length > 0) return false;
+      if (activeScope === "preset" && inPresets.length === 0) return false;
+      if (activeDomain !== "all" && appDomainOf(it) !== activeDomain) return false;
+    }
     if (activeFolder) {
       const f = String(it?.folder || it?.meta?.folder || "").trim().replace(/^\/+|\/+$/g, "");
       if (f !== activeFolder && !f.startsWith(`${activeFolder}/`)) return false;
@@ -115,7 +180,8 @@ export function CatalogView({
     return true;
   });
 
-  const navBtns = CATALOG_CATEGORIES.map((cat) => {
+  const navList = Array.isArray(categories) && categories.length > 0 ? categories : CATALOG_CATEGORIES;
+  const navBtns = navList.map((cat) => {
     const active = activeCat === cat.id;
     const cls = active ? "dg-catalog-nav-btn dg-catalog-nav-btn--active" : "dg-catalog-nav-btn";
     const btn = el("button", { type: "button", className: cls, "aria-current": active ? "true" : "false", onClick: () => onCategory(cat.id) },
@@ -140,7 +206,7 @@ export function CatalogView({
 
   const search = el("input", { className: "dg-i", type: "search", value: query || "", placeholder: searchPlaceholder, "aria-label": searchPlaceholder, onInput: (e) => onQuery(e.target.value) });
 
-  const cards = filtered.map((it) => {
+  const renderStandardCard = (it) => {
     const provides = Array.isArray(it?.provides) ? it.provides : [];
     const visibleTags = normalizeTags(it?.tags, provides);
     const minVer = String(it?.minEngineVersion || it?.min_engine_version || it?.meta?.min_engine_version || "").trim();
@@ -172,9 +238,144 @@ export function CatalogView({
       visibleTags.length > 0 ? el("div", { className: "dg-tag-list" }, visibleTags.map((t) => tagChip(t, activeTag, null, onTag))) : null,
       incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,
       actionNode ? el("div", { className: "dg-catalog-card-foot" }, actionNode) : null);
-  });
+  };
 
-  const gridBody = cards.length > 0 ? el("div", { className: "dg-catalog-grid" }, cards) : EmptyState({ icon: "search", title: emptyTitle });
+  const renderRichCard = (it) => {
+    const catId = itemCategory(it);
+    const minVer = String(it?.minEngineVersion || it?.min_engine_version || it?.meta?.min_engine_version || "").trim();
+    const incompatible = showCompat && isEngineIncompatible(minVer, engineVersion);
+    const srcLabel = String(it?.source || "official");
+    const showSource = Boolean(registryBanner?.showInlineSource) || activeCat === "all";
+    const displayName = shortArtifactName(it?.name);
+    const verLabel = it?.version ? `v${String(it.version).replace(/^v/i, "")}` : "";
+
+    const badgeNode = renderBadge
+      ? renderBadge(it)
+      : (it?.installed ? el("span", { className: "dg-badge dg-badge--primary" }, "Installed") : null);
+    const onCardClick = (ev) => {
+      if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("button,a,summary,details,[role=\"switch\"]")) return;
+      onSelect(it);
+    };
+    const actionNode = incompatible
+      ? el("a", { className: "dg-btn dg-btn--tonal dg-ext", href: "#/upgrade" }, "Upgrade")
+      : (renderActions ? renderActions(it, { incompatible, minEngineVersion: minVer }) : null);
+
+    let archCls = "dg-card-app";
+    let cardIcon = it?.icon || "box";
+    const extraMeta = [];
+    const extraBody = [];
+
+    if (catId === "presets" || catId === "projects") {
+      archCls = "dg-card-preset";
+      cardIcon = "layers";
+      const grp = presetGroupOf(it) === "global" ? "Global Security" : "Project Workflows";
+      const reqApps = Array.isArray(it?.requiresApps) ? it.requiresApps : [];
+      extraMeta.push(el("span", { className: "dg-card-pill" }, grp));
+      if (reqApps.length > 0) {
+        extraMeta.push(el("span", { className: "dg-card-pill" }, `${reqApps.length} apps`));
+        extraBody.push(el("div", { className: "dg-preset-chips" }, reqApps.slice(0, 6).map((a) => el("span", { className: "dg-preset-chip" }, shortArtifactName(a)))));
+      }
+    } else if (catId === "skills") {
+      archCls = "dg-card-skill";
+      cardIcon = "book-open";
+      extraMeta.push(el("span", { className: "dg-card-pill" }, "playbook / zero-code"));
+    } else if (catId === "harnesses") {
+      archCls = "dg-card-harness";
+      cardIcon = "terminal";
+      const env = it?.harnessEnv === "IDE" ? "IDE" : "CLI";
+      extraMeta.push(el("span", { className: "dg-card-pill" }, env));
+    } else {
+      const role = appRoleOf(it);
+      archCls = `dg-card-app dg-role-${role}`;
+      const runtime = it?.runtime === "binary" ? "binary" : "declarative";
+      const inPresets = Array.isArray(it?.inPresets) ? it.inPresets : [];
+      extraMeta.push(el("span", { className: `dg-role-badge dg-role-badge--${role}` }, role));
+      extraMeta.push(el("span", { className: "dg-card-pill" }, runtime));
+      if (it?.requiresApiKey) {
+        extraMeta.push(el("span", { className: "dg-api-key-badge" }, Icon("key", { size: 12 }), "Requires API key"));
+      }
+      if (inPresets.length > 0) {
+        extraBody.push(el("div", { className: "dg-preset-chips" }, inPresets.slice(0, 3).map((p) => el("span", { className: "dg-preset-chip" }, `In: ${shortArtifactName(p)}`))));
+      }
+    }
+
+    const headSub = [verLabel, showSource ? el("span", { className: "dg-source-inline" }, srcLabel) : null].filter(Boolean);
+
+    return el("article", { className: `dg-catalog-card dg-catalog-card--clickable ${archCls}`, onClick: onCardClick },
+      el("div", { className: "dg-catalog-card-head" },
+        el("div", { className: "dg-ii" }, Icon(cardIcon, { size: 16 })),
+        el("div", { className: "dg-in", title: it?.name || "" }, displayName),
+        el("span", { className: "dg-catalog-card-open", "aria-hidden": "true" }, Icon("external-link", { size: 14 }))),
+      el("div", { className: "dg-catalog-card-meta" },
+        el("div", { className: "dg-tag-list" }, extraMeta),
+        badgeNode),
+      it?.description ? el("div", { className: "dg-catalog-card-desc" }, it.description) : null,
+      ...extraBody,
+      incompatible ? el("div", { className: "dg-compat-badge" }, Icon("alert-triangle", { size: 13 }), `Requires engine >= ${minVer}`) : null,
+      (actionNode || headSub.length > 0)
+        ? el("div", { className: "dg-catalog-card-foot" },
+            el("div", { className: "dg-im" }, ...headSub),
+            actionNode)
+        : null);
+  };
+
+  const renderCard = richCards ? renderRichCard : renderStandardCard;
+
+  const bannerNode = (richCards && registryBanner)
+    ? el("div", { className: "dg-registry-banner" },
+        Icon(registryBanner.icon || "shield", { size: 18 }),
+        el("div", { className: "dg-registry-banner-text" },
+          el("div", { className: "dg-registry-banner-title" }, registryBanner.title || ""),
+          registryBanner.subtitle ? el("div", { className: "dg-registry-banner-sub" }, registryBanner.subtitle) : null))
+    : null;
+
+  const scopeOptions = [
+    { id: "standalone", label: "Standalone" },
+    { id: "preset", label: "Included in presets" },
+    { id: "all", label: "All" },
+  ];
+  const appsFilterBar = (richCards && activeCat === "apps")
+    ? el("div", { className: "dg-apps-filter-bar" },
+        el("div", { className: "dg-apps-scope-switch", role: "group", "aria-label": "App scope" },
+          scopeOptions.map((opt) => {
+            const active = activeScope === opt.id;
+            const cls = active ? "dg-source-pill dg-source-pill--active" : "dg-source-pill";
+            return el("button", { type: "button", className: cls, "aria-pressed": active ? "true" : "false", onClick: () => { if (onAppScope) onAppScope(opt.id); } }, opt.label);
+          })),
+        el("div", { className: "dg-apps-domain-pills", role: "group", "aria-label": "App domain" },
+          APP_DOMAINS.map((dom) => {
+            const active = activeDomain === dom.id;
+            const cls = active ? "dg-filter-toggle dg-filter-toggle--active" : "dg-filter-toggle";
+            return el("button", { type: "button", className: cls, "aria-pressed": active ? "true" : "false", onClick: () => { if (onAppDomain) onAppDomain(dom.id); } }, dom.label);
+          })))
+    : null;
+
+  let gridBody = null;
+  if (filtered.length === 0) {
+    gridBody = EmptyState({ icon: "search", title: emptyTitle });
+  } else if (richCards && activeCat === "presets") {
+    const globals = filtered.filter((it) => presetGroupOf(it) === "global");
+    const workflows = filtered.filter((it) => presetGroupOf(it) !== "global");
+    const sections = [];
+    if (globals.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Global Security"), el("div", { className: "dg-catalog-grid" }, globals.map(renderCard))));
+    if (workflows.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Project Workflows"), el("div", { className: "dg-catalog-grid" }, workflows.map(renderCard))));
+    gridBody = el("div", { className: "dg-stack" }, sections);
+  } else if (richCards && activeCat === "all") {
+    const groups = [
+      { id: "presets", title: "Presets" },
+      { id: "skills", title: "Skills" },
+      { id: "harnesses", title: "Harnesses" },
+      { id: "apps", title: "Apps" },
+    ];
+    const sections = groups
+      .map((g) => ({ title: g.title, items: filtered.filter((it) => itemCategory(it) === g.id) }))
+      .filter((g) => g.items.length > 0)
+      .map((g) => el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, g.title), el("div", { className: "dg-catalog-grid" }, g.items.map(renderCard))));
+    gridBody = sections.length > 0 ? el("div", { className: "dg-stack" }, sections) : el("div", { className: "dg-catalog-grid" }, filtered.map(renderCard));
+  } else {
+    gridBody = el("div", { className: "dg-catalog-grid" }, filtered.map(renderCard));
+  }
+
   const searchBox = showSearch ? el("div", { className: "dg-catalog-search" }, search) : null;
-  return el("div", { className: "dg-catalog" }, sidebar, el("div", { className: "dg-catalog-main" }, searchBox, gridBody));
+  return el("div", { className: "dg-catalog" }, sidebar, el("div", { className: "dg-catalog-main" }, bannerNode, appsFilterBar, searchBox, gridBody));
 }
