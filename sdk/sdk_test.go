@@ -656,3 +656,157 @@ func TestHookOutcomeExtraFlattenedJSONMarshaling(t *testing.T) {
 		}
 	})
 }
+
+type fakeCommitGraphForge struct{}
+
+func (f *fakeCommitGraphForge) FetchPRSnapshot(context.Context, map[string]any) (any, error) {
+	return map[string]any{"pr_number": 1}, nil
+}
+func (f *fakeCommitGraphForge) CompareCommits(context.Context, map[string]any) ([]ChangedFile, error) {
+	return nil, nil
+}
+func (f *fakeCommitGraphForge) CreatePR(context.Context, map[string]any) (any, error) {
+	return map[string]any{"pr_number": 1}, nil
+}
+func (f *fakeCommitGraphForge) AssignPR(context.Context, map[string]any) error    { return nil }
+func (f *fakeCommitGraphForge) PostComment(context.Context, map[string]any) error { return nil }
+func (f *fakeCommitGraphForge) SquashMerge(context.Context, map[string]any) (MergeOutcome, error) {
+	errMsg := "head drifted"
+	return MergeOutcome{
+		Merged:         false,
+		MergeCommitOID: "",
+		Drifted:        true,
+		Error:          &errMsg,
+	}, nil
+}
+func (f *fakeCommitGraphForge) GetCommitTree(_ context.Context, p map[string]any) (string, error) {
+	sha, _ := p["sha"].(string)
+	return "tree-" + sha, nil
+}
+func (f *fakeCommitGraphForge) GetMergeBase(_ context.Context, p map[string]any) (string, error) {
+	b, _ := p["base_oid"].(string)
+	h, _ := p["head_oid"].(string)
+	return "mb-" + b + "-" + h, nil
+}
+
+var (
+	_ Forge            = (*fakeCommitGraphForge)(nil)
+	_ CommitGraphForge = (*fakeCommitGraphForge)(nil)
+)
+
+type fakeCommitGraphCallbackGuard struct{}
+
+func (f *fakeCommitGraphCallbackGuard) Eval(ctx context.Context, _ map[string]any) (GuardResult, error) {
+	treeSHA, err := CallForgeCommitTree(ctx, "acme/demo", "abc123")
+	if err != nil {
+		return GuardResult{}, err
+	}
+	mbSHA, err := CallForgeMergeBase(ctx, "acme/demo", "base1", "head2")
+	if err != nil {
+		return GuardResult{}, err
+	}
+	return GuardAllowResult(treeSHA + "|" + mbSHA), nil
+}
+
+func TestCommitGraphForgeDispatchErrorsAndMergeOutcome(t *testing.T) {
+	if ErrCodeForgeError != "FORGE_ERROR" {
+		t.Fatalf("ErrCodeForgeError = %q, want FORGE_ERROR", ErrCodeForgeError)
+	}
+	fe := ErrForgeError("api failed")
+	if fe == nil || fe.Code != ErrCodeForgeError || fe.Message != "api failed" {
+		t.Fatalf("ErrForgeError = %+v, want code=FORGE_ERROR message=api failed", fe)
+	}
+
+	errText := "head drifted"
+	mo := MergeOutcome{
+		Merged:         true,
+		MergeCommitOID: "deadbeef",
+		Drifted:        true,
+		Error:          &errText,
+	}
+	rawMO, err := json.Marshal(mo)
+	if err != nil {
+		t.Fatalf("marshal MergeOutcome: %v", err)
+	}
+	var moMap map[string]any
+	if err := json.Unmarshal(rawMO, &moMap); err != nil {
+		t.Fatalf("unmarshal MergeOutcome: %v", err)
+	}
+	if moMap["merged"] != true || moMap["merge_commit_oid"] != "deadbeef" || moMap["drifted"] != true || moMap["error"] != "head drifted" {
+		t.Fatalf("MergeOutcome JSON = %s, want merged/merge_commit_oid/drifted/error", string(rawMO))
+	}
+
+	in := strings.NewReader(encodeNDJSON(t,
+		map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}},
+		map[string]any{"api_version": 1, "id": 2, "method": "forge.get_commit_tree", "params": map[string]any{"repo": "acme/demo", "sha": "aaa111"}},
+		map[string]any{"api_version": 1, "id": 3, "method": "forge.get_merge_base", "params": map[string]any{"repo": "acme/demo", "base_oid": "111", "head_oid": "222"}},
+		map[string]any{"api_version": 1, "id": 4, "method": "forge.squash_merge", "params": map[string]any{"repo": "acme/demo", "pr_number": 7}},
+		map[string]any{"api_version": 1, "id": 5, "method": "shutdown", "params": map[string]any{}},
+	))
+	var out bytes.Buffer
+	if err := Serve(context.Background(), &fakeCommitGraphForge{}, AppMeta{Name: "cg-forge"}, in, &out); err != nil {
+		t.Fatalf("Serve(fakeCommitGraphForge): %v", err)
+	}
+	resps := decodeNDJSON(t, out.String())
+	if len(resps) != 5 {
+		t.Fatalf("len(resps) = %d, want 5", len(resps))
+	}
+	if res, _ := resps[1]["result"].(map[string]any); res["tree_sha"] != "tree-aaa111" {
+		t.Errorf("forge.get_commit_tree result = %#v, want tree_sha=tree-aaa111", resps[1])
+	}
+	if res, _ := resps[2]["result"].(map[string]any); res["merge_base_sha"] != "mb-111-222" {
+		t.Errorf("forge.get_merge_base result = %#v, want merge_base_sha=mb-111-222", resps[2])
+	}
+	if res, _ := resps[3]["result"].(map[string]any); res["drifted"] != true || res["error"] != "head drifted" {
+		t.Errorf("forge.squash_merge result = %#v, want drifted=true error='head drifted'", resps[3])
+	}
+
+	// Host callback round-trip for CallForgeCommitTree and CallForgeMergeBase.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(context.Background(), &fakeCommitGraphCallbackGuard{}, AppMeta{Name: "cg-guard"}, inR, outW)
+		_ = outW.Close()
+	}()
+	enc := json.NewEncoder(inW)
+	dec := json.NewDecoder(outR)
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}})
+	var initResp map[string]any
+	if err := dec.Decode(&initResp); err != nil {
+		t.Fatalf("decode initResp: %v", err)
+	}
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 2, "method": "guard.eval", "params": map[string]any{}})
+	var cb1 map[string]any
+	if err := dec.Decode(&cb1); err != nil {
+		t.Fatalf("decode cb1: %v", err)
+	}
+	if cb1["method"] != "host.forge_commit_tree" {
+		t.Fatalf("cb1 method = %v, want host.forge_commit_tree", cb1["method"])
+	}
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": cb1["id"], "ok": true, "result": map[string]any{"tree_sha": "tree-abc123"}})
+	var cb2 map[string]any
+	if err := dec.Decode(&cb2); err != nil {
+		t.Fatalf("decode cb2: %v", err)
+	}
+	if cb2["method"] != "host.forge_merge_base" {
+		t.Fatalf("cb2 method = %v, want host.forge_merge_base", cb2["method"])
+	}
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": cb2["id"], "ok": true, "result": map[string]any{"merge_base_sha": "mb-base1-head2"}})
+	var evalResp map[string]any
+	if err := dec.Decode(&evalResp); err != nil {
+		t.Fatalf("decode evalResp: %v", err)
+	}
+	resMap, _ := evalResp["result"].(map[string]any)
+	decMap, _ := resMap["decision"].(map[string]any)
+	if decMap["reason"] != "tree-abc123|mb-base1-head2" {
+		t.Fatalf("guard.eval decision = %#v, want tree-abc123|mb-base1-head2", decMap)
+	}
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 3, "method": "shutdown", "params": map[string]any{}})
+	var shutResp map[string]any
+	_ = dec.Decode(&shutResp)
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve callback error: %v", err)
+	}
+}

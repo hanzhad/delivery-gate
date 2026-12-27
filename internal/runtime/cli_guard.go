@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -19,9 +20,40 @@ import (
 	"github.com/hanzhad/delivery-gate/internal/core"
 )
 
-const guardStopStatusTimeout = 3 * time.Second
+const (
+	guardStopStatusTimeout = 3 * time.Second
+	gitHeadBranchTimeout   = 500 * time.Millisecond
+)
 
 var guardWritableRootsTimeout = 1500 * time.Millisecond
+
+func hasGitSegment(segs [][]string) bool {
+	for _, seg := range segs {
+		if len(seg) > 0 && normCmdName(seg[0]) == "git" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveGitHeadBranch(ctx context.Context, cwd string) string {
+	dir := strings.TrimSpace(cwd)
+	if dir == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tCtx, cancel := context.WithTimeout(ctx, gitHeadBranchTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tCtx, "git", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+	configureSubprocess(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
 
 type guardMeta struct {
 	protectedPaths, mcpToolSuffixes, mutatingTools, coordinatorBlocked []string
@@ -490,7 +522,11 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 	if len(analysis.RawCommands) == 0 && len(argvCopy) > 0 {
 		analysis.RawCommands = []string{strings.Join(argvCopy, " ")}
 	}
-	shellCtxMap := map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": ""}
+	branch := ""
+	if req.Cwd != "" && hasGitSegment(cmdSegs) {
+		branch = resolveGitHeadBranch(evalCtx, req.Cwd)
+	}
+	shellCtxMap := map[string]any{"project_root": "", "cwd": req.Cwd, "repo": "", "workspace_id": "", "branch": branch}
 	applyExecAnalysisContext(shellCtxMap, analysis, true)
 	payload := GuardEvalPayload{
 		ToolName:        "shell_exec",
@@ -545,7 +581,10 @@ func EvaluateShellGuard(ctx context.Context, req ShellGuardRequest) ShellGuardRe
 		adapterRules = append(adapterRules, rule)
 	}
 	enforceB := false
-	gCtx := core.GuardContext{Cwd: req.Cwd, HomeDir: env.HomeDir, StateDir: env.StateDir, IsWindows: isWin, ExecTools: []string{"shell_exec"}}
+	gCtx := core.GuardContext{
+		Cwd: req.Cwd, HomeDir: env.HomeDir, StateDir: env.StateDir, Branch: branch, IsWindows: isWin, ExecTools: []string{"shell_exec"},
+		ResolveHeadBranch: func(dir string) string { return resolveGitHeadBranch(evalCtx, dir) },
+	}
 	for _, ar := range askRules {
 		if ad := core.EvaluatePreTool("shell_exec", evalArgs, gCtx, core.PreToolOptions{AskRules: []core.AskRule{ar}, EnforceLayerB: &enforceB}); ad.Action == core.GuardActionAsk || ad.Action == core.GuardActionDeny {
 			appName := ar.Name
@@ -764,10 +803,14 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		execAnalysis = core.ExtractExecAnalysis(evalArgs, core.GuardContext{Cwd: cwd, IsWindows: isWin})
 		wrapperPrefixes = collectWrapperPrefixes(execAnalysis.Segments)
 	}
+	globalBranch := ""
+	if cwd != "" && hasGitSegment(cmdSegs) {
+		globalBranch = resolveGitHeadBranch(ctx, cwd)
+	}
 	globalCtxMap := map[string]any{
 		"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
 		"project_root": "", "cwd": cwd, "repo": "",
-		"workspace_id": baseWSID, "branch": "", "task_id": strVal(pay["task_id"]),
+		"workspace_id": baseWSID, "branch": globalBranch, "task_id": strVal(pay["task_id"]),
 	}
 	if hasExecContext {
 		applyExecAnalysisContext(globalCtxMap, execAnalysis, isExecTool)
@@ -895,6 +938,9 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 					}
 				}
 			}
+			if branch == "" {
+				branch = globalBranch
+			}
 			guardCtxMap := map[string]any{
 				"session_id": sid, "root_session_id": rsid, "is_coordinator": isCoord,
 				"project_root": guardProjectRoot, "cwd": cwd, "repo": targetRepo,
@@ -926,6 +972,9 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 		if enforceB {
 			dgAction = core.GuardActionAsk
 		}
+		if branch == "" {
+			branch = globalBranch
+		}
 		gCtx := core.GuardContext{
 			SessionID: sid, RootSessionID: rsid, IsCoordinator: isCoord, IsWindows: isWin,
 			ProjectRoot: rt, StateDir: cli.Env.StateDir, Cwd: cwd, HomeDir: cli.Env.HomeDir,
@@ -934,7 +983,8 @@ func runGuardCheck(ctx context.Context, cli CLIContext, pay map[string]any, gm g
 			MutatingTools: gm.mutatingTools, CoordinatorBlockedTools: gm.coordinatorBlocked,
 			ExecTools: gm.execTools, ReadOnlyTools: gm.readOnlyTools, SensitiveKeys: gm.sensitiveKeys,
 			MCPWrappers: gm.mcpWrappers, WritableRoots: wrs,
-			ProtectedEnvVars: mergeProtectedEnvVars(gm.protectedEnvVars),
+			ProtectedEnvVars:  mergeProtectedEnvVars(gm.protectedEnvVars),
+			ResolveHeadBranch: func(dir string) string { return resolveGitHeadBranch(ctx, dir) },
 		}
 		d := core.EvaluatePreTool(tn, ta, gCtx, core.PreToolOptions{
 			AdapterRules: adapterRules, AskRules: askRules, Barriers: barriers, EnforceLayerB: &enforceB, DeliveryGateAction: dgAction,

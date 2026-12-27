@@ -506,3 +506,136 @@ func TestParseConfigAllowedBaseBranchesValidationPresetMergeAndDict(t *testing.T
 	}
 }
 
+func TestMergePathRulesSameNamePreservesAppsAndRolesFromMultiplePresets(t *testing.T) {
+	root := t.TempDir()
+	presetLoader := func(app, name string) (map[string]any, error) {
+		switch app + "/" + name {
+		case "official/preset-a":
+			return map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"forge": map[string]any{"app": "forge-app"},
+					"ci":    map[string]any{"app": "check-app", "require_ci": true},
+				},
+				"path_rules": []any{
+					map[string]any{
+						"name":                 "docs-only",
+						"when_all_files_match": []any{"**/*.md"},
+						"apps": map[string]any{
+							"ci": map[string]any{"enabled": false, "require_ci": false},
+						},
+						"roles": map[string]any{
+							"reviewer": map[string]any{"enabled": false},
+						},
+					},
+				},
+			}, nil
+		case "official/preset-b":
+			return map[string]any{
+				"version": 4,
+				"apps": map[string]any{
+					"lint": map[string]any{"app": "check-app", "max_lines": 500},
+				},
+				"path_rules": []any{
+					map[string]any{
+						"name":                 "docs-only",
+						"when_all_files_match": []any{"**/*.md", "docs/**"},
+						"apps": map[string]any{
+							"lint": map[string]any{"enabled": false},
+							"ci":   map[string]any{"max_lines": 900},
+						},
+						"roles": map[string]any{
+							"tracker": map[string]any{"enabled": false},
+						},
+					},
+				},
+			}, nil
+		}
+		return nil, NewConfigError("CONFIG_ERROR", "unknown preset")
+	}
+	opts := ParseOptions{
+		AppManifestLoader: testManifestLoader,
+		PresetLoader:      presetLoader,
+	}
+	raw := map[string]any{
+		"version": 4,
+		"kind":    "repo",
+		"repo":    "acme/example",
+		"presets": []any{
+			map[string]any{"app": "official", "name": "preset-a"},
+			map[string]any{"app": "official", "name": "preset-b"},
+		},
+	}
+	cfg, err := ParseConfig(raw, root, opts)
+	if err != nil {
+		t.Fatalf("ParseConfig multi-preset path_rules failed: %v", err)
+	}
+	if len(cfg.PathRules) != 1 || cfg.PathRules[0].Name != "docs-only" {
+		t.Fatalf("PathRules = %+v, want single merged docs-only rule", cfg.PathRules)
+	}
+	pr := cfg.PathRules[0]
+	if _, hasCI := pr.Apps["ci"]; !hasCI {
+		t.Fatalf("merged docs-only missing preset-a app delta 'ci': %+v", pr.Apps)
+	}
+	if _, hasLint := pr.Apps["lint"]; !hasLint {
+		t.Fatalf("merged docs-only missing preset-b app delta 'lint': %+v", pr.Apps)
+	}
+	if ciEn, _ := pr.Apps["ci"]["enabled"].(bool); ciEn {
+		t.Errorf("merged docs-only ci.enabled = %v, want false from preset-a", pr.Apps["ci"]["enabled"])
+	}
+	ciOpts, _ := pr.Apps["ci"]["options"].(map[string]any)
+	if ciOpts["require_ci"] != false || ciOpts["max_lines"] != 900 {
+		t.Errorf("merged docs-only ci.options = %#v, want require_ci=false and max_lines=900", ciOpts)
+	}
+	if _, hasReviewer := pr.Roles["reviewer"]; !hasReviewer {
+		t.Fatalf("merged docs-only missing preset-a role delta 'reviewer': %+v", pr.Roles)
+	}
+	if _, hasTracker := pr.Roles["tracker"]; !hasTracker {
+		t.Fatalf("merged docs-only missing preset-b role delta 'tracker': %+v", pr.Roles)
+	}
+}
+
+func TestValidateAppsMapRejectsUnsafeRuleMapGlobs(t *testing.T) {
+	root := t.TempDir()
+	// Valid relative globs inside protected_paths and protected_branches succeed.
+	validRaw := baseRepoRaw()
+	validRaw["apps"].(map[string]any)["ci"] = map[string]any{
+		"app": "check-app",
+		"protected_paths": map[string]any{
+			"workflows": map[string]any{"enabled": true, "globs": []any{".github/workflows/**"}},
+		},
+		"protected_branches": map[string]any{
+			"release": map[string]any{"enabled": true, "globs": []any{"release/*"}},
+		},
+	}
+	if _, err := ParseConfig(validRaw, root, baseParseOpts()); err != nil {
+		t.Fatalf("ParseConfig valid rule_map globs failed: %v", err)
+	}
+
+	badGlobs := []struct {
+		name string
+		glob string
+	}{
+		{"leading_slash", "/abs/path/**"},
+		{"dotdot", "../escape/**"},
+		{"backslash", `dir\file.go`},
+		{"empty", ""},
+	}
+	for _, field := range []string{"protected_paths", "protected_branches"} {
+		for _, tc := range badGlobs {
+			t.Run(field+"_"+tc.name, func(t *testing.T) {
+				bad := baseRepoRaw()
+				bad["apps"].(map[string]any)["ci"] = map[string]any{
+					"app": "check-app",
+					field: map[string]any{
+						"r1": map[string]any{"enabled": true, "globs": []any{tc.glob}},
+					},
+				}
+				_, err := ParseConfig(bad, root, baseParseOpts())
+				assertConfigErr(t, err, "CONFIG_ERROR")
+			})
+		}
+	}
+}
+
+

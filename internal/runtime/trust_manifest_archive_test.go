@@ -94,6 +94,73 @@ func TestValidateMCPInputSchemaAndAppManifest(t *testing.T) {
 	}
 }
 
+func TestValidateAppManifestOptionWeakeningRuleMapAndObject(t *testing.T) {
+	depth4 := map[string]any{
+		"mode": "object",
+		"fields": map[string]any{
+			"l2": map[string]any{
+				"mode": "object",
+				"fields": map[string]any{
+					"l3": map[string]any{
+						"mode": "object",
+						"fields": map[string]any{
+							"l4": map[string]any{
+								"mode": "object",
+								"fields": map[string]any{
+									"leaf": "false",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	valid := map[string]any{
+		"option_weakening": map[string]any{
+			"protected_paths": "rule_map",
+			"policy": map[string]any{
+				"mode": "object",
+				"fields": map[string]any{
+					"action": map[string]any{"mode": "rank", "order": []any{"deny", "ask", "allow"}},
+					"globs":  "superset_of_base",
+				},
+			},
+			"deep_ok": depth4,
+		},
+	}
+	if _, err := ValidateAppManifest(valid, "ok-weakening"); err != nil {
+		t.Fatalf("ValidateAppManifest rejected valid rule_map/object weakening: %v", err)
+	}
+
+	depth5 := map[string]any{
+		"mode": "object",
+		"fields": map[string]any{
+			"l1": depth4,
+		},
+	}
+	badCases := []struct {
+		name string
+		rule any
+	}{
+		{"missing_fields", map[string]any{"mode": "object"}},
+		{"empty_fields", map[string]any{"mode": "object", "fields": map[string]any{}}},
+		{"non_map_fields", map[string]any{"mode": "object", "fields": "bad"}},
+		{"invalid_nested_field_mode", map[string]any{"mode": "object", "fields": map[string]any{"x": "always"}}},
+		{"extra_keys", map[string]any{"mode": "object", "fields": map[string]any{"x": "false"}, "extra": true}},
+		{"depth_exceeds_4", depth5},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := map[string]any{
+				"option_weakening": map[string]any{"k": tc.rule},
+			}
+			_, err := ValidateAppManifest(mf, "bad-weakening")
+			assertTrustErr(t, err, "TRUST_ERROR")
+		})
+	}
+}
+
 func TestValidateAppManifestAskRuleTarget(t *testing.T) {
 	for _, validTarget := range []string{"all_args", "paths_and_exec", "exec"} {
 		mf := map[string]any{

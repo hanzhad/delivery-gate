@@ -16,7 +16,7 @@ var (
 	trustDrivePrefRe   = regexp.MustCompile(`^[A-Za-z]:`)
 	trustReservedMCP   = rtSet("pr_gate_status gate_config_get gate_merge gate_config_set gate_override_set")
 	trustMCPKeys       = rtSet("name mode description inputSchema action")
-	trustWeakModes     = rtSet("increase decrease true false subset_of_base superset_of_base any_change never")
+	trustWeakModes     = rtSet("increase decrease true false subset_of_base superset_of_base any_change never rule_map")
 	trustHookStages    = rtSet("acquire open_pr release gate_evaluate merge")
 	trustHookReq       = rtSet("stage when mode action")
 	trustHookKeys      = rtSet("stage when mode action id app timeout_sec enabled options")
@@ -296,14 +296,25 @@ func validateManifestWeakening(raw any, l string) error {
 		if strings.TrimSpace(okKey) == "" {
 			return trustErr("TRUST_ERROR", l+"bad option_weakening key", nil)
 		}
-		switch rv := rl.(type) {
-		case string:
-			if !trustWeakModes[rv] {
-				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]:%q", l, okKey, rv), nil)
-			}
-		case map[string]any:
+		if err := validateWeakeningRule(rl, l, okKey, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateWeakeningRule(raw any, l, okKey string, depth int) error {
+	switch rv := raw.(type) {
+	case string:
+		if !trustWeakModes[rv] {
+			return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]:%q", l, okKey, rv), nil)
+		}
+		return nil
+	case map[string]any:
+		switch rv["mode"] {
+		case "rank":
 			ord, ok := rv["order"].([]any)
-			if len(rv) != 2 || rv["mode"] != "rank" || !ok || len(ord) == 0 {
+			if len(rv) != 2 || !ok || len(ord) == 0 {
 				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]", l, okKey), nil)
 			}
 			for _, x := range ord {
@@ -312,11 +323,30 @@ func validateManifestWeakening(raw any, l string) error {
 					return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q].order", l, okKey), nil)
 				}
 			}
+			return nil
+		case "object":
+			if depth >= 4 || len(rv) != 2 {
+				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]", l, okKey), nil)
+			}
+			fields, ok := rv["fields"].(map[string]any)
+			if !ok || len(fields) == 0 {
+				return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q].fields", l, okKey), nil)
+			}
+			for fk, fv := range fields {
+				if strings.TrimSpace(fk) == "" {
+					return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q].fields key", l, okKey), nil)
+				}
+				if err := validateWeakeningRule(fv, l, okKey+"."+fk, depth+1); err != nil {
+					return err
+				}
+			}
+			return nil
 		default:
 			return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]", l, okKey), nil)
 		}
+	default:
+		return trustErr("TRUST_ERROR", fmt.Sprintf("%sbad option_weakening[%q]", l, okKey), nil)
 	}
-	return nil
 }
 
 func validateManifestGuard(raw any, l string) error {

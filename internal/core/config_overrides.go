@@ -108,16 +108,104 @@ func isWeakeningOption(rule any, hasBase bool, bv, nv any) bool {
 				return slices.ContainsFunc(ns, func(x any) bool { return !sliceContainsAny(bs, x) })
 			}
 			return slices.ContainsFunc(bs, func(x any) bool { return !sliceContainsAny(ns, x) })
+		case "rule_map":
+			nm, ok := nv.(map[string]any)
+			if !ok || nm == nil {
+				return true
+			}
+			var bm map[string]any
+			if hasBase {
+				var ok bool
+				if bm, ok = bv.(map[string]any); !ok || bm == nil {
+					return true
+				}
+			}
+			for ruleID, rawNewRule := range nm {
+				newRule, ok := rawNewRule.(map[string]any)
+				if !ok || newRule == nil {
+					return true
+				}
+				var baseRule map[string]any
+				hasBaseRule := false
+				if bm != nil {
+					if rawBaseRule, exists := bm[ruleID]; exists {
+						baseRule, ok = rawBaseRule.(map[string]any)
+						if !ok || baseRule == nil {
+							return true
+						}
+						hasBaseRule = true
+					}
+				}
+				if rawEn, hasEn := newRule["enabled"]; hasEn {
+					en, ok := rawEn.(bool)
+					if !ok {
+						return true
+					}
+					if hasBaseRule {
+						baseEn, hasBaseEn := baseRule["enabled"]
+						if isWeakeningOption("false", hasBaseEn, baseEn, en) {
+							return true
+						}
+					} else if !en {
+						return true
+					}
+				}
+				if rawGlobs, hasGlobs := newRule["globs"]; hasGlobs {
+					if hasBaseRule {
+						baseGlobs, hasBaseGlobs := baseRule["globs"]
+						if isWeakeningOption("superset_of_base", hasBaseGlobs, baseGlobs, rawGlobs) {
+							return true
+						}
+					} else if _, ok := asAnySlice(rawGlobs); !ok {
+						return true
+					}
+				}
+			}
+			return false
 		}
 	}
-	if rm, ok := rule.(map[string]any); ok && rm["mode"] == "rank" {
-		ord, ok := asAnySlice(rm["order"])
-		if !hasBase || !ok {
-			return true
+	if rm, ok := rule.(map[string]any); ok {
+		switch rm["mode"] {
+		case "rank":
+			ord, ok := asAnySlice(rm["order"])
+			if !hasBase || !ok {
+				return true
+			}
+			bi := slices.IndexFunc(ord, func(item any) bool { return reflect.DeepEqual(item, bv) })
+			ni := slices.IndexFunc(ord, func(item any) bool { return reflect.DeepEqual(item, nv) })
+			return bi < 0 || ni < 0 || ni > bi
+		case "object":
+			fields, ok := rm["fields"].(map[string]any)
+			if !ok || len(fields) == 0 {
+				return true
+			}
+			nm, ok := nv.(map[string]any)
+			if !ok || nm == nil {
+				return true
+			}
+			var bm map[string]any
+			if hasBase {
+				var ok bool
+				if bm, ok = bv.(map[string]any); !ok || bm == nil {
+					return true
+				}
+			}
+			for fk, fnv := range nm {
+				fieldRule, declared := fields[fk]
+				if !declared {
+					return true
+				}
+				var fbv any
+				hasFieldBase := false
+				if bm != nil {
+					fbv, hasFieldBase = bm[fk]
+				}
+				if isWeakeningOption(fieldRule, hasFieldBase, fbv, fnv) {
+					return true
+				}
+			}
+			return false
 		}
-		bi := slices.IndexFunc(ord, func(item any) bool { return reflect.DeepEqual(item, bv) })
-		ni := slices.IndexFunc(ord, func(item any) bool { return reflect.DeepEqual(item, nv) })
-		return bi < 0 || ni < 0 || ni > bi
 	}
 	return true
 }

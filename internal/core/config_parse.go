@@ -239,24 +239,58 @@ func validateManifest(appName string, raw map[string]any) (validatedManifest, er
 			if err != nil {
 				return mf, err
 			}
-			switch r := rl.(type) {
-			case string:
-				if !WeakeningModes[r] {
-					return mf, NewConfigError("", "ow")
-				}
-				mf.optionWeakening[ks] = r
-			case map[string]any:
-				ord, ok := asAnySlice(r["order"])
-				if len(r) != 2 || r["mode"] != "rank" || !ok || len(ord) == 0 {
-					return mf, NewConfigError("", "ow "+ks)
-				}
-				mf.optionWeakening[ks] = map[string]any{"mode": "rank", "order": append([]any(nil), ord...)}
-			default:
-				return mf, NewConfigError("", "ow "+ks)
+			norm, err := validateWeakeningRule(rl, ks, 0)
+			if err != nil {
+				return mf, err
 			}
+			mf.optionWeakening[ks] = norm
 		}
 	}
 	return mf, nil
+}
+
+func validateWeakeningRule(raw any, ks string, depth int) (any, error) {
+	switch r := raw.(type) {
+	case string:
+		if !WeakeningModes[r] {
+			return nil, NewConfigError("", "ow")
+		}
+		return r, nil
+	case map[string]any:
+		switch r["mode"] {
+		case "rank":
+			ord, ok := asAnySlice(r["order"])
+			if len(r) != 2 || !ok || len(ord) == 0 {
+				return nil, NewConfigError("", "ow "+ks)
+			}
+			return map[string]any{"mode": "rank", "order": append([]any(nil), ord...)}, nil
+		case "object":
+			if depth >= 4 || len(r) != 2 {
+				return nil, NewConfigError("", "ow "+ks)
+			}
+			fields, ok := r["fields"].(map[string]any)
+			if !ok || len(fields) == 0 {
+				return nil, NewConfigError("", "ow "+ks)
+			}
+			normFields := make(map[string]any, len(fields))
+			for fk, fv := range fields {
+				fks, err := requireString(fk, "ow", "")
+				if err != nil {
+					return nil, err
+				}
+				nv, err := validateWeakeningRule(fv, ks+"."+fks, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				normFields[fks] = nv
+			}
+			return map[string]any{"mode": "object", "fields": normFields}, nil
+		default:
+			return nil, NewConfigError("", "ow "+ks)
+		}
+	default:
+		return nil, NewConfigError("", "ow "+ks)
+	}
 }
 
 func applyRolesLayer(rawRoles any, rst map[string]roleState, bds map[string]*bindingRec) error {
