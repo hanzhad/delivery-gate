@@ -275,7 +275,7 @@ function registryBannerFor(tab) {
 }
 
 function catalog(ctx, header, main) {
-  let l = !catCache, tab = "official", category = "presets", folder = "", tag = "", q = "", appScope = "standalone", appDomain = "all", cat = catCache, err = "", loadSeq = 0;
+  let l = !catCache, tab = "official", category = "presets", folder = "", tag = "", q = "", appScope = "all", appDomain = "all", cat = catCache, err = "", loadSeq = 0;
   const th = U.div(""), results = U.div("dg-scroll-list dg-scroll-list--full");
   const drawRes=() => {
     const inTab = (x) => matchesSource(x, tab);
@@ -287,6 +287,8 @@ function catalog(ctx, header, main) {
         tab = id;
         folder = "";
         tag = "";
+        appScope = "all";
+        appDomain = "all";
         if (tab === "official" && category === "projects") category = "presets";
         U.resetScroll();
         drawRes();

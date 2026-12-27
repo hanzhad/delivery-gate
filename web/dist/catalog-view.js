@@ -150,8 +150,14 @@ export function CatalogView({
   appScope = "all", appDomain = "all", onAppScope = null, onAppDomain = null,
 } = {}) {
   const list = Array.isArray(items) ? items : [];
+  const categoryList = Array.isArray(categories) && categories.length > 0 ? categories : CATALOG_CATEGORIES;
+  const hasProjectsCat = categoryList.some((c) => c.id === "projects");
+  const effectiveCat = (it) => { const c = itemCategory(it); return !hasProjectsCat && c === "projects" ? "presets" : c; };
   const counts = { all: list.length, apps: 0, skills: 0, presets: 0, projects: 0, harnesses: 0 };
-  for (const it of list) counts[itemCategory(it)] = (counts[itemCategory(it)] || 0) + 1;
+  for (const it of list) {
+    const ec = effectiveCat(it);
+    counts[ec] = (counts[ec] || 0) + 1;
+  }
 
   const folderTree = buildFolderTree(list);
   const { popular, more } = partitionTags(list, 5);
@@ -163,7 +169,7 @@ export function CatalogView({
   const qLower = String(query || "").trim().toLowerCase();
 
   const filtered = list.filter((it) => {
-    const catId = itemCategory(it);
+    const catId = effectiveCat(it);
     if (activeCat !== "all" && catId !== activeCat) return false;
     if (richCards && activeCat === "apps") {
       const inPresets = Array.isArray(it?.inPresets) ? it.inPresets : [];
@@ -180,8 +186,7 @@ export function CatalogView({
     return true;
   });
 
-  const navList = Array.isArray(categories) && categories.length > 0 ? categories : CATALOG_CATEGORIES;
-  const navBtns = navList.map((cat) => {
+  const navBtns = categoryList.map((cat) => {
     const active = activeCat === cat.id;
     const cls = active ? "dg-catalog-nav-btn dg-catalog-nav-btn--active" : "dg-catalog-nav-btn";
     const btn = el("button", { type: "button", className: cls, "aria-current": active ? "true" : "false", onClick: () => onCategory(cat.id) },
@@ -330,9 +335,9 @@ export function CatalogView({
     : null;
 
   const scopeOptions = [
+    { id: "all", label: "All" },
     { id: "standalone", label: "Standalone" },
     { id: "preset", label: "Included in presets" },
-    { id: "all", label: "All" },
   ];
   const appsFilterBar = (richCards && activeCat === "apps")
     ? el("div", { className: "dg-apps-filter-bar" },
@@ -368,7 +373,7 @@ export function CatalogView({
       { id: "apps", title: "Apps" },
     ];
     const sections = groups
-      .map((g) => ({ title: g.title, items: filtered.filter((it) => itemCategory(it) === g.id) }))
+      .map((g) => ({ title: g.title, items: filtered.filter((it) => effectiveCat(it) === g.id) }))
       .filter((g) => g.items.length > 0)
       .map((g) => el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, g.title), el("div", { className: "dg-catalog-grid" }, g.items.map(renderCard))));
     gridBody = sections.length > 0 ? el("div", { className: "dg-stack" }, sections) : el("div", { className: "dg-catalog-grid" }, filtered.map(renderCard));
