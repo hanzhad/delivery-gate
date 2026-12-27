@@ -242,3 +242,33 @@ func TestSDKPurityCanary(t *testing.T) {
 		}
 	}
 }
+
+func TestSDKNoForgePolicyFields(t *testing.T) {
+	files := listSDKProdGoFiles(t)
+	if len(files) == 0 {
+		t.Fatalf("expected at least one production Go file in sdk/")
+	}
+	forbidden := []string{
+		"ProtectedPathGlobs",
+		"protected_path_globs",
+		"protected_branch_globs",
+		"protect_workflows",
+		"gh_guard",
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "sdk/"+rel+": forbidden forge policy token "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("sdk forge policy purity violations:\n%s", strings.Join(violations, "\n"))
+	}
+}

@@ -538,3 +538,88 @@ func TestCoreGate0PurityCleanup(t *testing.T) {
 		t.Errorf("core Gate 0 purity violations:\n%s", strings.Join(violations, "\n"))
 	}
 }
+
+func TestCoreNoForgePolicyLeaks(t *testing.T) {
+	files := listCoreProdGoFiles(t)
+	forbidden := []string{
+		"ProtectedPathGlobs",
+		"protected_path_globs",
+		"protected_branch_globs",
+		"protect_workflows",
+		"gh_guard",
+		"noReviewLabel",
+		"forgedMarker",
+	}
+	var violations []string
+	for _, rel := range files {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(data)
+		for _, tok := range forbidden {
+			if strings.Contains(src, tok) {
+				violations = append(violations, "internal/core/"+rel+": forbidden forge policy token "+tok)
+			}
+		}
+	}
+	if len(violations) > 0 {
+		t.Errorf("core forge policy purity violations:\n%s", strings.Join(violations, "\n"))
+	}
+
+	fset := token.NewFileSet()
+	portsFile, err := parser.ParseFile(fset, "ports.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse ports.go: %v", err)
+	}
+	var forgeIface *ast.InterfaceType
+	for _, decl := range portsFile.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || ts.Name.Name != "ForgePort" {
+				continue
+			}
+			if iface, ok := ts.Type.(*ast.InterfaceType); ok {
+				forgeIface = iface
+			}
+		}
+	}
+	if forgeIface == nil {
+		t.Fatalf("ports.go missing ForgePort interface")
+	}
+
+	wantMethods := map[string]bool{
+		"FetchPRSnapshot": true,
+		"CompareCommits":  true,
+		"GetCommitTree":   true,
+		"GetMergeBase":    true,
+		"CreatePR":        true,
+		"AssignPR":        true,
+		"PostComment":     true,
+		"SquashMerge":     true,
+	}
+	gotMethods := map[string]bool{}
+	for _, field := range forgeIface.Methods.List {
+		if len(field.Names) == 0 {
+			t.Errorf("ForgePort must not embed interfaces")
+			continue
+		}
+		for _, name := range field.Names {
+			gotMethods[name.Name] = true
+		}
+	}
+	for name := range wantMethods {
+		if !gotMethods[name] {
+			t.Errorf("ForgePort missing expected transport method %q", name)
+		}
+	}
+	for name := range gotMethods {
+		if !wantMethods[name] {
+			t.Errorf("ForgePort has unexpected non-transport method %q", name)
+		}
+	}
+}
