@@ -167,9 +167,6 @@ type SubprocessForgeAdapter struct{ proc *AppProcess }
 func NewSubprocessForgeAdapter(proc *AppProcess, _ string) *SubprocessForgeAdapter {
 	return &SubprocessForgeAdapter{proc: proc}
 }
-func (a *SubprocessForgeAdapter) ProtectedPathGlobs() []string {
-	return toStringSlice(startProcMeta(a.proc)["protected_path_globs"])
-}
 func (a *SubprocessForgeAdapter) FetchPRSnapshot(ctx context.Context, repo string, pr int) (core.PRSnapshot, error) {
 	return callDecode[core.PRSnapshot](ctx, a.proc, "forge.fetch_pr_snapshot", kv{"repo": repo, "pr_number": pr})
 }

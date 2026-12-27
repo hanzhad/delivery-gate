@@ -13,8 +13,6 @@ func RunForgePortContract(t *testing.T, makeForge func(t *testing.T) core.ForgeP
 	ctx := context.Background()
 	fg := makeForge(t)
 
-	_ = fg.ProtectedPathGlobs()
-
 	snap, err := fg.FetchPRSnapshot(ctx, "acme/demo", 7)
 	if err != nil {
 		t.Fatalf("FetchPRSnapshot failed: %v", err)

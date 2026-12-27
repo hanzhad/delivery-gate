@@ -143,14 +143,18 @@ func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 	pr := baseOpenPR()
 	mergeOID := strings.Repeat("c", 40)
 	fg := &stubLifecycleForge{
-		stubEvalForge: stubEvalForge{stubForge: stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}},
-		snapshots:        []PRSnapshot{pr, pr},
-		mergeOut:         MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
+		stubEvalForge: stubEvalForge{stubForge: stubForge{actor: "reviewer-bot"}},
+		snapshots:     []PRSnapshot{pr, pr},
+		mergeOut:      MergeOutcome{Merged: true, MergeCommitOID: mergeOID},
+	}
+	ownerRev := &stubReviewer{
+		id: "pol", priority: 950, runLast: true, evalOnFindings: true,
+		verdict: ReviewerVerdict{Status: ReviewerStatusNeedsOwner, Reason: "protected paths", OwnerCauses: []string{"protected_paths"}, ReceiptEligible: true},
 	}
 
 	// ConfirmOwner without session fails.
 	vNoSess := MergePR(context.Background(), cfg.Repo, pr.Number, cfg, MergePROptions{
-		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, ConfirmOwner: true, Now: &now},
+		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, Reviewers: []ReviewerPort{ownerRev}, ConfirmOwner: true, Now: &now},
 	})
 	if vNoSess.ExitCode != 1 || vNoSess.Status != "ERROR" {
 		t.Errorf("confirm_owner without session = %+v, want 1/ERROR", vNoSess)
@@ -159,7 +163,7 @@ func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 	// ExpectedHeadSHA mismatch returns 6/HEAD_DRIFTED.
 	wrongSHA := strings.Repeat("9", 40)
 	vDrift := MergePR(context.Background(), cfg.Repo, pr.Number, cfg, MergePROptions{
-		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, Now: &now},
+		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, Reviewers: []ReviewerPort{ownerRev}, Now: &now},
 		ExpectedHeadSHA: &wrongSHA,
 	})
 	if vDrift.ExitCode != 6 || vDrift.Status != "HEAD_DRIFTED" {
@@ -170,7 +174,7 @@ func TestMergePRConfirmOwnerAndStaging(t *testing.T) {
 	fg.fetchIdx = 0
 	sessID := "owner-session"
 	vMerged := MergePR(context.Background(), cfg.Repo, pr.Number, cfg, MergePROptions{
-		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, SessionID: &sessID, ConfirmOwner: true, Now: &now},
+		GateEvalOptions: GateEvalOptions{Forge: fg, State: st, Reviewers: []ReviewerPort{ownerRev}, SessionID: &sessID, ConfirmOwner: true, Now: &now},
 		ExpectedHeadSHA: &pr.HeadSHA,
 	})
 	if vMerged.ExitCode != 0 || vMerged.Status != "MERGED" {
