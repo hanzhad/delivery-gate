@@ -1334,10 +1334,61 @@ func RunMCPCLI(ctx context.Context, c *CLIContext, args []string) int {
 					rvs, _ := reg.Reviewers()
 					return &core.MCPAdapterBundle{Forge: fg, Workspace: ws, Trackers: trs, Reviewers: rvs, ActionResolver: reg.ActionResolver(), Close: reg.Close}, nil
 				},
-				AdapterCaller: func(adCtx context.Context, app, action string, callArgs map[string]any, sess string) (map[string]any, error) {
-					host := NewAppHost(AppHostConfig{HomeDir: cli.Env.HomeDir, ProjectRoot: pf.s("project-root"), StateDir: cli.Env.StateDir, Resolver: func(hd, an string) (ResolvedApp, error) { return resolveVerifiedAppWithLock(hd, an, nil, snap) }})
-					defer host.Close()
-					raw, cErr := host.Call(adCtx, app, nil, action, map[string]any{"args": callArgs, "session_id": sess}, CallOptions{})
+				AdapterToolRunner: func(adCtx context.Context, tool core.AdapterMCPTool, callArgs map[string]any, sessPtr *string) (map[string]any, error) {
+					root := firstNonEmptyRT(strings.TrimSpace(strVal(callArgs["project_root"])), strings.TrimSpace(pf.s("project-root")), cli.Cwd)
+					sess := ""
+					if sessPtr != nil {
+						sess = *sessPtr
+					}
+					ro := mode == core.ToolModeRO || tool.Mode == core.ToolModeRO
+					var cfg core.ProjectConfig
+					if root != "" {
+						if loaded, err := core.LoadConfig(root, pOpts); err == nil {
+							cfg = loaded
+						}
+					}
+					reg := NewAppRegistry(AppRegistryOptions{
+						HomeDir:       cli.Env.HomeDir,
+						ProjectRoot:   root,
+						Repo:          cfg.Repo,
+						DefaultBranch: cfg.DefaultBranch,
+						StateDir:      cli.Env.StateDir,
+						Apps:          cfg.Apps,
+						Lock:          snap,
+					})
+					defer reg.Close()
+					canon := reg.resolveCanon(tool.App)
+					appOpts := map[string]any{}
+					for _, b := range cfg.Apps {
+						if b.Enabled && (b.App == canon || b.ID == canon || b.App == tool.App || b.ID == tool.App) && len(b.Options) > 0 {
+							maps.Copy(appOpts, b.Options)
+							break
+						}
+					}
+					fg, _ := reg.Forge()
+					ev := core.StageHookEvent{
+						ProjectRoot: root,
+						Repo:        cfg.Repo,
+						BaseBranch:  cfg.DefaultBranch,
+						SessionID:   sess,
+						ReadOnly:    ro,
+						Forge:       fg,
+						Options:     appOpts,
+					}
+					reqParams := map[string]any{
+						"action": tool.Action,
+						"params": callArgs,
+						"event": map[string]any{
+							"project_root":   root,
+							"repo":           cfg.Repo,
+							"default_branch": cfg.DefaultBranch,
+							"state_dir":      cli.Env.StateDir,
+							"session_id":     sess,
+							"read_only":      ro,
+							"options":        appOpts,
+						},
+					}
+					raw, cErr := reg.Host().Call(adCtx, canon, appOpts, "action.run", reqParams, CallOptions{CallbackHandler: buildHookCallback(ev, fg)})
 					if cErr != nil {
 						return nil, cErr
 					}

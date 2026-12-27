@@ -19,7 +19,7 @@ import (
 )
 
 // Version is the semantic version of delivery-gate matching core/__init__.py.
-var Version = "3.1.0"
+var Version = "3.2.0"
 
 // CLIContext holds I/O streams, working directory, resolved runtime paths, and hooks for CLI handlers.
 type CLIContext struct {
@@ -858,6 +858,27 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 			Apps:          cfgApps,
 		})
 		defer reg.Close()
+		proc, err := reg.Host().Process(canon, appOpts)
+		if err != nil {
+			return nil, "", err
+		}
+		ro := true
+		if actions, aErr := resolveProcActions(proc, actionName); aErr == nil {
+			if meta, ok := actions[actionName].(map[string]any); ok {
+				if v, hasRO := meta["read_only"].(bool); hasRO {
+					ro = v
+				}
+			}
+		}
+		fg, _ := reg.Forge()
+		ev := core.StageHookEvent{
+			ProjectRoot: projectRoot,
+			Repo:        repo,
+			BaseBranch:  defBranch,
+			ReadOnly:    ro,
+			Forge:       fg,
+			Options:     appOpts,
+		}
 		reqParams := map[string]any{
 			"action":  actionName,
 			"options": appOpts,
@@ -867,6 +888,7 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 				"repo":           repo,
 				"default_branch": defBranch,
 				"state_dir":      cli.Env.StateDir,
+				"read_only":      ro,
 				"options":        appOpts,
 			},
 		}
@@ -876,7 +898,7 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 		if len(callArgs) > 0 {
 			reqParams["args"] = callArgs
 		}
-		res, err := reg.Host().Call(ctx, canon, appOpts, "action.run", reqParams, CallOptions{Timeout: timeout})
+		res, err := proc.Call(ctx, "action.run", reqParams, CallOptions{Timeout: timeout, CallbackHandler: buildHookCallback(ev, fg)})
 		if err != nil {
 			return nil, "", err
 		}
