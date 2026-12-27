@@ -36,21 +36,28 @@ export function shortArtifactName(name) {
 }
 
 export function appDomainOf(item) {
-  const provides = (Array.isArray(item?.provides) ? item.provides : []).map((p) => String(p || "").toLowerCase());
-  const tags = (Array.isArray(item?.tags) ? item.tags : []).map((t) => String(t || "").toLowerCase());
-  const text = `${item?.name || ""} ${item?.description || ""} ${tags.join(" ")}`.toLowerCase();
-  if (provides.includes("guard") || /\b(guard|security|malware|osv|socket|archive|ai-config|lockfile|untrusted|secret|pin-vault)\b/.test(text)) return "security";
-  if (provides.includes("workspace") || /\b(workspace|container|devcontainer|slot|sandbox|ado)\b/.test(text)) return "workspaces";
-  if (provides.includes("tracker") || /\b(tracker|issue|linear|jira|github-issues|task-spec)\b/.test(text)) return "trackers";
-  if (provides.includes("forge") || provides.includes("reviewer") || provides.includes("hooks") || /\b(git|github|gitlab|pr|review|merge|check-run|diff|staging|breaker)\b/.test(text)) return "git-pr";
-  return "other";
+  const roles = new Set([
+    String(item?.kind || "").toLowerCase(),
+    ...(Array.isArray(item?.provides) ? item.provides : []).map((p) => String(p || "").toLowerCase()),
+  ].filter(Boolean));
+  if (roles.has("workspace")) return "workspaces";
+  if (roles.has("tracker")) return "trackers";
+  if (roles.has("forge") || roles.has("reviewer")) return "git-pr";
+  if (roles.has("guard")) return "security";
+  if (roles.has("hooks")) {
+    const tags = new Set((Array.isArray(item?.tags) ? item.tags : []).map((t) => String(t || "").toLowerCase()));
+    if (tags.has("tracker") || tags.has("issues") || tags.has("linear")) return "trackers";
+    if (tags.has("security") || tags.has("malware") || tags.has("supply-chain") || tags.has("host-security")) return "security";
+    return "git-pr";
+  }
+  return "git-pr";
 }
 
 export function presetGroupOf(item) {
-  if (item?.defaultGlobal || item?.meta?.default_global) return "global";
-  const tags = (Array.isArray(item?.tags) ? item.tags : []).map((t) => String(t || "").toLowerCase());
-  const text = `${item?.name || ""} ${item?.description || ""} ${tags.join(" ")}`.toLowerCase();
-  if (tags.includes("global") || /\b(global|guard|security)\b/.test(text)) return "global";
+  if (Boolean(item?.defaultGlobal || item?.meta?.default_global)) return "global";
+  if (String(item?.meta?.scope || "").toLowerCase() === "global") return "global";
+  if (Array.isArray(item?.meta?.scopes) && item.meta.scopes.includes("global") && !item.meta.scopes.includes("project")) return "global";
+  if ((Array.isArray(item?.tags) ? item.tags : []).some((t) => String(t).toLowerCase() === "host-security")) return "global";
   return "project";
 }
 
