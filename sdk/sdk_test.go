@@ -660,6 +660,303 @@ func TestHookOutcomeExtraFlattenedJSONMarshaling(t *testing.T) {
 	})
 }
 
+type fakeBaseForge struct{}
+
+func (f *fakeBaseForge) FetchPRSnapshot(context.Context, map[string]any) (any, error) {
+	return map[string]any{"number": 1}, nil
+}
+func (f *fakeBaseForge) CompareCommits(context.Context, map[string]any) ([]ChangedFile, error) {
+	return nil, nil
+}
+func (f *fakeBaseForge) CreatePR(context.Context, map[string]any) (any, error) {
+	return PRCreateResult{Number: 10, URL: "https://example.test/pr/10"}, nil
+}
+func (f *fakeBaseForge) AssignPR(context.Context, map[string]any) error    { return nil }
+func (f *fakeBaseForge) PostComment(context.Context, map[string]any) error { return nil }
+func (f *fakeBaseForge) SquashMerge(context.Context, map[string]any) (MergeOutcome, error) {
+	return MergeOutcome{Merged: true}, nil
+}
+
+type fakeBranchForge struct {
+	fakeBaseForge
+	lastEnsureParams map[string]any
+}
+
+func (f *fakeBranchForge) EnsureRemoteBranch(_ context.Context, params map[string]any) (BranchRefResult, error) {
+	f.lastEnsureParams = params
+	sha, _ := params["base_oid"].(string)
+	if sha == "" {
+		sha = "sha-from-ref"
+	}
+	branch, _ := params["branch"].(string)
+	return BranchRefResult{Branch: branch, SHA: sha, Created: true}, nil
+}
+
+func (f *fakeBranchForge) CompareRefs(_ context.Context, _ map[string]any) (RefCompareResult, error) {
+	verified := true
+	return RefCompareResult{
+		Status:        "ahead",
+		AheadBy:       2,
+		BehindBy:      0,
+		TotalCommits:  2,
+		BaseCommitSHA: "base000",
+		MergeBaseSHA:  "mb000",
+		Truncated:     true,
+		Commits: []RefCompareCommit{
+			{SHA: "c1", Parents: []string{"base000"}, Verified: &verified, VerificationReason: "valid"},
+		},
+	}, nil
+}
+
+func (f *fakeBranchForge) MergeBranch(_ context.Context, _ map[string]any) (BranchMergeResult, error) {
+	return BranchMergeResult{Status: "conflict", Conflict: true, Details: "merge conflict in main.go"}, nil
+}
+
+func (f *fakeBranchForge) DeleteBranch(_ context.Context, _ map[string]any) (BranchDeleteResult, error) {
+	return BranchDeleteResult{Deleted: false, AlreadyAbsent: true}, nil
+}
+
+type orphanBranchForge struct{}
+
+func (o *orphanBranchForge) EnsureRemoteBranch(context.Context, map[string]any) (BranchRefResult, error) {
+	return BranchRefResult{}, nil
+}
+func (o *orphanBranchForge) CompareRefs(context.Context, map[string]any) (RefCompareResult, error) {
+	return RefCompareResult{}, nil
+}
+func (o *orphanBranchForge) MergeBranch(context.Context, map[string]any) (BranchMergeResult, error) {
+	return BranchMergeResult{}, nil
+}
+func (o *orphanBranchForge) DeleteBranch(context.Context, map[string]any) (BranchDeleteResult, error) {
+	return BranchDeleteResult{}, nil
+}
+
+func TestBranchForgeRPCDispatchErrorsAndParentRequirement(t *testing.T) {
+	if ErrCodeUnsupportedOperation != "UNSUPPORTED_OPERATION" {
+		t.Fatalf("ErrCodeUnsupportedOperation = %q, want UNSUPPORTED_OPERATION", ErrCodeUnsupportedOperation)
+	}
+	if e := ErrUnsupportedOperation("no branch forge"); e.Code != ErrCodeUnsupportedOperation {
+		t.Fatalf("ErrUnsupportedOperation = %+v, want UNSUPPORTED_OPERATION", e)
+	}
+	if ErrCodeConflict != "CONFLICT" {
+		t.Fatalf("ErrCodeConflict = %q, want CONFLICT", ErrCodeConflict)
+	}
+	if e := ErrConflict("merge conflict"); e.Code != ErrCodeConflict {
+		t.Fatalf("ErrConflict = %+v, want CONFLICT", e)
+	}
+
+	// Orphan BranchForge without parent Forge fails fast.
+	var orphanOut bytes.Buffer
+	if err := Serve(context.Background(), &orphanBranchForge{}, AppMeta{Name: "bad-bf"}, strings.NewReader(""), &orphanOut); err == nil {
+		t.Fatalf("expected Serve to fail fast when BranchForge lacks parent Forge")
+	}
+
+	// Base Forge without BranchForge returns METHOD_NOT_FOUND on BranchForge RPCs.
+	baseIn := strings.NewReader(encodeNDJSON(t,
+		map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}},
+		map[string]any{"api_version": 1, "id": 2, "method": "forge.ensure_remote_branch", "params": map[string]any{"repo": "acme/demo", "branch": "stage/1", "base_oid": "deadbeef"}},
+		map[string]any{"api_version": 1, "id": 3, "method": "forge.compare_refs", "params": map[string]any{"repo": "acme/demo", "base_ref": "main", "head_ref": "stage/1"}},
+		map[string]any{"api_version": 1, "id": 4, "method": "forge.merge_branch", "params": map[string]any{"repo": "acme/demo", "base": "stage/1", "head": "main"}},
+		map[string]any{"api_version": 1, "id": 5, "method": "forge.delete_branch", "params": map[string]any{"repo": "acme/demo", "branch": "stage/1"}},
+		map[string]any{"api_version": 1, "id": 6, "method": "shutdown", "params": map[string]any{}},
+	))
+	var baseOut bytes.Buffer
+	if err := Serve(context.Background(), &fakeBaseForge{}, AppMeta{Name: "base-fg"}, baseIn, &baseOut); err != nil {
+		t.Fatalf("Serve(base forge): %v", err)
+	}
+	baseResps := decodeNDJSON(t, baseOut.String())
+	for _, idx := range []int{1, 2, 3, 4} {
+		errObj, _ := baseResps[idx]["error"].(map[string]any)
+		if errObj["code"] != ErrCodeMethodNotFound {
+			t.Errorf("base forge resp[%d] code = %v, want METHOD_NOT_FOUND", idx, errObj)
+		}
+	}
+
+	// Full BranchForge dispatches all 4 RPCs and preserves fields.
+	bf := &fakeBranchForge{}
+	in := strings.NewReader(encodeNDJSON(t,
+		map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}},
+		map[string]any{"api_version": 1, "id": 2, "method": "forge.ensure_remote_branch", "params": map[string]any{"repo": "acme/demo", "branch": "stage/1", "base_oid": "deadbeef", "fail_if_exists": true}},
+		map[string]any{"api_version": 1, "id": 3, "method": "forge.compare_refs", "params": map[string]any{"repo": "acme/demo", "base_ref": "main", "head_ref": "stage/1"}},
+		map[string]any{"api_version": 1, "id": 4, "method": "forge.merge_branch", "params": map[string]any{"repo": "acme/demo", "base": "stage/1", "head": "main", "commit_message": "sync"}},
+		map[string]any{"api_version": 1, "id": 5, "method": "forge.delete_branch", "params": map[string]any{"repo": "acme/demo", "branch": "stage/1"}},
+		map[string]any{"api_version": 1, "id": 6, "method": "shutdown", "params": map[string]any{}},
+	))
+	var out bytes.Buffer
+	if err := Serve(context.Background(), bf, AppMeta{Name: "branch-fg"}, in, &out); err != nil {
+		t.Fatalf("Serve(branch forge): %v", err)
+	}
+	resps := decodeNDJSON(t, out.String())
+	if len(resps) != 6 {
+		t.Fatalf("len(resps) = %d, want 6", len(resps))
+	}
+
+	ensureRes, _ := resps[1]["result"].(map[string]any)
+	if ensureRes["branch"] != "stage/1" || ensureRes["sha"] != "deadbeef" || ensureRes["created"] != true {
+		t.Errorf("forge.ensure_remote_branch result = %#v", ensureRes)
+	}
+	if bf.lastEnsureParams["base_oid"] != "deadbeef" {
+		t.Errorf("lastEnsureParams[base_oid] = %v, want deadbeef", bf.lastEnsureParams["base_oid"])
+	}
+
+	cmpRes, _ := resps[2]["result"].(map[string]any)
+	if cmpRes["status"] != "ahead" || cmpRes["truncated"] != true || cmpRes["merge_base_sha"] != "mb000" {
+		t.Errorf("forge.compare_refs result = %#v", cmpRes)
+	}
+	commits, _ := cmpRes["commits"].([]any)
+	if len(commits) != 1 {
+		t.Fatalf("forge.compare_refs commits = %#v, want 1", commits)
+	}
+	c0, _ := commits[0].(map[string]any)
+	if c0["sha"] != "c1" || c0["verified"] != true || c0["verification_reason"] != "valid" {
+		t.Errorf("forge.compare_refs commit[0] = %#v", c0)
+	}
+
+	mergeRes, _ := resps[3]["result"].(map[string]any)
+	if mergeRes["status"] != "conflict" || mergeRes["conflict"] != true {
+		t.Errorf("forge.merge_branch result = %#v", mergeRes)
+	}
+
+	delRes, _ := resps[4]["result"].(map[string]any)
+	if delRes["deleted"] != false || delRes["already_absent"] != true {
+		t.Errorf("forge.delete_branch result = %#v", delRes)
+	}
+}
+
+type fakeBranchCallbackHook struct{}
+
+func (f *fakeBranchCallbackHook) RunAction(ctx context.Context, _ string, _ map[string]any) (HookOutcome, error) {
+	ref, err := CallForgeEnsureRemoteBranch(ctx, "acme/demo", "stage/1", "", "deadbeef", true)
+	if err != nil {
+		return HookOutcome{}, err
+	}
+	cmp, err := CallForgeCompareRefs(ctx, "acme/demo", "main", "stage/1")
+	if err != nil {
+		return HookOutcome{}, err
+	}
+	mrg, err := CallForgeMergeBranch(ctx, "acme/demo", "stage/1", "main", "sync main")
+	if err != nil {
+		return HookOutcome{}, err
+	}
+	pr, err := CallForgeCreatePR(ctx, "acme/demo", "stage/1", "main", "Rollup", "body", true)
+	if err != nil {
+		return HookOutcome{}, err
+	}
+	del, err := CallForgeDeleteBranch(ctx, "acme/demo", "stage/1")
+	if err != nil {
+		return HookOutcome{}, err
+	}
+	return HookOutcome{
+		Decision: "continue",
+		Extra: map[string]any{
+			"ref": ref,
+			"cmp": cmp,
+			"mrg": mrg,
+			"pr":  pr,
+			"del": del,
+		},
+	}, nil
+}
+
+func TestCallForgeBranchClientHelpers(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(context.Background(), &fakeBranchCallbackHook{}, AppMeta{Name: "bf-cb-hook"}, inR, outW)
+		_ = outW.Close()
+	}()
+
+	enc := json.NewEncoder(inW)
+	dec := json.NewDecoder(outR)
+
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 1, "method": "initialize", "params": map[string]any{}})
+	var initResp map[string]any
+	if err := dec.Decode(&initResp); err != nil {
+		t.Fatalf("decode initResp: %v", err)
+	}
+
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 2, "method": "action.run", "params": map[string]any{"action": "all"}})
+
+	expectCB := func(wantMethod string, checkParams func(map[string]any), reply any) {
+		t.Helper()
+		var cbReq map[string]any
+		if err := dec.Decode(&cbReq); err != nil {
+			t.Fatalf("decode %s callback: %v", wantMethod, err)
+		}
+		if cbReq["method"] != wantMethod {
+			t.Fatalf("callback method = %v, want %q", cbReq["method"], wantMethod)
+		}
+		params, _ := cbReq["params"].(map[string]any)
+		if checkParams != nil {
+			checkParams(params)
+		}
+		_ = enc.Encode(map[string]any{"api_version": 1, "id": cbReq["id"], "ok": true, "result": reply})
+	}
+
+	expectCB("host.forge_ensure_remote_branch", func(p map[string]any) {
+		if p["repo"] != "acme/demo" || p["branch"] != "stage/1" || p["base_oid"] != "deadbeef" || p["fail_if_exists"] != true {
+			t.Errorf("ensure params = %#v", p)
+		}
+	}, map[string]any{"branch": "stage/1", "sha": "deadbeef", "created": true})
+
+	expectCB("host.forge_compare_refs", func(p map[string]any) {
+		if p["repo"] != "acme/demo" || p["base_ref"] != "main" || p["head_ref"] != "stage/1" {
+			t.Errorf("compare_refs params = %#v", p)
+		}
+	}, map[string]any{"status": "ahead", "ahead_by": 1, "total_commits": 1, "truncated": true, "commits": []any{map[string]any{"sha": "c1", "verified": true, "verification_reason": "valid"}}})
+
+	expectCB("host.forge_merge_branch", func(p map[string]any) {
+		if p["repo"] != "acme/demo" || p["base"] != "stage/1" || p["head"] != "main" || p["commit_message"] != "sync main" {
+			t.Errorf("merge_branch params = %#v", p)
+		}
+	}, map[string]any{"status": "conflict", "conflict": true, "details": "conflict"})
+
+	expectCB("host.forge_create_pr", func(p map[string]any) {
+		if p["repo"] != "acme/demo" || p["head"] != "stage/1" || p["base"] != "main" || p["title"] != "Rollup" || p["draft"] != true {
+			t.Errorf("create_pr params = %#v", p)
+		}
+	}, map[string]any{"number": 55, "url": "https://example.test/pr/55"})
+
+	expectCB("host.forge_delete_branch", func(p map[string]any) {
+		if p["repo"] != "acme/demo" || p["branch"] != "stage/1" {
+			t.Errorf("delete_branch params = %#v", p)
+		}
+	}, map[string]any{"deleted": false, "already_absent": true})
+
+	var actResp map[string]any
+	if err := dec.Decode(&actResp); err != nil {
+		t.Fatalf("decode actResp: %v", err)
+	}
+	if okFlag, _ := actResp["ok"].(bool); !okFlag {
+		t.Fatalf("action.run failed: %#v", actResp)
+	}
+	res, _ := actResp["result"].(map[string]any)
+	if ref, _ := res["ref"].(map[string]any); ref["sha"] != "deadbeef" || ref["created"] != true {
+		t.Errorf("decoded ref = %#v", ref)
+	}
+	if cmp, _ := res["cmp"].(map[string]any); cmp["truncated"] != true {
+		t.Errorf("decoded cmp = %#v", cmp)
+	}
+	if mrg, _ := res["mrg"].(map[string]any); mrg["status"] != "conflict" || mrg["conflict"] != true {
+		t.Errorf("decoded mrg = %#v", mrg)
+	}
+	if pr, _ := res["pr"].(map[string]any); pr["number"] != float64(55) || pr["url"] != "https://example.test/pr/55" {
+		t.Errorf("decoded pr = %#v", pr)
+	}
+	if del, _ := res["del"].(map[string]any); del["already_absent"] != true {
+		t.Errorf("decoded del = %#v", del)
+	}
+
+	_ = enc.Encode(map[string]any{"api_version": 1, "id": 3, "method": "shutdown", "params": map[string]any{}})
+	var shutResp map[string]any
+	_ = dec.Decode(&shutResp)
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
 type fakeCommitGraphForge struct{}
 
 func (f *fakeCommitGraphForge) FetchPRSnapshot(context.Context, map[string]any) (any, error) {

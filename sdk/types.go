@@ -16,6 +16,7 @@ const (
 	ErrCodePermissionDenied, ErrCodeInvalidParams             = "PERMISSION_DENIED", "INVALID_PARAMS"
 	ErrCodeConfigError, ErrCodeUnsupportedAPIVersion          = "CONFIG_ERROR", "UNSUPPORTED_API_VERSION"
 	ErrCodeInternalError, ErrCodeForgeError                   = "INTERNAL_ERROR", "FORGE_ERROR"
+	ErrCodeUnsupportedOperation, ErrCodeConflict              = "UNSUPPORTED_OPERATION", "CONFLICT"
 	CapGlobalRulesSync, CapSessionTranscript, CapSessionSpawn = "global_rules_sync", "session_transcript", "session_spawn"
 	CapPlanSync, CapDiffCheck                                 = "plan_sync", "diff_check"
 )
@@ -32,6 +33,8 @@ func ErrInvalid(m string) *Error                              { return NewError(
 func ErrNotFound(m string) *Error                             { return NewError(ErrCodeNotFound, m, nil) }
 func ErrPermissionDenied(m string) *Error                     { return NewError(ErrCodePermissionDenied, m, nil) }
 func ErrForgeError(m string) *Error                           { return NewError(ErrCodeForgeError, m, nil) }
+func ErrUnsupportedOperation(m string) *Error                 { return NewError(ErrCodeUnsupportedOperation, m, nil) }
+func ErrConflict(m string) *Error                             { return NewError(ErrCodeConflict, m, nil) }
 func GuardAllowResult(r string) GuardResult                   { return GuardResult{Decision: &GuardDecision{Action: "allow", Reason: r}} }
 func GuardDenyResult(r string) GuardResult                    { return GuardResult{Decision: &GuardDecision{Action: "deny", Reason: r}} }
 func GuardAskResult(r string) GuardResult                     { return GuardResult{Decision: &GuardDecision{Action: "ask", Reason: r}} }
@@ -46,6 +49,12 @@ type (
 	TrackerValidation         struct { Valid bool `json:"valid"`; Status string `json:"status,omitempty"`; Reason string `json:"reason,omitempty"`; Tickets []map[string]any `json:"tickets,omitempty"` }
 	ReviewerVerdict           struct { Status string `json:"status"`; Reason string `json:"reason,omitempty"`; Details map[string]any `json:"details,omitempty"`; ReceiptEligible bool `json:"receipt_eligible"` }
 	MergeOutcome              struct { Merged bool `json:"merged"`; MergeCommitOID string `json:"merge_commit_oid"`; Drifted bool `json:"drifted"`; Error *string `json:"error,omitempty"` }
+	RefCompareCommit          struct { SHA string `json:"sha"`; Parents []string `json:"parents,omitempty"`; Verified *bool `json:"verified,omitempty"`; VerificationReason string `json:"verification_reason,omitempty"` }
+	BranchRefResult           struct { Branch string `json:"branch"`; SHA string `json:"sha"`; Created bool `json:"created"` }
+	RefCompareResult          struct { Status string `json:"status"`; AheadBy int `json:"ahead_by"`; BehindBy int `json:"behind_by"`; TotalCommits int `json:"total_commits"`; BaseCommitSHA string `json:"base_commit_sha,omitempty"`; MergeBaseSHA string `json:"merge_base_sha,omitempty"`; Truncated bool `json:"truncated,omitempty"`; Commits []RefCompareCommit `json:"commits,omitempty"` }
+	BranchMergeResult         struct { Status string `json:"status"`; MergeCommitSHA string `json:"merge_commit_sha,omitempty"`; Conflict bool `json:"conflict,omitempty"`; Details string `json:"details,omitempty"` }
+	PRCreateResult            struct { Number int `json:"number"`; URL string `json:"url,omitempty"` }
+	BranchDeleteResult        struct { Deleted bool `json:"deleted"`; AlreadyAbsent bool `json:"already_absent,omitempty"` }
 	HookOutcome               struct { Decision string `json:"decision"`; Reason string `json:"reason,omitempty"`; Verdict map[string]any `json:"verdict,omitempty"`; Extra map[string]any `json:"-"` }
 	GuardDecision             struct { Action string `json:"action"`; Reason string `json:"reason,omitempty"`; RewrittenCommand *string `json:"rewritten_command,omitempty"`; RewrittenArgs map[string]any `json:"rewritten_args,omitempty"` }
 	GuardResult               struct { Decision *GuardDecision `json:"decision,omitempty"`; Metadata map[string]any `json:"metadata,omitempty"`; Warnings []string `json:"warnings,omitempty"` }
@@ -64,6 +73,12 @@ type (
 	CommitGraphForge interface {
 		GetCommitTree(context.Context, map[string]any) (string, error)
 		GetMergeBase(context.Context, map[string]any) (string, error)
+	}
+	BranchForge interface {
+		EnsureRemoteBranch(context.Context, map[string]any) (BranchRefResult, error)
+		CompareRefs(context.Context, map[string]any) (RefCompareResult, error)
+		MergeBranch(context.Context, map[string]any) (BranchMergeResult, error)
+		DeleteBranch(context.Context, map[string]any) (BranchDeleteResult, error)
 	}
 	Workspace interface {
 		Acquire(context.Context, map[string]any) (WorkspaceLease, error)

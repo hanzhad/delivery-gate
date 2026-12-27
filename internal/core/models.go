@@ -322,6 +322,45 @@ type MergeOutcome struct {
 	Error          *string `json:"error,omitempty"`
 }
 
+// BranchRefResult reports the outcome of ensuring a remote branch reference.
+type BranchRefResult struct {
+	Branch  string `json:"branch"`
+	SHA     string `json:"sha"`
+	Created bool   `json:"created"`
+}
+
+// RefCompareResult reports divergence and commits between two remote references.
+type RefCompareResult struct {
+	Status        string       `json:"status"`
+	AheadBy       int          `json:"ahead_by"`
+	BehindBy      int          `json:"behind_by"`
+	TotalCommits  int          `json:"total_commits"`
+	BaseCommitSHA string       `json:"base_commit_sha,omitempty"`
+	MergeBaseSHA  string       `json:"merge_base_sha,omitempty"`
+	Truncated     bool         `json:"truncated,omitempty"`
+	Commits       []CommitInfo `json:"commits,omitempty"`
+}
+
+// BranchMergeResult reports the outcome of merging a head ref into a base branch.
+type BranchMergeResult struct {
+	Status         string `json:"status"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
+	Conflict       bool   `json:"conflict,omitempty"`
+	Details        string `json:"details,omitempty"`
+}
+
+// PRCreateResult reports the pull request number and URL created by a forge.
+type PRCreateResult struct {
+	Number int    `json:"number"`
+	URL    string `json:"url,omitempty"`
+}
+
+// BranchDeleteResult reports the outcome of deleting a remote branch.
+type BranchDeleteResult struct {
+	Deleted       bool `json:"deleted"`
+	AlreadyAbsent bool `json:"already_absent,omitempty"`
+}
+
 // GateVerdict represents the final merge gate decision and exit code.
 type GateVerdict struct {
 	ExitCode   int            `json:"exit_code"`

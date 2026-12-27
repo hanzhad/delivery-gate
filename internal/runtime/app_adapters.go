@@ -213,6 +213,71 @@ func (a *SubprocessForgeAdapter) SquashMerge(ctx context.Context, repo string, p
 	return callDecode[core.MergeOutcome](ctx, a.proc, "forge.squash_merge", kv{"repo": repo, "pr_number": pr, "expected_head_sha": expectedHeadSHA})
 }
 
+func translateUnsupportedOp(err error, method string) error {
+	if err == nil {
+		return nil
+	}
+	var he *AppHostError
+	if errors.As(err, &he) && he.Code == "METHOD_NOT_FOUND" {
+		return &AppHostError{
+			Code:    "UNSUPPORTED_OPERATION",
+			Message: "forge adapter does not support " + method,
+			AppName: he.AppName,
+			Err:     he,
+		}
+	}
+	return err
+}
+
+func (a *SubprocessForgeAdapter) EnsureRemoteBranch(ctx context.Context, repo, branch, fromRef, baseOID string, failIfExists bool) (core.BranchRefResult, error) {
+	res, err := callDecode[core.BranchRefResult](ctx, a.proc, "forge.ensure_remote_branch", kv{
+		"repo": repo, "branch": branch, "from_ref": fromRef, "base_oid": baseOID, "fail_if_exists": failIfExists,
+	})
+	return res, translateUnsupportedOp(err, "forge.ensure_remote_branch")
+}
+
+func (a *SubprocessForgeAdapter) CompareRefs(ctx context.Context, repo, baseRef, headRef string) (core.RefCompareResult, error) {
+	res, err := callDecode[core.RefCompareResult](ctx, a.proc, "forge.compare_refs", kv{
+		"repo": repo, "base_ref": baseRef, "head_ref": headRef,
+	})
+	return res, translateUnsupportedOp(err, "forge.compare_refs")
+}
+
+func (a *SubprocessForgeAdapter) MergeBranch(ctx context.Context, repo, base, head, commitMessage string) (core.BranchMergeResult, error) {
+	res, err := callDecode[core.BranchMergeResult](ctx, a.proc, "forge.merge_branch", kv{
+		"repo": repo, "base": base, "head": head, "commit_message": commitMessage,
+	})
+	return res, translateUnsupportedOp(err, "forge.merge_branch")
+}
+
+func (a *SubprocessForgeAdapter) CreatePROptions(ctx context.Context, repo, head, base, title, body string, draft bool) (core.PRCreateResult, error) {
+	res, err := a.proc.Call(ctx, "forge.create_pr", kv{
+		"repo": repo, "head": head, "base": base, "title": title, "body": body, "draft": draft,
+	}, CallOptions{})
+	if err != nil {
+		return core.PRCreateResult{}, err
+	}
+	var out core.PRCreateResult
+	var ok bool
+	if m, isMap := res.(kv); isMap {
+		out.Number, ok = asIntStrict(m["number"])
+		out.URL = firstNonEmptyRT(strVal(m["url"]), strVal(m["html_url"]))
+	} else {
+		out.Number, ok = asIntStrict(res)
+	}
+	if !ok || out.Number <= 0 {
+		return core.PRCreateResult{}, newAppHostError("forge.create_pr returned missing or invalid number", "APP_ERROR", "", "", nil)
+	}
+	return out, nil
+}
+
+func (a *SubprocessForgeAdapter) DeleteBranch(ctx context.Context, repo, branch string) (core.BranchDeleteResult, error) {
+	res, err := callDecode[core.BranchDeleteResult](ctx, a.proc, "forge.delete_branch", kv{
+		"repo": repo, "branch": branch,
+	})
+	return res, translateUnsupportedOp(err, "forge.delete_branch")
+}
+
 // SubprocessTrackerAdapter implements core.TrackerPort over an api_version: 1 subprocess.
 type SubprocessTrackerAdapter struct {
 	proc        *AppProcess
@@ -444,6 +509,78 @@ func buildHookCallback(ev core.StageHookEvent, defaultForge core.ForgePort) Call
 				return nil, newAppHostError("missing repo/pr_number/assignees", "INVALID_PARAMS", "", "", nil)
 			}
 			return kv{"ok": true}, fg.AssignPR(ctx, repo, prNum, toStringSlice(params["assignees"]))
+		case "host.forge_compare_refs":
+			if fg == nil {
+				return nil, newAppHostError("forge unavailable", "FORBIDDEN_CALLBACK", "", "", nil)
+			}
+			bf, ok := fg.(core.BranchForgePort)
+			if !ok {
+				return nil, newAppHostError("forge adapter does not support BranchForgePort", "UNSUPPORTED_OPERATION", "", "", nil)
+			}
+			repo := firstNonEmptyRT(strVal(params["repo"]), ev.Repo)
+			baseRef, headRef := strVal(params["base_ref"]), strVal(params["head_ref"])
+			if repo == "" || baseRef == "" || headRef == "" {
+				return nil, newAppHostError("missing repo/base_ref/head_ref", "INVALID_PARAMS", "", "", nil)
+			}
+			return bf.CompareRefs(ctx, repo, baseRef, headRef)
+		case "host.forge_ensure_remote_branch":
+			if ev.ReadOnly || fg == nil {
+				return nil, newAppHostError("forge_ensure_remote_branch forbidden", "FORBIDDEN_CALLBACK", "", "", nil)
+			}
+			bf, ok := fg.(core.BranchForgePort)
+			if !ok {
+				return nil, newAppHostError("forge adapter does not support BranchForgePort", "UNSUPPORTED_OPERATION", "", "", nil)
+			}
+			repo := firstNonEmptyRT(strVal(params["repo"]), ev.Repo)
+			branch, fromRef, baseOID := strVal(params["branch"]), strVal(params["from_ref"]), strVal(params["base_oid"])
+			failIfExists, _ := params["fail_if_exists"].(bool)
+			if repo == "" || branch == "" || (fromRef == "" && baseOID == "") {
+				return nil, newAppHostError("missing repo/branch/from_ref/base_oid", "INVALID_PARAMS", "", "", nil)
+			}
+			return bf.EnsureRemoteBranch(ctx, repo, branch, fromRef, baseOID, failIfExists)
+		case "host.forge_merge_branch":
+			if ev.ReadOnly || fg == nil {
+				return nil, newAppHostError("forge_merge_branch forbidden", "FORBIDDEN_CALLBACK", "", "", nil)
+			}
+			bf, ok := fg.(core.BranchForgePort)
+			if !ok {
+				return nil, newAppHostError("forge adapter does not support BranchForgePort", "UNSUPPORTED_OPERATION", "", "", nil)
+			}
+			repo := firstNonEmptyRT(strVal(params["repo"]), ev.Repo)
+			base, head, msg := strVal(params["base"]), strVal(params["head"]), strVal(params["commit_message"])
+			if repo == "" || base == "" || head == "" {
+				return nil, newAppHostError("missing repo/base/head", "INVALID_PARAMS", "", "", nil)
+			}
+			return bf.MergeBranch(ctx, repo, base, head, msg)
+		case "host.forge_create_pr":
+			if ev.ReadOnly || fg == nil {
+				return nil, newAppHostError("forge_create_pr forbidden", "FORBIDDEN_CALLBACK", "", "", nil)
+			}
+			bf, ok := fg.(core.BranchForgePort)
+			if !ok {
+				return nil, newAppHostError("forge adapter does not support BranchForgePort", "UNSUPPORTED_OPERATION", "", "", nil)
+			}
+			repo := firstNonEmptyRT(strVal(params["repo"]), ev.Repo)
+			head, base, title, body := strVal(params["head"]), strVal(params["base"]), strVal(params["title"]), strVal(params["body"])
+			draft, _ := params["draft"].(bool)
+			if repo == "" || head == "" || base == "" || title == "" {
+				return nil, newAppHostError("missing repo/head/base/title", "INVALID_PARAMS", "", "", nil)
+			}
+			return bf.CreatePROptions(ctx, repo, head, base, title, body, draft)
+		case "host.forge_delete_branch":
+			if ev.ReadOnly || fg == nil {
+				return nil, newAppHostError("forge_delete_branch forbidden", "FORBIDDEN_CALLBACK", "", "", nil)
+			}
+			bf, ok := fg.(core.BranchForgePort)
+			if !ok {
+				return nil, newAppHostError("forge adapter does not support BranchForgePort", "UNSUPPORTED_OPERATION", "", "", nil)
+			}
+			repo := firstNonEmptyRT(strVal(params["repo"]), ev.Repo)
+			branch := strVal(params["branch"])
+			if repo == "" || branch == "" {
+				return nil, newAppHostError("missing repo/branch", "INVALID_PARAMS", "", "", nil)
+			}
+			return bf.DeleteBranch(ctx, repo, branch)
 		case "host.workspace_compare", "host.workspace_commit_log":
 			if ev.Workspace == nil || ev.WorkspaceID == "" || firstNonEmptyRT(strVal(params["workspace_id"]), ev.WorkspaceID) != ev.WorkspaceID {
 				return nil, newAppHostError("workspace unavailable", "FORBIDDEN_CALLBACK", "", "", nil)
