@@ -1,11 +1,13 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1024,4 +1026,274 @@ func TestEvaluateShellGuardPopulatesGitHeadBranch(t *testing.T) {
 	if got := strVal(ctxFeat["branch"]); got != "feat/x" {
 		t.Errorf("EvaluateShellGuard on feat/x: context.branch = %q, want %q", got, "feat/x")
 	}
+}
+
+func TestSlice6bCallbackHelperProcess(t *testing.T) {
+	if !slices.Contains(os.Args, "slice6b-helper") {
+		return
+	}
+	reader := bufio.NewReader(os.Stdin)
+	enc := json.NewEncoder(os.Stdout)
+	ok := func(id, res any) {
+		_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": true, "result": res})
+	}
+	fail := func(id any, code, msg string) {
+		_ = enc.Encode(map[string]any{"api_version": 1, "id": id, "ok": false, "error": map[string]any{"code": code, "message": msg}})
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			os.Exit(0)
+		}
+		var req map[string]any
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			os.Exit(2)
+		}
+		id, method := req["id"], strVal(req["method"])
+		params, _ := req["params"].(map[string]any)
+		switch method {
+		case "initialize":
+			ok(id, map[string]any{
+				"actions": map[string]any{
+					"staging_start":  map[string]any{"read_only": false, "mutating": true},
+					"staging_status": map[string]any{"read_only": true, "mutating": false},
+					"default_ro":     map[string]any{},
+				},
+			})
+		case "forge.compare_refs":
+			ok(id, map[string]any{
+				"status":          "ahead",
+				"ahead_by":        1,
+				"behind_by":       0,
+				"total_commits":   1,
+				"base_commit_sha": "base111",
+				"merge_base_sha":  "mb111",
+				"truncated":       false,
+				"commits":         []any{},
+			})
+		case "forge.ensure_remote_branch":
+			branch := strVal(params["branch"])
+			sha := firstNonEmptyRT(strVal(params["base_oid"]), "sha-"+strVal(params["from_ref"]))
+			ok(id, map[string]any{"branch": branch, "sha": sha, "created": true})
+		case "action.run":
+			act := strVal(params["action"])
+			evObj, _ := params["event"].(map[string]any)
+			callParams, _ := params["params"].(map[string]any)
+			cbMethod := strVal(callParams["cb_method"])
+			cbParams, _ := callParams["cb_params"].(map[string]any)
+			if cbMethod == "" {
+				switch act {
+				case "staging_start":
+					cbMethod = "host.forge_ensure_remote_branch"
+					cbParams = map[string]any{"branch": firstNonEmptyRT(strVal(callParams["branch"]), "stage/1"), "from_ref": "main"}
+				case "staging_status":
+					cbMethod = "host.forge_compare_refs"
+					cbParams = map[string]any{"base_ref": "main", "head_ref": "stage/1"}
+				default:
+					cbMethod = "host.forge_ensure_remote_branch"
+					cbParams = map[string]any{"branch": "stage/ro", "from_ref": "main"}
+				}
+			}
+			_ = enc.Encode(map[string]any{
+				"api_version": 1, "id": 901, "parent_id": id,
+				"method": cbMethod,
+				"params": cbParams,
+			})
+			cbLine, _ := reader.ReadString('\n')
+			var cbResp map[string]any
+			_ = json.Unmarshal([]byte(cbLine), &cbResp)
+			ok(id, map[string]any{
+				"ok":       true,
+				"action":   act,
+				"event":    evObj,
+				"params":   callParams,
+				"callback": cbResp,
+			})
+		case "shutdown":
+			ok(id, map[string]any{})
+			os.Exit(0)
+		default:
+			fail(id, "METHOD_NOT_FOUND", "unknown:"+method)
+		}
+	}
+}
+
+func installSlice6bHelperApp(t *testing.T, homeDir, appName string, provides []string, mcpTools []map[string]any) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	lockApps := map[string]any{}
+	if existing, err := ReadAppsLock(homeDir); err == nil {
+		if m, ok := existing["apps"].(map[string]any); ok {
+			for k, v := range m {
+				lockApps[k] = v
+			}
+		}
+	}
+	mf := map[string]any{
+		"schema":      1,
+		"name":        appName,
+		"version":     "1.0.0",
+		"api_version": 1,
+		"kind":        "script",
+		"provides":    provides,
+		"scopes":      []string{"project", "global"},
+		"command":     []string{exe, "-test.run=^TestSlice6bCallbackHelperProcess$", "--", "slice6b-helper"},
+	}
+	if len(mcpTools) > 0 {
+		mf["mcp_tools"] = mcpTools
+	}
+	installLockedTestApp(t, homeDir, appName, mf, lockApps)
+	writeTestLockfile(t, homeDir, lockApps)
+}
+
+func decodeMCPToolCallPayload(t *testing.T, rawLine string) map[string]any {
+	t.Helper()
+	var env map[string]any
+	if err := json.Unmarshal([]byte(rawLine), &env); err != nil {
+		t.Fatalf("unmarshal jsonrpc line %q: %v", rawLine, err)
+	}
+	res, _ := env["result"].(map[string]any)
+	content, _ := res["content"].([]any)
+	if len(content) == 0 {
+		t.Fatalf("missing result.content in %s", rawLine)
+	}
+	first, _ := content[0].(map[string]any)
+	text := strVal(first["text"])
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(text), &payload); err != nil {
+		t.Fatalf("unmarshal tool payload %q: %v", text, err)
+	}
+	return payload
+}
+
+func TestRunMCPCLIAdapterToolCallbackWiring(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	otherCwd := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	installSlice6bHelperApp(t, homeDir, "fg-slice6b", []string{"forge"}, nil)
+	installSlice6bHelperApp(t, homeDir, "staging-slice6b", []string{"hooks"}, []map[string]any{
+		{
+			"name":        "staging_start",
+			"mode":        "rw",
+			"action":      "staging_start",
+			"description": "Start staging branch",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_root": map[string]any{"type": "string"},
+					"branch":       map[string]any{"type": "string"},
+					"cb_method":    map[string]any{"type": "string"},
+					"cb_params":    map[string]any{"type": "object"},
+				},
+				"additionalProperties": true,
+			},
+		},
+		{
+			"name":        "staging_status",
+			"mode":        "ro",
+			"action":      "staging_status",
+			"description": "Inspect staging status",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_root": map[string]any{"type": "string"},
+					"cb_method":    map[string]any{"type": "string"},
+					"cb_params":    map[string]any{"type": "object"},
+				},
+				"additionalProperties": true,
+			},
+		},
+	})
+	writeTestProjectConfig(t, projRoot, "acme/demo", map[string]any{
+		"fg":      map[string]any{"app": "fg-slice6b", "enabled": true},
+		"staging": map[string]any{"app": "staging-slice6b", "enabled": true, "options": map[string]any{"tag": "v1"}},
+	})
+
+	t.Run("rw_staging_start_full_envelope_and_mutating_callback", func(t *testing.T) {
+		in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"staging_start","arguments":{"branch":"stage/1"}}}` + "\n"
+		cli, out, errBuf := newTestCLI(t, homeDir, projRoot, in)
+		if rc := RunMCPCLI(context.Background(), cli, []string{"--mode", "rw", "--session", "sess-rw"}); rc != 0 {
+			t.Fatalf("RunMCPCLI(rw) rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		pay := decodeMCPToolCallPayload(t, strings.TrimSpace(out.String()))
+		if pay["ok"] != true {
+			t.Fatalf("staging_start payload = %#v, want ok=true", pay)
+		}
+		if pay["action"] != "staging_start" {
+			t.Errorf("action = %v, want staging_start", pay["action"])
+		}
+		ev, _ := pay["event"].(map[string]any)
+		if strVal(ev["project_root"]) != projRoot {
+			t.Errorf("event.project_root = %q, want %q (cwd fallback)", strVal(ev["project_root"]), projRoot)
+		}
+		if strVal(ev["repo"]) != "acme/demo" || strVal(ev["default_branch"]) != "main" {
+			t.Errorf("event repo/default_branch = (%q, %q), want (acme/demo, main)", strVal(ev["repo"]), strVal(ev["default_branch"]))
+		}
+		if strVal(ev["state_dir"]) != cli.Env.StateDir || strVal(ev["session_id"]) != "sess-rw" {
+			t.Errorf("event state_dir/session_id = (%q, %q), want (%q, sess-rw)", strVal(ev["state_dir"]), strVal(ev["session_id"]), cli.Env.StateDir)
+		}
+		if ro, hasRO := ev["read_only"].(bool); !hasRO || ro {
+			t.Errorf("event.read_only = %#v (has=%v), want false", ev["read_only"], hasRO)
+		}
+		if opts, _ := ev["options"].(map[string]any); strVal(opts["tag"]) != "v1" {
+			t.Errorf("event.options = %#v, want tag=v1", ev["options"])
+		}
+		cb, _ := pay["callback"].(map[string]any)
+		if cb["ok"] != true {
+			t.Fatalf("host.forge_ensure_remote_branch callback = %#v, want ok=true", cb)
+		}
+		cbRes, _ := cb["result"].(map[string]any)
+		if strVal(cbRes["branch"]) != "stage/1" || cbRes["created"] != true {
+			t.Errorf("callback result = %#v, want branch=stage/1 created=true", cbRes)
+		}
+	})
+
+	t.Run("ro_staging_status_allows_compare_refs", func(t *testing.T) {
+		in := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"staging_status","arguments":{}}}` + "\n"
+		cli, out, errBuf := newTestCLI(t, homeDir, otherCwd, in)
+		if rc := RunMCPCLI(context.Background(), cli, []string{"--mode", "ro", "--project-root", projRoot, "--session", "sess-ro"}); rc != 0 {
+			t.Fatalf("RunMCPCLI(ro) rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		pay := decodeMCPToolCallPayload(t, strings.TrimSpace(out.String()))
+		if pay["ok"] != true {
+			t.Fatalf("staging_status payload = %#v, want ok=true", pay)
+		}
+		ev, _ := pay["event"].(map[string]any)
+		if strVal(ev["project_root"]) != projRoot {
+			t.Errorf("event.project_root = %q, want %q (flag fallback)", strVal(ev["project_root"]), projRoot)
+		}
+		if ro, hasRO := ev["read_only"].(bool); !hasRO || !ro {
+			t.Errorf("event.read_only = %#v (has=%v), want true", ev["read_only"], hasRO)
+		}
+		cb, _ := pay["callback"].(map[string]any)
+		if cb["ok"] != true {
+			t.Fatalf("host.forge_compare_refs callback = %#v, want ok=true", cb)
+		}
+		cbRes, _ := cb["result"].(map[string]any)
+		if strVal(cbRes["status"]) != "ahead" {
+			t.Errorf("callback result = %#v, want status=ahead", cbRes)
+		}
+	})
+
+	t.Run("ro_mutating_callback_returns_forbidden_callback", func(t *testing.T) {
+		in := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"staging_status","arguments":{"cb_method":"host.forge_ensure_remote_branch","cb_params":{"branch":"stage/ro","from_ref":"main"}}}}` + "\n"
+		cli, out, errBuf := newTestCLI(t, homeDir, projRoot, in)
+		if rc := RunMCPCLI(context.Background(), cli, []string{"--mode", "ro", "--project-root", projRoot}); rc != 0 {
+			t.Fatalf("RunMCPCLI(ro mutating cb) rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		pay := decodeMCPToolCallPayload(t, strings.TrimSpace(out.String()))
+		cb, _ := pay["callback"].(map[string]any)
+		if cb["ok"] != false {
+			t.Fatalf("mutating callback under ToolModeRO = %#v, want ok=false", cb)
+		}
+		errObj, _ := cb["error"].(map[string]any)
+		if strVal(errObj["code"]) != "FORBIDDEN_CALLBACK" {
+			t.Errorf("callback error.code = %q, want FORBIDDEN_CALLBACK (cb=%#v)", strVal(errObj["code"]), cb)
+		}
+	})
 }

@@ -245,3 +245,82 @@ func TestCLIAppPresetAndRulesSubcommands(t *testing.T) {
 		t.Fatalf("app remove rc=%d out=%s", rc, out.String())
 	}
 }
+
+func TestCLIAppRunReadOnlyMetaAndCallbackWiring(t *testing.T) {
+	homeDir := t.TempDir()
+	projRoot := t.TempDir()
+	t.Cleanup(func() { _ = ClearReadonlyTree(homeDir) })
+
+	installSlice6bHelperApp(t, homeDir, "fg-slice6b", []string{"forge"}, nil)
+	installSlice6bHelperApp(t, homeDir, "staging-slice6b", []string{"hooks"}, nil)
+	writeTestProjectConfig(t, projRoot, "acme/demo", map[string]any{
+		"fg":      map[string]any{"app": "fg-slice6b", "enabled": true},
+		"staging": map[string]any{"app": "staging-slice6b", "enabled": true},
+	})
+
+	t.Run("rw_action_meta_false_allows_mutating_callback", func(t *testing.T) {
+		cli, out, errBuf := newTestCLI(t, homeDir, projRoot, "")
+		rc := RunAdminSubcommand(context.Background(), cli, "app", []string{"run", "staging-slice6b", "staging_start", "--project-root", projRoot, "--json"}, "")
+		if rc != 0 {
+			t.Fatalf("app run staging_start rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		top := decodeCLIJSON(t, out)
+		res, _ := top["result"].(map[string]any)
+		ev, _ := res["event"].(map[string]any)
+		if ro, hasRO := ev["read_only"].(bool); !hasRO || ro {
+			t.Errorf("event.read_only = %#v (has=%v), want false", ev["read_only"], hasRO)
+		}
+		cb, _ := res["callback"].(map[string]any)
+		if cb["ok"] != true {
+			t.Fatalf("mutating callback = %#v, want ok=true", cb)
+		}
+		cbRes, _ := cb["result"].(map[string]any)
+		if cbRes["created"] != true {
+			t.Errorf("callback result = %#v, want created=true", cbRes)
+		}
+	})
+
+	t.Run("ro_action_meta_true_allows_compare_refs", func(t *testing.T) {
+		cli, out, errBuf := newTestCLI(t, homeDir, projRoot, "")
+		rc := RunAdminSubcommand(context.Background(), cli, "app", []string{"run", "staging-slice6b", "staging_status", "--project-root", projRoot, "--json"}, "")
+		if rc != 0 {
+			t.Fatalf("app run staging_status rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		top := decodeCLIJSON(t, out)
+		res, _ := top["result"].(map[string]any)
+		ev, _ := res["event"].(map[string]any)
+		if ro, hasRO := ev["read_only"].(bool); !hasRO || !ro {
+			t.Errorf("event.read_only = %#v (has=%v), want true", ev["read_only"], hasRO)
+		}
+		cb, _ := res["callback"].(map[string]any)
+		if cb["ok"] != true {
+			t.Fatalf("compare_refs callback = %#v, want ok=true", cb)
+		}
+		cbRes, _ := cb["result"].(map[string]any)
+		if strVal(cbRes["status"]) != "ahead" {
+			t.Errorf("callback result = %#v, want status=ahead", cbRes)
+		}
+	})
+
+	t.Run("default_read_only_true_blocks_mutating_callback", func(t *testing.T) {
+		cli, out, errBuf := newTestCLI(t, homeDir, projRoot, "")
+		rc := RunAdminSubcommand(context.Background(), cli, "app", []string{"run", "staging-slice6b", "default_ro", "--project-root", projRoot, "--json"}, "")
+		if rc != 0 {
+			t.Fatalf("app run default_ro rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+		}
+		top := decodeCLIJSON(t, out)
+		res, _ := top["result"].(map[string]any)
+		ev, _ := res["event"].(map[string]any)
+		if ro, hasRO := ev["read_only"].(bool); !hasRO || !ro {
+			t.Errorf("event.read_only = %#v (has=%v), want true (default)", ev["read_only"], hasRO)
+		}
+		cb, _ := res["callback"].(map[string]any)
+		if cb["ok"] != false {
+			t.Fatalf("mutating callback on default_ro = %#v, want ok=false", cb)
+		}
+		errObj, _ := cb["error"].(map[string]any)
+		if strVal(errObj["code"]) != "FORBIDDEN_CALLBACK" {
+			t.Errorf("callback error.code = %q, want FORBIDDEN_CALLBACK (cb=%#v)", strVal(errObj["code"]), cb)
+		}
+	})
+}
