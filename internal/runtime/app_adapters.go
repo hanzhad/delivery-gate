@@ -258,12 +258,16 @@ func (a *SubprocessForgeAdapter) CreatePROptions(ctx context.Context, repo, head
 		return core.PRCreateResult{}, err
 	}
 	var out core.PRCreateResult
-	if m, ok := res.(kv); ok {
-		out.Number, _ = asIntStrict(m["number"])
+	var ok bool
+	if m, isMap := res.(kv); isMap {
+		out.Number, ok = asIntStrict(m["number"])
 		out.URL = firstNonEmptyRT(strVal(m["url"]), strVal(m["html_url"]))
-		return out, nil
+	} else {
+		out.Number, ok = asIntStrict(res)
 	}
-	out.Number, _ = asIntStrict(res)
+	if !ok || out.Number <= 0 {
+		return core.PRCreateResult{}, newAppHostError("forge.create_pr returned missing or invalid number", "APP_ERROR", "", "", nil)
+	}
 	return out, nil
 }
 

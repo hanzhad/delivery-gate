@@ -152,6 +152,10 @@ func TestAdapterHelperProcess(t *testing.T) {
 				ok(id, map[string]any{"number": 43, "html_url": "https://example.test/pr/43"})
 			} else if head == "direct-url" {
 				ok(id, map[string]any{"number": 44, "url": "https://example.test/pr/44", "html_url": "https://example.test/ignored/44"})
+			} else if head == "empty-result" {
+				ok(id, map[string]any{})
+			} else if head == "invalid-number" {
+				ok(id, map[string]any{"number": "x"})
 			} else {
 				ok(id, map[string]any{"number": 42})
 			}
@@ -775,6 +779,13 @@ func TestSubprocessBranchForgePortAndCallbacks(t *testing.T) {
 	if err != nil || prDirect.Number != 44 || prDirect.URL != "https://example.test/pr/44" {
 		t.Fatalf("CreatePROptions(direct-url) = (%+v, %v)", prDirect, err)
 	}
+	for _, head := range []string{"empty-result", "invalid-number"} {
+		got, err := bf.CreatePROptions(ctx, "acme/demo", head, "main", "Rollup", "body", false)
+		var he *AppHostError
+		if !errors.As(err, &he) || he.Code != "APP_ERROR" || got.Number != 0 {
+			t.Errorf("CreatePROptions(%s) = (%+v, %v), want APP_ERROR", head, got, err)
+		}
+	}
 
 	// DeleteBranch preserves AlreadyAbsent: true.
 	delRes, err := bf.DeleteBranch(ctx, "acme/demo", "already-gone")
@@ -881,5 +892,13 @@ func TestSubprocessBranchForgePortAndCallbacks(t *testing.T) {
 	badEnsure := runCB(false, "host.forge_ensure_remote_branch", kv{"branch": "stage/1"})
 	if badEnsure.Decision != core.HookDecisionTighten || badEnsure.Reason != "INVALID_PARAMS" {
 		t.Errorf("host.forge_ensure_remote_branch with empty from_ref and base_oid = %+v, want INVALID_PARAMS", badEnsure)
+	}
+
+	// host.forge_create_pr rejects missing or invalid PR number with APP_ERROR.
+	for _, head := range []string{"empty-result", "invalid-number"} {
+		badPR := runCB(false, "host.forge_create_pr", kv{"head": head, "base": "main", "title": "Rollup", "body": "b"})
+		if badPR.Decision != core.HookDecisionTighten || badPR.Reason != "APP_ERROR" {
+			t.Errorf("host.forge_create_pr(%s) = %+v, want APP_ERROR", head, badPR)
+		}
 	}
 }
