@@ -10,11 +10,9 @@ import (
 
 type stubForge struct {
 	ForgePort
-	protectedGlobs []string
-	actor          string
+	actor string
 }
 
-func (f *stubForge) ProtectedPathGlobs() []string                   { return f.protectedGlobs }
 func (f *stubForge) CurrentActor(_ context.Context) (string, error) { return f.actor, nil }
 func (f *stubForge) CompareCommits(_ context.Context, _, _, _ string) ([]ChangedFile, error) {
 	return []ChangedFile{{Path: "a.go", Additions: 1}}, nil
@@ -199,14 +197,18 @@ func TestDecidePRGateOwnerCausesConfirmOwnerAndReadyNoMerge(t *testing.T) {
 	root := t.TempDir()
 	cfg := baseGateConfig(root)
 	st := NewStateStore(t.TempDir())
-	fg := &stubForge{protectedGlobs: []string{"internal/core/*.go"}, actor: "reviewer-bot"}
+	fg := &stubForge{actor: "reviewer-bot"}
+	ownerRev := &stubReviewer{
+		id: "pol", priority: 950, runLast: true, evalOnFindings: true,
+		verdict: ReviewerVerdict{Status: ReviewerStatusNeedsOwner, Reason: "protected paths", OwnerCauses: []string{"protected_paths"}, ReceiptEligible: true},
+	}
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 	pr := baseOpenPR()
 
-	// Protected path triggers NEEDS_OWNER.
+	// Protected path reviewer cause triggers NEEDS_OWNER.
 	vOwner := DecidePRGate(context.Background(), pr, cfg, GateEvalOptions{
-		Forge: fg, State: st, ReadOnly: true, Now: &now,
+		Forge: fg, State: st, Reviewers: []ReviewerPort{ownerRev}, ReadOnly: true, Now: &now,
 	})
 	if vOwner.Status != "NEEDS_OWNER" || vOwner.ExitCode != 5 {
 		t.Fatalf("protected path verdict = %+v, want 5/NEEDS_OWNER", vOwner)
@@ -221,7 +223,7 @@ func TestDecidePRGateOwnerCausesConfirmOwnerAndReadyNoMerge(t *testing.T) {
 		t.Fatalf("SaveOwnerOverride: %v", err)
 	}
 	vCleared := DecidePRGate(context.Background(), pr, cfg, GateEvalOptions{
-		Forge: fg, State: st, SessionID: &sessID, ConfirmOwner: true, ReadOnly: false, Now: &now,
+		Forge: fg, State: st, Reviewers: []ReviewerPort{ownerRev}, SessionID: &sessID, ConfirmOwner: true, ReadOnly: false, Now: &now,
 	})
 	if vCleared.Status != "OK" || vCleared.ExitCode != 0 {
 		t.Fatalf("ConfirmOwner verdict = %+v, want 0/OK", vCleared)

@@ -36,7 +36,6 @@ type WorkspacePort interface {
 
 // ForgePort defines source forge metadata, branch management, and merge operations.
 type ForgePort interface {
-	ProtectedPathGlobs() []string
 	FetchPRSnapshot(ctx context.Context, repo string, prNumber int) (PRSnapshot, error)
 	CompareCommits(ctx context.Context, repo, baseOID, headOID string) ([]ChangedFile, error)
 	GetCommitTree(ctx context.Context, repo, sha string) (string, error)

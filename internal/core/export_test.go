@@ -5,8 +5,7 @@ func NewTestForgeFake() ForgePort {
 	return &stubLifecycleForge{
 		stubEvalForge: stubEvalForge{
 			stubForge: stubForge{
-				protectedGlobs: []string{".github/workflows/**"},
-				actor:          "agent-bot",
+				actor: "agent-bot",
 			},
 		},
 		snapshots:    []PRSnapshot{{Repo: "acme/demo", Number: 7, State: "OPEN", HeadSHA: "deadbeef", FilesStatus: "ok"}},

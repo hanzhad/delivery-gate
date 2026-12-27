@@ -135,10 +135,13 @@ func TestServeAutoDerivesProvidesCapabilitiesAndErrors(t *testing.T) {
 		t.Fatalf("len(resps) = %d, want 12 (raw=%s)", len(resps), out.String())
 	}
 
-	// Verify initialize emits explicit empty capabilities array and AppMeta fields.
+	// Verify initialize emits explicit empty capabilities array and AppMeta fields, omitting protected_path_globs.
 	initRes, _ := resps[0]["result"].(map[string]any)
 	if initRes["name"] != "demo-harness" || initRes["version"] != "1.2.3" {
 		t.Errorf("initialize metadata = %v", initRes)
+	}
+	if _, hasProtected := initRes["protected_path_globs"]; hasProtected {
+		t.Errorf("initialize must omit protected_path_globs, got %v", initRes)
 	}
 	capsRaw, hasCaps := initRes["capabilities"]
 	if !hasCaps {
@@ -750,6 +753,11 @@ func TestCommitGraphForgeDispatchErrorsAndMergeOutcome(t *testing.T) {
 	resps := decodeNDJSON(t, out.String())
 	if len(resps) != 5 {
 		t.Fatalf("len(resps) = %d, want 5", len(resps))
+	}
+	if initRes, _ := resps[0]["result"].(map[string]any); initRes != nil {
+		if _, hasProtected := initRes["protected_path_globs"]; hasProtected {
+			t.Errorf("forge initialize must omit protected_path_globs, got %v", initRes)
+		}
 	}
 	if res, _ := resps[1]["result"].(map[string]any); res["tree_sha"] != "tree-aaa111" {
 		t.Errorf("forge.get_commit_tree result = %#v, want tree_sha=tree-aaa111", resps[1])

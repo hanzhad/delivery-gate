@@ -474,17 +474,6 @@ func decideCore(ctx context.Context, pr PRSnapshot, cfg, eff ProjectConfig, meta
 			oext[k] = v
 		}
 	}
-	if opts.Forge != nil {
-		for _, pat := range opts.Forge.ProtectedPathGlobs() {
-			if p := strings.TrimSpace(pat); p != "" && slices.ContainsFunc(pr.ChangedFiles, func(cf ChangedFile) bool { return MatchGlob(cf.Path, p) }) {
-				if !slices.Contains(ckeys, "protected_paths") {
-					ckeys = append(ckeys, "protected_paths")
-				}
-				crsns = append(crsns, "protected paths")
-				break
-			}
-		}
-	}
 	if strings.EqualFold(strings.TrimSpace(pr.ReviewDecision), "ERROR") {
 		return makeVerdict(1, "ERROR", "review_decision=error", cm)
 	}

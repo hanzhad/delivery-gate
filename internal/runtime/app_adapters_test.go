@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -48,7 +47,6 @@ func TestAdapterHelperProcess(t *testing.T) {
 		switch method {
 		case "initialize":
 			ok(id, map[string]any{
-				"protected_path_globs":  []string{".github/workflows/**"},
 				"priority":              50,
 				"counts_toward_breaker": true,
 				"actions": map[string]any{
@@ -302,9 +300,6 @@ func TestSubprocessWorkspaceAndForgeAdapters(t *testing.T) {
 	fg, err := reg.Forge()
 	if err != nil || fg == nil {
 		t.Fatalf("Forge() = (%v, %v), want non-nil", fg, err)
-	}
-	if globs := fg.ProtectedPathGlobs(); !slices.Equal(globs, []string{".github/workflows/**"}) {
-		t.Fatalf("ProtectedPathGlobs = %v", globs)
 	}
 	snap, err := fg.FetchPRSnapshot(ctx, "acme/demo", 7)
 	if err != nil || snap.Number != 7 || snap.HeadSHA != "deadbeef" {
