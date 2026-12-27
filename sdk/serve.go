@@ -93,9 +93,47 @@ func CallForgeMergeBase(ctx context.Context, repo, baseOID, headOID string) (str
 	}
 	return "", ErrBlockedInfra("host.forge_merge_base returned invalid merge_base_sha")
 }
+func callHostDecode[T any](ctx context.Context, method string, params map[string]any) (T, error) {
+	var out T
+	raw, err := CallHost(ctx, method, params)
+	if err != nil {
+		return out, err
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return out, err
+	}
+	return out, json.Unmarshal(b, &out)
+}
+
 func CallForgeAssign(ctx context.Context, repo string, pr int, assignees []string) error {
 	_, err := CallHost(ctx, "host.forge_assign", map[string]any{"repo": repo, "pr_number": pr, "assignees": assignees})
 	return err
+}
+func CallForgeEnsureRemoteBranch(ctx context.Context, repo, branch, fromRef, baseOID string, failIfExists bool) (BranchRefResult, error) {
+	return callHostDecode[BranchRefResult](ctx, "host.forge_ensure_remote_branch", map[string]any{
+		"repo": repo, "branch": branch, "from_ref": fromRef, "base_oid": baseOID, "fail_if_exists": failIfExists,
+	})
+}
+func CallForgeCompareRefs(ctx context.Context, repo, baseRef, headRef string) (RefCompareResult, error) {
+	return callHostDecode[RefCompareResult](ctx, "host.forge_compare_refs", map[string]any{
+		"repo": repo, "base_ref": baseRef, "head_ref": headRef,
+	})
+}
+func CallForgeMergeBranch(ctx context.Context, repo, base, head, commitMessage string) (BranchMergeResult, error) {
+	return callHostDecode[BranchMergeResult](ctx, "host.forge_merge_branch", map[string]any{
+		"repo": repo, "base": base, "head": head, "commit_message": commitMessage,
+	})
+}
+func CallForgeCreatePR(ctx context.Context, repo, head, base, title, body string, draft bool) (PRCreateResult, error) {
+	return callHostDecode[PRCreateResult](ctx, "host.forge_create_pr", map[string]any{
+		"repo": repo, "head": head, "base": base, "title": title, "body": body, "draft": draft,
+	})
+}
+func CallForgeDeleteBranch(ctx context.Context, repo, branch string) (BranchDeleteResult, error) {
+	return callHostDecode[BranchDeleteResult](ctx, "host.forge_delete_branch", map[string]any{
+		"repo": repo, "branch": branch,
+	})
 }
 func CallWorkspaceCompare(ctx context.Context, wid, baseOID, headOID string) ([]ChangedFile, error) {
 	return callHostSlice[ChangedFile](ctx, "host.workspace_compare", map[string]any{"workspace_id": wid, "base_oid": baseOID, "head_oid": headOID}, "files")
@@ -178,7 +216,8 @@ func inspectApp(app any, meta AppMeta, extra map[string]HandlerFunc) ([]string, 
 		return nil, nil, nil, errors.New("sdk: app must not be nil")
 	}
 	provides, caps, h := []string{}, []string{}, map[string]HandlerFunc{}
-	if fg, ok := app.(Forge); ok {
+	fg, isForge := app.(Forge)
+	if isForge {
 		provides = append(provides, "forge")
 		h["forge.fetch_pr_snapshot"], h["forge.compare_commits"], h["forge.create_pr"] = fg.FetchPRSnapshot, wrapKey("files", fg.CompareCommits), fg.CreatePR
 		h["forge.assign_pr"], h["forge.post_comment"], h["forge.squash_merge"] = wrapOK(fg.AssignPR), wrapOK(fg.PostComment), wrapRes(fg.SquashMerge)
@@ -186,6 +225,13 @@ func inspectApp(app any, meta AppMeta, extra map[string]HandlerFunc) ([]string, 
 	if cg, ok := app.(CommitGraphForge); ok {
 		h["forge.get_commit_tree"] = wrapKey("tree_sha", cg.GetCommitTree)
 		h["forge.get_merge_base"] = wrapKey("merge_base_sha", cg.GetMergeBase)
+	}
+	if bf, ok := app.(BranchForge); ok {
+		if !isForge {
+			return nil, nil, nil, errors.New("sdk: BranchForge requires parent Forge role")
+		}
+		h["forge.ensure_remote_branch"], h["forge.compare_refs"] = wrapRes(bf.EnsureRemoteBranch), wrapRes(bf.CompareRefs)
+		h["forge.merge_branch"], h["forge.delete_branch"] = wrapRes(bf.MergeBranch), wrapRes(bf.DeleteBranch)
 	}
 	if ws, ok := app.(Workspace); ok {
 		provides = append(provides, "workspace")

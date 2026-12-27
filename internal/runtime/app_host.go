@@ -31,12 +31,17 @@ var (
 	stderrSecretRe       = regexp.MustCompile(`(?i)\b[A-Z0-9_-]*(?:token|secret|api_key|password)\s*[:=]\s*['"]?[^\s'",;]+`)
 	pythonExeRe          = regexp.MustCompile(`(?i)^python(?:3(?:\.\d+)?)?(?:\.exe)?$`)
 	allowedHostCallbacks = map[string]bool{
-		"host.forge_compare":        true,
-		"host.forge_commit_tree":    true,
-		"host.forge_merge_base":     true,
-		"host.forge_assign":         true,
-		"host.workspace_compare":    true,
-		"host.workspace_commit_log": true,
+		"host.forge_compare":              true,
+		"host.forge_commit_tree":          true,
+		"host.forge_merge_base":           true,
+		"host.forge_assign":               true,
+		"host.forge_ensure_remote_branch": true,
+		"host.forge_compare_refs":         true,
+		"host.forge_merge_branch":         true,
+		"host.forge_create_pr":            true,
+		"host.forge_delete_branch":        true,
+		"host.workspace_compare":          true,
+		"host.workspace_commit_log":       true,
 	}
 )
 

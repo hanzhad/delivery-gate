@@ -46,6 +46,15 @@ type ForgePort interface {
 	SquashMerge(ctx context.Context, repo string, prNumber int, expectedHeadSHA string) (MergeOutcome, error)
 }
 
+// BranchForgePort defines optional remote branch and pull request creation operations.
+type BranchForgePort interface {
+	EnsureRemoteBranch(ctx context.Context, repo, branch, fromRef, baseOID string, failIfExists bool) (BranchRefResult, error)
+	CompareRefs(ctx context.Context, repo, baseRef, headRef string) (RefCompareResult, error)
+	MergeBranch(ctx context.Context, repo, base, head, commitMessage string) (BranchMergeResult, error)
+	CreatePROptions(ctx context.Context, repo, head, base, title, body string, draft bool) (PRCreateResult, error)
+	DeleteBranch(ctx context.Context, repo, branch string) (BranchDeleteResult, error)
+}
+
 // TrackerPort defines issue tracker reference extraction, validation, and health checks.
 type TrackerPort interface {
 	ID() string
