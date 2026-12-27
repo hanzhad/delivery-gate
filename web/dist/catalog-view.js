@@ -57,7 +57,6 @@ export function presetGroupOf(item) {
   if (Boolean(item?.defaultGlobal || item?.meta?.default_global)) return "global";
   if (String(item?.meta?.scope || "").toLowerCase() === "global") return "global";
   if (Array.isArray(item?.meta?.scopes) && item.meta.scopes.includes("global") && !item.meta.scopes.includes("project")) return "global";
-  if ((Array.isArray(item?.tags) ? item.tags : []).some((t) => String(t).toLowerCase() === "host-security")) return "global";
   return "project";
 }
 
@@ -252,7 +251,7 @@ export function CatalogView({
       actionNode ? el("div", { className: "dg-catalog-card-foot" }, actionNode) : null);
   };
 
-  const renderRichCard = (it) => {
+  const renderRichCard = (it, { showGroupPill = false } = {}) => {
     const catId = itemCategory(it);
     const minVer = String(it?.minEngineVersion || it?.min_engine_version || it?.meta?.min_engine_version || "").trim();
     const incompatible = showCompat && isEngineIncompatible(minVer, engineVersion);
@@ -282,9 +281,12 @@ export function CatalogView({
       cardIcon = "layers";
       const grp = presetGroupOf(it) === "global" ? "Global Security" : "Project Workflows";
       const reqApps = Array.isArray(it?.requiresApps) ? it.requiresApps : [];
-      extraMeta.push(el("span", { className: "dg-card-pill" }, grp));
+      if (showGroupPill) {
+        extraMeta.push(el("span", { className: "dg-card-pill" }, grp));
+      }
       if (reqApps.length > 0) {
-        extraMeta.push(el("span", { className: "dg-card-pill" }, `${reqApps.length} apps`));
+        const appCountLabel = reqApps.length === 1 ? "1 app" : `${reqApps.length} apps`;
+        extraMeta.push(el("span", { className: "dg-card-pill" }, appCountLabel));
         extraBody.push(el("div", { className: "dg-preset-chips" }, reqApps.slice(0, 6).map((a) => el("span", { className: "dg-preset-chip" }, shortArtifactName(a)))));
       }
     } else if (catId === "skills") {
@@ -369,8 +371,8 @@ export function CatalogView({
     const globals = filtered.filter((it) => presetGroupOf(it) === "global");
     const workflows = filtered.filter((it) => presetGroupOf(it) !== "global");
     const sections = [];
-    if (globals.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Global Security"), el("div", { className: "dg-catalog-grid" }, globals.map(renderCard))));
-    if (workflows.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Project Workflows"), el("div", { className: "dg-catalog-grid" }, workflows.map(renderCard))));
+    if (globals.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Global Security"), el("div", { className: "dg-catalog-grid" }, globals.map((it) => renderCard(it, { showGroupPill: false })))));
+    if (workflows.length > 0) sections.push(el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, "Project Workflows"), el("div", { className: "dg-catalog-grid" }, workflows.map((it) => renderCard(it, { showGroupPill: false })))));
     gridBody = el("div", { className: "dg-stack" }, sections);
   } else if (richCards && activeCat === "all") {
     const groups = [
@@ -383,10 +385,10 @@ export function CatalogView({
     const sections = groups
       .map((g) => ({ title: g.title, items: filtered.filter((it) => effectiveCat(it) === g.id) }))
       .filter((g) => g.items.length > 0)
-      .map((g) => el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, g.title), el("div", { className: "dg-catalog-grid" }, g.items.map(renderCard))));
-    gridBody = sections.length > 0 ? el("div", { className: "dg-stack" }, sections) : el("div", { className: "dg-catalog-grid" }, filtered.map(renderCard));
+      .map((g) => el("section", { className: "dg-catalog-section" }, el("h3", { className: "dg-catalog-section-h" }, g.title), el("div", { className: "dg-catalog-grid" }, g.items.map((it) => renderCard(it, { showGroupPill: true })))));
+    gridBody = sections.length > 0 ? el("div", { className: "dg-stack" }, sections) : el("div", { className: "dg-catalog-grid" }, filtered.map((it) => renderCard(it, { showGroupPill: true })));
   } else {
-    gridBody = el("div", { className: "dg-catalog-grid" }, filtered.map(renderCard));
+    gridBody = el("div", { className: "dg-catalog-grid" }, filtered.map((it) => renderCard(it)));
   }
 
   const searchBox = showSearch ? el("div", { className: "dg-catalog-search" }, search) : null;

@@ -159,7 +159,7 @@
 .dg-catalog-card--clickable:hover{box-shadow:var(--shadow-drawer)}
 .dg-catalog-card--clickable:hover .dg-catalog-card-open{opacity:1;color:var(--primary)}
 .dg-card-global-toggle{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
-.dg-modal:has(.dg-entity-modal){width:min(760px,100%);height:min(680px,85vh);min-height:min(620px,85vh)}
+.dg-modal:has(.dg-entity-modal){width:min(clamp(640px,70vw,1280px),92vw);height:min(clamp(560px,70vh,960px),92vh);min-height:min(520px,92vh);max-height:92vh}
 .dg-modal:has(.dg-entity-modal) .dg-overlay-body{display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .dg-entity-modal{display:flex;flex-direction:column;gap:12px;min-width:0;flex:1;min-height:0}
 .dg-entity-modal-meta{min-width:0}
@@ -191,15 +191,19 @@
 .dg-apps-domain-pills{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .dg-catalog-section{display:flex;flex-direction:column;gap:10px;min-width:0}
 .dg-catalog-section-h{margin:0;font:600 13px var(--font-heading);text-transform:uppercase;letter-spacing:.04em;color:var(--on-surface-variant)}
-.dg-card-preset{background:var(--surface-container-lowest);box-shadow:inset 4px 0 0 var(--primary),var(--shadow-card)}
-.dg-card-skill{background:var(--surface-container-lowest);box-shadow:inset 4px 0 0 var(--tertiary),var(--shadow-card)}
-.dg-card-harness{background:var(--surface-container-lowest);box-shadow:inset 4px 0 0 var(--secondary),var(--shadow-card)}
+.dg-card-preset{background:var(--surface-container-lowest);box-shadow:inset 0 0 0 2px var(--surface-variant),var(--shadow-card)}
+.dg-card-preset:hover{box-shadow:inset 0 0 0 2px var(--primary),var(--shadow-drawer)}
+.dg-card-skill{background:var(--surface-container-low);box-shadow:none}
+.dg-card-skill:hover{background:var(--surface-container);box-shadow:var(--shadow-card)}
+.dg-card-harness{background:var(--surface-container-lowest);box-shadow:var(--shadow-card)}
+.dg-card-harness:hover{box-shadow:var(--shadow-drawer)}
 .dg-card-app{background:var(--surface-container-lowest)}
-.dg-role-guard{box-shadow:inset 4px 0 0 var(--role-guard),var(--shadow-card)}
-.dg-role-forge{box-shadow:inset 4px 0 0 var(--role-forge),var(--shadow-card)}
-.dg-role-workspace{box-shadow:inset 4px 0 0 var(--role-workspace),var(--shadow-card)}
-.dg-role-reviewer{box-shadow:inset 4px 0 0 var(--role-reviewer),var(--shadow-card)}
-.dg-role-hooks{box-shadow:inset 4px 0 0 var(--role-hooks),var(--shadow-card)}
+.dg-role-guard{--role-accent:var(--role-guard);box-shadow:inset 4px 0 0 var(--role-accent),var(--shadow-card)}
+.dg-role-forge{--role-accent:var(--role-forge);box-shadow:inset 4px 0 0 var(--role-accent),var(--shadow-card)}
+.dg-role-workspace{--role-accent:var(--role-workspace);box-shadow:inset 4px 0 0 var(--role-accent),var(--shadow-card)}
+.dg-role-reviewer{--role-accent:var(--role-reviewer);box-shadow:inset 4px 0 0 var(--role-accent),var(--shadow-card)}
+.dg-role-hooks{--role-accent:var(--role-hooks);box-shadow:inset 4px 0 0 var(--role-accent),var(--shadow-card)}
+.dg-card-app:hover{box-shadow:inset 4px 0 0 var(--role-accent,var(--primary)),var(--shadow-drawer)}
 .dg-role-badge,.dg-card-pill,.dg-api-key-badge,.dg-source-inline,.dg-preset-chip{display:inline-flex;align-items:center;gap:4px;border-radius:var(--radius-full);padding:2px 8px;font:600 11px var(--font-body);line-height:1.4}
 .dg-card-pill,.dg-preset-chip{background:var(--surface-container-low);color:var(--on-surface-variant)}
 .dg-preset-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
