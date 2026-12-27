@@ -375,6 +375,7 @@ export function CatalogView({
   } else if (richCards && activeCat === "all") {
     const groups = [
       { id: "presets", title: "Presets" },
+      ...(hasProjectsCat ? [{ id: "projects", title: "Projects" }] : []),
       { id: "skills", title: "Skills" },
       { id: "harnesses", title: "Harnesses" },
       { id: "apps", title: "Apps" },
