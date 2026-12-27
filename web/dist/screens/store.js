@@ -2,7 +2,7 @@ import { Button, EmptyState, Skeleton } from "../kit.js";
 import { EntityInspector } from "../entity-inspector.js";
 import { openEntityModal } from "../entity-modal.js";
 import { SourceSwitcher, matchesSource } from "../source-switcher.js";
-import { CatalogView } from "../catalog-view.js";
+import { CATALOG_CATEGORIES, OFFICIAL_CATALOG_CATEGORIES, CatalogView } from "../catalog-view.js";
 import { U } from "../app.js";
 
 let catCache = null;
@@ -193,50 +193,107 @@ function isInstalled(cat, kind, name) {
   return list.includes(name);
 }
 
+function detectRequiresApiKey(meta) {
+  if (!meta) return false;
+  if (meta.requires_api_key) return true;
+  if (Array.isArray(meta.env_allowlist) && meta.env_allowlist.some((k) => /api[\s_-]?key|token|secret/i.test(String(k)))) return true;
+  const text = `${meta.prerequisites || ""} ${meta.summary || ""}`;
+  return /api[\s_-]?key/i.test(text);
+}
+
+function detectHarnessEnv(a) {
+  const text = `${a?.name || ""} ${a?.meta?.description || ""} ${a?.meta?.summary || ""} ${(a?.meta?.tags || []).join(" ")}`.toLowerCase();
+  if (/\b(ide|vscode|cursor|windsurf|zed|jetbrains|editor)\b/.test(text)) return "IDE";
+  return "CLI";
+}
+
 function allCatalogItems(cat) {
+  const presetsByApp = new Map();
+  for (const p of cat?.presets || []) {
+    const reqs = Array.isArray(p?.meta?.requires_apps) ? p.meta.requires_apps : [];
+    for (const appName of reqs) {
+      const key = String(appName || "").trim();
+      if (!key) continue;
+      if (!presetsByApp.has(key)) presetsByApp.set(key, []);
+      presetsByApp.get(key).push(p.ref);
+    }
+  }
   return [
-    ...(cat?.apps || []).map((a) => ({
-      name: a.name,
-      source: a.source,
-      entityType: "app",
-      kind: a.kind || a.meta?.provides?.[0] || "layers",
-      icon: U.ti(a.kind || a.meta?.provides?.[0] || "layers"),
-      provides: Array.isArray(a.meta?.provides) ? a.meta.provides : [a.kind || "layers"],
-      tags: Array.isArray(a.meta?.tags) ? a.meta.tags : [],
-      minEngineVersion: a.meta?.min_engine_version || "",
-      version: a.version || a.meta?.version || "",
-      description: a.meta?.description || "",
-      githubUrl: a.github_url || "",
-      installed: isInstalled(cat, "app", a.name),
-      meta: a.meta || null,
-    })),
-    ...(cat?.presets || []).map((p) => ({
-      name: p.ref,
-      source: p.source,
-      entityType: "preset",
-      kind: "preset",
-      icon: U.ti(p.meta?.preset_type === "project" || p.meta?.folder ? "folder" : "preset"),
-      provides: ["preset"],
-      tags: Array.isArray(p.meta?.tags) ? p.meta.tags : [],
-      preset_type: p.meta?.preset_type || "",
-      folder: p.meta?.folder || "",
-      minEngineVersion: p.meta?.min_engine_version || "",
-      version: p.version || p.meta?.version || "",
-      description: p.meta?.description || "",
-      githubUrl: p.github_url || "",
-      installed: isInstalled(cat, "preset", p.ref),
-      meta: p.meta || null,
-    })),
+    ...(cat?.apps || []).map((a) => {
+      const meta = a.meta || null;
+      const artifacts = a.artifacts || meta?.artifacts || [];
+      return {
+        name: a.name,
+        source: a.source,
+        entityType: "app",
+        kind: a.kind || meta?.provides?.[0] || "layers",
+        icon: U.ti(a.kind || meta?.provides?.[0] || "layers"),
+        provides: Array.isArray(meta?.provides) ? meta.provides : [a.kind || "layers"],
+        tags: Array.isArray(meta?.tags) ? meta.tags : [],
+        minEngineVersion: meta?.min_engine_version || "",
+        version: a.version || meta?.version || "",
+        description: meta?.description || meta?.summary || "",
+        githubUrl: a.github_url || "",
+        installed: isInstalled(cat, "app", a.name),
+        inPresets: presetsByApp.get(a.name) || [],
+        runtime: Array.isArray(artifacts) && artifacts.length > 0 ? "binary" : "declarative",
+        requiresApiKey: detectRequiresApiKey(meta),
+        harnessEnv: detectHarnessEnv(a),
+        meta,
+      };
+    }),
+    ...(cat?.presets || []).map((p) => {
+      const meta = p.meta || null;
+      return {
+        name: p.ref,
+        source: p.source,
+        entityType: "preset",
+        kind: "preset",
+        icon: U.ti(meta?.preset_type === "project" || meta?.folder ? "folder" : "preset"),
+        provides: ["preset"],
+        tags: Array.isArray(meta?.tags) ? meta.tags : [],
+        preset_type: meta?.preset_type || "",
+        folder: meta?.folder || "",
+        minEngineVersion: meta?.min_engine_version || "",
+        version: p.version || meta?.version || "",
+        description: meta?.description || meta?.summary || "",
+        githubUrl: p.github_url || "",
+        installed: isInstalled(cat, "preset", p.ref),
+        requiresApps: Array.isArray(meta?.requires_apps) ? meta.requires_apps : [],
+        defaultGlobal: Boolean(meta?.default_global),
+        meta,
+      };
+    }),
   ].sort((a, b) => String(a.source).localeCompare(String(b.source)) || String(a.name).localeCompare(String(b.name)));
 }
 
+function registryBannerFor(tab) {
+  if (tab === "official") return { icon: "shield", title: "Official catalog", subtitle: "Curated presets, skills, harnesses, and standalone apps from hanzhad/delivery-gate-apps.", showInlineSource: false };
+  if (tab === "private") return { icon: "lock", title: "My Repos", subtitle: "Connected private repositories and team registries.", showInlineSource: true };
+  if (tab === "local") return { icon: "folder", title: "Local", subtitle: "Snapshots registered directly from disk.", showInlineSource: false };
+  return { icon: "grid", title: "All registries", subtitle: "Combined view across official, private, and local sources.", showInlineSource: true };
+}
+
 function catalog(ctx, header, main) {
-  let l = !catCache, tab = "all", category = "all", folder = "", tag = "", q = "", cat = catCache, err = "", loadSeq = 0;
+  let l = !catCache, tab = "official", category = "presets", folder = "", tag = "", q = "", appScope = "all", appDomain = "all", cat = catCache, err = "", loadSeq = 0;
   const th = U.div(""), results = U.div("dg-scroll-list dg-scroll-list--full");
   const drawRes=() => {
     const inTab = (x) => matchesSource(x, tab);
     const items = allCatalogItems(cat).filter((it) => inTab(it.source));
-    U.set(th, SourceSwitcher({ value: tab, ariaLabel: "Sources", onChange: (id) => { tab = id; folder = ""; tag = ""; U.resetScroll(); drawRes(); } }));
+    U.set(th, SourceSwitcher({
+      value: tab,
+      ariaLabel: "Sources",
+      onChange: (id) => {
+        tab = id;
+        folder = "";
+        tag = "";
+        appScope = "all";
+        appDomain = "all";
+        if (tab === "official" && category === "projects") category = "presets";
+        U.resetScroll();
+        drawRes();
+      },
+    }));
     const view = l
       ? Skeleton({ lines: 5 })
       : CatalogView({
@@ -248,6 +305,13 @@ function catalog(ctx, header, main) {
           engineVersion: cat?.engine_version || "",
           showCompat: true,
           showSearch: false,
+          categories: tab === "official" ? OFFICIAL_CATALOG_CATEGORIES : CATALOG_CATEGORIES,
+          richCards: true,
+          registryBanner: registryBannerFor(tab),
+          appScope,
+          appDomain,
+          onAppScope: (next) => { appScope = next; U.resetScroll(); drawRes(); },
+          onAppDomain: (next) => { appDomain = next; U.resetScroll(); drawRes(); },
           onCategory: (next) => { category = next; folder = ""; U.resetScroll(); drawRes(); },
           onFolder: (next) => { folder = next; category = next ? "projects" : category; U.resetScroll(); drawRes(); },
           onTag: (next) => { tag = next; U.resetScroll(); drawRes(); },
