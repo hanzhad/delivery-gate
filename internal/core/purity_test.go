@@ -435,6 +435,11 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 		"GuardDecision":        true,
 		"CommandGuardRule":     true,
 		"AdapterMCPTool":       true,
+		"BranchRefResult":      true,
+		"RefCompareResult":     true,
+		"BranchMergeResult":    true,
+		"PRCreateResult":       true,
+		"BranchDeleteResult":   true,
 	}
 
 	fset := token.NewFileSet()
@@ -467,16 +472,18 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 	}
 
 	wantInterfaces := map[string]bool{
-		"WorkspacePort": true,
-		"ForgePort":     true,
-		"TrackerPort":   true,
-		"ReviewerPort":  true,
+		"WorkspacePort":   true,
+		"ForgePort":       true,
+		"BranchForgePort": true,
+		"TrackerPort":     true,
+		"ReviewerPort":    true,
 	}
 	portsFile, err := parser.ParseFile(fset, "ports.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse ports.go: %v", err)
 	}
 	gotInterfaces := map[string]bool{}
+	ifaceMethods := map[string][]string{}
 	for _, decl := range portsFile.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.TYPE {
@@ -484,8 +491,18 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 		}
 		for _, spec := range gen.Specs {
 			ts := spec.(*ast.TypeSpec)
-			if _, isIface := ts.Type.(*ast.InterfaceType); isIface {
+			if iface, isIface := ts.Type.(*ast.InterfaceType); isIface {
 				gotInterfaces[ts.Name.Name] = true
+				var methods []string
+				if iface.Methods != nil {
+					for _, m := range iface.Methods.List {
+						for _, n := range m.Names {
+							methods = append(methods, n.Name)
+						}
+					}
+				}
+				sort.Strings(methods)
+				ifaceMethods[ts.Name.Name] = methods
 			}
 		}
 	}
@@ -498,6 +515,31 @@ func TestCoreModelsAndPortsInventory(t *testing.T) {
 		if !wantInterfaces[name] {
 			t.Errorf("ports.go has unexpected extra interface %q", name)
 		}
+	}
+
+	wantForgeMethods := []string{
+		"AssignPR",
+		"CompareCommits",
+		"CreatePR",
+		"FetchPRSnapshot",
+		"GetCommitTree",
+		"GetMergeBase",
+		"PostComment",
+		"SquashMerge",
+	}
+	if strings.Join(ifaceMethods["ForgePort"], ",") != strings.Join(wantForgeMethods, ",") {
+		t.Errorf("ForgePort methods = %v (len=%d), want locked 8 methods %v", ifaceMethods["ForgePort"], len(ifaceMethods["ForgePort"]), wantForgeMethods)
+	}
+
+	wantBranchForgeMethods := []string{
+		"CompareRefs",
+		"CreatePROptions",
+		"DeleteBranch",
+		"EnsureRemoteBranch",
+		"MergeBranch",
+	}
+	if strings.Join(ifaceMethods["BranchForgePort"], ",") != strings.Join(wantBranchForgeMethods, ",") {
+		t.Errorf("BranchForgePort methods = %v (len=%d), want locked 5 methods %v", ifaceMethods["BranchForgePort"], len(ifaceMethods["BranchForgePort"]), wantBranchForgeMethods)
 	}
 }
 

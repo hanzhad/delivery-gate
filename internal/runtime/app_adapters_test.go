@@ -15,10 +15,11 @@ import (
 )
 
 var (
-	_ core.WorkspacePort = (*SubprocessWorkspaceAdapter)(nil)
-	_ core.ForgePort     = (*SubprocessForgeAdapter)(nil)
-	_ core.TrackerPort   = (*SubprocessTrackerAdapter)(nil)
-	_ core.ReviewerPort  = (*SubprocessReviewerAdapter)(nil)
+	_ core.WorkspacePort   = (*SubprocessWorkspaceAdapter)(nil)
+	_ core.ForgePort       = (*SubprocessForgeAdapter)(nil)
+	_ core.BranchForgePort = (*SubprocessForgeAdapter)(nil)
+	_ core.TrackerPort     = (*SubprocessTrackerAdapter)(nil)
+	_ core.ReviewerPort    = (*SubprocessReviewerAdapter)(nil)
 )
 
 func TestAdapterHelperProcess(t *testing.T) {
@@ -52,6 +53,7 @@ func TestAdapterHelperProcess(t *testing.T) {
 				"actions": map[string]any{
 					"check_diff": map[string]any{"read_only": true, "mutating": false},
 					"assign_pr":  map[string]any{"read_only": false, "mutating": true},
+					"branch_cb":  map[string]any{"read_only": false, "mutating": true},
 				},
 			})
 		case "workspace.acquire", "workspace.resume", "workspace.park":
@@ -109,9 +111,61 @@ func TestAdapterHelperProcess(t *testing.T) {
 				ok(id, map[string]any{"merge_base_sha": "mb-" + baseOID + "-" + headOID})
 			}
 		case "forge.ensure_remote_branch":
-			ok(id, map[string]any{"oid": "cafebabe"})
+			branch := strVal(params["branch"])
+			if branch == "unsupported" {
+				fail(id, "METHOD_NOT_FOUND", "not implemented")
+				continue
+			}
+			sha := firstNonEmptyRT(strVal(params["base_oid"]), "sha-"+strVal(params["from_ref"]))
+			ok(id, map[string]any{"branch": branch, "sha": sha, "created": true})
+		case "forge.compare_refs":
+			if strVal(params["head_ref"]) == "unsupported" {
+				fail(id, "METHOD_NOT_FOUND", "not implemented")
+				continue
+			}
+			ok(id, map[string]any{
+				"status":          "ahead",
+				"ahead_by":        2,
+				"behind_by":       1,
+				"total_commits":   2,
+				"base_commit_sha": "base111",
+				"merge_base_sha":  "mb111",
+				"truncated":       true,
+				"commits": []any{
+					map[string]any{"sha": "c1", "parents": []string{"base111"}, "verified": true, "verification_reason": "valid"},
+				},
+			})
+		case "forge.merge_branch":
+			head := strVal(params["head"])
+			if head == "unsupported" {
+				fail(id, "METHOD_NOT_FOUND", "not implemented")
+				continue
+			}
+			if head == "conflict" {
+				ok(id, map[string]any{"status": "conflict", "conflict": true, "details": "conflict in a.go"})
+				continue
+			}
+			ok(id, map[string]any{"status": "merged", "merge_commit_sha": "merge999", "conflict": false})
 		case "forge.create_pr":
-			ok(id, map[string]any{"number": 42})
+			head := strVal(params["head"])
+			if head == "html-url-only" {
+				ok(id, map[string]any{"number": 43, "html_url": "https://example.test/pr/43"})
+			} else if head == "direct-url" {
+				ok(id, map[string]any{"number": 44, "url": "https://example.test/pr/44", "html_url": "https://example.test/ignored/44"})
+			} else {
+				ok(id, map[string]any{"number": 42})
+			}
+		case "forge.delete_branch":
+			branch := strVal(params["branch"])
+			if branch == "unsupported" {
+				fail(id, "METHOD_NOT_FOUND", "not implemented")
+				continue
+			}
+			if branch == "already-gone" {
+				ok(id, map[string]any{"deleted": false, "already_absent": true})
+				continue
+			}
+			ok(id, map[string]any{"deleted": true, "already_absent": false})
 		case "forge.assign_pr", "forge.post_comment", "forge.approve_pr":
 			ok(id, map[string]any{"ok": true})
 		case "forge.current_actor":
@@ -198,6 +252,28 @@ func TestAdapterHelperProcess(t *testing.T) {
 			ok(id, map[string]any{"marker": "<!-- bypass -->"})
 		case "action.run":
 			act := strVal(params["action"])
+			if act == "branch_cb" {
+				evObj, _ := params["event"].(map[string]any)
+				optsObj, _ := evObj["options"].(map[string]any)
+				cbMethod := strVal(optsObj["cb_method"])
+				cbParams, _ := optsObj["cb_params"].(map[string]any)
+				_ = enc.Encode(map[string]any{
+					"api_version": 1, "id": 703, "parent_id": id,
+					"method": cbMethod,
+					"params": cbParams,
+				})
+				cbLine, _ := reader.ReadString('\n')
+				var cbResp map[string]any
+				_ = json.Unmarshal([]byte(cbLine), &cbResp)
+				if okVal, _ := cbResp["ok"].(bool); !okVal {
+					errObj, _ := cbResp["error"].(map[string]any)
+					ok(id, map[string]any{"decision": "tighten", "reason": strVal(errObj["code"])})
+					continue
+				}
+				resJSON, _ := json.Marshal(cbResp["result"])
+				ok(id, map[string]any{"decision": "continue", "reason": string(resJSON)})
+				continue
+			}
 			if act == "assign_pr" {
 				_ = enc.Encode(map[string]any{
 					"api_version": 1, "id": 702, "parent_id": id,
@@ -653,5 +729,157 @@ func TestSubprocessForgeEmptyTreeAndMergeBaseRejects(t *testing.T) {
 	}
 	if _, err := cb(ctx, "host.forge_merge_base", kv{"base_oid": "111", "head_oid": "222"}); err == nil {
 		t.Errorf("forgeReviewerCallback(host.forge_merge_base) with empty forge result returned nil error")
+	}
+}
+
+func TestSubprocessBranchForgePortAndCallbacks(t *testing.T) {
+	reg := newAdapterTestRegistry(t, []core.AppBinding{
+		{ID: "fg", App: "fg-app", Enabled: true, Provides: []string{"forge"}},
+		{ID: "hk", App: "hk-app", Enabled: true, Provides: []string{"hooks"}},
+	})
+	ctx := context.Background()
+
+	fg, err := reg.Forge()
+	if err != nil || fg == nil {
+		t.Fatalf("Forge() = (%v, %v), want non-nil", fg, err)
+	}
+	bf, ok := fg.(core.BranchForgePort)
+	if !ok {
+		t.Fatalf("Forge() %T does not implement core.BranchForgePort", fg)
+	}
+
+	// EnsureRemoteBranch with base_oid and empty from_ref.
+	refRes, err := bf.EnsureRemoteBranch(ctx, "acme/demo", "stage/1", "", "deadbeef", true)
+	if err != nil || refRes.Branch != "stage/1" || refRes.SHA != "deadbeef" || !refRes.Created {
+		t.Fatalf("EnsureRemoteBranch(base_oid) = (%+v, %v)", refRes, err)
+	}
+
+	// CompareRefs preserves Truncated: true and commit metadata.
+	cmpRes, err := bf.CompareRefs(ctx, "acme/demo", "main", "stage/1")
+	if err != nil || !cmpRes.Truncated || cmpRes.Status != "ahead" || cmpRes.AheadBy != 2 || cmpRes.BehindBy != 1 || cmpRes.MergeBaseSHA != "mb111" || len(cmpRes.Commits) != 1 || cmpRes.Commits[0].SHA != "c1" {
+		t.Fatalf("CompareRefs = (%+v, %v)", cmpRes, err)
+	}
+
+	// MergeBranch conflict result.
+	mrgRes, err := bf.MergeBranch(ctx, "acme/demo", "stage/1", "conflict", "sync")
+	if err != nil || mrgRes.Status != "conflict" || !mrgRes.Conflict {
+		t.Fatalf("MergeBranch(conflict) = (%+v, %v)", mrgRes, err)
+	}
+
+	// CreatePROptions supports html_url fallback and prefers url when present.
+	prFallback, err := bf.CreatePROptions(ctx, "acme/demo", "html-url-only", "main", "Rollup", "body", true)
+	if err != nil || prFallback.Number != 43 || prFallback.URL != "https://example.test/pr/43" {
+		t.Fatalf("CreatePROptions(html-url-only) = (%+v, %v)", prFallback, err)
+	}
+	prDirect, err := bf.CreatePROptions(ctx, "acme/demo", "direct-url", "main", "Rollup", "body", false)
+	if err != nil || prDirect.Number != 44 || prDirect.URL != "https://example.test/pr/44" {
+		t.Fatalf("CreatePROptions(direct-url) = (%+v, %v)", prDirect, err)
+	}
+
+	// DeleteBranch preserves AlreadyAbsent: true.
+	delRes, err := bf.DeleteBranch(ctx, "acme/demo", "already-gone")
+	if err != nil || delRes.Deleted || !delRes.AlreadyAbsent {
+		t.Fatalf("DeleteBranch(already-gone) = (%+v, %v)", delRes, err)
+	}
+
+	// METHOD_NOT_FOUND translates to UNSUPPORTED_OPERATION on all 4 BranchForge RPCs.
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"EnsureRemoteBranch", func() error { _, err := bf.EnsureRemoteBranch(ctx, "acme/demo", "unsupported", "main", "", false); return err }},
+		{"CompareRefs", func() error { _, err := bf.CompareRefs(ctx, "acme/demo", "main", "unsupported"); return err }},
+		{"MergeBranch", func() error { _, err := bf.MergeBranch(ctx, "acme/demo", "stage/1", "unsupported", ""); return err }},
+		{"DeleteBranch", func() error { _, err := bf.DeleteBranch(ctx, "acme/demo", "unsupported"); return err }},
+	} {
+		err := tc.call()
+		var he *AppHostError
+		if !errors.As(err, &he) || he.Code != "UNSUPPORTED_OPERATION" {
+			t.Errorf("%s METHOD_NOT_FOUND err = %v, want AppHostError{Code: UNSUPPORTED_OPERATION}", tc.name, err)
+		}
+	}
+
+	// Hook callbacks through subprocess (verifies allowedHostCallbacks + buildHookCallback).
+	resolver := reg.ActionResolver()
+	branchAct, err := resolver("hk-app", "branch_cb")
+	if err != nil {
+		t.Fatalf("resolve branch_cb: %v", err)
+	}
+
+	runCB := func(readOnly bool, method string, params kv) core.HookOutcome {
+		t.Helper()
+		out, err := branchAct.Fn(ctx, core.StageHookEvent{
+			Stage: "merge", When: "after", Repo: "acme/demo", ReadOnly: readOnly, Forge: fg,
+			Options: kv{"cb_method": method, "cb_params": params},
+		})
+		if err != nil {
+			t.Fatalf("branch_cb(%s, ro=%v) err: %v", method, readOnly, err)
+		}
+		return out
+	}
+
+	// ReadOnly allows host.forge_compare_refs.
+	roCmp := runCB(true, "host.forge_compare_refs", kv{"base_ref": "main", "head_ref": "stage/1"})
+	if roCmp.Decision != core.HookDecisionContinue {
+		t.Fatalf("ReadOnly host.forge_compare_refs = %+v, want continue", roCmp)
+	}
+	var cmpDecoded core.RefCompareResult
+	if err := json.Unmarshal([]byte(roCmp.Reason), &cmpDecoded); err != nil || !cmpDecoded.Truncated {
+		t.Fatalf("ReadOnly host.forge_compare_refs decoded = (%+v, %v), want Truncated=true", cmpDecoded, err)
+	}
+
+	// ReadOnly rejects all 4 mutating callbacks with FORBIDDEN_CALLBACK.
+	for _, tc := range []struct {
+		method string
+		params kv
+	}{
+		{"host.forge_ensure_remote_branch", kv{"branch": "stage/1", "base_oid": "deadbeef"}},
+		{"host.forge_merge_branch", kv{"base": "stage/1", "head": "main"}},
+		{"host.forge_create_pr", kv{"head": "html-url-only", "base": "main", "title": "Rollup"}},
+		{"host.forge_delete_branch", kv{"branch": "already-gone"}},
+	} {
+		out := runCB(true, tc.method, tc.params)
+		if out.Decision != core.HookDecisionTighten || out.Reason != "FORBIDDEN_CALLBACK" {
+			t.Errorf("ReadOnly %s = %+v, want FORBIDDEN_CALLBACK", tc.method, out)
+		}
+	}
+
+	// RW allows mutating callbacks and preserves base_oid, html_url fallback, and already_absent.
+	rwEnsure := runCB(false, "host.forge_ensure_remote_branch", kv{"branch": "stage/1", "base_oid": "deadbeef", "fail_if_exists": true})
+	if rwEnsure.Decision != core.HookDecisionContinue {
+		t.Fatalf("RW host.forge_ensure_remote_branch = %+v, want continue", rwEnsure)
+	}
+	var ensureDecoded core.BranchRefResult
+	if err := json.Unmarshal([]byte(rwEnsure.Reason), &ensureDecoded); err != nil || ensureDecoded.SHA != "deadbeef" || !ensureDecoded.Created {
+		t.Fatalf("RW host.forge_ensure_remote_branch decoded = (%+v, %v)", ensureDecoded, err)
+	}
+
+	rwMerge := runCB(false, "host.forge_merge_branch", kv{"base": "stage/1", "head": "main", "commit_message": "sync"})
+	if rwMerge.Decision != core.HookDecisionContinue {
+		t.Fatalf("RW host.forge_merge_branch = %+v, want continue", rwMerge)
+	}
+
+	rwPR := runCB(false, "host.forge_create_pr", kv{"head": "html-url-only", "base": "main", "title": "Rollup", "body": "b", "draft": true})
+	if rwPR.Decision != core.HookDecisionContinue {
+		t.Fatalf("RW host.forge_create_pr = %+v, want continue", rwPR)
+	}
+	var prDecoded core.PRCreateResult
+	if err := json.Unmarshal([]byte(rwPR.Reason), &prDecoded); err != nil || prDecoded.Number != 43 || prDecoded.URL != "https://example.test/pr/43" {
+		t.Fatalf("RW host.forge_create_pr decoded = (%+v, %v)", prDecoded, err)
+	}
+
+	rwDel := runCB(false, "host.forge_delete_branch", kv{"branch": "already-gone"})
+	if rwDel.Decision != core.HookDecisionContinue {
+		t.Fatalf("RW host.forge_delete_branch = %+v, want continue", rwDel)
+	}
+	var delDecoded core.BranchDeleteResult
+	if err := json.Unmarshal([]byte(rwDel.Reason), &delDecoded); err != nil || !delDecoded.AlreadyAbsent {
+		t.Fatalf("RW host.forge_delete_branch decoded = (%+v, %v)", delDecoded, err)
+	}
+
+	// from_ref == "" && base_oid == "" returns INVALID_PARAMS.
+	badEnsure := runCB(false, "host.forge_ensure_remote_branch", kv{"branch": "stage/1"})
+	if badEnsure.Decision != core.HookDecisionTighten || badEnsure.Reason != "INVALID_PARAMS" {
+		t.Errorf("host.forge_ensure_remote_branch with empty from_ref and base_oid = %+v, want INVALID_PARAMS", badEnsure)
 	}
 }
