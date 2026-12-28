@@ -38,7 +38,7 @@ var (
 	RoleKeys            = keySet("enabled options")
 	AppReservedKeys     = keySet("app enabled hooks options")
 	PresetForbiddenKeys = keySet("overrides kind repos inherit")
-	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance preset_type folder requires_apps")
+	PresetKeys          = keySet("version allowed_base_branches presets roles apps path_rules tags replaces_guidance suppress_guidance preset_type folder requires_apps scope")
 	ForbiddenConfigKeys = keySet("sources command artifacts source_url download_url url rules_dir")
 	ValidRoles          = keySet("workspace forge tracker reviewer hooks guard harness skill")
 	ValidScopes         = keySet("global project")
@@ -521,7 +521,7 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		return err
 	}
 	if !allowPresetGuidance {
-		for _, pk := range []string{"replaces_guidance", "suppress_guidance", "preset_type", "folder", "requires_apps"} {
+		for _, pk := range []string{"replaces_guidance", "suppress_guidance", "preset_type", "folder", "requires_apps", "scope"} {
 			if _, exists := m[pk]; exists {
 				return NewConfigError(code, "preset-only key: "+pk)
 			}
@@ -533,6 +533,13 @@ func validateUntrustedFields(m map[string]any, code string, inheritedVersion *in
 		checkKey(m, "default_branch", true, func(v any) error { _, e := ValidateRelSlash(v, "dbr", code); return e }),
 		checkKey(m, "allowed_base_branches", false, func(v any) error { _, e := ValidateAllowedBaseBranches(v, code); return e }),
 		checkKey(m, "preset_type", false, func(v any) error { _, e := ValidatePresetType(v, code); return e }),
+		checkKey(m, "scope", false, func(v any) error {
+			s, ok := v.(string)
+			if !ok || !ValidScopes[s] {
+				return NewConfigError(code, "bad preset scope")
+			}
+			return nil
+		}),
 		checkKey(m, "folder", false, func(v any) error { _, e := ValidatePresetFolder(v, code); return e }),
 		checkKey(m, "replaces_guidance", false, checkBool("replaces_guidance", code)),
 		checkKey(m, "suppress_guidance", false, func(v any) error {

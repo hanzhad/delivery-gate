@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -249,6 +250,66 @@ func TestValidateMinEngineVersion(t *testing.T) {
 		var ce *ConfigError
 		if errors.As(err, &ce) && ce.Code != "SCHEMA_BAD_VERSION" {
 			t.Errorf("ValidateMinEngineVersion(%#v) code = %q, want %q", bad, ce.Code, "SCHEMA_BAD_VERSION")
+		}
+	}
+}
+
+func TestPresetScopeKey(t *testing.T) {
+	if !PresetKeys["scope"] {
+		t.Errorf("PresetKeys missing \"scope\"")
+	}
+	if PresetForbiddenKeys["scope"] {
+		t.Errorf("PresetForbiddenKeys must not contain \"scope\"")
+	}
+
+	for _, valid := range []string{"global", "project"} {
+		preset := map[string]any{"scope": valid}
+		if err := ValidatePresetUntrustedFields(preset, "CONFIG_ERROR", nil); err != nil {
+			t.Errorf("ValidatePresetUntrustedFields(scope=%q) unexpected error: %v", valid, err)
+		}
+	}
+
+	invalidValues := []any{
+		"",
+		"invalid",
+		123,
+		true,
+		[]any{"global"},
+	}
+	for _, bad := range invalidValues {
+		preset := map[string]any{"scope": bad}
+		err := ValidatePresetUntrustedFields(preset, "CONFIG_ERROR", nil)
+		if err == nil {
+			t.Errorf("ValidatePresetUntrustedFields(scope=%#v) expected error, got nil", bad)
+			continue
+		}
+		var ce *ConfigError
+		if !errors.As(err, &ce) {
+			t.Errorf("ValidatePresetUntrustedFields(scope=%#v) expected *ConfigError, got %T: %v", bad, err, err)
+			continue
+		}
+		if ce.Code != "CONFIG_ERROR" {
+			t.Errorf("ValidatePresetUntrustedFields(scope=%#v) code = %q, want %q", bad, ce.Code, "CONFIG_ERROR")
+		}
+	}
+
+	for _, scopeVal := range []any{"global", "project"} {
+		cfg := map[string]any{"scope": scopeVal}
+		err := validateUntrustedFields(cfg, "CONFIG_ERROR", nil, false)
+		if err == nil {
+			t.Errorf("validateUntrustedFields(scope=%#v, false) expected error, got nil", scopeVal)
+			continue
+		}
+		var ce *ConfigError
+		if !errors.As(err, &ce) {
+			t.Errorf("validateUntrustedFields(scope=%#v, false) expected *ConfigError, got %T: %v", scopeVal, err, err)
+			continue
+		}
+		if ce.Code != "CONFIG_ERROR" {
+			t.Errorf("validateUntrustedFields(scope=%#v, false) code = %q, want %q", scopeVal, ce.Code, "CONFIG_ERROR")
+		}
+		if !strings.Contains(ce.Message, "preset-only key") {
+			t.Errorf("validateUntrustedFields(scope=%#v, false) message = %q, want substring %q", scopeVal, ce.Message, "preset-only key")
 		}
 	}
 }
