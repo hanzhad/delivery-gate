@@ -126,6 +126,86 @@ func TestAdapterToolsRegistrationValidationAndRedaction(t *testing.T) {
 	}
 }
 
+func TestAdapterToolsProjectRootOption(t *testing.T) {
+	root := t.TempDir()
+	cfg := baseGateConfig(root)
+
+	var gotArgs map[string]any
+	srv, err := NewMCPServer(MCPServerOptions{
+		Mode:   ToolModeRO,
+		Config: &cfg,
+		AdapterTools: []AdapterMCPTool{{
+			Name:        "custom_ro",
+			Mode:        ToolModeRO,
+			Description: "custom ro tool",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{"count": map[string]any{"type": "integer"}},
+				"required":             []string{"count"},
+				"additionalProperties": false,
+			},
+			App:    "ext",
+			Action: "run",
+		}},
+		AdapterToolRunner: func(_ context.Context, _ AdapterMCPTool, args map[string]any, _ *string) (map[string]any, error) {
+			gotArgs = copyMap(args)
+			return map[string]any{"forwarded": args["project_root"]}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMCPServer: %v", err)
+	}
+
+	var toolSchema map[string]any
+	for _, tl := range srv.ListTools() {
+		if tl["name"] == "custom_ro" {
+			toolSchema, _ = tl["inputSchema"].(map[string]any)
+			break
+		}
+	}
+	if toolSchema == nil {
+		t.Fatalf("custom_ro tool missing from ListTools()")
+	}
+	props, _ := toolSchema["properties"].(map[string]any)
+	projProp, ok := props["project_root"].(map[string]any)
+	if !ok || projProp["type"] != "string" {
+		t.Errorf("ListTools() custom_ro inputSchema.properties.project_root = %v, want {type: string}", props["project_root"])
+	}
+	hasCount, hasProjReq := false, false
+	for _, rk := range toStrSlice(toolSchema["required"]) {
+		if rk == "count" {
+			hasCount = true
+		}
+		if rk == "project_root" {
+			hasProjReq = true
+		}
+	}
+	if !hasCount {
+		t.Errorf("ListTools() custom_ro inputSchema.required = %v, want to keep count", toolSchema["required"])
+	}
+	if hasProjReq {
+		t.Errorf("ListTools() custom_ro inputSchema.required = %v, must not include project_root", toolSchema["required"])
+	}
+
+	resOK := srv.CallTool(context.Background(), "custom_ro", map[string]any{"count": 3, "project_root": "/abs/path"})
+	if resOK["ok"] != true {
+		t.Errorf("CallTool with string project_root = %v, want ok:true", resOK)
+	}
+	if gotArgs["project_root"] != "/abs/path" || gotArgs["count"] != 3 {
+		t.Errorf("AdapterToolRunner received args = %v, want project_root=/abs/path and count=3", gotArgs)
+	}
+
+	resBadType := srv.CallTool(context.Background(), "custom_ro", map[string]any{"count": 3, "project_root": 123})
+	if resBadType["ok"] != false || resBadType["code"] != "INVALID_ARGS" {
+		t.Errorf("CallTool with non-string project_root = %v, want INVALID_ARGS", resBadType)
+	}
+
+	resExtra := srv.CallTool(context.Background(), "custom_ro", map[string]any{"count": 3, "extra": true})
+	if resExtra["ok"] != false || resExtra["code"] != "INVALID_ARGS" {
+		t.Errorf("CallTool with unknown extra arg = %v, want INVALID_ARGS", resExtra)
+	}
+}
+
 func TestServeStdioJSONRPCNewlineAndContentLength(t *testing.T) {
 	if err := ServeStdio(context.Background(), nil, strings.NewReader(""), &bytes.Buffer{}); err == nil {
 		t.Fatalf("expected error on nil server")
