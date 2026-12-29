@@ -85,6 +85,35 @@ func TestSubcommandHelpFlags(t *testing.T) {
 	}
 }
 
+func TestAppRunHelpFlags(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "dg-home")
+	proj := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	for _, args := range [][]string{
+		{"app", "run", "--help"},
+		{"app", "run", "-h"},
+	} {
+		cli, out, errBuf := newTestCLI(t, home, proj, "")
+		rc := RunCLI(cli, args)
+		if rc != 0 {
+			t.Fatalf("RunCLI(%v) rc=%d stdout=%q stderr=%q, want 0", args, rc, out.String(), errBuf.String())
+		}
+		stdout := out.String()
+		stderr := errBuf.String()
+		if strings.Contains(stdout+stderr, "flag: help requested") {
+			t.Fatalf("RunCLI(%v) returned flag help error: stdout=%q stderr=%q", args, stdout, stderr)
+		}
+		for _, want := range []string{"--project-root", "--timeout", "--stdin-json", "--global"} {
+			if !strings.Contains(stdout, want) {
+				t.Errorf("RunCLI(%v) stdout=%q missing %q", args, stdout, want)
+			}
+		}
+	}
+}
+
 func TestDoctorTextLabelsMatchSeverity(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "dg-home")
 	if err := os.MkdirAll(home, 0o700); err != nil {

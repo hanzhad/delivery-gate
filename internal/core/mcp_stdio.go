@@ -100,8 +100,27 @@ func validateAdapterArgs(schema, args map[string]any) string {
 	return ""
 }
 
+func adapterToolInputSchema(raw map[string]any) map[string]any {
+	schema := DeepMerge(nil, raw)
+	if schema == nil {
+		schema = map[string]any{"type": "object"}
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok || props == nil {
+		props = map[string]any{}
+		schema["properties"] = props
+	}
+	if _, exists := props["project_root"]; !exists {
+		props["project_root"] = map[string]any{
+			"type":        "string",
+			"description": "Absolute path to the repository root containing .delivery-gate/config.json",
+		}
+	}
+	return schema
+}
+
 func (s *MCPServer) callAdapterTool(ctx context.Context, tool AdapterMCPTool, args map[string]any, sessPtr *string) map[string]any {
-	if msg := validateAdapterArgs(tool.InputSchema, args); msg != "" {
+	if msg := validateAdapterArgs(adapterToolInputSchema(tool.InputSchema), args); msg != "" {
 		return mcpErr("INVALID_ARGS", msg)
 	}
 	if s.adapterRunner == nil {

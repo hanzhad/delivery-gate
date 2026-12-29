@@ -722,6 +722,16 @@ func runAppSubWithOpts(ctx context.Context, cli CLIContext, args []string, actio
 			appName, actionName, callArgs = strings.TrimSpace(actionReq.App), strings.TrimSpace(actionReq.Action), actionReq.Args
 		} else {
 			pf, err = parseSubFlags("app run", args[1:], "project-root timeout", "stdin-json global|g")
+			if errors.Is(err, flag.ErrHelp) {
+				const usage = `usage: delivery-gate app run [flags] <app> <action> [args...]
+
+Flags:
+  --project-root <path>   Repository root containing .delivery-gate/config.json
+  --timeout <seconds>     Action timeout in seconds (1-600)
+  --stdin-json            Read JSON action parameters from stdin
+  --global, -g            Run using global config only`
+				return map[string]any{"ok": true, "usage": usage}, usage, nil
+			}
 			if err != nil || len(pf.pos) < 2 {
 				return nil, "", firstErr(err, errors.New("app run requires <app> and <action>"))
 			}

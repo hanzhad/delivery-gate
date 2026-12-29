@@ -232,7 +232,7 @@ func (s *MCPServer) ListTools() []map[string]any {
 	out := builtInMCPTools(s.Mode)
 	for _, name := range s.adapterOrder {
 		t := s.adapterTools[name]
-		out = append(out, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": DeepMerge(nil, t.InputSchema)})
+		out = append(out, map[string]any{"name": t.Name, "description": t.Description, "inputSchema": adapterToolInputSchema(t.InputSchema)})
 	}
 	return out
 }
